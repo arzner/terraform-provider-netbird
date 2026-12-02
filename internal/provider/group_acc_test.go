@@ -353,6 +353,7 @@ func Test_Group_DeletedAfterPlan(t *testing.T) {
 }`, rName, rName),
 				Check: testRecordID(rNameFull, &createdID),
 			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 			{
 				Config: `resource "terraform_data" "keep" {}`,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{

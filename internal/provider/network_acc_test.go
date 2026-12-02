@@ -137,6 +137,7 @@ func Test_Network_DeletedAfterPlan(t *testing.T) {
 				Config: testNetworkResource(rName, "Test"),
 				Check:  testRecordID(rNameFull, &createdID),
 			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 			{
 				Config: `resource "terraform_data" "keep" {}`,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
