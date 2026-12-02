@@ -172,6 +172,7 @@ data "netbird_groups" "%[1]s" {
   depends_on = [netbird_group.%[1]s]
 }
 `, rName),
+			PlanOnly:    true,
 			ExpectError: regexp.MustCompile(`(?s)Missing Attribute Configuration.*At least one of these attributes must be configured`),
 		}},
 	})

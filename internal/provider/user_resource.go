@@ -85,7 +85,9 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 			"last_login": schema.StringAttribute{
 				MarkdownDescription: "User Last Login timedate",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// No UseStateForUnknown: a login between plan and apply, or a
+				// state written before fractional seconds were kept, would make
+				// the update answer differ from the plan.
 			},
 			"role": schema.StringAttribute{
 				MarkdownDescription: "User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin).",

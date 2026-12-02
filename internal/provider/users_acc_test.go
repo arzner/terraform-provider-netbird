@@ -145,6 +145,7 @@ data "netbird_users" "%[1]s" {
   depends_on = [netbird_group.%[1]s]
 }
 `, rName),
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Missing Attribute Configuration.*At least one of these attributes must be configured`),
 			},
 		},
@@ -223,8 +224,9 @@ data "netbird_users" "%[1]s" {
 		{"issued", "integration", func(u api.User) bool { return u.Issued != nil && *u.Issued == "integration" }},
 		{"issued", "", func(u api.User) bool { return u.Issued == nil || *u.Issued == "" }},
 	}
-	// Every documented role is a valid selector.
-	for _, role := range userRoles {
+	// Every documented role is a valid selector; the list is NetBird's
+	// (management/server/types/user.go), not the validator's.
+	for _, role := range []string{"owner", "admin", "user", "billing_admin", "auditor", "network_admin", "agent_network_admin", "usage_viewer"} {
 		selectors = append(selectors, selector{"role", role, func(u api.User) bool { return u.Role == role }})
 	}
 	for _, sel := range selectors {
@@ -395,4 +397,17 @@ func boolString(b *bool) *string {
 	}
 	v := strconv.FormatBool(*b)
 	return &v
+}
+
+// The log tail leaves invitation tokens out, also from a URL the log cuts
+// off before its end.
+func Test_logTailRedactsInviteTokens(t *testing.T) {
+	log := "POST /api/users/invites/nbi_Secret-1/accept 400\nPOST /api/users/invites/nbi_Secret-2"
+	got := logTail(log, 10)
+	if strings.Contains(got, "Secret") {
+		t.Fatalf("expected the tokens redacted, found %q", got)
+	}
+	if !strings.Contains(got, "/api/users/invites/<redacted>/accept 400") {
+		t.Fatalf("expected the rest of the line kept, found %q", got)
+	}
 }
