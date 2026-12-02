@@ -361,6 +361,22 @@ resource "netbird_group" "%[1]s" {
 				ExpectError: regexp.MustCompile(`Network resource groups differ after the update`),
 			},
 			{
+				// The first apply removed exactly one of the two entries.
+				PreConfig: func() {
+					g, err := testClient().Groups.Get(context.Background(), groupID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n := 0
+					for _, res := range g.Resources {
+						if res.Id == createdID {
+							n++
+						}
+					}
+					if n != 1 {
+						t.Fatalf("expected the group to list the resource once after the first apply, found %d", n)
+					}
+				},
 				Config: group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", "[]", rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "groups.#", "0"),
