@@ -81,8 +81,8 @@ it is based on.
 - `netbird_user`: a change the API cannot make is no longer planned as an update that is silently
   lost or as a replacement that deletes the user and its tokens. NetBird does not change a user's
   name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
-  for a value known only at apply, by the update before it writes (#56). This holds for in-place updates: an explicit `-replace`
-  destroys the old user with its tokens whatever the configuration says. For a service user under
+  for a value known only at apply, by the update before it writes (#56). This holds for in-place updates: applying a replacement plan, such
+  as one from `-replace`, deletes the old user and all its personal access tokens. For a service user under
   another name or a user of the other kind, declare a new `netbird_user`; a regular user's name
   comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
   out, a new user is a regular user and an existing one, such as an imported identity provider
