@@ -266,27 +266,45 @@ func testAcceptedInvite(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
+	// Whatever fails below, neither the user nor a pending invitation stays.
+	t.Cleanup(func() {
+		ctx := context.Background()
+		if id := invitedUserID(t, email); id != "" {
+			if err := testClient().Users.Delete(ctx, id); err != nil {
+				t.Errorf("delete invited user: %v", err)
+			}
+			return
+		}
+		_ = testClient().Users.DeleteInvite(ctx, inv.Id)
+	})
 	if inv.InviteToken == nil {
 		t.Fatal("the invite came back without a token")
 	}
-	if _, err := testClient().Users.AcceptInvite(ctx, *inv.InviteToken, api.PostApiUsersInvitesTokenAcceptJSONRequestBody{Password: "Passw0rd!x"}); err != nil {
-		t.Fatalf("accept invite: %v", err)
+	// The token is in the request URL; an error must not carry it into the log.
+	token := *inv.InviteToken
+	if _, err := testClient().Users.AcceptInvite(ctx, token, api.PostApiUsersInvitesTokenAcceptJSONRequestBody{Password: "Passw0rd!x"}); err != nil {
+		t.Fatalf("accept invite: %s", strings.ReplaceAll(err.Error(), token, "<token>"))
 	}
-	users, err := testClient().Users.List(ctx)
+	id := invitedUserID(t, email)
+	if id == "" {
+		t.Fatalf("the accepted invite for %s is not listed", email)
+	}
+	return id
+}
+
+// invitedUserID is the ID of the user with this email, or "" if none.
+func invitedUserID(t *testing.T, email string) string {
+	t.Helper()
+	users, err := testClient().Users.List(context.Background())
 	if err != nil {
-		t.Fatalf("list users: %v", err)
+		t.Errorf("list users: %v", err)
+		return ""
 	}
 	for _, u := range users {
 		if u.Email == email {
-			t.Cleanup(func() {
-				if err := testClient().Users.Delete(context.Background(), u.Id); err != nil {
-					t.Errorf("delete invited user: %v", err)
-				}
-			})
 			return u.Id
 		}
 	}
-	t.Fatalf("the accepted invite for %s is not listed", email)
 	return ""
 }
 
