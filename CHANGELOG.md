@@ -52,9 +52,17 @@ it is based on.
   filters, sorted by ID (#7; upstream [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225)
   by Benjamin Dupuis). `netbird_users` lets the server filter on `is_service_user`, and refuses
   an unknown `role` and an empty group ID at plan time.
+- `netbird_account_settings`: `user_email_mapping_enabled` (NetBird Cloud only), resolving user
+  IDs to email addresses in streamed activity and network traffic events; left out, the
+  account's value is kept. Also in the data source. A self-hosted server does not store it and
+  reports `false`; a server older than v0.84 does not report it, and the attribute stays null
+  (#109).
 
 ### Changed
 
+- Built against the NetBird client library v0.84.1 (was v0.83.2); the acceptance suite runs
+  against a NetBird v0.84.1 server, and against the newest v0.83 release as the previous minor
+  line (#108, #109).
 - NetBird 0.82 is supported too: the acceptance suite also runs against the newest release of the
   previous NetBird minor line (v0.82.1 today), and passes with the 0.1.0 provider code (#32).
 - `netbird_account_settings` sends only the settings the configuration sets; the others keep
