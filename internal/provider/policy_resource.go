@@ -343,11 +343,12 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
 			ret.Append(diag...)
 		} else {
-			// The server reports no groups as null: an empty list keeps the
-			// prior spelling, unless a resource is the source now.
+			// The server reports no groups as null. Each side needs groups or a
+			// resource (policies_handler.go, v0.84.1 and v0.83.2), so without a
+			// resource the rule selects an empty group list.
 			ruleModel.Sources = types.ListNull(types.StringType)
 			if r.SourceResource == nil {
-				ruleModel.Sources = emptyListAsPrior(objectListAttr(prior, "sources"), types.StringType)
+				ruleModel.Sources = types.ListValueMust(types.StringType, []attr.Value{})
 			}
 		}
 		if r.Destinations != nil && len(*r.Destinations) > 0 {
@@ -360,7 +361,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 		} else {
 			ruleModel.Destinations = types.ListNull(types.StringType)
 			if r.DestinationResource == nil {
-				ruleModel.Destinations = emptyListAsPrior(objectListAttr(prior, "destinations"), types.StringType)
+				ruleModel.Destinations = types.ListValueMust(types.StringType, []attr.Value{})
 			}
 		}
 		if r.Ports != nil {

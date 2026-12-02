@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -370,12 +371,28 @@ func Test_Policy_EmptyGroupLists(t *testing.T) {
 						Check: onServer(),
 					},
 					{
-						// Imported, the server's null cannot tell an empty
-						// list from none (the read is null; unit-tested).
-						ResourceName:            rNameFull,
-						ImportState:             true,
-						ImportStateVerify:       true,
-						ImportStateVerifyIgnore: []string{"rule.0." + side + ".#"},
+						// Imported, the empty list reads back as it was.
+						ResourceName:      rNameFull,
+						ImportState:       true,
+						ImportStateVerify: true,
+					},
+					{
+						// Imported into the state, the configuration plans
+						// nothing, and the data source reads the empty list.
+						ResourceName:       rNameFull,
+						ImportState:        true,
+						ImportStatePersist: true,
+					},
+					{
+						Config: config("[]") + fmt.Sprintf(`
+data "netbird_policy" "read" {
+  id = netbird_policy.%s.id
+}
+`, rName),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop)}},
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue("data.netbird_policy.read", tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side), knownvalue.ListExact([]knownvalue.Check{})),
+						},
 					},
 				},
 			})

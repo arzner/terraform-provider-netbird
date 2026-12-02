@@ -376,28 +376,9 @@ func Test_portRegex(t *testing.T) {
 	}
 }
 
-// An empty sources or destinations list keeps its spelling when the server
-// reports null; without a prior value the read is null.
-func Test_policyRule_emptyGroupLists(t *testing.T) {
-	empty := types.ListValueMust(types.StringType, []attr.Value{})
-	for name, tc := range map[string]struct {
-		prior types.List
-		want  types.List
-	}{
-		"planned empty":  {empty, empty},
-		"none planned":   {types.ListNull(types.StringType), types.ListNull(types.StringType)},
-		"unknown":        {types.ListUnknown(types.StringType), types.ListNull(types.StringType)},
-		"groups planned": {types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g")}), types.ListNull(types.StringType)},
-	} {
-		if got := emptyListAsPrior(tc.prior, types.StringType); !got.Equal(tc.want) {
-			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
-		}
-	}
-}
-
-// policyAPIToTerraform keeps a prior empty group list only while the rule
-// uses groups on that side: without prior state (import) the read is null,
-// and a resource selected outside Terraform replaces the empty list.
+// policyAPIToTerraform reads a side without groups or a resource as an empty
+// group list, also without prior state (import, data source); a resource
+// selected outside Terraform replaces the empty list.
 func Test_policyAPIToTerraform_emptyGroupLists(t *testing.T) {
 	ctx := context.Background()
 	empty := types.ListValueMust(types.StringType, []attr.Value{})
@@ -425,7 +406,8 @@ func Test_policyAPIToTerraform_emptyGroupLists(t *testing.T) {
 		resource              bool
 		sources, destinations types.List
 	}{
-		"import":                         {types.ListNull(PolicyRuleModel{}.TFType()), false, types.ListNull(types.StringType), types.ListNull(types.StringType)},
+		"import":                         {types.ListNull(PolicyRuleModel{}.TFType()), false, empty, empty},
+		"import with a resource":         {types.ListNull(PolicyRuleModel{}.TFType()), true, empty, types.ListNull(types.StringType)},
 		"empty lists kept":               {priorRule(), false, empty, empty},
 		"destination resource elsewhere": {priorRule(), true, empty, types.ListNull(types.StringType)},
 	} {

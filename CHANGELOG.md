@@ -75,8 +75,9 @@ it is based on.
 ### Fixed
 
 - `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
-  variable) no longer fails the apply with an inconsistent result; the server reports no groups as
-  null, and an empty list keeps its spelling while the rule selects groups on that side (#59; upstream
+  variable) no longer fails the apply with an inconsistent result. The server reports no groups as
+  null; a side without groups or a resource reads as `[]`, also on import and in the
+  `netbird_policy` data source, since NetBird needs one of the two on each side (#59; upstream
   [#103](https://github.com/netbirdio/terraform-provider-netbird/issues/103)).
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
