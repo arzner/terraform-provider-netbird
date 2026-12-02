@@ -1525,7 +1525,11 @@ func Test_preserveTargetPlanValues_pathAndDirectUpstream(t *testing.T) {
 			}
 			var out []ReverseProxyServiceTargetModel
 			got.ElementsAs(ctx, &out, false)
-			// Both pair, so the planned order stands.
+			// The planned order stands only when nothing changed; the targets
+			// are checked by path.
+			if len(out) == 2 && out[0].Path.ValueString() == "/admin" {
+				out[0], out[1] = out[1], out[0]
+			}
 			if out[1].Path.ValueString() != "/admin" || out[1].AccessAction.ValueString() != "block" || out[0].Path.ValueString() != "/public" {
 				t.Fatalf("targets matched to the wrong path: %+v", out)
 			}
@@ -2077,6 +2081,68 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
+			`"targets":[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/b","enabled":true},`+
+			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}],`+
+			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	targetsType, ok := typ.AttributeTypes["targets"].(tftypes.List)
+	if !ok {
+		t.Fatal("targets is not a list")
+	}
+	targetType, ok := targetsType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a target is not an object")
+	}
+	target := func(id string, port int) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range targetType.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["target_id"] = tftypes.NewValue(tftypes.String, id)
+		values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
+		values["port"] = tftypes.NewValue(tftypes.Number, port)
+		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
+		values["path"] = tftypes.NewValue(tftypes.String, "/"+id)
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		return tftypes.NewValue(targetType, values)
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["id"] = tftypes.NewValue(tftypes.String, "s1")
+	values["targets"] = tftypes.NewValue(targetsType, []tftypes.Value{target("a", 8080), target("b", 9090)})
+	state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+	resp := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got []ReverseProxyServiceTargetModel
+	var targets types.List
+	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
+	targets.ElementsAs(ctx, &got, false)
+	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
+		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9090 {
+		t.Errorf("expected the stored order a, b, found %+v", got)
+	}
+}
+
+// Read keeps the server's order when a target changed on the server, so
+// the plan shows the change.
+func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
 			`"targets":[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/b","enabled":false},`+
 			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}],`+
 			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
@@ -2127,8 +2193,31 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	var targets types.List
 	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
 	targets.ElementsAs(ctx, &got, false)
-	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
-		got[1].TargetId.ValueString() != "b" || got[1].Enabled.ValueBool() {
-		t.Errorf("expected the stored order a, b with b disabled, found %+v", got)
+	// b changed on the server, so the server's order stands, with the change.
+	if len(got) != 2 || got[0].TargetId.ValueString() != "b" || got[0].Enabled.ValueBool() ||
+		got[1].TargetId.ValueString() != "a" || got[1].Port.ValueInt64() != 8080 {
+		t.Errorf("expected the server order b (disabled), a, found %+v", got)
+	}
+}
+
+// Port 0 is the protocol's default port to the proxy: two targets on one
+// path that differ only in 0 and 80 serve alike, so their order is no
+// change in routing.
+func Test_swapsRouting_defaultPort(t *testing.T) {
+	target := func(port int64) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue("a"), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(port), Protocol: types.StringValue("http"), Path: types.StringValue("/"),
+			Enabled: types.BoolValue(true), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+	}
+	live := []ReverseProxyServiceTargetModel{target(80), target(0)}
+	if swapsRouting(live, map[int]int{0: 1, 1: 0}) {
+		t.Error("ports 0 and 80 serve alike, yet the swap counts as a change in routing")
+	}
+	live = []ReverseProxyServiceTargetModel{target(8080), target(0)}
+	if !swapsRouting(live, map[int]int{0: 1, 1: 0}) {
+		t.Error("ports 0 and 8080 serve differently, yet the swap is no change in routing")
 	}
 }

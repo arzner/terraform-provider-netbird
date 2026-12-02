@@ -74,13 +74,11 @@ it is based on.
 
 ### Fixed
 
-- `netbird_reverse_proxy_service`: a refresh keeps the stored target order when the server's
-  targets pair one to one with the stored ones without doubt: each means the same as its stored
-  counterpart, or each is the only one of its endpoint (target, path as routed, port, protocol). The
-  server loads targets without an order, so an unchanged service could plan a reordering (#50).
-  The server's order stands when the stored one would change which target serves a path (the last
-  enabled one listed for it), since that is a change in routing; a path left out routes as `/`,
-  an explicit `""` as a path of its own.
+- `netbird_reverse_proxy_service`: a refresh keeps the stored target order when the server
+  returns exactly the stored targets in another order; the server loads them without an order, so
+  an unchanged service could plan a reordering (#50). When a target was added, removed or changed
+  outside Terraform, or the stored order would change which target serves a path (the last
+  enabled one listed for it), the server's order stands with the change.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the
