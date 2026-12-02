@@ -296,8 +296,10 @@ func usersAPIToTerraform(ctx context.Context, users []api.User, data *UsersModel
 	return ret
 }
 
-// userRoles are the roles NetBird knows (v0.83, v0.82: StrRoleToUserRole);
-// the server refuses any other.
+// userRoles are the roles NetBird knows (v0.84, v0.83: StrRoleToUserRole);
+// the server refuses any other when it creates or updates a user. An
+// accepted invitation is the exception: it stores an unknown role as
+// "unknown", which is why the role filter also accepts that value.
 var userRoles = []string{"owner", "admin", "user", "billing_admin", "auditor", "network_admin", "agent_network_admin", "usage_viewer"}
 
 // maxUsersResponse bounds what is read from the users endpoint.

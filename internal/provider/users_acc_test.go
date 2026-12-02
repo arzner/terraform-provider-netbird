@@ -221,7 +221,6 @@ data "netbird_users" "%[1]s" {
 		{"status", "invited", func(u api.User) bool { return u.Status == api.UserStatusInvited }},
 		{"issued", "integration", func(u api.User) bool { return u.Issued != nil && *u.Issued == "integration" }},
 		{"issued", "", func(u api.User) bool { return u.Issued == nil || *u.Issued == "" }},
-		{"role", "unknown", func(u api.User) bool { return u.Role == "unknown" }},
 	} {
 		cfg := fmt.Sprintf(`
 data "netbird_users" "%s" {
@@ -231,13 +230,64 @@ data "netbird_users" "%s" {
 		dsCase(t, cfg, checkUsersMatchAPI(ds, sel.keep, true))
 	}
 
-	// An empty group ID, which a user can be created with, is a selector too.
-	emptyGroup := fmt.Sprintf(`
+	// An accepted invitation keeps a role NetBird does not know, as
+	// "unknown", and an empty group ID: both select that user.
+	invited := testAcceptedInvite(t, rName)
+	for _, sel := range []struct {
+		attr string
+		keep func(api.User) bool
+	}{
+		{`role = "unknown"`, func(u api.User) bool { return u.Role == "unknown" }},
+		{`auto_groups = [""]`, func(u api.User) bool { return slices.Contains(u.AutoGroups, "") }},
+	} {
+		cfg := fmt.Sprintf(`
 data "netbird_users" "%s" {
-  auto_groups = [""]
+  %s
 }
-`, rName)
-	dsCase(t, emptyGroup, checkUsersMatchAPI(ds, func(u api.User) bool { return slices.Contains(u.AutoGroups, "") }, true))
+`, rName, sel.attr)
+		dsCase(t, cfg, resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckTypeSetElemAttr(ds, "ids.*", invited),
+			checkUsersAgainstAPI(ds, sel.keep),
+		))
+	}
+}
+
+// testAcceptedInvite invites a user with a role NetBird does not know and an
+// empty group ID, accepts the invitation and returns the user's ID; the user
+// is deleted when the test ends. Invitations need the embedded identity
+// provider, which the acceptance setup runs.
+func testAcceptedInvite(t *testing.T, name string) string {
+	t.Helper()
+	ctx := context.Background()
+	email := strings.ToLower(name) + "@example.com"
+	inv, err := testClient().Users.CreateInvite(ctx, api.PostApiUsersInvitesJSONRequestBody{
+		Name: name, Email: email, Role: "nosuchrole", AutoGroups: []string{""},
+	})
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	if inv.InviteToken == nil {
+		t.Fatal("the invite came back without a token")
+	}
+	if _, err := testClient().Users.AcceptInvite(ctx, *inv.InviteToken, api.PostApiUsersInvitesTokenAcceptJSONRequestBody{Password: "Passw0rd!x"}); err != nil {
+		t.Fatalf("accept invite: %v", err)
+	}
+	users, err := testClient().Users.List(ctx)
+	if err != nil {
+		t.Fatalf("list users: %v", err)
+	}
+	for _, u := range users {
+		if u.Email == email {
+			t.Cleanup(func() {
+				if err := testClient().Users.Delete(context.Background(), u.Id); err != nil {
+					t.Errorf("delete invited user: %v", err)
+				}
+			})
+			return u.Id
+		}
+	}
+	t.Fatalf("the accepted invite for %s is not listed", email)
+	return ""
 }
 
 // checkUsersAgainstAPI asserts the data source returned exactly the API users
