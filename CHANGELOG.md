@@ -74,6 +74,12 @@ it is based on.
 
 ### Fixed
 
+- `netbird_posture_check` and `netbird_policy`: an empty description no longer fails the apply.
+  The server reports `""` for a description that is not set, so a posture check created without
+  one, and a policy or rule with `description = ""`, read back differently from the plan. An empty
+  value from the server now keeps the planned or stored spelling (`""` or none) (#58, #59; upstream
+  [#153](https://github.com/netbirdio/terraform-provider-netbird/pull/153),
+  [#154](https://github.com/netbirdio/terraform-provider-netbird/pull/154)).
 - `netbird_dns_zone`: changing `domain` replaces the zone instead of planning an update the
   server refuses. The server deletes the old zone's records; a `netbird_dns_record` whose
   `zone_id` refers to the zone is created again in the new zone when the same apply replaces it
