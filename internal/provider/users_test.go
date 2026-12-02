@@ -215,20 +215,33 @@ func Test_listUsers_serviceUserQuery(t *testing.T) {
 }
 
 // Terraform hands configured strings over in Unicode normal form C, while
-// NetBird keeps the spelling it was given; a name or email spelled
-// decomposed still matches.
+// NetBird keeps the spelling it was given; a name, email or auto group
+// spelled decomposed still matches.
 func Test_filterUsers_unicodeNormalForm(t *testing.T) {
 	users := []api.User{
-		{Id: "u1", Name: "René", Email: "rené@example.com", Role: "user", Status: api.UserStatusActive},
-		{Id: "u2", Name: "Rene", Email: "rene@example.com", Role: "user", Status: api.UserStatusActive},
+		{Id: "u1", Name: "René", Email: "rené@example.com", Role: "user", Status: api.UserStatusActive,
+			AutoGroups: []string{"Café"}},
+		{Id: "u2", Name: "Rene", Email: "rene@example.com", Role: "user", Status: api.UserStatusActive,
+			AutoGroups: []string{"Cafe"}},
 	}
 	got, d := filterUsers(context.Background(), users, UsersModel{
 		Name: types.StringValue("René"), Email: types.StringValue("rené@example.com"),
+		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue("Café")}),
 	})
 	if d.HasError() {
 		t.Fatal(d)
 	}
 	if len(got) != 1 || got[0].Id != "u1" {
 		t.Errorf("expected u1, found %v", got)
+	}
+	// The group selector alone too.
+	got, d = filterUsers(context.Background(), users, UsersModel{
+		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue("Café")}),
+	})
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	if len(got) != 1 || got[0].Id != "u1" {
+		t.Errorf("expected u1 by auto group, found %v", got)
 	}
 }

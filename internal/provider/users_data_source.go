@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"golang.org/x/text/unicode/norm"
 	"io"
 	"net/http"
 	"slices"
@@ -335,10 +336,16 @@ func listUsers(ctx context.Context, client *netbird.Client, serviceUser types.Bo
 	return users, nil
 }
 
-// containsAll reports whether have holds every element of want.
+// containsAll reports whether have holds every element of want, compared
+// in Unicode normal form C as matchName does: NetBird keeps a group ID as
+// it was sent, and Terraform hands configured strings over normalized.
 func containsAll(have, want []string) bool {
+	normalized := make([]string, len(have))
+	for i, h := range have {
+		normalized[i] = norm.NFC.String(h)
+	}
 	for _, w := range want {
-		if !slices.Contains(have, w) {
+		if !slices.Contains(normalized, norm.NFC.String(w)) {
 			return false
 		}
 	}
