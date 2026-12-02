@@ -357,17 +357,20 @@ func Test_Group_DeletedAfterPlan(t *testing.T) {
 				Config: `resource "terraform_data" "keep" {}`,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroy),
-					deleteGroupBeforeApply{id: &createdID},
+					deleteBeforeApply{del: testClient().Groups.Delete, id: &createdID},
 				}},
 			},
 		},
 	})
 }
 
-// deleteGroupBeforeApply deletes the group through the API once the plan is
+// deleteBeforeApply deletes the object through the API once the plan is
 // made, as if someone else had.
-type deleteGroupBeforeApply struct{ id *string }
+type deleteBeforeApply struct {
+	del func(context.Context, string) error
+	id  *string
+}
 
-func (c deleteGroupBeforeApply) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
-	resp.Error = testClient().Groups.Delete(ctx, *c.id)
+func (c deleteBeforeApply) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	resp.Error = c.del(ctx, *c.id)
 }

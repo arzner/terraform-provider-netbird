@@ -5,39 +5,38 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
-// deleteError returns the error a Delete reports, or nil when the object is
-// gone. NetBird answers 404 also for a revoked token and for another object
-// the delete touches (v0.83.2, v0.82.1), so a 404 counts as deleted only when
-// the object's own lookup answers 404 too and the token still works.
-func deleteError(ctx context.Context, client *netbird.Client, err error, lookup func(context.Context) error) error {
-	if err == nil || !netbird.IsNotFound(err) {
-		return err
+// deleteError returns the error a Delete reports, or nil when the server
+// answers that the object is already gone: a delete has reached its goal when
+// the object no longer exists, however it went.
+func deleteError(err error) error {
+	if netbird.IsNotFound(err) {
+		return nil
 	}
-	if lerr := lookup(ctx); lerr == nil || !netbird.IsNotFound(lerr) {
-		return err
-	}
-	if _, aerr := client.Accounts.List(ctx); aerr != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
-// userLookup is a lookup for deleteError: users have no single-user GET, so
-// the list is searched.
-func userLookup(ctx context.Context, client *netbird.Client, id string) error {
-	users, err := client.Users.List(ctx)
-	if err != nil {
-		return err
+// groupDeleteError is deleteError for groups. The server joins the errors of
+// a group delete and answers 400 with the first one, so a group that is
+// already gone answers 400, not 404 (v0.84.1, v0.83.2). A 400 counts as gone
+// when the group's own lookup answers 404; any other 400 stands.
+func groupDeleteError(ctx context.Context, client *netbird.Client, id string, err error) error {
+	if !isStatus(err, http.StatusBadRequest) {
+		return deleteError(err)
 	}
-	for _, u := range users {
-		if u.Id == id {
-			return nil
-		}
+	if _, lerr := client.Groups.Get(ctx, id); netbird.IsNotFound(lerr) {
+		return nil
 	}
-	return &netbird.APIError{StatusCode: http.StatusNotFound, Message: "user not found"}
+	return err
+}
+
+// isStatus reports whether err is an API error with the given HTTP status.
+func isStatus(err error, code int) bool {
+	var apiErr *netbird.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == code
 }

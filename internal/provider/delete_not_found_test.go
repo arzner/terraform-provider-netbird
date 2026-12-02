@@ -17,45 +17,39 @@ import (
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
-// A Delete answered with 404 counts as deleted only when the object's own
-// lookup answers 404 too and the token still works: NetBird answers 404 for
-// a revoked token and for another object the delete touches as well.
+// Every resource's Delete counts an object that is already gone as deleted,
+// and reports any other failure. A group that is gone answers 400 (see
+// groupDeleteError), so for groups a 400 counts as gone only when the
+// group's lookup answers 404.
 func Test_deleteNotFound(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		lookupFound, tokenWorks bool
-		wantError               bool
+		deleteStatus int
+		// groupFound is what the group lookup answers after a 400.
+		groupFound bool
+		wantError  bool
+		// groupOnly limits the case to netbird_group.
+		groupOnly bool
 	}{
-		"gone":          {false, true, false},
-		"token revoked": {false, false, true},
-		"still there":   {true, true, true},
+		"gone":                 {deleteStatus: http.StatusNotFound},
+		"server error":         {deleteStatus: http.StatusInternalServerError, wantError: true},
+		"refused":              {deleteStatus: http.StatusBadRequest, groupFound: true, wantError: true},
+		"group gone after 400": {deleteStatus: http.StatusBadRequest, groupOnly: true},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
-			notFound := func() {
-				w.WriteHeader(http.StatusNotFound)
-				_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(tc.deleteStatus)
+				_, _ = io.WriteString(w, `{"message":"delete answer","code":0}`)
+				return
 			}
-			switch {
-			case r.Method == http.MethodDelete:
-				notFound()
-			case r.URL.Path == "/api/accounts":
-				if !tc.tokenWorks {
-					notFound()
-					return
-				}
-				_, _ = io.WriteString(w, `[]`)
-			case r.URL.Path == "/api/users":
-				if tc.lookupFound {
-					_, _ = io.WriteString(w, `[{"id":"x1"}]`)
-					return
-				}
-				_, _ = io.WriteString(w, `[]`)
-			case tc.lookupFound:
+			// Lookups: only groupDeleteError makes one.
+			if tc.groupFound {
 				_, _ = io.WriteString(w, `{"id":"x1"}`)
-			default:
-				notFound()
+				return
 			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
 		}))
 		client := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))
 		for _, newResource := range (&NetBirdProvider{}).Resources(ctx) {
@@ -67,7 +61,10 @@ func Test_deleteNotFound(t *testing.T) {
 				continue // their delete does nothing
 			}
 			if strings.HasPrefix(meta.TypeName, "netbird_agent_network") || meta.TypeName == "netbird_reverse_proxy_domain" {
-				continue // unchanged here
+				continue // they already counted a 404 as deleted
+			}
+			if tc.groupOnly && meta.TypeName != "netbird_group" {
+				continue
 			}
 			t.Run(name+"/"+meta.TypeName, func(t *testing.T) {
 				if c, ok := r.(resource.ResourceWithConfigure); ok {
