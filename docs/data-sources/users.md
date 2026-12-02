@@ -34,7 +34,7 @@ data "netbird_users" "service" {
 
 ### Optional
 
-- `auto_groups` (List of String) Only return users having all these auto group IDs, even if they have more
+- `auto_groups` (List of String) Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused).
 - `email` (String) Only return users with this email; `""` matches users without an email, such as service users
 - `is_blocked` (Boolean) Only return blocked (`true`) or unblocked (`false`) users, as NetBird reports them. With an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user as unblocked even when it is blocked (#112), so `false` can select a blocked service user.
 - `is_service_user` (Boolean) Only return service users (`true`) or regular users (`false`)

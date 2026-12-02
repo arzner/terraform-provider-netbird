@@ -96,7 +96,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more",
+				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused).",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Validators: []validator.List{

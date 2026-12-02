@@ -4,11 +4,17 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,11 +236,6 @@ data "netbird_users" "%[1]s" {
 		{"issued", "integration", func(u api.User) bool { return u.Issued != nil && *u.Issued == "integration" }},
 		{"issued", "", func(u api.User) bool { return u.Issued == nil || *u.Issued == "" }},
 	}
-	// Every documented role is a valid selector; the list is NetBird's
-	// (management/server/types/user.go), not the validator's.
-	for _, role := range []string{"owner", "admin", "user", "billing_admin", "auditor", "network_admin", "agent_network_admin", "usage_viewer"} {
-		selectors = append(selectors, selector{"role", role, func(u api.User) bool { return u.Role == role }})
-	}
 	for _, sel := range selectors {
 		cfg := fmt.Sprintf(`
 data "netbird_users" "%s" {
@@ -242,6 +243,27 @@ data "netbird_users" "%s" {
 }
 `, rName, sel.attr, sel.value)
 		dsCase(t, cfg, checkUsersMatchAPI(ds, sel.keep, true))
+	}
+
+	// Every role NetBird knows (management/server/types/user.go, not the
+	// validator's list) selects a user holding it: the account's owner, and
+	// a service user created with each other role.
+	for _, role := range []string{"owner", "admin", "user", "billing_admin", "auditor", "network_admin", "agent_network_admin", "usage_viewer"} {
+		cfg := fmt.Sprintf(`
+data "netbird_users" "%s" {
+  role = %q
+}
+`, rName, role)
+		keep := func(u api.User) bool { return u.Role == role }
+		if role == "owner" {
+			dsCase(t, cfg, checkUsersAgainstAPI(ds, keep))
+			continue
+		}
+		id := testServiceUser(t, rName+"-"+role, role)
+		dsCase(t, cfg, resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckTypeSetElemAttr(ds, "ids.*", id),
+			checkUsersAgainstAPI(ds, keep),
+		))
 	}
 
 	// An accepted invitation keeps a role NetBird does not know, as
@@ -264,6 +286,24 @@ data "netbird_users" "%s" {
 			checkUsersAgainstAPI(ds, sel.keep),
 		))
 	}
+}
+
+// testServiceUser creates a service user with the role and returns its ID;
+// the user is deleted when the test ends.
+func testServiceUser(t *testing.T, name, role string) string {
+	t.Helper()
+	u, err := testClient().Users.Create(context.Background(), api.UserCreateRequest{
+		Name: &name, Role: role, IsServiceUser: true, AutoGroups: []string{},
+	})
+	if err != nil {
+		t.Fatalf("create %s service user: %v", role, err)
+	}
+	t.Cleanup(func() {
+		if err := testClient().Users.Delete(context.Background(), u.Id); err != nil {
+			t.Errorf("delete %s service user: %v", role, err)
+		}
+	})
+	return u.Id
 }
 
 // testAcceptedInvite invites a user with a role NetBird does not know and an
@@ -416,4 +456,78 @@ func Test_logTailRedactsInviteTokens(t *testing.T) {
 	if !strings.Contains(got, "/api/users/invites/<redacted>/accept 400") {
 		t.Fatalf("expected the rest of the line kept, found %q", got)
 	}
+}
+
+// last_login keeps its fractional seconds through a create, an update and
+// the refreshes after them. The deployment's service users never log in, so
+// a server stand-in supplies the timestamps.
+func Test_User_LastLoginFractional(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	const created, updated = "2026-01-02T03:04:05.123456789Z", "2026-01-02T03:04:06.5Z"
+	var mu sync.Mutex
+	exists, blocked, lastLogin := false, false, created
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		user := func() string {
+			return fmt.Sprintf(`{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":[],`+
+				`"is_blocked":%t,"is_current":false,"is_service_user":true,"issued":"api","last_login":%q}`, blocked, lastLogin)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/users":
+			exists = true
+			_, _ = io.WriteString(w, user())
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
+			if !exists {
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			_, _ = io.WriteString(w, "["+user()+"]")
+		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1":
+			var body api.UserRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			blocked, lastLogin = body.IsBlocked, updated
+			_, _ = io.WriteString(w, user())
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
+			exists = false
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+		}
+	}))
+	defer srv.Close()
+	config := func(isBlocked bool) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+resource "netbird_user" "ci" {
+  name            = "ci"
+  is_service_user = true
+  is_blocked      = %t
+}
+`, srv.URL, isBlocked)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config(false),
+				Check:  resource.TestCheckResourceAttr("netbird_user.ci", "last_login", created),
+			},
+			{
+				Config: config(true),
+				Check:  resource.TestCheckResourceAttr("netbird_user.ci", "last_login", updated),
+			},
+		},
+	})
 }
