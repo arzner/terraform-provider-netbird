@@ -90,6 +90,10 @@ func (d *AccountSettingsDataSource) Schema(ctx context.Context, req datasource.S
 				MarkdownDescription: "Enables or disables network traffic packet counter. If enabled, network packets and their size will be counted and reported. (This can have an slight impact on performance)",
 				Computed:            true,
 			},
+			"user_email_mapping_enabled": schema.BoolAttribute{
+				MarkdownDescription: userEmailMappingDescription,
+				Computed:            true,
+			},
 			"auto_update_version": schema.StringAttribute{
 				MarkdownDescription: "Set Clients auto-update version. \"latest\", \"disabled\", or a specific version (e.g \"0.64.5\")",
 				Computed:            true,
