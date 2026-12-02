@@ -109,7 +109,10 @@ it is based on.
   answer can report it again; a regular user's name and email, left out, are known only after
   any update, since they come from the identity provider. For the caller not fully reported, a
   planned regular user's name or email (configured, or kept by `ignore_changes`) is refused, since
-  NetBird's fallback cannot confirm it. Blocking the account owner is refused at plan
+  NetBird's fallback cannot confirm it. While the profile is not reported, the plan compares a
+  configured email with the locally stored one NetBird lists instead (#112). When the answer to an
+  update reports another name or email than planned (renamed in the identity provider meanwhile),
+  the state takes the answer and the apply reports it. Blocking the account owner is refused at plan
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.

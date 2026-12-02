@@ -693,7 +693,7 @@ func Test_User_CallerProfileReappears(t *testing.T) {
 
 func testCallerProfileChanges(t *testing.T, before string) {
 	var mu sync.Mutex
-	groups, reported, deleted := `[]`, false, false
+	groups, reported, deleteSent := `[]`, false, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -711,10 +711,6 @@ func testCallerProfileChanges(t *testing.T, before string) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
-			if deleted {
-				_, _ = io.WriteString(w, `[]`)
-				return
-			}
 			_, _ = io.WriteString(w, "["+user()+"]")
 		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1":
 			var body api.UserRequest
@@ -726,10 +722,10 @@ func testCallerProfileChanges(t *testing.T, before string) {
 			groups, reported = string(b), true // the identity provider answers again
 			_, _ = io.WriteString(w, user())
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
-			// NetBird refuses to delete the caller.
-			deleted = true
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, `{"message":"self deletion is not allowed","code":403}`)
+			// NetBird refuses to delete the caller and keeps it.
+			deleteSent = true
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"message":"self deletion is not allowed","code":422}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
@@ -755,8 +751,8 @@ resource "netbird_user" "me" {
 		CheckDestroy: func(*terraform.State) error {
 			mu.Lock()
 			defer mu.Unlock()
-			if deleted {
-				return fmt.Errorf("the caller was deleted")
+			if deleteSent {
+				return fmt.Errorf("a delete of the caller was sent")
 			}
 			return nil
 		},

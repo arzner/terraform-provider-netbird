@@ -72,7 +72,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"email": schema.StringAttribute{
-				MarkdownDescription: "User Email. NetBird does not change a user's email: a change is refused at plan time, or by the apply before it writes when the value is known only then.",
+				MarkdownDescription: "User Email. NetBird does not change a user's email: a change is refused at plan time, or by the apply before it writes when the value is known only then. While NetBird does not report a regular user's profile (#112), it lists the locally stored email instead of the identity provider's, and the plan compares a configured email with that one: the identity provider's address can then be refused as a change, and an outdated one plans nothing, until the profile is reported again.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -391,8 +391,25 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if (user.Issued == nil || *user.Issued == "") && live.Issued != nil && *live.Issued != "" {
 		user.Name, user.Email, user.Issued = live.Name, live.Email, live.Issued
 	}
+	// The answer comes from a fresh listing: the identity provider can have
+	// renamed the user since the read. The write is stored either way, so
+	// the state takes the answer and the mismatch is reported.
+	planned := data
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, f := range []struct {
+		name         string
+		planned, got types.String
+	}{{"name", planned.Name, data.Name}, {"email", planned.Email, data.Email}} {
+		if !f.planned.IsNull() && !f.planned.IsUnknown() && !f.planned.Equal(f.got) {
+			resp.Diagnostics.AddAttributeError(path.Root(f.name), "User updated, but its "+f.name+" changed",
+				"NetBird took the update, but its answer reports another "+f.name+" than planned: the identity provider changed it meanwhile, or NetBird reported it incompletely before (#112). The state holds the answer; review a fresh plan.")
+		}
+	}
+	if resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 		return
 	}
 

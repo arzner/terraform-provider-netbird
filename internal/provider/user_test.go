@@ -395,6 +395,9 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		// keepName plans the name from the state, as ignore_changes does,
 		// whatever the configuration says.
 		keepName bool
+		// renamed has the answer to the write report another name, as when
+		// the identity provider renamed the user meanwhile.
+		renamed bool
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -456,6 +459,18 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				values["name"] = tftypes.NewValue(tftypes.String, "Alice")
 			},
 			wantError: "User not fully reported",
+		},
+		{
+			// The write is stored; the answer's name is kept in the state
+			// and the change against the configured one reported.
+			name: "a name renamed meanwhile is reported after the write", issued: "api", current: true, regular: true, renamed: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["name"] = tftypes.NewValue(tftypes.String, "ci")
+				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
+			},
+			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
+			wantError: "User updated, but its name changed",
+			wantState: map[string]string{"name": "Alicia", "auto_groups": `["c"]`},
 		},
 		{
 			// NetBird's fallback reports the locally stored email, which the
@@ -557,6 +572,9 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				sentGroups, _ := json.Marshal(sent.AutoGroups)
 				answer = strings.Replace(live, `"role":"`+role+`"`, `"role":"`+sent.Role+`"`, 1)
 				answer = strings.Replace(answer, `"auto_groups":["b","a"]`, `"auto_groups":`+string(sentGroups), 1)
+				if c.renamed {
+					answer = strings.Replace(answer, `"name":"ci"`, `"name":"Alicia"`, 1)
+				}
 				answer = strings.Replace(answer, `"is_blocked":`+strconv.FormatBool(c.blocked),
 					`"is_blocked":`+strconv.FormatBool(strings.Contains(body, `"is_blocked":true`)), 1)
 				if c.afterWrite != "" {
