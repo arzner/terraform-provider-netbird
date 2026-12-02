@@ -232,6 +232,9 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	groups := stringSetDefault(ctx, data.Groups, []string{})
+	// before are the groups the resource is known to have: the state's and,
+	// when read, the live ones. Only those the update drops are removals.
+	before := stringSetDefault(ctx, prior.Groups, []string{})
 	unmanaged := configured.IsNull() && data.Groups.IsUnknown()
 	unchanged := !data.Groups.IsUnknown() && data.Groups.Equal(prior.Groups)
 	if unmanaged || unchanged {
@@ -247,7 +250,9 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 		groups = current
+		before = append(before, current...)
 	}
+	removed := slices.DeleteFunc(slices.Clone(before), func(g string) bool { return slices.Contains(groups, g) })
 
 	networkResourceReq := api.NetworkResourceRequest{
 		Name:        data.Name.ValueString(),
@@ -257,40 +262,54 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		Groups:      groups,
 	}
 
-	// A group can list the resource twice (the groups API takes duplicate
-	// resources), and the server removes one entry per update, so the
-	// update is repeated while the resource is still in a group not sent.
-	var networkResource *api.NetworkResource
-	for attempt := 1; ; attempt++ {
-		var err error
-		networkResource, err = r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
+	// update sends the request and records the answer in the state, so a
+	// later failure leaves the state at what the server last confirmed.
+	update := func() ([]string, bool) {
+		networkResource, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
 		if err != nil {
 			resp.Diagnostics.AddError("Error updating NetworkResource", err.Error())
-			return
+			return nil, false
 		}
-		left := slices.DeleteFunc(resourceGroupIDs(networkResource.Groups), func(g string) bool { return slices.Contains(groups, g) })
-		if len(left) == 0 {
-			break
+		resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, networkResource, &data)...)
+		if resp.Diagnostics.HasError() {
+			return nil, false
 		}
-		if attempt == maxGroupRemovalAttempts {
-			resp.Diagnostics.AddError("Network resource still in groups",
-				fmt.Sprintf("After %d updates the resource is still in the groups %v, which list it more than once. Remove it from them in NetBird.", attempt, sortedCopy(left)))
-			return
-		}
+		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+		// A group the update removed the resource from and still lists it.
+		return slices.DeleteFunc(resourceGroupIDs(networkResource.Groups), func(g string) bool { return !slices.Contains(removed, g) }), !resp.Diagnostics.HasError()
 	}
-
-	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, networkResource, &data)...)
-	if resp.Diagnostics.HasError() {
+	left, ok := update()
+	if !ok || len(left) == 0 {
 		return
 	}
 
-	// Save updated data into Terraform state
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	// A group can list the resource more than once (the groups API takes
+	// duplicate resources), and an update removes one entry per group. The
+	// update is repeated as many times as the groups still list it; groups
+	// another writer added meanwhile are not removed.
+	copies := 0
+	for _, g := range left {
+		group, err := r.client.Groups.Get(ctx, g)
+		if err != nil {
+			resp.Diagnostics.AddError("Error reading Group", fmt.Sprintf("The resource is still in group %s after the update, which may list it more than once, and the group could not be read: %s", g, err))
+			return
+		}
+		n := 0
+		for _, res := range group.Resources {
+			if res.Id == data.Id.ValueString() {
+				n++
+			}
+		}
+		copies = max(copies, n)
+	}
+	for range copies {
+		if left, ok = update(); !ok || len(left) == 0 {
+			return
+		}
+	}
+	resp.Diagnostics.AddError("Network resource still in groups",
+		fmt.Sprintf("After %d updates the resource is still in the groups %v. Remove it from them in NetBird.", copies+1, sortedCopy(left)))
 }
-
-// maxGroupRemovalAttempts bounds the updates that remove a resource from
-// groups listing it more than once.
-const maxGroupRemovalAttempts = 8
 
 func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var data NetworkResourceModel

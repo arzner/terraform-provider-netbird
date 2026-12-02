@@ -333,10 +333,25 @@ resource "netbird_group" "%[1]s" {
 				Check:  testRecordID("netbird_group."+rName, &groupID),
 			},
 			{
-				// The server keeps a resource listed twice in a group and
-				// removes one entry per update.
+				// A null element would drop the configured group too; refused
+				// at plan time.
+				Config:      group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", fmt.Sprintf("[netbird_group.%s.id, null]", rName), rName),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Null Set Value`),
+			},
+			{
+				// The server keeps a resource listed three times in a group
+				// and removes one entry per update.
 				PreConfig: func() {
-					resources := []api.Resource{{Id: createdID, Type: api.ResourceTypeSubnet}, {Id: createdID, Type: api.ResourceTypeSubnet}}
+					res, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), createdID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := resourceGroupIDs(res.Groups); len(got) != 1 || got[0] != groupID {
+						t.Fatalf("expected the resource in group %s only, found %v", groupID, got)
+					}
+					r := api.Resource{Id: createdID, Type: api.ResourceTypeSubnet}
+					resources := []api.Resource{r, r, r}
 					if _, err := testClient().Groups.Update(context.Background(), groupID, api.GroupRequest{Name: rName, Resources: &resources}); err != nil {
 						t.Fatal(err)
 					}
