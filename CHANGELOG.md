@@ -74,6 +74,11 @@ it is based on.
 
 ### Fixed
 
+- `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
+  variable) no longer fails the apply with an inconsistent result. The server reports no groups as
+  null; a side without groups or a resource reads as `[]`, also on import and in the
+  `netbird_policy` data source, since NetBird needs one of the two on each side (#59; upstream
+  [#103](https://github.com/netbirdio/terraform-provider-netbird/issues/103)).
 - Docs: the examples of the `netbird_dns_settings`, `netbird_network` and `netbird_network_router`
   data sources declared resources instead of data sources; a unit test now checks every data
   source example (#65; upstream
