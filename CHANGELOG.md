@@ -75,9 +75,9 @@ it is based on.
 ### Fixed
 
 - A destroy no longer fails when the object disappeared between the refresh and the delete: a
-  delete answered with 404 counts as done in every resource, and so does a group delete answered
-  with 400 when the group's lookup answers 404, since NetBird answers 400 for a group that is
-  gone (#100; upstream [#196](https://github.com/netbirdio/terraform-provider-netbird/pull/196)).
+  delete the Management API answers with a 404 error counts as done in every resource, and so does
+  a group delete answered with 400 when the group's lookup answers 404, since NetBird answers 400
+  for a group that is gone (#100; upstream [#196](https://github.com/netbirdio/terraform-provider-netbird/pull/196)).
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

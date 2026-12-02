@@ -36,7 +36,9 @@ func Test_deleteNotFound(t *testing.T) {
 		"refused":              {deleteStatus: http.StatusBadRequest, groupFound: true, wantError: true},
 		"group gone after 400": {deleteStatus: http.StatusBadRequest, groupOnly: true},
 	} {
+		var requests []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests = append(requests, r.Method+" "+r.URL.Path)
 			w.Header().Set("Content-Type", "application/json")
 			if r.Method == http.MethodDelete {
 				w.WriteHeader(tc.deleteStatus)
@@ -89,9 +91,19 @@ func Test_deleteNotFound(t *testing.T) {
 				}
 				state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
 				resp := resource.DeleteResponse{State: state}
+				requests = nil
 				r.Delete(ctx, resource.DeleteRequest{State: state}, &resp)
 				if resp.Diagnostics.HasError() != tc.wantError {
 					t.Errorf("expected error %v, found %v", tc.wantError, resp.Diagnostics)
+				}
+				// One DELETE, and a lookup only where groupDeleteError makes one.
+				want := 1
+				if meta.TypeName == "netbird_group" && tc.deleteStatus == http.StatusBadRequest {
+					want = 2
+				}
+				if len(requests) != want || !strings.HasPrefix(requests[0], http.MethodDelete+" ") ||
+					(want == 2 && requests[1] != "GET /api/groups/x1") {
+					t.Errorf("unexpected requests %q", requests)
 				}
 			})
 		}

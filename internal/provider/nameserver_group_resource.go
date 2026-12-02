@@ -370,7 +370,7 @@ func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 
 	err := r.client.DNS.DeleteNameserverGroup(ctx, data.Id.ValueString())
-	if err = groupDeleteError(ctx, r.client, data.Id.ValueString(), err); err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting NameserverGroup", err.Error())
 	}
 }
