@@ -74,6 +74,11 @@ it is based on.
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: a refresh keeps the stored target order when the server
+  returns exactly the stored targets in another order; the server loads them without an order, so
+  an unchanged service could plan a reordering (#50). When a target was added, removed or changed
+  outside Terraform, or the stored order would change which target serves a path (the last
+  enabled one listed for it), the server's order stands with the change.
 - `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
   variable) no longer fails the apply with an inconsistent result. The server reports no groups as
   null; a side without groups or a resource reads as `[]`, also on import and in the
