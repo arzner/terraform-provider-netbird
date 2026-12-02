@@ -684,6 +684,14 @@ func Test_User_CallerProfileReappears(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
 	}
+	// Reported or not when planned, the answer to the update reports the
+	// profile as the identity provider now has it.
+	for name, before := range map[string]string{"unreported before": "", "renamed since": "Al"} {
+		t.Run(name, func(t *testing.T) { testCallerProfileChanges(t, before) })
+	}
+}
+
+func testCallerProfileChanges(t *testing.T, before string) {
 	var mu sync.Mutex
 	groups, reported, deleted := `[]`, false, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -691,6 +699,9 @@ func Test_User_CallerProfileReappears(t *testing.T) {
 		defer mu.Unlock()
 		user := func() string {
 			name, email, issued := "", "", ""
+			if before != "" {
+				name, email, issued = before, "al@example.com", "api"
+			}
 			if reported {
 				name, email, issued = "Alice", "alice@example.com", "api"
 			}
@@ -715,8 +726,10 @@ func Test_User_CallerProfileReappears(t *testing.T) {
 			groups, reported = string(b), true // the identity provider answers again
 			_, _ = io.WriteString(w, user())
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
+			// NetBird refuses to delete the caller.
 			deleted = true
-			_, _ = io.WriteString(w, `{}`)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"self deletion is not allowed","code":403}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
@@ -737,11 +750,13 @@ resource "netbird_user" "me" {
 	}
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// NetBird refuses to delete the caller, so the test ends by removing
+		// it from the state only, and the user must still be there.
 		CheckDestroy: func(*terraform.State) error {
 			mu.Lock()
 			defer mu.Unlock()
-			if !deleted {
-				return fmt.Errorf("the destroy did not delete the user")
+			if deleted {
+				return fmt.Errorf("the caller was deleted")
 			}
 			return nil
 		},
@@ -764,6 +779,21 @@ resource "netbird_user" "me" {
 					resource.TestCheckResourceAttr("netbird_user.me", "email", "alice@example.com"),
 					resource.TestCheckResourceAttr("netbird_user.me", "auto_groups.0", "c"),
 				),
+			},
+			{
+				Config: fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+removed {
+  from = netbird_user.me
+  lifecycle {
+    destroy = false
+  }
+}
+`, srv.URL),
 			},
 		},
 	})

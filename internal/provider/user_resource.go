@@ -302,20 +302,24 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 				"An update sends the block flag with every change and could unblock the user, so nothing was written. Change the user in NetBird until #112 is fixed.")
 		return
 	}
-	// The caller passes the check above with its profile still left out:
-	// a planned name or email cannot be checked against an empty one, and
-	// the write would leave it unchanged. The plan, not the configuration,
-	// holds what the state is to end with (under ignore_changes the two
-	// differ).
+	// The caller passes the check above with its profile still left out.
+	// A regular user's name and email then read as NetBird's fallback (an
+	// empty name, the locally stored email), not as the identity provider
+	// has them, and the answer to the write can report the real ones: a
+	// planned value cannot be confirmed, so it is refused. A service user's
+	// come from NetBird's store and are compared. The plan, not the
+	// configuration, holds what the state is to end with (under
+	// ignore_changes the two differ).
 	if live.Issued == nil || *live.Issued == "" {
+		service := live.IsServiceUser != nil && *live.IsServiceUser
 		for _, f := range []struct {
 			name    string
 			planned types.String
 			live    string
 		}{{"name", data.Name, live.Name}, {"email", data.Email, live.Email}} {
-			if !f.planned.IsNull() && !f.planned.IsUnknown() && f.planned.ValueString() != f.live {
+			if !f.planned.IsNull() && !f.planned.IsUnknown() && (!service || f.planned.ValueString() != f.live) {
 				resp.Diagnostics.AddAttributeError(path.Root(f.name), "User not fully reported",
-					"NetBird did not report this user's "+f.name+" (#112), so the planned one cannot be checked, and NetBird does not change it. Nothing was written. Leave "+f.name+" out of the configuration and plan again until #112 is fixed.")
+					"NetBird did not report this user's "+f.name+" (#112), so the planned one cannot be checked, and NetBird does not change it. Nothing was written. Leave "+f.name+" out of the configuration (and out of ignore_changes) and plan again until #112 is fixed.")
 			}
 		}
 		if resp.Diagnostics.HasError() {
@@ -454,19 +458,22 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 				"NetBird refuses the owner role for a service user; choose another role.")
 		}
 		// A user whose profile NetBird did not report (#112) read with an
-		// empty issue method, and a regular one with an empty name and email
-		// (a service user's come from NetBird's store); the answer to an
-		// update can report them again, so they are known only after it.
-		unreported := state.Issued.IsNull() || state.Issued.ValueString() == ""
-		if unreported && !req.Plan.Raw.Equal(req.State.Raw) {
-			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("issued"), types.StringUnknown())...)
-		}
-		if unreported && !state.IsServiceUser.ValueBool() && !req.Plan.Raw.Equal(req.State.Raw) {
-			if config.Name.IsNull() {
-				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("name"), types.StringUnknown())...)
+		// empty issue method, and the answer to an update can report it
+		// again. A regular user's name and email come from the identity
+		// provider and the answer to an update can report others (a profile
+		// reported again, or renamed there), so left out they are known only
+		// after an update; a service user's come from NetBird's store.
+		if !req.Plan.Raw.Equal(req.State.Raw) {
+			if state.Issued.IsNull() || state.Issued.ValueString() == "" {
+				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("issued"), types.StringUnknown())...)
 			}
-			if config.Email.IsNull() {
-				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("email"), types.StringUnknown())...)
+			if !state.IsServiceUser.ValueBool() {
+				if config.Name.IsNull() {
+					resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("name"), types.StringUnknown())...)
+				}
+				if config.Email.IsNull() {
+					resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("email"), types.StringUnknown())...)
+				}
 			}
 		}
 		return

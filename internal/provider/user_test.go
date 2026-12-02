@@ -458,6 +458,16 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			wantError: "User not fully reported",
 		},
 		{
+			// NetBird's fallback reports the locally stored email, which the
+			// identity provider's can differ from: even a matching one is
+			// not confirmed.
+			name: "the caller's unreported email is refused even when it matches", issued: "", current: true, regular: true, noName: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["email"] = tftypes.NewValue(tftypes.String, "")
+			},
+			wantError: "User not fully reported",
+		},
+		{
 			// Under ignore_changes the plan keeps the reported name: the
 			// configured one is not what the state is to end with.
 			name: "the caller's ignored name does not stop the write", issued: "", current: true, keepName: true,
@@ -601,6 +611,15 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			for _, n := range []string{"is_blocked", "auto_groups", "name"} {
 				if !config[n].IsNull() && (n != "name" || !c.keepName) {
 					plan[n] = config[n]
+				}
+			}
+			// As ModifyPlan plans it: a regular user's name and email left
+			// out are known only after the update.
+			if c.regular {
+				for _, n := range []string{"name", "email"} {
+					if config[n].IsNull() {
+						plan[n] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+					}
 				}
 			}
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)}}
