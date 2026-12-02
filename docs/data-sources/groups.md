@@ -53,4 +53,4 @@ Read-Only:
 - `issued` (String) Group issued by
 - `name` (String) Group name identifier
 - `peers` (List of String) List of peers ids
-- `resources` (List of String) List of network resource ids
+- `resources` (List of String) IDs of the group's resources: network resources, and peers NetBird holds as resources of type `peer`

@@ -322,3 +322,13 @@ func nullUnconfigured[T any](plan, config T) T {
 	}
 	return out
 }
+
+// compareIDs orders IDs as Terraform shows them: by Unicode normal form C,
+// which Terraform gives every string, then by the stored ID for two that
+// normalize alike.
+func compareIDs(a, b string) int {
+	if c := strings.Compare(norm.NFC.String(a), norm.NFC.String(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}

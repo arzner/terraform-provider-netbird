@@ -12,7 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -274,11 +274,10 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	// With an auto group ID outside NetBird's ID alphabet, every user is
-	// listed: the check for group IDs Unicode makes ambiguous must see the
-	// users the server-side is_service_user filter would leave out
-	// (filterUsers applies it). An ID in that alphabet has no other normal
-	// form, so the server filters.
+	// With an auto group ID another string can share a normal form with,
+	// every user is listed: the check for group IDs Unicode makes ambiguous
+	// must see the users the server-side is_service_user filter would leave
+	// out (filterUsers applies it). Otherwise the server filters.
 	serviceUser := data.IsServiceUser
 	if !data.AutoGroups.IsNull() && !data.AutoGroups.IsUnknown() {
 		var ids []string
@@ -286,7 +285,7 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if slices.ContainsFunc(ids, func(id string) bool { return !xidAlphabet(id) }) {
+		if slices.ContainsFunc(ids, func(id string) bool { return !uniqueNormalForm(id) }) {
 			serviceUser = types.BoolNull()
 		}
 	}
@@ -315,12 +314,12 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 // usersAPIToTerraform converts API users into the Terraform users list.
 //
 // The API returns users in no defined order (the server iterates a map), so
-// they are sorted by ID: an unchanged account gives the same list, and the
-// same index, on every read.
+// they are sorted by ID (compareIDs): an unchanged account gives the same
+// list, and the same index, on every read.
 func usersAPIToTerraform(ctx context.Context, users []api.User, data *UsersModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	users = slices.Clone(users)
-	slices.SortFunc(users, func(a, b api.User) int { return strings.Compare(a.Id, b.Id) })
+	slices.SortFunc(users, func(a, b api.User) int { return compareIDs(a.Id, b.Id) })
 	ids := make([]string, len(users))
 	data.Users = make([]UserModel, len(users))
 	for i := range users {
@@ -400,12 +399,14 @@ func (d *UsersDataSource) ConfigValidators(context.Context) []datasource.ConfigV
 
 var _ datasource.DataSourceWithConfigValidators = &UsersDataSource{}
 
-// xidAlphabet reports whether s uses only the characters of NetBird's IDs
-// (rs/xid: digits and the letters a to v). No other string has the same
-// Unicode normal form as such a string.
-func xidAlphabet(s string) bool {
+// uniqueNormalForm reports whether no other string has the Unicode normal
+// form C of s. That holds for ASCII, such as NetBird's own IDs and UUIDs,
+// except for the three characters a non-ASCII one normalizes to: U+037E
+// to ";", U+1FEF to "`" and U+212A (Kelvin sign) to "K". Composition never
+// yields ASCII, so a sequence cannot either.
+func uniqueNormalForm(s string) bool {
 	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'v') {
+		if c >= utf8.RuneSelf || c == ';' || c == '`' || c == 'K' {
 			return false
 		}
 	}

@@ -337,8 +337,10 @@ func Test_usersDataSource_serviceFilterQuery(t *testing.T) {
 		group, wantQuery string
 	}{
 		{"d4kfh2hm0ehc73a3fnu0", "true|true"},
+		{"0b8d5a3e-6c1f-4f0e-9a4b-2f6d7c8e9a10", "true|true"},
+		{"Grp", "true|true"},
 		{"Café", "|false"},
-		{"Grp", "|false"},
+		{"Kelvin", "|false"},
 	} {
 		t.Run(c.group, func(t *testing.T) {
 			var got []string
@@ -376,5 +378,21 @@ func Test_usersDataSource_serviceFilterQuery(t *testing.T) {
 				t.Errorf("expected [u1], found %v", ids)
 			}
 		})
+	}
+}
+
+// Users are ordered as Terraform shows their IDs: by normal form, then by
+// the stored ID.
+func Test_usersAPIToTerraform_normalFormOrder(t *testing.T) {
+	decomposed, composed := "é", "é"
+	users := []api.User{{Id: "z"}, {Id: decomposed}, {Id: composed}, {Id: "a"}}
+	var data UsersModel
+	if d := usersAPIToTerraform(context.Background(), users, &data); d.HasError() {
+		t.Fatalf("Expected no error diagnostics, found %d errors", d.ErrorsCount())
+	}
+	var ids []string
+	data.Ids.ElementsAs(context.Background(), &ids, false)
+	if want := []string{"a", "z", decomposed, composed}; !slices.Equal(ids, want) {
+		t.Fatalf("Expected %q, found %q", want, ids)
 	}
 }
