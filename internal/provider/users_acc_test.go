@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -205,6 +206,11 @@ data "netbird_users" "%[1]s" {
 			{Config: blocked(false)},
 			{
 				Config: blocked(true),
+				// last_login is known only after the update: a login between
+				// plan and apply must not fail the apply.
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue("netbird_user."+rName, tfjsonpath.New("last_login")),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckTypeSetElemAttrPair(ds, "ids.*", "netbird_user."+rName, "id"),
 					checkUsersAgainstAPI(ds, func(u api.User) bool { return string(u.Status) == "blocked" && u.IsBlocked }),
