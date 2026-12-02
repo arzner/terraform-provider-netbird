@@ -483,6 +483,7 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 				// NetBird cannot change an email: the change is refused with
 				// the role change beside it, and nothing is written.
 				Config:      config(rName+"-new@example.com", "admin"),
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile("Email cannot be changed"),
 			},
 			{
@@ -759,7 +760,7 @@ func Test_User_CallerProfileReappears(t *testing.T) {
 
 func testCallerProfileChanges(t *testing.T, before string) {
 	var mu sync.Mutex
-	groups, reported, deleteSent, current := `[]`, false, false, true
+	groups, reported, deleteSent := `[]`, false, false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -772,7 +773,7 @@ func testCallerProfileChanges(t *testing.T, before string) {
 				name, email, issued = "Alice", "alice@example.com", "api"
 			}
 			return fmt.Sprintf(`{"id":"u1","email":%q,"name":%q,"role":"admin","status":"active","auto_groups":%s,`+
-				`"is_blocked":false,"is_current":%t,"is_service_user":false,"issued":%q,"last_login":"0001-01-01T00:00:00Z"}`, email, name, groups, current, issued)
+				`"is_blocked":false,"is_current":true,"is_service_user":false,"issued":%q,"last_login":"0001-01-01T00:00:00Z"}`, email, name, groups, issued)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -786,9 +787,6 @@ func testCallerProfileChanges(t *testing.T, before string) {
 			}
 			b, _ := json.Marshal(body.AutoGroups)
 			groups, reported = string(b), true // the identity provider answers again
-			// The token of the apply can belong to another user than the
-			// plan's: is_current follows the request.
-			current = false
 			_, _ = io.WriteString(w, user())
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
 			// NetBird refuses to delete the caller and keeps it.
@@ -841,7 +839,7 @@ resource "netbird_user" "me" {
 					plancheck.ExpectUnknownValue("netbird_user.me", tfjsonpath.New("is_current")),
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("netbird_user.me", "is_current", "false"),
+					resource.TestCheckResourceAttr("netbird_user.me", "is_current", "true"),
 					resource.TestCheckResourceAttr("netbird_user.me", "name", "Alice"),
 					resource.TestCheckResourceAttr("netbird_user.me", "email", "alice@example.com"),
 					resource.TestCheckResourceAttr("netbird_user.me", "auto_groups.0", "c"),

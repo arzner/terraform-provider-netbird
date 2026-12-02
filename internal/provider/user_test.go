@@ -152,6 +152,12 @@ func Test_user_modifyPlanNameEmail(t *testing.T) {
 		"owner with an unreported flag kept blocked": {owner(object("Alice", "a@example.com", false)), blocked(owner(object("Alice", nil, false))), ""},
 		"unknown role left out on an update": {with(object("ci", "", true), "role", tftypes.NewValue(tftypes.String, "unknown")),
 			blocked(object("ci", nil, true)), "Role not accepted by NetBird"},
+		"unknown role kept by ignore_changes": {with(object("ci", "", true), "role", tftypes.NewValue(tftypes.String, "unknown")),
+			with(blocked(object("ci", nil, true)), "role", tftypes.NewValue(tftypes.String, "unknown")), "Role not accepted by NetBird"},
+		"unknown role, only an unknown name": {with(object("ci", "", true), "role", tftypes.NewValue(tftypes.String, "unknown")),
+			object(tftypes.UnknownValue, nil, true), ""},
+		"owner demoted": {owner(object("Alice", "a@example.com", false)),
+			with(object("Alice", nil, false), "role", tftypes.NewValue(tftypes.String, "admin")), "The owner role cannot be removed"},
 		"unknown role replaced on an update": {with(object("ci", "", true), "role", tftypes.NewValue(tftypes.String, "unknown")),
 			with(object("ci", nil, true), "role", tftypes.NewValue(tftypes.String, "user")), ""},
 		// Not fully reported (#112): the update refuses it with the reason.

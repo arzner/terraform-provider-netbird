@@ -79,7 +79,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; this holds for in-place updates: applying a replacement plan, such as one from `-replace`, deletes the old user and all its personal access tokens. A new regular user needs `name` and `email`: NetBird creates it through an identity provider that can create users (not all can; Keycloak, for one, cannot). Depending on the provider, the user gets an invitation, or an account whose password NetBird generates but does not return (as with Dex, and NetBird's embedded identity provider): the user then needs a password reset to sign in.",
+				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; this holds for in-place updates: applying a replacement plan, such as one from `-replace`, deletes the old user and all its personal access tokens. A new regular user needs `name` and `email`: NetBird creates it through an identity provider that can create users (not all can; Keycloak, for one, cannot). Depending on the provider, the user gets an invitation, or an account with a generated password: NetBird's embedded identity provider returns that password, which this resource does not keep, and Dex does not return it; the user then needs a password reset to sign in.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -134,7 +134,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, sent as configured and planned again after the next read; a regular user's name and email, if planned, must then match what NetBird lists. Without a planned flag (left out, or kept by `ignore_changes`), an update of such a user is refused, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, sent as configured and planned again after the next read (also under `ignore_changes`, when the kept value equals the configured one, since the two cannot be told apart); a regular user's name and email, if planned, must then match what NetBird lists. Without a planned flag (left out, or kept by `ignore_changes`), an update of such a user is refused, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
@@ -488,6 +488,13 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 			resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "The owner cannot be blocked",
 				"NetBird refuses to block the account owner; transfer ownership in NetBird first.")
 		}
+		// NetBird moves the owner role only by transfer: the owner gives it
+		// to another user and becomes an admin. Taking it away directly is
+		// refused, by the owner itself as by an admin.
+		if state.Role.Equal(types.StringValue("owner")) && !plan.Role.IsUnknown() && !plan.Role.IsNull() && !state.Role.Equal(plan.Role) {
+			resp.Diagnostics.AddAttributeError(path.Root("role"), "The owner role cannot be removed",
+				"NetBird removes the owner role only by transfer: with the owner's token, set role = \"owner\" on the new owner, and NetBird makes this user an admin. Then update this user's role here.")
+		}
 		if state.IsServiceUser.ValueBool() && plan.Role.Equal(types.StringValue("owner")) && !state.Role.Equal(plan.Role) {
 			resp.Diagnostics.AddAttributeError(path.Root("role"), "A service user cannot be an owner",
 				"NetBird refuses the owner role for a service user; choose another role.")
@@ -499,10 +506,18 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 		// reported again, or renamed there), so left out they are known only
 		// after an update; a service user's come from NetBird's store.
 		if !req.Plan.Raw.Equal(req.State.Raw) {
-			// The update sends the role with every change, and NetBird
-			// refuses one it holds but does not accept in a write, such as
-			// "unknown" from an invitation (the apply checks again).
-			if config.Role.IsNull() && !state.Role.IsNull() && !state.Role.IsUnknown() && !slices.Contains(userRoles, state.Role.ValueString()) {
+			// The update sends the planned role with every change, and
+			// NetBird refuses one it holds but does not accept in a write,
+			// such as "unknown" from an invitation. Refused here when a
+			// write is certain; with only unknown values it can resolve to
+			// no change, and the apply checks again.
+			written := (!plan.AutoGroups.IsUnknown() && !sameStringSet(ctx, plan.AutoGroups, state.AutoGroups)) ||
+				(!plan.IsBlocked.IsUnknown() && !plan.IsBlocked.IsNull() && !plan.IsBlocked.Equal(state.IsBlocked))
+			sent := plan.Role
+			if sent.IsNull() {
+				sent = state.Role // left out, the update sends the role held
+			}
+			if written && !sent.IsNull() && !sent.IsUnknown() && !slices.Contains(userRoles, sent.ValueString()) {
 				resp.Diagnostics.AddAttributeError(path.Root("role"), "Role not accepted by NetBird",
 					"NetBird holds a role for this user that it refuses in an update, and the update sends the role with every change; configure a supported role.")
 			}
