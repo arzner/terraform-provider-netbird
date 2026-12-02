@@ -435,3 +435,59 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 		},
 	})
 }
+
+// Test_User_NewerRoles: the roles NetBird added after the first six are
+// accepted, created and changed, and read back.
+func Test_User_NewerRoles(t *testing.T) {
+	testE2E(t)
+	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_user." + rName
+	var createdID string
+	config := func(role string) string {
+		return fmt.Sprintf(`resource "netbird_user" %q {
+  name            = %q
+  is_service_user = true
+  role            = %q
+}`, rName, rName, role)
+	}
+	onServer := func(role string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			users, err := testClient().Users.List(context.Background())
+			if err != nil {
+				return err
+			}
+			for _, u := range users {
+				if u.Id == createdID {
+					if u.Role != role {
+						return fmt.Errorf("expected role %s on the server, found %s", role, u.Role)
+					}
+					return nil
+				}
+			}
+			return fmt.Errorf("user %s is not on the server", createdID)
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckAbsentFromList(testClient().Users.List, func(u api.User) string { return u.Id }, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("usage_viewer"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "role", "usage_viewer"),
+					onServer("usage_viewer"),
+				),
+			},
+			{
+				Config:           config("agent_network_admin"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{testExpectUpdateInPlace(rNameFull)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "role", "agent_network_admin"),
+					onServer("agent_network_admin"),
+				),
+			},
+		},
+	})
+}

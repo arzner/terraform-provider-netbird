@@ -106,9 +106,10 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"issued": schema.StringAttribute{
+				// No UseStateForUnknown, like is_current: NetBird reports it
+				// differently depending on its identity provider's answer.
 				MarkdownDescription: "User issue method",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"auto_groups": schema.ListAttribute{
 				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user. Left out, a new user gets none and an existing one keeps its groups.",
@@ -118,9 +119,10 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"is_current": schema.BoolAttribute{
+				// No UseStateForUnknown: it depends on the token of the run,
+				// which can differ between plan and apply.
 				MarkdownDescription: "Set to true if the caller user is the same as the resource user",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_service_user": schema.BoolAttribute{
 				MarkdownDescription: "If set to true, creates a Service Account User. Left out, a new user is a regular user and an existing one keeps what it is, as for an imported identity provider user. NetBird does not change a user's kind, so a change is refused; declare a new `netbird_user` of the other kind and remove the old one.",
@@ -129,7 +131,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, NetBird reports a service user as unblocked even when it is blocked, so `is_blocked = true` on a service user does not read back there (#112).",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, NetBird does not report the flag for users the provider does not return, such as service users, and lists them as unblocked (#112); for those the provider keeps the value it last knew, and an update needs `is_blocked` configured and planned as configured.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -307,10 +309,13 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 
 	// The request replaces role, groups and block flag together: what the
 	// configuration leaves out is sent as the server has it now, in its order.
-	if config.IsBlocked.IsNull() && !blockReported(live) {
+	if !blockReported(live) && (config.IsBlocked.IsNull() || !data.IsBlocked.Equal(config.IsBlocked)) {
+		// The flag goes out with every change. Unreported, only a value the
+		// configuration sets and the plan carries is known to be intended;
+		// anything else could unblock a blocked user unseen.
 		resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "Block state not reported",
 			"NetBird did not report whether this user is blocked: with an external identity provider it leaves the flag out for users the provider does not return, such as service users (#112). "+
-				"The update sends the flag with every change, so it would unblock a blocked user. Nothing was written; set is_blocked explicitly to apply the change.")
+				"The update sends the flag with every change, so it could unblock a blocked user. Nothing was written; set is_blocked in the configuration, without ignore_changes, to apply the change.")
 		return
 	}
 	userReq := api.UserRequest{
@@ -482,10 +487,15 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 
 // userResourceAPIToTerraform maps a user for the resource: an
 // is_service_user the API omits keeps a known prior kind and otherwise, as
-// on import, stays null.
+// on import, stays null. A block flag the server did not report keeps a
+// known prior value, which is the one the provider last set or read.
 func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) diag.Diagnostics {
 	prior := data.IsServiceUser
+	priorBlocked := data.IsBlocked
 	d := userAPIToTerraform(ctx, user, data)
+	if !blockReported(user) && !priorBlocked.IsNull() && !priorBlocked.IsUnknown() {
+		data.IsBlocked = priorBlocked
+	}
 	// Compatibility: a response without the flag keeps a known kind; with
 	// none known (an import) the kind stays unreported, as in the data
 	// sources. Current servers always send it.

@@ -358,8 +358,12 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		issued    string
 		blocked   bool
 		configure func(values map[string]tftypes.Value)
+		// plan overrides the planned block flag; nil plans the configured one.
+		plan      *bool
 		wantBody  string // "" expects no write
 		wantError string
+		// wantBlocked is the block flag the state must end with.
+		wantBlocked *bool
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -375,6 +379,26 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
 			},
 			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+		},
+		{
+			// ignore_changes keeps the read value in the plan while the
+			// configuration says otherwise.
+			name: "an unreported block flag planned against the configuration is not sent", issued: "",
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			plan:      valPtr(false),
+			wantError: "Block state not reported",
+		},
+		{
+			// The server stores the flag but answers without it: the state
+			// keeps the value sent.
+			name: "a block flag the response leaves out keeps the value sent", issued: "", blocked: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantBody:    `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantBlocked: valPtr(true),
 		},
 	}
 	for _, c := range cases {
@@ -436,6 +460,9 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			if !config["is_blocked"].IsNull() {
 				plan["is_blocked"] = config["is_blocked"]
 			}
+			if c.plan != nil {
+				plan["is_blocked"] = tftypes.NewValue(tftypes.Bool, *c.plan)
+			}
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)}}
 			r.Update(ctx, resource.UpdateRequest{
 				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, plan)},
@@ -458,6 +485,37 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			if want := []string{"PUT /api/users/u1 " + c.wantBody}; !slices.Equal(bodies, want) {
 				t.Fatalf("expected %v, found %v", want, bodies)
 			}
+			if c.wantBlocked != nil {
+				var got types.Bool
+				resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("is_blocked"), &got)...)
+				if !got.Equal(types.BoolValue(*c.wantBlocked)) {
+					t.Fatalf("expected is_blocked %t in the state, found %s (%v)", *c.wantBlocked, got, resp.Diagnostics)
+				}
+			}
 		})
+	}
+}
+
+// A block flag the server leaves out keeps the known prior value; a reported
+// one, or none known, is taken from the server.
+func Test_userResourceAPIToTerraform_unreportedBlock(t *testing.T) {
+	api1 := "api"
+	for name, c := range map[string]struct {
+		issued *string
+		prior  types.Bool
+		want   types.Bool
+	}{
+		"unreported keeps the prior": {nil, types.BoolValue(true), types.BoolValue(true)},
+		"unreported without a prior": {nil, types.BoolUnknown(), types.BoolValue(false)},
+		"reported wins":              {&api1, types.BoolValue(true), types.BoolValue(false)},
+	} {
+		data := UserModel{IsBlocked: c.prior, AutoGroups: types.ListNull(types.StringType)}
+		u := &api.User{Id: "u1", Role: "user", Status: api.UserStatusActive, Issued: c.issued, IsServiceUser: valPtr(true)}
+		if d := userResourceAPIToTerraform(context.Background(), u, &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if !data.IsBlocked.Equal(c.want) {
+			t.Errorf("%s: expected %s, found %s", name, c.want, data.IsBlocked)
+		}
 	}
 }

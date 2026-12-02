@@ -46,5 +46,5 @@ data "netbird_user" "example" {
 - `is_service_user` (Boolean) If set to true, user is a Service Account User
 - `issued` (String) User issue method
 - `last_login` (String) User Last Login timedate
-- `role` (String) User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin).
+- `role` (String) User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin|agent_network_admin|usage_viewer).
 - `status` (String) User status (active or invited)
