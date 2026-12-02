@@ -1174,14 +1174,6 @@ func matchPlanTargetIndexes(planned, live []ReverseProxyServiceTargetModel) map[
 				// update response, an unchanged refresh) the one at the same
 				// position wins; otherwise a target was added or removed, and
 				// equals pair in their relative order.
-				// The enabled flag and then the options decide first: targets
-				// equal in all else would otherwise read as having swapped them.
-				if same := slices.DeleteFunc(slices.Clone(found), func(i int) bool { return !p.Enabled.Equal(live[i].Enabled) }); len(same) > 0 {
-					found = same
-				}
-				if same := slices.DeleteFunc(slices.Clone(found), func(i int) bool { return !sameOptions(p.Options, live[i].Options) }); len(same) > 0 {
-					found = same
-				}
 				pick := found[0]
 				for _, i := range found {
 					if i == j && len(planned) == len(live) {
@@ -1214,7 +1206,18 @@ func sameOptions(planned, live types.Object) bool {
 		return true
 	}
 	kept, d := reconcileOptions(planned, live)
-	return !d.HasError() && kept.Equal(planned)
+	if d.HasError() || kept.IsNull() {
+		return false
+	}
+	// Compared by meaning rather than spelling: the read writes the server's
+	// false over the null that state from before direct_upstream holds.
+	keptAttrs := kept.Attributes()
+	for name, v := range planned.Attributes() {
+		if !sameOption(name, v, keptAttrs[name]) {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileOptions keeps the planned spelling of each target option where it
