@@ -377,13 +377,15 @@ func Test_Policy_EmptyGroupLists(t *testing.T) {
 						ImportStateVerify: true,
 					},
 					{
-						// Imported into the state, the configuration plans
-						// nothing, and the data source reads the empty list.
-						ResourceName:       rNameFull,
-						ImportState:        true,
-						ImportStatePersist: true,
+						// Imported through an import block, the configuration
+						// plans no change.
+						Config:          config("[]"),
+						ResourceName:    rNameFull,
+						ImportState:     true,
+						ImportStateKind: resource.ImportBlockWithID,
 					},
 					{
+						// The data source reads the empty list.
 						Config: config("[]") + fmt.Sprintf(`
 data "netbird_policy" "read" {
   id = netbird_policy.%s.id
