@@ -79,6 +79,38 @@ it is based on.
   an unchanged service could plan a reordering (#50). When a target was added, removed or changed
   outside Terraform, or the stored order would change which target serves a path (the last
   enabled one listed for it), the server's order stands with the change.
+- `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
+  variable) no longer fails the apply with an inconsistent result. The server reports no groups as
+  null; a side without groups or a resource reads as `[]`, also on import and in the
+  `netbird_policy` data source, since NetBird needs one of the two on each side (#59; upstream
+  [#103](https://github.com/netbirdio/terraform-provider-netbird/issues/103)).
+- Docs: the examples of the `netbird_dns_settings`, `netbird_network` and `netbird_network_router`
+  data sources declared resources instead of data sources; a unit test now checks every data
+  source example (#65; upstream
+  [#113](https://github.com/netbirdio/terraform-provider-netbird/issues/113),
+  [#114](https://github.com/netbirdio/terraform-provider-netbird/pull/114)).
+- `netbird_posture_check` and `netbird_policy`: an empty description no longer fails the apply.
+  The server reports `""` for a description that is not set, so a posture check created without
+  one, and a policy or rule with `description = ""`, read back differently from the plan. An empty
+  value from the server now keeps the planned or stored spelling (`""` or none) (#58, #59; upstream
+  [#153](https://github.com/netbirdio/terraform-provider-netbird/pull/153),
+  [#154](https://github.com/netbirdio/terraform-provider-netbird/pull/154)).
+- `netbird_dns_zone`: changing `domain` replaces the zone instead of planning an update the
+  server refuses. The server deletes the old zone's records; a `netbird_dns_record` whose
+  `zone_id` refers to the zone is created again in the new zone when the same apply replaces it
+  (check the plan: `-target` or `ignore_changes` can leave it out) and its name lies within the new
+  domain, spelled with the same case; other records are lost. For values known at plan time, these create rules are
+  checked before the old zone is deleted: the domain format (no wildcard or trailing dot), a name
+  of at most 255 bytes, and at least one distribution group. Whether the new domain is free and
+  the groups exist is checked only by the server; `lifecycle { create_before_destroy = true }`
+  creates the new zone first, so a refused create leaves the old one in place (#57; upstream
+  [#188](https://github.com/netbirdio/terraform-provider-netbird/issues/188)).
+- `netbird_nameserver_group`: `domains` accepts single-label match domains such as `lan` or
+  `consul`, and mixed-case names such as EKS endpoints; the plan checks them the way the server
+  does (no wildcards, an optional trailing dot, labels of at most 63 characters), and a null element
+  is refused (#53; upstream
+  [#145](https://github.com/netbirdio/terraform-provider-netbird/issues/145),
+  [#146](https://github.com/netbirdio/terraform-provider-netbird/issues/146)).
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the
