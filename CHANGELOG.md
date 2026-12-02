@@ -97,7 +97,8 @@ it is based on.
   change between that read and the write is not seen); what the configuration leaves out is sent as the server has it then.
   With an external identity provider, when the provider returns profiles but not this user's (as
   for service users), NetBird does not report its block flag and lists it as unblocked and active
-  (#112): the flag (and `status`) then reads as null, except for the user the provider
+  (#112): the flag (and `status`) then reads as null, in the resource and the
+  `netbird_user` data source, except for the user the provider
   authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
   an update of such a user is refused instead of unblocking it unseen, and when the answer to an
   update leaves the flag out and a new read cannot establish it either, the apply reports the

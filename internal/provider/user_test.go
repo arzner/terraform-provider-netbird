@@ -15,6 +15,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	resourceschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -380,6 +382,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		wantDetail string
 		// current marks the user as the caller.
 		current bool
+		// nullBlock leaves the block flag null in state, as read unreported.
+		nullBlock bool
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -415,8 +419,31 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		},
 		{
 			// The caller: NetBird refuses a blocked one, so its flag is known.
+			// The caller changes only its groups; NetBird would refuse it a
+			// new role.
 			name: "the caller is written though not fully reported", issued: "", current: true,
-			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			configure: func(values map[string]tftypes.Value) {
+				values["role"] = tftypes.NewValue(tftypes.String, "user")
+				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
+			},
+			wantBody: `{"auto_groups":["c"],"is_blocked":false,"role":"user"}`,
+		},
+		{
+			// Its name is left out too, so a configured one cannot be checked.
+			name: "the caller's unreported name is not written", issued: "", current: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["name"] = tftypes.NewValue(tftypes.String, "Changed")
+			},
+			wantError: "User not fully reported",
+		},
+		{
+			// Imported unreported: the flag is null in state, the configured
+			// false planned; the update refuses before writing.
+			name: "a null block flag planned from the configuration is not written", issued: "", nullBlock: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
+			},
+			wantError: "User not fully reported",
 		},
 		{
 			name: "a user not fully reported is not written", issued: "",
@@ -508,13 +535,18 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			state["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
 			state["is_blocked"] = tftypes.NewValue(tftypes.Bool, c.blocked)
 			state["auto_groups"] = groups
+			if c.nullBlock {
+				state["is_blocked"] = tftypes.NewValue(tftypes.Bool, nil)
+			}
 			plan := map[string]tftypes.Value{}
 			for n, v := range state {
 				plan[n] = v
 			}
 			plan["role"] = config["role"]
-			if !config["is_blocked"].IsNull() {
-				plan["is_blocked"] = config["is_blocked"]
+			for _, n := range []string{"is_blocked", "auto_groups", "name"} {
+				if !config[n].IsNull() {
+					plan[n] = config[n]
+				}
 			}
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)}}
 			r.Update(ctx, resource.UpdateRequest{
@@ -574,6 +606,48 @@ func Test_userResourceAPIToTerraform_unreportedBlock(t *testing.T) {
 		}
 		if !data.IsBlocked.Equal(c.wantBlocked) || data.Status.IsNull() != c.wantBlocked.IsNull() {
 			t.Errorf("%s: expected is_blocked %s with status null %t, found %s and %s", name, c.wantBlocked, c.wantBlocked.IsNull(), data.IsBlocked, data.Status)
+		}
+	}
+}
+
+// is_blocked left out is planned from a known stored value, but stays
+// unknown when the stored one is null (read unreported), so an answer that
+// reports it is no inconsistent result.
+func Test_user_isBlockedPlanModifier(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&User{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	a, ok := sch.Schema.Attributes["is_blocked"].(resourceschema.BoolAttribute)
+	if !ok {
+		t.Fatal("is_blocked is not a bool attribute")
+	}
+	for name, c := range map[string]struct{ state, want types.Bool }{
+		"stored true": {types.BoolValue(true), types.BoolValue(true)},
+		"stored null": {types.BoolNull(), types.BoolUnknown()},
+	} {
+		// An existing user: the state is an object, the flag in it as given.
+		typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+		if !ok {
+			t.Fatal("schema type is not an object")
+		}
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		if !c.state.IsNull() {
+			values["is_blocked"] = tftypes.NewValue(tftypes.Bool, c.state.ValueBool())
+		}
+		req := planmodifier.BoolRequest{
+			Path: path.Root("is_blocked"), ConfigValue: types.BoolNull(), PlanValue: types.BoolUnknown(), StateValue: c.state,
+			State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)},
+			Plan:  tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)},
+		}
+		resp := &planmodifier.BoolResponse{PlanValue: req.PlanValue}
+		for _, m := range a.PlanModifiers {
+			m.PlanModifyBool(ctx, req, resp)
+		}
+		if !resp.PlanValue.Equal(c.want) {
+			t.Errorf("%s: expected %s planned, found %s", name, c.want, resp.PlanValue)
 		}
 	}
 }

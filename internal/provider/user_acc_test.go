@@ -392,14 +392,17 @@ import {
 				// the role survive.
 				Config: fmt.Sprintf(`resource "netbird_user" %q { role = "user" }`, rName),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					testExpectUpdateInPlace(rNameFull), userChangedOutside{id: createdID, role: "admin", groups: []string{}},
+					testExpectUpdateInPlace(rNameFull), userChangedOutside{id: createdID, role: "admin", groups: []string{}, blocked: true},
 				}},
-				ExpectError: regexp.MustCompile(`User changed after the plan`),
+				ExpectError: regexp.MustCompile(`(?s)User changed after the plan.*user's\s+auto_groups\s+changed`),
 			},
 			{
 				Config:           config,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
-				Check:            onServer("admin"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					onServer("admin"),
+					resource.TestCheckResourceAttr(rNameFull, "is_blocked", "true"),
+				),
 			},
 		},
 	})
@@ -410,10 +413,11 @@ import {
 type userChangedOutside struct {
 	id, role string
 	groups   []string
+	blocked  bool
 }
 
 func (c userChangedOutside) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
-	_, resp.Error = testClient().Users.Update(ctx, c.id, api.UserRequest{Role: c.role, AutoGroups: c.groups})
+	_, resp.Error = testClient().Users.Update(ctx, c.id, api.UserRequest{Role: c.role, AutoGroups: c.groups, IsBlocked: c.blocked})
 }
 
 // Test_User_RegularUserDefaultKind: with is_service_user left out, a new user

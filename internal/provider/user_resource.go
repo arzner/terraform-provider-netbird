@@ -301,6 +301,24 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 				"An update sends the block flag with every change and could unblock the user, so nothing was written. Change the user in NetBird until #112 is fixed.")
 		return
 	}
+	// The caller passes the check above with its profile still left out:
+	// a configured name or email cannot be checked against an empty one, and
+	// the write would leave it unchanged.
+	if live.Issued == nil || *live.Issued == "" {
+		for _, f := range []struct {
+			name       string
+			configured types.String
+			live       string
+		}{{"name", config.Name, live.Name}, {"email", config.Email, live.Email}} {
+			if !f.configured.IsNull() && !f.configured.IsUnknown() && f.configured.ValueString() != f.live {
+				resp.Diagnostics.AddAttributeError(path.Root(f.name), "User not fully reported",
+					"NetBird did not report this user's "+f.name+" (#112), so the configured one cannot be checked, and NetBird does not change it. Nothing was written; leave "+f.name+" out until #112 is fixed.")
+			}
+		}
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
 	current := state
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, live, &current)...)
 	if resp.Diagnostics.HasError() {
