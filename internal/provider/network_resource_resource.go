@@ -299,7 +299,7 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 	// other failed read leaves the resource and the state as they are.
 	live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if networkResourceGone(err, data.Id.ValueString()) {
 			return
 		}
 		resp.Diagnostics.AddError("Error reading NetworkResource before deleting it", err.Error()+". Nothing was deleted.")
@@ -312,9 +312,16 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 
 	err = r.client.Networks.Resources(data.NetworkId.ValueString()).Delete(ctx, data.Id.ValueString())
-	if err != nil {
+	if err != nil && !networkResourceGone(err, data.Id.ValueString()) {
 		resp.Diagnostics.AddError("Error deleting NetworkResource", err.Error())
 	}
+}
+
+// networkResourceGone reports whether err says this network resource does
+// not exist. Other not-found errors, such as a token NetBird no longer
+// knows, say nothing about the resource.
+func networkResourceGone(err error, id string) bool {
+	return strings.Contains(err.Error(), "network resource: "+id+" not found")
 }
 
 // duplicateGroupIDs returns, sorted, the IDs of groups the server reports

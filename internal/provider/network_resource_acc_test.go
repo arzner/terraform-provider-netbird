@@ -377,6 +377,13 @@ resource "netbird_group" "%[1]s" {
 				ExpectError: regexp.MustCompile(`Network resource listed twice in a group`),
 			},
 			{
+				// Imported while the group lists it twice: the group once.
+				ResourceName:      rNameFull,
+				ImportState:       true,
+				ImportStateVerify: true,
+				ImportStateId:     e2eNetworkID() + "/" + createdID,
+			},
+			{
 				// The resource and both entries survived the refused destroy.
 				// The update keeps it in that group after one update: the
 				// apply reports it, and the next apply removes the second entry.

@@ -19,20 +19,33 @@ import (
 func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		groups     string // "" answers the read with 503
+		groups     string // or an error answer: "503", "pat", "gone"
+		deleteGone bool   // the delete answers that the resource is gone
 		wantDelete bool
 		wantError  bool
 	}{
-		"listed twice": {`[{"id":"g1","name":"a"},{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false, true},
-		"listed once":  {`[{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, true, false},
-		"read failed":  {"", false, true},
+		"listed twice": {`[{"id":"g1","name":"a"},{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false, false, true},
+		"listed once":  {`[{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false, true, false},
+		"read failed":  {"503", false, false, true},
+		// A revoked token is a 404 too, but not about the resource.
+		"token not found": {"pat", false, false, true},
+		"already gone":    {"gone", false, false, false},
+		"gone meanwhile":  {`[{"id":"g1","name":"a"}]`, true, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			deleted := false
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gone := func() {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"message":"network resource: r1 not found","code":404}`)
+				}
 				if r.Method == http.MethodDelete {
 					deleted = true
 					w.Header().Set("Content-Type", "application/json")
+					if tc.deleteGone {
+						gone()
+						return
+					}
 					_, _ = io.WriteString(w, `{}`)
 					return
 				}
@@ -42,9 +55,17 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 					_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
 					return
 				}
-				if tc.groups == "" {
+				switch tc.groups {
+				case "503":
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = io.WriteString(w, `{"message":"unavailable","code":503}`)
+					return
+				case "pat":
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"message":"invalid token: pat: abc not found","code":404}`)
+					return
+				case "gone":
+					gone()
 					return
 				}
 				_, _ = io.WriteString(w, `{"id":"r1","name":"r","type":"subnet","address":"10.0.0.0/24","enabled":true,"groups":`+tc.groups+`}`)
