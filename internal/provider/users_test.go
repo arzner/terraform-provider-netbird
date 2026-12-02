@@ -12,6 +12,8 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -271,9 +273,20 @@ func Test_filterUsers_ambiguousAutoGroup(t *testing.T) {
 	_, d := filterUsers(context.Background(), users, UsersModel{
 		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composed)}),
 	})
-	if !d.HasError() {
-		t.Error("expected the ambiguous selector refused")
+	if !hasAttributeError(d, "Ambiguous auto group ID", path.Root("auto_groups")) {
+		t.Errorf("expected the ambiguous selector refused on auto_groups, found %v", d)
 	}
+}
+
+// hasAttributeError reports whether d holds an error with the summary on the
+// attribute.
+func hasAttributeError(d diag.Diagnostics, summary string, p path.Path) bool {
+	for _, e := range d.Errors() {
+		if a, ok := e.(diag.DiagnosticWithPath); ok && e.Summary() == summary && a.Path().Equal(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // The server-side is_service_user filter must not hide a user whose auto
@@ -311,7 +324,57 @@ func Test_usersDataSource_ambiguityBeforeServiceFilter(t *testing.T) {
 	config := tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
 	resp := datasource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}
 	d.Read(ctx, datasource.ReadRequest{Config: config}, &resp)
-	if !resp.Diagnostics.HasError() {
-		t.Error("expected the ambiguous auto group refused")
+	if !hasAttributeError(resp.Diagnostics, "Ambiguous auto group ID", path.Root("auto_groups")) {
+		t.Errorf("expected the ambiguous auto group refused on auto_groups, found %v", resp.Diagnostics)
+	}
+}
+
+// An auto group ID in NetBird's ID alphabet has no other normal form: the
+// server keeps filtering service users, and an ID outside it lists all.
+func Test_usersDataSource_serviceFilterQuery(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		group, wantQuery string
+	}{
+		{"d4kfh2hm0ehc73a3fnu0", "true|true"},
+		{"Café", "|false"},
+		{"Grp", "|false"},
+	} {
+		t.Run(c.group, func(t *testing.T) {
+			var got []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = append(got, r.URL.Query().Get("service_user")+"|"+strconv.FormatBool(r.URL.Query().Has("service_user")))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[{"id":"u1","name":"a","email":"","role":"user","status":"active","auto_groups":[`+strconv.Quote(c.group)+`],"is_blocked":false,"is_service_user":true}]`)
+			}))
+			defer srv.Close()
+			d := &UsersDataSource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch datasource.SchemaResponse
+			d.Schema(ctx, datasource.SchemaRequest{}, &sch)
+			typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+			if !ok {
+				t.Fatal("schema type is not an object")
+			}
+			values := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				values[n] = tftypes.NewValue(at, nil)
+			}
+			values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+			values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, c.group)})
+			config := tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+			resp := datasource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}
+			d.Read(ctx, datasource.ReadRequest{Config: config}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected errors: %v", resp.Diagnostics)
+			}
+			if !slices.Equal(got, []string{c.wantQuery}) {
+				t.Errorf("expected the query %s, found %v", c.wantQuery, got)
+			}
+			var ids []string
+			resp.State.GetAttribute(ctx, path.Root("ids"), &ids)
+			if !slices.Equal(ids, []string{"u1"}) {
+				t.Errorf("expected [u1], found %v", ids)
+			}
+		})
 	}
 }

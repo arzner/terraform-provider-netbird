@@ -274,12 +274,21 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	// With auto_groups set, every user is listed: the check for group IDs
-	// Unicode makes ambiguous must see the users the server-side
-	// is_service_user filter would leave out (filterUsers applies it).
+	// With an auto group ID outside NetBird's ID alphabet, every user is
+	// listed: the check for group IDs Unicode makes ambiguous must see the
+	// users the server-side is_service_user filter would leave out
+	// (filterUsers applies it). An ID in that alphabet has no other normal
+	// form, so the server filters.
 	serviceUser := data.IsServiceUser
-	if !data.AutoGroups.IsNull() {
-		serviceUser = types.BoolNull()
+	if !data.AutoGroups.IsNull() && !data.AutoGroups.IsUnknown() {
+		var ids []string
+		resp.Diagnostics.Append(data.AutoGroups.ElementsAs(ctx, &ids, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if slices.ContainsFunc(ids, func(id string) bool { return !xidAlphabet(id) }) {
+			serviceUser = types.BoolNull()
+		}
 	}
 	users, err := listUsers(ctx, d.client, serviceUser)
 	if err != nil {
@@ -390,3 +399,15 @@ func (d *UsersDataSource) ConfigValidators(context.Context) []datasource.ConfigV
 }
 
 var _ datasource.DataSourceWithConfigValidators = &UsersDataSource{}
+
+// xidAlphabet reports whether s uses only the characters of NetBird's IDs
+// (rs/xid: digits and the letters a to v). No other string has the same
+// Unicode normal form as such a string.
+func xidAlphabet(s string) bool {
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'v') {
+			return false
+		}
+	}
+	return true
+}
