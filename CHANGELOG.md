@@ -80,11 +80,13 @@ it is based on.
   for a group that is gone (#100; upstream [#196](https://github.com/netbirdio/terraform-provider-netbird/pull/196)).
   A 404 from a proxy in front of NetBird fails when its body is empty, text or HTML, but a proxy
   that answers 404 with a JSON body (for example `{"error":"route not found"}`) is read as
-  NetBird's and the object leaves the state while it stays. Other known limits, all rare: a revoked token makes NetBird answer 404 for every object, so a destroy or
-  refresh with it empties the state while the objects stay (#111 checks the token when the
-  provider starts); a peer, or a user owning one, whose delete races a concurrent policy delete
-  can get the policy's 404 and stay; and a network resource moved to another network after the
-  plan, with the old network deleted, gets the old network's 404 and stays.
+  NetBird's and the object leaves the state while it stays. Other known limits, all rare: a
+  revoked token makes NetBird answer 404 for every request, so a destroy with it drops the objects
+  from the state while they stay, and so does a refresh of the resources whose read counts a 404 as
+  gone (a check of the token when the provider starts is planned in #111); a peer whose delete
+  races a concurrent policy delete can get the policy's 404 and stay, and so can a regular user
+  whose peer is deleted while the user's delete runs; and a network resource moved to another
+  network after the plan, with the old network deleted, gets the old network's 404 and stays.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

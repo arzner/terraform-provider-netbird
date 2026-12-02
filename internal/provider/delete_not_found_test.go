@@ -25,23 +25,23 @@ func Test_deleteNotFound(t *testing.T) {
 	ctx := context.Background()
 	// The DELETE each resource sends, from the routes of the Management API.
 	deletePath := map[string]string{
-		"netbird_dns_record":            "/api/dns/zones/x1/records/x1",
-		"netbird_dns_zone":              "/api/dns/zones/x1",
-		"netbird_group":                 "/api/groups/x1",
-		"netbird_identity_provider":     "/api/identity-providers/x1",
-		"netbird_nameserver_group":      "/api/dns/nameservers/x1",
-		"netbird_network":               "/api/networks/x1",
-		"netbird_network_resource":      "/api/networks/x1/resources/x1",
-		"netbird_network_router":        "/api/networks/x1/routers/x1",
-		"netbird_peer":                  "/api/peers/x1",
-		"netbird_policy":                "/api/policies/x1",
-		"netbird_posture_check":         "/api/posture-checks/x1",
-		"netbird_reverse_proxy_service": "/api/reverse-proxies/services/x1",
-		"netbird_route":                 "/api/routes/x1",
-		"netbird_scim":                  "/api/integrations/scim-idp/x1",
-		"netbird_setup_key":             "/api/setup-keys/x1",
-		"netbird_token":                 "/api/users/x1/tokens/x1",
-		"netbird_user":                  "/api/users/x1",
+		"netbird_dns_record":            "/api/dns/zones/zone_id/records/id",
+		"netbird_dns_zone":              "/api/dns/zones/id",
+		"netbird_group":                 "/api/groups/id",
+		"netbird_identity_provider":     "/api/identity-providers/id",
+		"netbird_nameserver_group":      "/api/dns/nameservers/id",
+		"netbird_network":               "/api/networks/id",
+		"netbird_network_resource":      "/api/networks/network_id/resources/id",
+		"netbird_network_router":        "/api/networks/network_id/routers/id",
+		"netbird_peer":                  "/api/peers/id",
+		"netbird_policy":                "/api/policies/id",
+		"netbird_posture_check":         "/api/posture-checks/id",
+		"netbird_reverse_proxy_service": "/api/reverse-proxies/services/id",
+		"netbird_route":                 "/api/routes/id",
+		"netbird_scim":                  "/api/integrations/scim-idp/id",
+		"netbird_setup_key":             "/api/setup-keys/id",
+		"netbird_token":                 "/api/users/user_id/tokens/id",
+		"netbird_user":                  "/api/users/id",
 	}
 	for name, tc := range map[string]struct {
 		deleteStatus int
@@ -67,7 +67,7 @@ func Test_deleteNotFound(t *testing.T) {
 			}
 			// Lookups: only groupDeleteError makes one.
 			if tc.groupFound {
-				_, _ = io.WriteString(w, `{"id":"x1"}`)
+				_, _ = io.WriteString(w, `{"id":"id"}`)
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
@@ -106,7 +106,8 @@ func Test_deleteNotFound(t *testing.T) {
 				for n, at := range typ.AttributeTypes {
 					values[n] = tftypes.NewValue(at, nil)
 					if at.Is(tftypes.String) {
-						values[n] = tftypes.NewValue(tftypes.String, "x1")
+						// Each its own value, so swapped IDs show in the path.
+						values[n] = tftypes.NewValue(tftypes.String, n)
 					}
 				}
 				state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
@@ -122,7 +123,7 @@ func Test_deleteNotFound(t *testing.T) {
 					want = 2
 				}
 				if len(requests) != want || requests[0] != "DELETE "+deletePath[meta.TypeName] ||
-					(want == 2 && requests[1] != "GET /api/groups/x1") {
+					(want == 2 && requests[1] != "GET /api/groups/id") {
 					t.Errorf("unexpected requests %q", requests)
 				}
 			})
