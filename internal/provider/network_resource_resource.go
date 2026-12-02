@@ -268,7 +268,11 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 			{"address", data.Address, prior.Address, now.Address},
 			{"enabled", data.Enabled, prior.Enabled, now.Enabled},
 		} {
-			if f.planned.Equal(f.was) && !f.live.Equal(f.was) && !(f.name == "description" && networkResourceDescription(f.live) == networkResourceDescription(f.was)) {
+			changed := !f.live.Equal(f.was)
+			if f.name == "description" {
+				changed = networkResourceDescription(f.live) != networkResourceDescription(f.was)
+			}
+			if f.planned.Equal(f.was) && changed {
 				resp.Diagnostics.AddAttributeError(path.Root(f.name), "Network resource changed after the plan",
 					fmt.Sprintf("The resource's %s is %s now, not %s as planned; it changed outside Terraform. Nothing was changed. Run plan again.", f.name, f.live, f.was))
 			}
