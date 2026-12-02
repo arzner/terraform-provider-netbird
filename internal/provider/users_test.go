@@ -83,8 +83,8 @@ func Test_filterUsers(t *testing.T) {
 		},
 		{
 			name:     "an empty email matches users without one",
-			filter:   UsersModel{Email: types.StringValue(""), IsServiceUser: types.BoolValue(true)},
-			expected: []string{"u3", "u7"},
+			filter:   UsersModel{Email: types.StringValue("")},
+			expected: []string{"u3", "u4", "u7"},
 		},
 		{
 			name: "auto_groups contains all listed ids",

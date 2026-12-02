@@ -80,6 +80,39 @@ data "netbird_users" "%[1]s" {
 		}),
 	))
 
+	// "" selects users without a name or email: a named and an unnamed
+	// service user both have no email, and only the second has no name.
+	emptySelectors := fmt.Sprintf(`
+resource "netbird_user" "%[1]s_named" {
+  name            = "%[1]s-named"
+  is_service_user = true
+  role            = "user"
+}
+
+resource "netbird_user" "%[1]s_unnamed" {
+  is_service_user = true
+  role            = "user"
+}
+
+data "netbird_users" "%[1]s" {
+  email      = ""
+  depends_on = [netbird_user.%[1]s_named, netbird_user.%[1]s_unnamed]
+}
+
+data "netbird_users" "%[1]s_noname" {
+  name       = ""
+  depends_on = [netbird_user.%[1]s_named, netbird_user.%[1]s_unnamed]
+}
+`, rName)
+	dsNoName := "data.netbird_users." + rName + "_noname"
+	dsCase(t, emptySelectors, resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckTypeSetElemAttrPair(ds, "ids.*", "netbird_user."+rName+"_named", "id"),
+		resource.TestCheckTypeSetElemAttrPair(ds, "ids.*", "netbird_user."+rName+"_unnamed", "id"),
+		resource.TestCheckTypeSetElemAttrPair(dsNoName, "ids.*", "netbird_user."+rName+"_unnamed", "id"),
+		checkUsersAgainstAPI(ds, func(u api.User) bool { return u.Email == "" }),
+		checkUsersAgainstAPI(dsNoName, func(u api.User) bool { return u.Name == "" }),
+	))
+
 	// Selectors that would match nothing or everything by mistake are refused
 	// before any request: a null or empty auto group, an empty list, a role
 	// the server does not know.
