@@ -357,8 +357,8 @@ github.com/netbirdio/dex/api/v2 v2.0.0-20261021115841-9f3e6d4c2ce3 h1:5yuaucSBsX
 github.com/netbirdio/dex/api/v2 v2.0.0-20261021115841-9f3e6d4c2ce3/go.mod h1:SnT8viXNefO9j0z9gdfZ8vk7t1TJ2CmbJZkIL4fuDus=
 github.com/netbirdio/management-integrations/integrations v0.0.0-20261021190039-6c1585eb11de h1:aCmxkLAjH3pF/88eUAXp9yMOwGtcvNTC5Mqszm9xuo0=
 github.com/netbirdio/management-integrations/integrations v0.0.0-20261021190039-6c1585eb11de/go.mod h1:LLvpw/iWbXX9+7HF7ueqkyE7SoFaeqoCmbskOQL9gbs=
-github.com/netbirdio/netbird v0.83.2 h1:zz+CsGcRSo29H3iJ8M/hfgeonuH4f+2Fk7O0ZEFrdY8=
-github.com/netbirdio/netbird v0.83.2/go.mod h1:FiIbzr/UoItZ+jXp3A4EVJkGKhrodSj7C7JhqrzbxWM=
+github.com/netbirdio/netbird v0.84.1 h1:srHshHeVf1PIBtoOd+9b7zXtUJweTkbAg8CBW6c4dW4=
+github.com/netbirdio/netbird v0.84.1/go.mod h1:4ODO5ob2zPPvQoVPDbi6Ur9nPmTiSm97GQMDVvGikvc=
 github.com/oapi-codegen/nullable v1.1.0 h1:eAh8JVc5430VtYVnq00Hrbpag9PFRGWLjxR1/3KntMs=
 github.com/oapi-codegen/nullable v1.1.0/go.mod h1:KUZ3vUzkmEKY90ksAmit2+5juDIhIZhfDl+0PwOQlFY=
 github.com/oapi-codegen/runtime v1.6.0 h1:7Xx+GlueD6nRuyKoCPzL434Jfi3BetbiJOrzCHp/VPU=
