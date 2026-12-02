@@ -340,8 +340,9 @@ resource "netbird_group" "%[1]s" {
 				ExpectError: regexp.MustCompile(`Null Set Value`),
 			},
 			{
-				// The server keeps a resource listed three times in a group
-				// and removes one entry per update.
+				// A group listing the resource twice keeps it after one
+				// update (#113): the apply reports it, and the next apply
+				// removes the second entry.
 				PreConfig: func() {
 					res, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), createdID)
 					if err != nil {
@@ -351,11 +352,15 @@ resource "netbird_group" "%[1]s" {
 						t.Fatalf("expected the resource in group %s only, found %v", groupID, got)
 					}
 					r := api.Resource{Id: createdID, Type: api.ResourceTypeSubnet}
-					resources := []api.Resource{r, r, r}
+					resources := []api.Resource{r, r}
 					if _, err := testClient().Groups.Update(context.Background(), groupID, api.GroupRequest{Name: rName, Resources: &resources}); err != nil {
 						t.Fatal(err)
 					}
 				},
+				Config:      group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", "[]", rName),
+				ExpectError: regexp.MustCompile(`Network resource groups differ after the update`),
+			},
+			{
 				Config: group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", "[]", rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "groups.#", "0"),

@@ -232,9 +232,6 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	groups := stringSetDefault(ctx, data.Groups, []string{})
-	// before are the groups the resource is known to have: the state's and,
-	// when read, the live ones. Only those the update drops are removals.
-	before := stringSetDefault(ctx, prior.Groups, []string{})
 	unmanaged := configured.IsNull() && data.Groups.IsUnknown()
 	unchanged := !data.Groups.IsUnknown() && data.Groups.Equal(prior.Groups)
 	if unmanaged || unchanged {
@@ -250,9 +247,7 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 		groups = current
-		before = append(before, current...)
 	}
-	removed := slices.DeleteFunc(slices.Clone(before), func(g string) bool { return slices.Contains(groups, g) })
 
 	networkResourceReq := api.NetworkResourceRequest{
 		Name:        data.Name.ValueString(),
@@ -262,53 +257,29 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		Groups:      groups,
 	}
 
-	// update sends the request and records the answer in the state, so a
-	// later failure leaves the state at what the server last confirmed.
-	update := func() ([]string, bool) {
-		networkResource, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
-		if err != nil {
-			resp.Diagnostics.AddError("Error updating NetworkResource", err.Error())
-			return nil, false
-		}
-		resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, networkResource, &data)...)
-		if resp.Diagnostics.HasError() {
-			return nil, false
-		}
-		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-		// A group the update removed the resource from and still lists it.
-		return slices.DeleteFunc(resourceGroupIDs(networkResource.Groups), func(g string) bool { return !slices.Contains(removed, g) }), !resp.Diagnostics.HasError()
-	}
-	left, ok := update()
-	if !ok || len(left) == 0 {
+	networkResource, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
+	if err != nil {
+		resp.Diagnostics.AddError("Error updating NetworkResource", err.Error())
 		return
 	}
 
-	// A group can list the resource more than once (the groups API takes
-	// duplicate resources), and an update removes one entry per group. The
-	// update is repeated as many times as the groups still list it; groups
-	// another writer added meanwhile are not removed.
-	copies := 0
-	for _, g := range left {
-		group, err := r.client.Groups.Get(ctx, g)
-		if err != nil {
-			resp.Diagnostics.AddError("Error reading Group", fmt.Sprintf("The resource is still in group %s after the update, which may list it more than once, and the group could not be read: %s", g, err))
-			return
-		}
-		n := 0
-		for _, res := range group.Resources {
-			if res.Id == data.Id.ValueString() {
-				n++
-			}
-		}
-		copies = max(copies, n)
+	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, networkResource, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-	for range copies {
-		if left, ok = update(); !ok || len(left) == 0 {
-			return
-		}
+
+	// Save updated data into Terraform state
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+
+	// The server can answer with other groups than sent: a group that lists
+	// the resource more than once keeps it after one update (#113), or
+	// another writer changed them meanwhile. The state holds the answer;
+	// planned groups that differ from it are reported, not retried, since a
+	// second request would undo whatever changed meanwhile.
+	if got := resourceGroupIDs(networkResource.Groups); !unmanaged && !sameStrings(groups, got) {
+		resp.Diagnostics.AddError("Network resource groups differ after the update",
+			fmt.Sprintf("The update sent the groups %v and NetBird answered with %v. A group that lists the resource more than once keeps it after an update (#113); each apply removes one entry. Apply again, or remove the extra entries in NetBird.", sortedCopy(groups), sortedCopy(got)))
 	}
-	resp.Diagnostics.AddError("Network resource still in groups",
-		fmt.Sprintf("After %d updates the resource is still in the groups %v. Remove it from them in NetBird.", copies+1, sortedCopy(left)))
 }
 
 func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
