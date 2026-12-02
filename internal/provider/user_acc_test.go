@@ -491,3 +491,43 @@ func Test_User_NewerRoles(t *testing.T) {
 		},
 	})
 }
+
+// Blocking the account owner is refused at plan time; the owner is imported
+// for the plan only, so nothing is applied.
+func Test_User_OwnerCannotBeBlocked(t *testing.T) {
+	testE2E(t)
+	testEnsureManagementRunning(t)
+	users, err := testClient().Users.List(context.Background())
+	if err != nil {
+		t.Fatalf("list users: %v", err)
+	}
+	ownerID := ""
+	for _, u := range users {
+		if u.Role == "owner" && !u.IsBlocked {
+			ownerID = u.Id
+		}
+	}
+	if ownerID == "" {
+		t.Fatal("the deployment has no unblocked owner")
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+import {
+  to = netbird_user.owner
+  id = %q
+}
+
+resource "netbird_user" "owner" {
+  is_blocked = true
+}
+`, ownerID),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`The owner cannot be blocked`),
+			},
+		},
+	})
+}

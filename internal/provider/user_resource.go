@@ -297,7 +297,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		// same incomplete listing: an update could unblock a blocked user
 		// unseen, or store a flag it then reads back wrong.
 		resp.Diagnostics.AddError("User not fully reported",
-			"NetBird did not report this user's block flag, name or email: with an external identity provider it leaves them out for users the provider does not return, such as service users (#112). "+
+			"NetBird did not report this user's block flag: with an external identity provider it lists users the provider does not return, such as service users, as unblocked (#112). "+
 				"An update sends the block flag with every change and could unblock the user, so nothing was written. Change the user in NetBird until #112 is fixed.")
 		return
 	}
@@ -339,6 +339,19 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
+	// The answer comes from a new listing, which can leave the user out
+	// even though the read before the write had it; read once more.
+	if !blockReported(user) {
+		if again, err := findUser(ctx, r.client, data.Id.ValueString()); err == nil && blockReported(again) {
+			user = again
+		} else {
+			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
+			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			resp.Diagnostics.AddError("User updated, but not verified",
+				"NetBird took the update, but its answer and a new read did not report the user's block flag (#112), so the state holds what NetBird reported. Check the user in NetBird.")
+			return
+		}
+	}
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -434,7 +447,7 @@ func newUserProblems(config UserModel) diag.Diagnostics {
 	if config.IsBlocked.Equal(types.BoolValue(true)) {
 		d.AddAttributeError(path.Root("is_blocked"), "Cannot create a blocked user",
 			"NetBird creates users unblocked (the create request has no block flag); create the user first, then set is_blocked = true. "+
-				"A service user on a server with an external identity provider reads as unblocked even once blocked (#112).")
+				"With an external identity provider, a user the provider does not return, such as a service user, cannot be updated here (#112); block it in NetBird.")
 	}
 	if config.Role.Equal(types.StringValue("owner")) {
 		detail := "NetBird does not invite an owner; invite the user with another role and transfer ownership in NetBird."
@@ -465,15 +478,16 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 	var d diag.Diagnostics
 	// A value the server never reported (null in state) is not compared.
 	changed := func(p, s attr.Value) bool { return !p.IsNull() && !p.IsUnknown() && !s.IsNull() && !p.Equal(s) }
-	// A user NetBird does not fully report (#112) reads with an empty name
-	// and email; the update refuses it with the reason, so they are not
-	// compared here.
+	// A user NetBird does not fully report (#112) can read with an empty
+	// name or email; the update refuses it with the reason, so an empty one
+	// is not compared. A value it does report (a service user's name) is.
 	reported := !state.Issued.IsNull() && !state.Issued.IsUnknown() && state.Issued.ValueString() != ""
-	if reported && changed(plan.Email, state.Email) {
+	shown := func(s types.String) bool { return reported || s.ValueString() != "" }
+	if shown(state.Email) && changed(plan.Email, state.Email) {
 		d.AddAttributeError(path.Root("email"), "Email cannot be changed",
 			"NetBird does not change a user's email. Keep the current email in the configuration, or leave it out.")
 	}
-	if reported && changed(plan.Name, state.Name) {
+	if shown(state.Name) && changed(plan.Name, state.Name) {
 		if state.IsServiceUser.ValueBool() {
 			d.AddAttributeError(path.Root("name"), "Name cannot be changed",
 				"NetBird does not change a service user's name. Keep the current name, or declare a new netbird_user under the new name (with new tokens) and remove this one.")

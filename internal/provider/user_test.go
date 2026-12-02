@@ -145,6 +145,9 @@ func Test_user_modifyPlanNameEmail(t *testing.T) {
 		"existing user blocked":              {object("ci", "", true), blocked(object("ci", nil, true)), ""},
 		// Not fully reported (#112): the update refuses it with the reason.
 		"unreported name and email": {with(object("", "", false), "issued", tftypes.NewValue(tftypes.String, "")), object("alice", "a@example.com", false), ""},
+		// A service user's name is reported even then: a rename is refused
+		// at plan time, also under -replace, which skips the update.
+		"unreported service user renamed": {with(object("ci", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci2", nil, true), "Name cannot be changed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := resource.ModifyPlanRequest{
@@ -363,10 +366,23 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		configure func(values map[string]tftypes.Value)
 		wantBody  string // "" expects no write
 		wantError string
+		// afterWrite is what the answer to the write and every later read
+		// report as the issue method; nil keeps issued.
+		afterWrite *string
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
 			wantBody: `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+		},
+		{
+			// The listing that answers the write leaves the user out, but a
+			// new read has it again.
+			name: "an incomplete answer is read again", issued: "api", afterWrite: valPtr(""),
+			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+		},
+		{
+			name: "an answer that stays incomplete is not verified", issued: "api", afterWrite: valPtr("none"),
+			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`, wantError: "User updated, but not verified",
 		},
 		{
 			name: "a user not fully reported is not written", issued: "",
@@ -391,15 +407,28 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			live := `{"id":"u1","name":"ci","email":"","role":"user","status":"active",` + issued +
 				`"auto_groups":["b","a"],"is_service_user":true,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
 			var bodies []string
+			// incomplete drops the issue method from a user.
+			incomplete := func(u string) string { return strings.Replace(u, issued, "", 1) }
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				answer := strings.Replace(live, `"role":"user"`, `"role":"admin"`, 1)
 				if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
-					_, _ = io.WriteString(w, "["+live+"]")
+					switch {
+					case len(bodies) == 0:
+						_, _ = io.WriteString(w, "["+live+"]")
+					case c.afterWrite != nil && *c.afterWrite == "none":
+						_, _ = io.WriteString(w, "["+incomplete(answer)+"]")
+					default:
+						_, _ = io.WriteString(w, "["+answer+"]")
+					}
 					return
 				}
 				b, _ := io.ReadAll(r.Body)
 				bodies = append(bodies, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(b)))
-				_, _ = io.WriteString(w, strings.Replace(live, `"role":"user"`, `"role":"admin"`, 1))
+				if c.afterWrite != nil {
+					answer = incomplete(answer)
+				}
+				_, _ = io.WriteString(w, answer)
 			}))
 			defer srv.Close()
 			r := &User{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
@@ -452,8 +481,12 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				for _, d := range resp.Diagnostics.Errors() {
 					found = found || d.Summary() == c.wantError
 				}
-				if !found || len(bodies) != 0 {
-					t.Fatalf("expected %q without a write, found %v and %v", c.wantError, resp.Diagnostics, bodies)
+				want := []string{}
+				if c.wantBody != "" {
+					want = []string{"PUT /api/users/u1 " + c.wantBody}
+				}
+				if !found || !slices.Equal(bodies, want) {
+					t.Fatalf("expected %q after %v, found %v and %v", c.wantError, want, resp.Diagnostics, bodies)
 				}
 				return
 			}

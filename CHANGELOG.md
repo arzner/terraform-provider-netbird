@@ -95,9 +95,9 @@ it is based on.
   as it is on the server before writing, and stops when an attribute the plan shows unchanged
   changed after the plan; what the configuration leaves out is sent as the server has it then.
   With an external identity provider, NetBird does not report the block flag of users the provider
-  does not return, such as service users, and lists them as unblocked and active, without a regular
-  user's name or email (#112): since the update request always carries the flag, an update of such
-  a user is refused instead of unblocking it unseen. Blocking the account owner is refused at plan
+  does not return, such as service users, and lists them as unblocked and active (#112): since the update request always carries the flag,
+  an update of such a user is refused instead of unblocking it unseen, and an update whose answer
+  leaves the flag out is reported as not verified. Blocking the account owner is refused at plan
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.
