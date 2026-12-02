@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"testing"
 )
 
@@ -27,7 +26,9 @@ func Test_dataSourceExamples(t *testing.T) {
 		if resourceBlock.MatchString(example) {
 			t.Errorf("%s: the data source example declares a resource; use data %q", name, name)
 		}
-		if !strings.Contains(example, `data "`+name+`"`) {
+		// A block on its own line: a commented-out declaration does not count.
+		dataBlock := regexp.MustCompile(`(?m)^\s*data\s+"` + regexp.QuoteMeta(name) + `"\s+"`)
+		if !dataBlock.MatchString(example) {
 			t.Errorf("%s: the data source example does not use data %q", name, name)
 		}
 	}
