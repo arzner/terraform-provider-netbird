@@ -74,6 +74,11 @@ it is based on.
 
 ### Fixed
 
+- Docs: the examples of the `netbird_dns_settings`, `netbird_network` and `netbird_network_router`
+  data sources declared resources instead of data sources; a unit test now checks every data
+  source example (#65; upstream
+  [#113](https://github.com/netbirdio/terraform-provider-netbird/issues/113),
+  [#114](https://github.com/netbirdio/terraform-provider-netbird/pull/114)).
 - `netbird_posture_check` and `netbird_policy`: an empty description no longer fails the apply.
   The server reports `""` for a description that is not set, so a posture check created without
   one, and a policy or rule with `description = ""`, read back differently from the plan. An empty
