@@ -80,6 +80,16 @@ func Test_filterUsers(t *testing.T) {
 			expected: []string{"u1", "u3", "u6", "u7"},
 		},
 		{
+			name:     "invited",
+			filter:   UsersModel{Status: types.StringValue("invited")},
+			expected: []string{"u4", "u6"},
+		},
+		{
+			name:     "issued by an integration",
+			filter:   UsersModel{Issued: types.StringValue("integration")},
+			expected: []string{"u2", "u5"},
+		},
+		{
 			name:     "an empty issued matches users without one",
 			filter:   UsersModel{Issued: types.StringValue("")},
 			expected: []string{"u4", "u8"},
@@ -243,5 +253,21 @@ func Test_filterUsers_unicodeNormalForm(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Id != "u1" {
 		t.Errorf("expected u1 by auto group, found %v", got)
+	}
+}
+
+// Two stored group IDs that differ only in Unicode normal form cannot be
+// told apart from the configuration: the selector is refused.
+func Test_filterUsers_ambiguousAutoGroup(t *testing.T) {
+	composed, decomposed := "Caf\u00e9", "Cafe\u0301"
+	users := []api.User{
+		{Id: "u1", Role: "user", Status: api.UserStatusActive, AutoGroups: []string{composed}},
+		{Id: "u2", Role: "user", Status: api.UserStatusActive, AutoGroups: []string{decomposed}},
+	}
+	_, d := filterUsers(context.Background(), users, UsersModel{
+		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composed)}),
+	})
+	if !d.HasError() {
+		t.Error("expected the ambiguous selector refused")
 	}
 }

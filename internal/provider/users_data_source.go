@@ -97,7 +97,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused).",
+				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused). IDs are compared after Unicode normalization, as Terraform normalizes configured strings; when users hold two IDs that differ only in their Unicode form, the selector is refused.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Validators: []validator.List{
@@ -199,6 +199,26 @@ func filterUsers(ctx context.Context, users []api.User, data UsersModel) ([]api.
 		if d.HasError() {
 			return filtered, d
 		}
+	}
+	// Terraform normalizes a configured group ID, so one stored in another
+	// normal form is found through normalizing; two distinct stored IDs
+	// that normalize alike cannot be told apart from the configuration.
+	for _, w := range wantGroups {
+		seen := map[string]bool{}
+		for _, u := range users {
+			for _, g := range u.AutoGroups {
+				if norm.NFC.String(g) == norm.NFC.String(w) {
+					seen[g] = true
+				}
+			}
+		}
+		if len(seen) > 1 {
+			d.AddAttributeError(path.Root("auto_groups"), "Ambiguous auto group ID",
+				fmt.Sprintf("Users have %d distinct auto group IDs that read the same as %q once Terraform normalizes Unicode (normal form C), so this selector cannot tell them apart.", len(seen), w))
+		}
+	}
+	if d.HasError() {
+		return filtered, d
 	}
 	for _, u := range users {
 		issued := ""
