@@ -77,8 +77,9 @@ it is based on.
 - `netbird_network_resource`: `groups` is optional. A resource can exist without groups, for
   access through policies that name it as `destination_resource`, and with `groups` left out an
   update keeps the groups the resource has when it reads them just before writing, including ones
-  a `netbird_group` adds, instead of removing them; `[]` removes all. That read also stops the update when another attribute the plan keeps as it was (as under
-  `ignore_changes`) changed in NetBird since, so a resource disabled there is not enabled again. Removing the resource
+  a `netbird_group` adds, instead of removing them; `[]` removes all. Every update reads the resource
+  first and stops when an attribute the plan keeps as it was (as under `ignore_changes`) changed in
+  NetBird since, so a resource disabled there is not enabled again. Removing the resource
   from a group that lists it more than once removes one entry per apply, which reports the group
   still listing it (#113); an update that keeps that group keeps every entry without a notice;
   and a destroy is refused while the read just before the delete shows a group listing it

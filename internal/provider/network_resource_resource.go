@@ -237,49 +237,49 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	groups := stringSetDefault(ctx, data.Groups, []string{})
 	unmanaged := configured.IsNull() && data.Groups.IsUnknown()
 	unchanged := !data.Groups.IsUnknown() && data.Groups.Equal(prior.Groups)
+	live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading NetworkResource", err.Error())
+		return
+	}
 	if unmanaged || unchanged {
-		live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
-		if err != nil {
-			resp.Diagnostics.AddError("Error reading NetworkResource", err.Error())
-			return
-		}
 		current := resourceGroupIDs(live.Groups)
 		if unchanged && !sameStrings(groups, current) {
-			resp.Diagnostics.AddError("Network resource groups changed after the plan",
-				fmt.Sprintf("The resource's groups were %v when planned and are %v now, changed outside this resource. Nothing was changed. Run plan again.", sortedCopy(groups), sortedCopy(current)))
+			resp.Diagnostics.AddAttributeError(path.Root("groups"), "Network resource groups changed after the plan",
+				"The resource's groups changed outside this resource since the plan. Nothing was changed. Run plan again.")
 			return
 		}
 		groups = current
-		// The read shows the other attributes too: one the plan keeps as it
-		// was (ignore_changes keeps it whatever the configuration says) but
-		// that changed since must not be written back, such as re-enabling
-		// a resource disabled in NetBird.
-		var now NetworkResourceModel
-		resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, live, &now)...)
-		if resp.Diagnostics.HasError() {
-			return
+	}
+	// An attribute the plan keeps as it was (ignore_changes keeps it whatever
+	// the configuration says) but that changed since must not be written
+	// back, such as re-enabling a resource disabled in NetBird. The values
+	// stay out of the message: they can come from sensitive variables.
+	var now NetworkResourceModel
+	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, live, &now)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, f := range []struct {
+		name               string
+		planned, was, live attr.Value
+	}{
+		{"name", data.Name, prior.Name, now.Name},
+		{"description", data.Description, prior.Description, now.Description},
+		{"address", data.Address, prior.Address, now.Address},
+		{"enabled", data.Enabled, prior.Enabled, now.Enabled},
+	} {
+		changed := !f.live.Equal(f.was)
+		if f.name == "description" {
+			changed = networkResourceDescription(f.live) != networkResourceDescription(f.was)
 		}
-		for _, f := range []struct {
-			name               string
-			planned, was, live attr.Value
-		}{
-			{"name", data.Name, prior.Name, now.Name},
-			{"description", data.Description, prior.Description, now.Description},
-			{"address", data.Address, prior.Address, now.Address},
-			{"enabled", data.Enabled, prior.Enabled, now.Enabled},
-		} {
-			changed := !f.live.Equal(f.was)
-			if f.name == "description" {
-				changed = networkResourceDescription(f.live) != networkResourceDescription(f.was)
-			}
-			if f.planned.Equal(f.was) && changed {
-				resp.Diagnostics.AddAttributeError(path.Root(f.name), "Network resource changed after the plan",
-					fmt.Sprintf("The resource's %s is %s now, not %s as planned; it changed outside Terraform. Nothing was changed. Run plan again.", f.name, f.live, f.was))
-			}
+		if f.planned.Equal(f.was) && changed {
+			resp.Diagnostics.AddAttributeError(path.Root(f.name), "Network resource changed after the plan",
+				"The resource's "+f.name+" changed outside Terraform since the plan. Nothing was changed. Run plan again.")
 		}
-		if resp.Diagnostics.HasError() {
-			return
-		}
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	networkResourceReq := api.NetworkResourceRequest{
@@ -311,7 +311,7 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	// second request would undo whatever changed meanwhile.
 	if got := resourceGroupIDs(networkResource.Groups); !unmanaged && !sameStrings(groups, got) {
 		resp.Diagnostics.AddError("Network resource groups differ after the update",
-			fmt.Sprintf("The update sent the groups %v and NetBird answered with %v; the state holds the answer. Review a fresh plan: another writer may have changed the groups meanwhile, or a group that lists the resource more than once keeps it after an update (#113), and each apply removes one entry, so apply again or remove the extra entries in NetBird.", sortedCopy(groups), sortedCopy(got)))
+			"NetBird answered the update with other groups than it sent; the state holds the answer. Review a fresh plan: another writer may have changed the groups meanwhile, or a group that lists the resource more than once keeps it after an update (#113), and each apply removes one entry, so apply again or remove the extra entries in NetBird.")
 	}
 }
 

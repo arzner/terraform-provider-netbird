@@ -160,11 +160,15 @@ func Test_networkResource_updateRefusesChangedSincePlan(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		liveEnabled, planEnabled bool
-		wantWrite                bool
+		// moveGroups plans the resource into another group instead of
+		// leaving groups out.
+		moveGroups bool
+		wantWrite  bool
 	}{
-		"disabled since the plan":     {false, true, false},
-		"unchanged":                   {true, true, true},
-		"disabled by the plan itself": {true, false, true},
+		"disabled since the plan":                 {false, true, false, false},
+		"disabled since a plan that moves groups": {false, true, true, false},
+		"unchanged":                   {true, true, false, true},
+		"disabled by the plan itself": {true, false, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			wrote := false
@@ -201,6 +205,10 @@ func Test_networkResource_updateRefusesChangedSincePlan(t *testing.T) {
 			}
 			plan["name"] = tftypes.NewValue(tftypes.String, "new")
 			plan["groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue)
+			if tc.moveGroups {
+				plan["groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "g2")})
+				config["groups"] = plan["groups"]
+			}
 			plan["enabled"] = tftypes.NewValue(tftypes.Bool, tc.planEnabled)
 			config["name"] = plan["name"]
 			config["address"] = plan["address"]
