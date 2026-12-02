@@ -23,6 +23,26 @@ import (
 // group's lookup answers 404.
 func Test_deleteNotFound(t *testing.T) {
 	ctx := context.Background()
+	// The DELETE each resource sends, from the routes of the Management API.
+	deletePath := map[string]string{
+		"netbird_dns_record":            "/api/dns/zones/x1/records/x1",
+		"netbird_dns_zone":              "/api/dns/zones/x1",
+		"netbird_group":                 "/api/groups/x1",
+		"netbird_identity_provider":     "/api/identity-providers/x1",
+		"netbird_nameserver_group":      "/api/dns/nameservers/x1",
+		"netbird_network":               "/api/networks/x1",
+		"netbird_network_resource":      "/api/networks/x1/resources/x1",
+		"netbird_network_router":        "/api/networks/x1/routers/x1",
+		"netbird_peer":                  "/api/peers/x1",
+		"netbird_policy":                "/api/policies/x1",
+		"netbird_posture_check":         "/api/posture-checks/x1",
+		"netbird_reverse_proxy_service": "/api/reverse-proxies/services/x1",
+		"netbird_route":                 "/api/routes/x1",
+		"netbird_scim":                  "/api/integrations/scim-idp/x1",
+		"netbird_setup_key":             "/api/setup-keys/x1",
+		"netbird_token":                 "/api/users/x1/tokens/x1",
+		"netbird_user":                  "/api/users/x1",
+	}
 	for name, tc := range map[string]struct {
 		deleteStatus int
 		// groupFound is what the group lookup answers after a 400.
@@ -101,7 +121,7 @@ func Test_deleteNotFound(t *testing.T) {
 				if meta.TypeName == "netbird_group" && tc.deleteStatus == http.StatusBadRequest {
 					want = 2
 				}
-				if len(requests) != want || !strings.HasPrefix(requests[0], http.MethodDelete+" ") ||
+				if len(requests) != want || requests[0] != "DELETE "+deletePath[meta.TypeName] ||
 					(want == 2 && requests[1] != "GET /api/groups/x1") {
 					t.Errorf("unexpected requests %q", requests)
 				}
