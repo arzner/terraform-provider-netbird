@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -123,9 +124,11 @@ func Test_dnsZone_planSendsNoRequest(t *testing.T) {
 	values["domain"] = tftypes.NewValue(tftypes.String, "new.local")
 	values["distribution_groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "g1")})
 	config := tftypes.NewValue(typ, values)
-	values["id"] = tftypes.NewValue(tftypes.String, "z1")
-	values["domain"] = tftypes.NewValue(tftypes.String, "old.local")
-	existing := tftypes.NewValue(typ, values)
+	// tftypes keeps the map it is given: the prior zone gets its own.
+	old := maps.Clone(values)
+	old["id"] = tftypes.NewValue(tftypes.String, "z1")
+	old["domain"] = tftypes.NewValue(tftypes.String, "old.local")
+	existing := tftypes.NewValue(typ, old)
 	for name, prior := range map[string]tftypes.Value{"create": tftypes.NewValue(typ, nil), "replacement": existing} {
 		req := resource.ModifyPlanRequest{
 			Config: tfsdk.Config{Schema: sch.Schema, Raw: config},

@@ -158,10 +158,16 @@ func Test_DNSZone_DomainReplaces(t *testing.T) {
 			},
 			{
 				// A group that does not exist fails the create of the new
-				// zone; with create_before_destroy the old zone is untouched.
-				Config: strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()),
-					"distribution_groups = [\"nosuchgroup0000000000\"]\n  lifecycle {\n    create_before_destroy = true\n  }", 1),
-				ExpectError: regexp.MustCompile(`(?i)not found`),
+				// zone; with create_before_destroy on the zone and on the
+				// record, the old ones are untouched.
+				Config: strings.Replace(strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300),
+					fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), "distribution_groups = [\"nosuchgroup0000000000\"]\n  lifecycle {\n    create_before_destroy = true\n  }", 1),
+					"  ttl     = 300\n}", "  ttl     = 300\n  lifecycle {\n    create_before_destroy = true\n  }\n}", 1),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(zoneFull, plancheck.ResourceActionCreateBeforeDestroy),
+					plancheck.ExpectResourceAction(recordFull, plancheck.ResourceActionCreateBeforeDestroy),
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Error creating DNS zone.*nosuchgroup0000000000 not found`),
 			},
 			{
 				// The old zone and its record are still there.
@@ -247,7 +253,7 @@ resource "netbird_group" "zone" {
 			},
 			{
 				// Only the domain changes and the group, known now, stays: the
-				// plan looks it up, and the new zone holds it.
+				// new zone holds it.
 				Config: strings.Replace(testDNSRecordResource(zoneName, "again.local", rName, "www", "A", "192.168.1.1", 300),
 					fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), "distribution_groups = [netbird_group.zone.id]", 1) + fmt.Sprintf(`
 resource "netbird_group" "zone" {
