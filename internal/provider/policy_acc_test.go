@@ -349,6 +349,14 @@ func Test_Policy_EmptyRuleDescription(t *testing.T) {
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 			{
+				// Only the rule's description set to "": the two map separately.
+				Config: config("", `description = ""`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(rNameFull, "description"),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.description", ""),
+				),
+			},
+			{
 				Config: config(`description = ""`, `description = ""`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "description", ""),
