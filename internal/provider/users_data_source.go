@@ -83,9 +83,9 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Validators:          []validator.String{stringvalidator.OneOf("active", "invited", "blocked")},
 			},
 			"issued": schema.StringAttribute{
-				MarkdownDescription: "Only return users issued by this source (`api` or `integration`)",
+				MarkdownDescription: "Only return users issued by this source (`api` or `integration`). `\"\"` matches users NetBird reports without one: with an external identity provider, the users the provider does not return, such as service users.",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.OneOf("api", "integration")},
+				Validators:          []validator.String{stringvalidator.OneOf("api", "integration", "")},
 			},
 			"is_service_user": schema.BoolAttribute{
 				MarkdownDescription: "Only return service users (`true`) or regular users (`false`)",

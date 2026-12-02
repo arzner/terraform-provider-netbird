@@ -51,9 +51,10 @@ it is based on.
 - Data sources `netbird_groups` and `netbird_users`, listing the groups and users that match
   every configured filter (at least one is required), sorted by ID (#7; upstream
   [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225) by Benjamin Dupuis).
-  `netbird_users` lets the server filter on `is_service_user`, matches `name = ""` and
-  `email = ""` against users without one, and refuses an unknown `role` and an empty group ID
-  at plan time.
+  `netbird_users` lets the server filter on `is_service_user`, matches `name = ""`,
+  `email = ""` and `issued = ""` against users without one, and refuses an unknown `role` and an
+  empty group ID at plan time; `netbird_groups` matches `name = ""` against a group without a
+  name, which JWT group sync can create.
 - `netbird_account_settings`: `user_email_mapping_enabled` (NetBird Cloud only), resolving user
   IDs to email addresses in streamed activity and network traffic events; left out, the
   account's value is kept. Also in the data source. A self-hosted server does not store it and

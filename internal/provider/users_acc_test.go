@@ -179,11 +179,69 @@ data "netbird_users" "%s" {
 }
 `, rName)
 	dsCase(t, byRole, checkUsersAgainstAPI(ds, func(u api.User) bool { return u.Role == "owner" }))
+
+	// A blocked service user is found by status = "blocked" and is_blocked.
+	// NetBird creates users unblocked, so the block is a second step.
+	blocked := func(isBlocked bool) string {
+		return fmt.Sprintf(`
+resource "netbird_user" "%[1]s" {
+  name            = %[1]q
+  is_service_user = true
+  role            = "user"
+  is_blocked      = %[2]t
+}
+
+data "netbird_users" "%[1]s" {
+  status     = "blocked"
+  is_blocked = true
+  depends_on = [netbird_user.%[1]s]
+}
+`, rName, isBlocked)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: blocked(false)},
+			{
+				Config: blocked(true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckTypeSetElemAttrPair(ds, "ids.*", "netbird_user."+rName, "id"),
+					checkUsersAgainstAPI(ds, func(u api.User) bool { return string(u.Status) == "blocked" && u.IsBlocked }),
+				),
+			},
+		},
+	})
+
+	// Every other value the selectors document is accepted through Terraform
+	// and returns what the server holds, which may be nothing here.
+	for _, sel := range []struct {
+		attr, value string
+		keep        func(api.User) bool
+	}{
+		{"status", "invited", func(u api.User) bool { return u.Status == api.UserStatusInvited }},
+		{"issued", "integration", func(u api.User) bool { return u.Issued != nil && *u.Issued == "integration" }},
+		{"issued", "", func(u api.User) bool { return u.Issued == nil || *u.Issued == "" }},
+	} {
+		cfg := fmt.Sprintf(`
+data "netbird_users" "%s" {
+  %s = %q
+}
+`, rName, sel.attr, sel.value)
+		dsCase(t, cfg, checkUsersMatchAPI(ds, sel.keep, true))
+	}
 }
 
 // checkUsersAgainstAPI asserts the data source returned exactly the API users
 // keep selects, sorted by ID, with every attribute mapped from the API value.
+// At least one user must match, or the case tests nothing.
 func checkUsersAgainstAPI(ds string, keep func(api.User) bool) resource.TestCheckFunc {
+	return checkUsersMatchAPI(ds, keep, false)
+}
+
+// checkUsersMatchAPI is checkUsersAgainstAPI; with allowNone, no match is
+// an empty result rather than an error.
+func checkUsersMatchAPI(ds string, keep func(api.User) bool, allowNone bool) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		users, err := testClient().Users.List(context.Background())
 		if err != nil {
@@ -195,7 +253,7 @@ func checkUsersAgainstAPI(ds string, keep func(api.User) bool) resource.TestChec
 				want = append(want, u)
 			}
 		}
-		if len(want) == 0 {
+		if len(want) == 0 && !allowNone {
 			return fmt.Errorf("no API user matches, the case tests nothing")
 		}
 		// The data source lists users by ID; auto groups are compared as a set.

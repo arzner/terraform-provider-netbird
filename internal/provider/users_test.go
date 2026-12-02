@@ -77,6 +77,11 @@ func Test_filterUsers(t *testing.T) {
 			expected: []string{"u1", "u3", "u6", "u7"},
 		},
 		{
+			name:     "an empty issued matches users without one",
+			filter:   UsersModel{Issued: types.StringValue("")},
+			expected: []string{"u4"},
+		},
+		{
 			name:     "an empty name matches users without one",
 			filter:   UsersModel{Name: types.StringValue("")},
 			expected: []string{"u7"},
