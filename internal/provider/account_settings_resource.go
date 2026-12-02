@@ -38,6 +38,11 @@ func NewAccountSettings() resource.Resource {
 	return &AccountSettings{}
 }
 
+// userEmailMappingDescription is shared with the data source. Self-hosted
+// management keeps the setting with a cloud integration it does not have, so it
+// reads false there whatever was sent, and servers before v0.84 leave it out.
+const userEmailMappingDescription = "(Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84 does not report it at all."
+
 // AccountSettings defines the resource implementation.
 type AccountSettings struct {
 	client *netbird.Client
@@ -59,6 +64,7 @@ type AccountSettingsModel struct {
 	PeerApprovalEnabled                types.Bool   `tfsdk:"peer_approval_enabled"`
 	NetworkTrafficLogsEnabled          types.Bool   `tfsdk:"network_traffic_logs_enabled"`
 	NetworkTrafficPacketCounterEnabled types.Bool   `tfsdk:"network_traffic_packet_counter_enabled"`
+	UserEmailMappingEnabled            types.Bool   `tfsdk:"user_email_mapping_enabled"`
 	AutoUpdateVersion                  types.String `tfsdk:"auto_update_version"`
 	DnsDomain                          types.String `tfsdk:"dns_domain"`
 	NetworkRange                       types.String `tfsdk:"network_range"`
@@ -168,6 +174,12 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 			},
 			"network_traffic_packet_counter_enabled": schema.BoolAttribute{
 				MarkdownDescription: "Enables or disables network traffic packet counter. If enabled, network packets and their size will be counted and reported. (This can have an slight impact on performance)",
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+			},
+			"user_email_mapping_enabled": schema.BoolAttribute{
+				MarkdownDescription: userEmailMappingDescription,
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -321,6 +333,7 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	data.PeerApprovalEnabled = types.BoolValue(account.Settings.Extra.PeerApprovalEnabled)
 	data.NetworkTrafficLogsEnabled = types.BoolValue(account.Settings.Extra.NetworkTrafficLogsEnabled)
 	data.NetworkTrafficPacketCounterEnabled = types.BoolValue(account.Settings.Extra.NetworkTrafficPacketCounterEnabled)
+	data.UserEmailMappingEnabled = types.BoolPointerValue(account.Settings.Extra.UserEmailMappingEnabled)
 	data.AutoUpdateVersion = types.StringPointerValue(account.Settings.AutoUpdateVersion)
 	data.DnsDomain = types.StringPointerValue(account.Settings.DnsDomain)
 	data.NetworkRange = types.StringPointerValue(account.Settings.NetworkRange)
@@ -368,6 +381,7 @@ func accountTerraformToAPI(ctx context.Context, account *api.Account, data Accou
 	extra.PeerApprovalEnabled = boolDefault(data.PeerApprovalEnabled, extra.PeerApprovalEnabled)
 	extra.UserApprovalRequired = boolDefault(data.UserApprovalRequired, extra.UserApprovalRequired)
 	extra.NetworkTrafficLogsGroups = stringListDefault(ctx, data.NetworkTrafficLogsGroups, extra.NetworkTrafficLogsGroups)
+	extra.UserEmailMappingEnabled = boolDefaultPointer(data.UserEmailMappingEnabled, extra.UserEmailMappingEnabled)
 	settings.Extra = &extra
 
 	settings.GroupsPropagationEnabled = boolDefaultPointer(data.GroupsPropagationEnabled, account.Settings.GroupsPropagationEnabled)
