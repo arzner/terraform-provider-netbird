@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -927,6 +928,12 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	}
 
 	matches := matchPlanTargetIndexes(planModels, apiModels)
+	// The proxy routes by the path as the server stores it; the loop below
+	// gives targets their planned spelling, so keep the stored one.
+	routes := make([]routeKey, len(apiModels))
+	for i, m := range apiModels {
+		routes[i] = routeKey{path: m.Path.ValueString(), enabled: m.Enabled.ValueBool()}
+	}
 	for i, apiModel := range apiModels {
 		j, ok := matches[i]
 		if !ok {
@@ -954,7 +961,7 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	// was added or removed, and the API order stands. So does it when two
 	// enabled targets on one path swapped: the later one serves that path,
 	// so the swap changed routing and must show.
-	if len(matches) == len(apiModels) && len(apiModels) == len(planModels) && !swapsRouting(apiModels, matches) {
+	if len(matches) == len(apiModels) && len(apiModels) == len(planModels) && !swapsRouting(routes, matches) {
 		ordered := make([]ReverseProxyServiceTargetModel, len(apiModels))
 		for i, j := range matches {
 			ordered[j] = apiModels[i]
@@ -967,20 +974,34 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	return result, ret
 }
 
-// swapsRouting reports whether pairing API targets with planned ones
-// (matches: API index to planned index) reverses the order of two enabled
-// targets on one path. NetBird routes a path to the last enabled target
-// listed for it.
-func swapsRouting(live []ReverseProxyServiceTargetModel, matches map[int]int) bool {
-	for a := range live {
-		for b := a + 1; b < len(live); b++ {
-			if live[a].Enabled.ValueBool() && live[b].Enabled.ValueBool() &&
-				targetLocation(live[a].Path) == targetLocation(live[b].Path) && matches[a] > matches[b] {
-				return true
+// routeKey is what routing needs of a target: the path as the server
+// stores it, and whether the target is enabled.
+type routeKey struct {
+	path    string
+	enabled bool
+}
+
+// swapsRouting reports whether putting API targets in their planned order
+// (matches: API index to planned index) changes which target serves a path.
+// NetBird routes a path to the last enabled target listed for it, and keeps
+// "" and "/" apart.
+func swapsRouting(routes []routeKey, matches map[int]int) bool {
+	// serving is, per path, the API index of the target that serves it when
+	// the targets are listed by position.
+	serving := func(position func(i int) int) map[string]int {
+		last := map[string]int{}
+		at := map[string]int{}
+		for i, r := range routes {
+			if !r.enabled {
+				continue
+			}
+			if p, ok := at[r.path]; !ok || position(i) > p {
+				at[r.path], last[r.path] = position(i), i
 			}
 		}
+		return last
 	}
-	return false
+	return !maps.Equal(serving(func(i int) int { return i }), serving(func(i int) int { return matches[i] }))
 }
 
 // serverResolvesHost reports whether NetBird replaces a target's host with
@@ -1076,9 +1097,12 @@ func matchPlanTargetIndexes(planned, live []ReverseProxyServiceTargetModel) map[
 				// update response, an unchanged refresh) the one at the same
 				// position wins; otherwise a target was added or removed, and
 				// equals pair in their relative order.
-				// The enabled flag decides first: targets equal in all else
-				// that differ in it would otherwise read as both flags flipped.
+				// The enabled flag and then the options decide first: targets
+				// equal in all else would otherwise read as having swapped them.
 				if same := slices.DeleteFunc(slices.Clone(found), func(i int) bool { return !p.Enabled.Equal(live[i].Enabled) }); len(same) > 0 {
+					found = same
+				}
+				if same := slices.DeleteFunc(slices.Clone(found), func(i int) bool { return !sameOptions(p.Options, live[i].Options) }); len(same) > 0 {
 					found = same
 				}
 				pick := found[0]
@@ -1104,6 +1128,16 @@ func matchPlanTargetIndexes(planned, live []ReverseProxyServiceTargetModel) map[
 		pair(known, true, byPath)
 	}
 	return out
+}
+
+// sameOptions reports whether the server's options mean what the planned
+// ones say, as the read would keep them.
+func sameOptions(planned, live types.Object) bool {
+	if planned.IsNull() || planned.IsUnknown() {
+		return true
+	}
+	kept, d := reconcileOptions(planned, live)
+	return !d.HasError() && kept.Equal(planned)
 }
 
 // reconcileOptions keeps the planned spelling of each target option where it

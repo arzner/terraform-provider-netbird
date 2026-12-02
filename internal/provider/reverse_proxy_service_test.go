@@ -1884,6 +1884,16 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{target("b", "/", false), target("a", "/", true)},
 			[]out{{"a", true}, {"b", false}},
 		},
+		"the serving target stays last": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", true), target("c", "/", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "/", true), target("c", "/", true)},
+			[]out{{"a", true}, {"b", true}, {"c", true}},
+		},
+		"an empty path and / are routed apart": {
+			[]ReverseProxyServiceTargetModel{target("a", "", true), target("b", "/", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "", true)},
+			[]out{{"a", true}, {"b", true}},
+		},
 		"enabled targets on other paths swapped": {
 			[]ReverseProxyServiceTargetModel{target("a", "/a", true), target("b", "/b", true)},
 			[]ReverseProxyServiceTargetModel{target("b", "/b", true), target("a", "/a", true)},
@@ -1903,6 +1913,58 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 		if !slices.Equal(found, tc.want) {
 			t.Errorf("%s: expected %v, found %v", name, tc.want, found)
 		}
+	}
+}
+
+// Disabled targets equal in all else pair by their options, so a reversed
+// response does not read as their options swapped.
+func Test_preserveTargetPlanValues_options(t *testing.T) {
+	ctx := context.Background()
+	target := func(timeout string) ReverseProxyServiceTargetModel {
+		attrs := map[string]attr.Value{}
+		for n, at := range (ReverseProxyTargetOptionsModel{}).TFType().AttrTypes {
+			switch at := at.(type) {
+			case types.MapType:
+				attrs[n] = types.MapNull(at.ElemType)
+			default:
+				v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+				if err != nil {
+					t.Fatal(err)
+				}
+				attrs[n] = v
+			}
+		}
+		attrs["request_timeout"] = types.StringValue(timeout)
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue("a"), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue("/"),
+			Enabled: types.BoolValue(false), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs),
+		}
+	}
+	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	got, d := preserveTargetPlanValues(ctx, list(target("2s"), target("5s")), list(target("5s"), target("2s")))
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	var models []ReverseProxyServiceTargetModel
+	got.ElementsAs(ctx, &models, false)
+	var timeouts []string
+	for _, m := range models {
+		v, ok := m.Options.Attributes()["request_timeout"].(types.String)
+		if !ok {
+			t.Fatal("request_timeout is not a string")
+		}
+		timeouts = append(timeouts, v.ValueString())
+	}
+	if !slices.Equal(timeouts, []string{"2s", "5s"}) {
+		t.Errorf("expected the timeouts 2s, 5s in the planned order, found %v", timeouts)
 	}
 }
 

@@ -328,6 +328,7 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 	var createdID string
 	peerID1 := testPeerID(t, "peer1")
 	peerID2 := testPeerID(t, "peer2")
+	var stored map[string]map[string]string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -382,24 +383,18 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 					},
 				),
 			},
-			{Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080), PlanOnly: true},
+			{
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080), PlanOnly: true,
+			},
+			{
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
+				Check:  testStoreTargets(rNameFull, &stored),
+			},
 			{
 				// An import has no order to keep: the targets are those in state.
 				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
-				ImportStateVerifyIgnore: []string{"targets"},
-				ImportStateCheck: func(states []*terraform.InstanceState) error {
-					if len(states) != 1 {
-						return fmt.Errorf("expected one imported instance, found %d", len(states))
-					}
-					got, err := targetsByKey(states[0].Attributes)
-					if err != nil {
-						return err
-					}
-					if len(got) != 2 {
-						return fmt.Errorf("expected 2 imported targets, found %v", got)
-					}
-					return nil
-				},
+				ImportStateVerifyIgnore: []string{"targets", "auth.password_auth.password"},
+				ImportStateCheck:        testImportedTargets(&stored),
 			},
 		},
 	})
@@ -1511,8 +1506,8 @@ data "netbird_reverse_proxy_service" "test" {
 }`, rName)}),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					// The data source keeps the server's order, which is not fixed.
-					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"options.direct_upstream": "true"}),
-					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"access_action": "block"}),
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"port": "8080", "options.direct_upstream": "true"}),
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"path": "/admin", "access_action": "block"}),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "access_restrictions.crowdsec_mode", crowdsec),
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.options.direct_upstream", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.1.access_action", "block"),
