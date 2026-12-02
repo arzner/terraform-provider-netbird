@@ -267,15 +267,22 @@ func testAcceptedInvite(t *testing.T, name string) string {
 		t.Fatalf("create invite: %v", err)
 	}
 	// Whatever fails below, neither the user nor a pending invitation stays.
+	var id string
 	t.Cleanup(func() {
 		ctx := context.Background()
-		if id := invitedUserID(t, email); id != "" {
+		if id == "" {
+			id = invitedUserID(t, email)
+		}
+		if id != "" {
 			if err := testClient().Users.Delete(ctx, id); err != nil {
 				t.Errorf("delete invited user: %v", err)
 			}
 			return
 		}
-		_ = testClient().Users.DeleteInvite(ctx, inv.Id)
+		// An accepted invitation is gone already; anything else is left over.
+		if err := testClient().Users.DeleteInvite(ctx, inv.Id); err != nil && !strings.Contains(err.Error(), "not found") {
+			t.Errorf("delete invitation: %v", err)
+		}
 	})
 	if inv.InviteToken == nil {
 		t.Fatal("the invite came back without a token")
@@ -285,7 +292,7 @@ func testAcceptedInvite(t *testing.T, name string) string {
 	if _, err := testClient().Users.AcceptInvite(ctx, token, api.PostApiUsersInvitesTokenAcceptJSONRequestBody{Password: "Passw0rd!x"}); err != nil {
 		t.Fatalf("accept invite: %s", strings.ReplaceAll(err.Error(), token, "<token>"))
 	}
-	id := invitedUserID(t, email)
+	id = invitedUserID(t, email)
 	if id == "" {
 		t.Fatalf("the accepted invite for %s is not listed", email)
 	}
