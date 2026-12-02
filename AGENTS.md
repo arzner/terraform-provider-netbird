@@ -201,8 +201,10 @@ through the shared harness in `e2e_harness_test.go`.
   `specUnmodelled` with a reason, and an issue when modelling it is only
   deferred. Nested objects, and arrays and maps of objects, that a nested
   attribute or block models are compared recursively; a single-branch
-  `oneOf` or `anyOf` counts as `allOf`, and a choice between several branches
-  fails the test until the checker handles it;
+  `oneOf` or `anyOf` counts as `allOf`; a shape the check does not compare (a
+  choice between several branches, two item schemas for one property, a map
+  with named members, a collection of collections of objects) fails the test
+  until the check handles it;
   when the provider spreads an array's item members over the parent block,
   list it in `specNestedFlattened`; when it models an object as one value (an
   ID, a version string), name the member that value holds in `specProjected`.
