@@ -398,6 +398,12 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		// renamed has the answer to the write report another name, as when
 		// the identity provider renamed the user meanwhile.
 		renamed bool
+		// regrouped has the read after an incomplete answer report other
+		// groups, as when another writer changed them meanwhile.
+		regrouped bool
+		// liveRole overrides the role NetBird holds; with it the
+		// configuration leaves role out.
+		liveRole string
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -461,6 +467,22 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			wantError: "User not fully reported",
 		},
 		{
+			// The read after an incomplete answer is complete but reports
+			// groups another writer set meanwhile: kept and reported.
+			name: "groups changed meanwhile are reported after the write", issued: "api", afterWrite: "retry", regrouped: true,
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			wantError: "User updated, but its auto_groups differs",
+			wantState: map[string]string{"auto_groups": `["z"]`},
+		},
+		{
+			// A role NetBird holds but refuses in a write is not sent back.
+			name: "a role NetBird refuses in a write is not sent", issued: "api", liveRole: "unknown",
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantError: "Role not accepted by NetBird",
+		},
+		{
 			// The write is stored; the answer's name is kept in the state
 			// and the change against the configured one reported.
 			name: "a name renamed meanwhile is reported after the write", issued: "api", current: true, regular: true, renamed: true,
@@ -469,7 +491,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
 			},
 			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
-			wantError: "User updated, but its name changed",
+			wantError: "User updated, but its name differs",
 			wantState: map[string]string{"name": "Alicia", "auto_groups": `["c"]`},
 		},
 		{
@@ -529,6 +551,9 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			if c.regular || c.current {
 				role = "admin" // NetBird refuses the caller a new role
 			}
+			if c.liveRole != "" {
+				role = c.liveRole
+			}
 			live := `{"id":"u1","name":"` + liveName + `","email":"","role":"` + role + `","status":"active",` + issued +
 				`"auto_groups":["b","a"],"is_service_user":` + strconv.FormatBool(!c.regular) + `,"is_current":` + strconv.FormatBool(c.current) + `,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
 			var bodies []string
@@ -556,6 +581,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 						_, _ = io.WriteString(w, `{"message":"permission denied","code":403}`)
 					case c.afterWrite == "none":
 						_, _ = io.WriteString(w, "["+strings.Replace(incomplete(answer), `"auto_groups":["b","a"]`, `"auto_groups":["c"]`, 1)+"]")
+					case c.regrouped:
+						_, _ = io.WriteString(w, "["+strings.Replace(answer, `"auto_groups":["b","a"]`, `"auto_groups":["z"]`, 1)+"]")
 					default:
 						_, _ = io.WriteString(w, "["+answer+"]")
 					}
@@ -600,6 +627,9 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				config[n] = tftypes.NewValue(at, nil)
 			}
 			config["role"] = tftypes.NewValue(tftypes.String, "admin")
+			if c.liveRole != "" {
+				config["role"] = tftypes.NewValue(tftypes.String, nil)
+			}
 			if c.configure != nil {
 				c.configure(config)
 			}
@@ -625,7 +655,9 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			for n, v := range state {
 				plan[n] = v
 			}
-			plan["role"] = config["role"]
+			if !config["role"].IsNull() {
+				plan["role"] = config["role"]
+			}
 			for _, n := range []string{"is_blocked", "auto_groups", "name"} {
 				if !config[n].IsNull() && (n != "name" || !c.keepName) {
 					plan[n] = config[n]

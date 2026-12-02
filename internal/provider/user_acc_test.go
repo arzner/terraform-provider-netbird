@@ -794,3 +794,102 @@ removed {
 		},
 	})
 }
+
+// A kind known only at apply that resolves to the user's own kind updates
+// the user in place: a replacement would delete it and its tokens.
+func Test_User_UnknownKindUpdatesInPlace(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	var mu sync.Mutex
+	role, exists, creates := "user", false, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		user := func() string {
+			return fmt.Sprintf(`{"id":"u1","email":"","name":"ci","role":%q,"status":"active","auto_groups":[],`+
+				`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`, role)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/users":
+			exists, creates = true, creates+1
+			_, _ = io.WriteString(w, user())
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
+			if !exists {
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			_, _ = io.WriteString(w, "["+user()+"]")
+		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1":
+			var body api.UserRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			role = body.Role
+			_, _ = io.WriteString(w, user())
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
+			exists = false
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+		}
+	}))
+	defer srv.Close()
+	// The kind comes from a terraform_data replaced on every change of
+	// trigger, so it is unknown at plan time.
+	config := func(trigger, role string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+resource "terraform_data" "kind" {
+  input            = true
+  triggers_replace = [%q]
+}
+
+resource "netbird_user" "ci" {
+  name            = "ci"
+  is_service_user = terraform_data.kind.output
+  role            = %q
+}
+`, srv.URL, trigger, role)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if exists {
+				return fmt.Errorf("the destroy did not delete the user")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{Config: config("one", "user")},
+			{
+				Config: config("two", "admin"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue("netbird_user.ci", tfjsonpath.New("is_service_user")),
+					plancheck.ExpectResourceAction("netbird_user.ci", plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("netbird_user.ci", "id", "u1"),
+					resource.TestCheckResourceAttr("netbird_user.ci", "role", "admin"),
+					func(*terraform.State) error {
+						mu.Lock()
+						defer mu.Unlock()
+						if creates != 1 {
+							return fmt.Errorf("expected the user created once, found %d creates", creates)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}

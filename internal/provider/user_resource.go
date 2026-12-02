@@ -72,7 +72,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"email": schema.StringAttribute{
-				MarkdownDescription: "User Email. NetBird does not change a user's email: a change is refused at plan time, or by the apply before it writes when the value is known only then. While NetBird does not report a regular user's profile (#112), it lists the locally stored email instead of the identity provider's, and the plan compares a configured email with that one: the identity provider's address can then be refused as a change, and an outdated one plans nothing, until the profile is reported again.",
+				MarkdownDescription: "User Email. NetBird does not change a user's email: a change is refused at plan time, or by the apply before it writes when the value is known only then. While NetBird does not report a regular user's profile (#112), it lists the locally stored email instead of the identity provider's, and when that one is not empty the plan compares a configured email with it: the identity provider's address can then be refused as a change, and an outdated one plans nothing, until the profile is reported again (an empty one is refused by the apply instead).",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -126,7 +126,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"is_service_user": schema.BoolAttribute{
-				MarkdownDescription: "If set to true, creates a Service Account User. Left out, a new user is a regular user and an existing one keeps what it is, as for an imported identity provider user. NetBird does not change a user's kind, so a change is refused; declare a new `netbird_user` of the other kind and remove the old one.",
+				MarkdownDescription: "If set to true, creates a Service Account User. Left out, a new user is a regular user and an existing one keeps what it is, as for an imported identity provider user. NetBird does not change a user's kind, so a change is refused; declare a new `netbird_user` of the other kind and remove the old one. Removing a regular user deletes the peers it registered, which the new user does not take over.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -356,6 +356,13 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	if config.Role.IsNull() {
 		userReq.Role = live.Role
+		// NetBird can hold a role it does not accept in a write, such as
+		// "unknown" from an invitation with an unrecognized role.
+		if !slices.Contains(userRoles, live.Role) {
+			resp.Diagnostics.AddAttributeError(path.Root("role"), "Role not accepted by NetBird",
+				"NetBird holds a role for this user that it refuses in an update, and the update sends the role with every change. Nothing was written; configure a supported role.")
+			return
+		}
 	}
 	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), userReq)
 
@@ -391,9 +398,10 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if (user.Issued == nil || *user.Issued == "") && live.Issued != nil && *live.Issued != "" {
 		user.Name, user.Email, user.Issued = live.Name, live.Email, live.Issued
 	}
-	// The answer comes from a fresh listing: the identity provider can have
-	// renamed the user since the read. The write is stored either way, so
-	// the state takes the answer and the mismatch is reported.
+	// The answer comes from a fresh listing: another writer or the identity
+	// provider can have changed the user since the read. The write is
+	// stored either way, so the state takes the answer and the mismatch is
+	// reported.
 	planned := data
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {
@@ -401,11 +409,14 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	for _, f := range []struct {
 		name         string
-		planned, got types.String
-	}{{"name", planned.Name, data.Name}, {"email", planned.Email, data.Email}} {
+		planned, got attr.Value
+	}{
+		{"name", planned.Name, data.Name}, {"email", planned.Email, data.Email}, {"role", planned.Role, data.Role},
+		{"auto_groups", planned.AutoGroups, data.AutoGroups}, {"is_blocked", planned.IsBlocked, data.IsBlocked},
+	} {
 		if !f.planned.IsNull() && !f.planned.IsUnknown() && !f.planned.Equal(f.got) {
-			resp.Diagnostics.AddAttributeError(path.Root(f.name), "User updated, but its "+f.name+" changed",
-				"NetBird took the update, but its answer reports another "+f.name+" than planned: the identity provider changed it meanwhile, or NetBird reported it incompletely before (#112). The state holds the answer; review a fresh plan.")
+			resp.Diagnostics.AddAttributeError(path.Root(f.name), "User updated, but its "+f.name+" differs",
+				"NetBird took the update, but its answer reports another "+f.name+" than planned: it changed meanwhile (another writer, or the identity provider), or NetBird reported it incompletely before (#112). The state holds the answer; review a fresh plan.")
 		}
 	}
 	if resp.Diagnostics.HasError() {
@@ -581,7 +592,7 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 	}
 	if changed(plan.IsServiceUser, state.IsServiceUser) {
 		d.AddAttributeError(path.Root("is_service_user"), "User kind cannot be changed",
-			"NetBird does not turn a regular user into a service user or back. Keep the current kind, or declare a new netbird_user of the other kind and remove this one.")
+			"NetBird does not turn a regular user into a service user or back. Keep the current kind, or declare a new netbird_user of the other kind and remove this one; removing a regular user deletes the peers it registered, which the new user does not take over.")
 	}
 	return d
 }

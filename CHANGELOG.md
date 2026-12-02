@@ -86,7 +86,8 @@ it is based on.
   name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
   for a value known only at apply, by the update before it writes (#56). This holds for in-place updates: applying a replacement plan, such
   as one from `-replace`, deletes the old user and all its personal access tokens. For a service user under
-  another name or a user of the other kind, declare a new `netbird_user`; a regular user's name
+  another name or a user of the other kind, declare a new `netbird_user` (removing a regular
+  user deletes the peers it registered); a regular user's name
   comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
   out, a new user is a regular user and an existing one, such as an imported identity provider
   user, keeps what it is (#64; upstream [#140](https://github.com/netbirdio/terraform-provider-netbird/issues/140)).
@@ -110,9 +111,11 @@ it is based on.
   any update, since they come from the identity provider. For the caller not fully reported, a
   planned regular user's name or email (configured, or kept by `ignore_changes`) is refused, since
   NetBird's fallback cannot confirm it. While the profile is not reported, the plan compares a
-  configured email with the locally stored one NetBird lists instead (#112). When the answer to an
-  update reports another name or email than planned (renamed in the identity provider meanwhile),
-  the state takes the answer and the apply reports it. Blocking the account owner is refused at plan
+  configured email with the locally stored one NetBird lists instead, when that is not empty
+  (#112). When the answer to an update reports another name, email, role, groups or block flag
+  than planned (changed meanwhile by another writer or the identity provider), the state takes
+  the answer and the apply reports it. An update of a user holding a role NetBird refuses in a
+  write, such as `unknown` from an invitation, is refused unless `role` is configured. Blocking the account owner is refused at plan
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.
