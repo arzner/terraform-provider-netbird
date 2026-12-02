@@ -482,6 +482,89 @@ data "netbird_account_settings" "test" {
 	})
 }
 
+// Test_Account_UserEmailMapping covers user_email_mapping_enabled as far as a
+// self-hosted server can show it. The setting belongs to a cloud integration:
+// a v0.84 or newer self-hosted server reports false whatever it is sent, and an
+// older one does not report it at all. So the test proves that the attribute
+// reads what the server reports, that false applies and plans clean, and that
+// against an older server the attribute stays null. Enabling it needs NetBird
+// Cloud.
+func Test_Account_UserEmailMapping(t *testing.T) {
+	env := testE2E(t)
+	rName := "acc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	rNameFull := "netbird_account_settings." + rName
+	dsName := "data.netbird_account_settings.test"
+	settings, err := testAccountSettings(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	if settings.Extra == nil {
+		t.Fatal("the account's settings have no extra settings")
+	}
+	reported := settings.Extra.UserEmailMappingEnabled != nil
+	config := func(attr string) string {
+		return fmt.Sprintf(`resource "netbird_account_settings" %q {
+  %s
+}
+data "netbird_account_settings" "test" {
+  depends_on = [netbird_account_settings.%s]
+}`, rName, attr, rName)
+	}
+	checkAPI := func(want *bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			settings, err := testAccountSettings(env.AccountID)
+			if err != nil {
+				return err
+			}
+			if settings.Extra == nil {
+				return fmt.Errorf("the account's settings have no extra settings")
+			}
+			// matchPairs takes the expected value plain, or untyped nil for absent.
+			var expected any
+			if want != nil {
+				expected = *want
+			}
+			return matchPairs(map[string][]any{"user_email_mapping_enabled": {expected, settings.Extra.UserEmailMappingEnabled}})
+		}
+	}
+
+	if !reported {
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testEnsureManagementRunning(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: config(""),
+					Check: resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckNoResourceAttr(rNameFull, "user_email_mapping_enabled"),
+						resource.TestCheckNoResourceAttr(dsName, "user_email_mapping_enabled"),
+						checkAPI(nil),
+					),
+				},
+				{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			},
+		})
+		return
+	}
+
+	off := valPtr(false)
+	checkOff := resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckResourceAttr(rNameFull, "user_email_mapping_enabled", "false"),
+		resource.TestCheckResourceAttr(dsName, "user_email_mapping_enabled", "false"),
+		checkAPI(off),
+	)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(""), Check: checkOff},
+			{Config: config("user_email_mapping_enabled = false"), Check: checkOff},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{Config: config(""), Check: checkOff},
+		},
+	})
+}
+
 // snapshotAccountSettingsRaw returns the account's settings as the server sent them.
 func snapshotAccountSettingsRaw(accountID string) (map[string]json.RawMessage, error) {
 	accounts, err := listAccountsRaw(context.Background(), testClient())
