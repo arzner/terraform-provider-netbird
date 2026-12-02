@@ -164,7 +164,7 @@ func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) di
 	data.Name = types.StringValue(user.Name)
 	data.LastLogin = types.StringNull()
 	if user.LastLogin != nil {
-		data.LastLogin = types.StringValue(user.LastLogin.Format(time.RFC3339))
+		data.LastLogin = types.StringValue(user.LastLogin.Format(time.RFC3339Nano))
 	}
 	data.Email = types.StringValue(user.Email)
 	data.IsBlocked = types.BoolValue(user.IsBlocked)

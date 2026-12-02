@@ -81,6 +81,8 @@ it is based on.
 
 ### Fixed
 
+- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
+  reports instead of cutting them off.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

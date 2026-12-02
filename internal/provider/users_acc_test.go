@@ -214,14 +214,20 @@ data "netbird_users" "%[1]s" {
 
 	// Every other value the selectors document is accepted through Terraform
 	// and returns what the server holds, which may be nothing here.
-	for _, sel := range []struct {
+	type selector struct {
 		attr, value string
 		keep        func(api.User) bool
-	}{
+	}
+	selectors := []selector{
 		{"status", "invited", func(u api.User) bool { return u.Status == api.UserStatusInvited }},
 		{"issued", "integration", func(u api.User) bool { return u.Issued != nil && *u.Issued == "integration" }},
 		{"issued", "", func(u api.User) bool { return u.Issued == nil || *u.Issued == "" }},
-	} {
+	}
+	// Every documented role is a valid selector.
+	for _, role := range userRoles {
+		selectors = append(selectors, selector{"role", role, func(u api.User) bool { return u.Role == role }})
+	}
+	for _, sel := range selectors {
 		cfg := fmt.Sprintf(`
 data "netbird_users" "%s" {
   %s = %q
@@ -349,7 +355,7 @@ func checkUsersMatchAPI(ds string, keep func(api.User) bool, allowNone bool) res
 			p := fmt.Sprintf("users.%d.", i)
 			var lastLogin *string
 			if u.LastLogin != nil {
-				v := u.LastLogin.Format(time.RFC3339)
+				v := u.LastLogin.Format(time.RFC3339Nano)
 				lastLogin = &v
 			}
 			checks = append(checks,

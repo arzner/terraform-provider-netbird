@@ -83,7 +83,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Validators:          []validator.String{stringvalidator.OneOf("active", "invited", "blocked")},
 			},
 			"issued": schema.StringAttribute{
-				MarkdownDescription: "Only return users issued by this source (`api` or `integration`). `\"\"` matches users NetBird reports without one: with an external identity provider that returns some users, the users it does not return, such as service users.",
+				MarkdownDescription: "Only return users issued by this source (`api` or `integration`). `\"\"` matches users NetBird reports without one: with an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user without an issuer.",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.OneOf("api", "integration", "")},
 			},
@@ -92,7 +92,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "Only return blocked (`true`) or unblocked (`false`) users, as NetBird reports them. With an external identity provider that returns some users, NetBird reports the users it does not return, such as service users, as unblocked even when they are blocked (#112), so `false` can select a blocked service user.",
+				MarkdownDescription: "Only return blocked (`true`) or unblocked (`false`) users, as NetBird reports them. With an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user as unblocked even when it is blocked (#112), so `false` can select a blocked service user.",
 				Optional:            true,
 			},
 			"auto_groups": schema.ListAttribute{

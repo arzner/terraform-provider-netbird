@@ -146,7 +146,8 @@ func Test_filterUsers(t *testing.T) {
 func Test_usersAPIToTerraform(t *testing.T) {
 	yes, no := true, false
 	issued := "api"
-	login := time.Date(2026, 9, 30, 8, 0, 0, 0, time.UTC)
+	// Fractional seconds are kept, as the server reports them.
+	login := time.Date(2026, 9, 30, 8, 0, 35, 477782000, time.UTC)
 	users := []api.User{
 		{Id: "u1", Name: "Alice", Email: "alice@example.com", Role: "admin", Status: api.UserStatusActive,
 			Issued: &issued, IsServiceUser: &no, IsCurrent: &yes, LastLogin: &login, AutoGroups: []string{"g1"}},
@@ -163,7 +164,7 @@ func Test_usersAPIToTerraform(t *testing.T) {
 		t.Fatalf("Expected ids [u1], found %v", ids)
 	}
 	if len(data.Users) != 1 || data.Users[0].Email.ValueString() != "alice@example.com" ||
-		data.Users[0].LastLogin.ValueString() != "2026-09-30T08:00:00Z" || !data.Users[0].IsCurrent.ValueBool() {
+		data.Users[0].LastLogin.ValueString() != "2026-09-30T08:00:35.477782Z" || !data.Users[0].IsCurrent.ValueBool() {
 		t.Fatalf("Unexpected user mapping: %#v", data.Users)
 	}
 }
