@@ -545,3 +545,46 @@ resource "netbird_user" "ci" {
 		},
 	})
 }
+
+// An invited user is selected by status = "invited" through a Terraform
+// read. The embedded identity provider lists every user as active, so a
+// server stand-in reports one invited and one active user.
+func Test_Users_InvitedStatus(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet || r.URL.Path != "/api/users" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"unexpected","code":400}`)
+			return
+		}
+		_, _ = io.WriteString(w, `[`+
+			`{"id":"u-active","name":"a","email":"a@example.com","role":"user","status":"active","auto_groups":[],"is_blocked":false,"is_service_user":false,"issued":"api"},`+
+			`{"id":"u-invited","name":"i","email":"i@example.com","role":"user","status":"invited","auto_groups":[],"is_blocked":false,"is_service_user":false,"issued":"api"}]`)
+	}))
+	defer srv.Close()
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+data "netbird_users" "invited" {
+  status = "invited"
+}
+`, srv.URL),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("data.netbird_users.invited", "ids.#", "1"),
+					resource.TestCheckResourceAttr("data.netbird_users.invited", "ids.0", "u-invited"),
+					resource.TestCheckResourceAttr("data.netbird_users.invited", "users.0.status", "invited"),
+				),
+			},
+		},
+	})
+}

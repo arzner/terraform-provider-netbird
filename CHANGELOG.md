@@ -51,7 +51,9 @@ it is based on.
 - Data sources `netbird_groups` and `netbird_users`, listing the groups and users that match
   every configured filter (at least one is required), sorted by ID (#7; upstream
   [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225) by Benjamin Dupuis).
-  `netbird_users` lets the server filter on `is_service_user`, matches `name = ""`,
+  `netbird_users` lets the server filter on `is_service_user` (unless an `auto_groups` ID is
+  non-ASCII or holds `;`, `` ` `` or `K`, which other characters normalize to: then every user is
+  listed to check the ID is not ambiguous), matches `name = ""`,
   `email = ""` and `issued = ""` against users without one, and refuses a `role` NetBird does not
   report at plan time; `netbird_groups` matches `name = ""` against a group without a
   name, which JWT group sync can create.

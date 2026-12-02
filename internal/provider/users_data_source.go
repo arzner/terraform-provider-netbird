@@ -202,19 +202,28 @@ func filterUsers(ctx context.Context, users []api.User, data UsersModel) ([]api.
 	}
 	// Terraform normalizes a configured group ID, so one stored in another
 	// normal form is found through normalizing; two distinct stored IDs
-	// that normalize alike cannot be told apart from the configuration.
+	// that normalize alike cannot be told apart from the configuration. An
+	// ID no other string shares a normal form with needs no check.
+	stored := map[string]map[string]bool{} // normal form -> stored IDs
 	for _, w := range wantGroups {
-		seen := map[string]bool{}
+		if !uniqueNormalForm(w) {
+			stored[norm.NFC.String(w)] = map[string]bool{}
+		}
+	}
+	if len(stored) > 0 {
 		for _, u := range users {
 			for _, g := range u.AutoGroups {
-				if norm.NFC.String(g) == norm.NFC.String(w) {
+				if seen, ok := stored[norm.NFC.String(g)]; ok {
 					seen[g] = true
 				}
 			}
 		}
-		if len(seen) > 1 {
+	}
+	for _, w := range wantGroups {
+		if seen := stored[norm.NFC.String(w)]; len(seen) > 1 {
 			d.AddAttributeError(path.Root("auto_groups"), "Ambiguous auto group ID",
 				fmt.Sprintf("Users have %d distinct auto group IDs that read the same as %q once Terraform normalizes Unicode (normal form C), so this selector cannot tell them apart.", len(seen), w))
+			delete(stored, norm.NFC.String(w)) // reported once
 		}
 	}
 	if d.HasError() {
