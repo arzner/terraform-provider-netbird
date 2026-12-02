@@ -442,7 +442,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		},
 		{
 			// A caller not fully reported is written too.
-			name: "the caller is written though not fully reported", issued: "", current: true, regular: true,
+			name: "the caller is written though not fully reported", issued: "", current: true, regular: true, noName: true,
 			configure: func(values map[string]tftypes.Value) {
 				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
 			},
@@ -463,8 +463,10 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			name: "the caller's ignored name does not stop the write", issued: "", current: true, keepName: true,
 			configure: func(values map[string]tftypes.Value) {
 				values["name"] = tftypes.NewValue(tftypes.String, "old-ci")
+				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
 			},
-			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
+			wantState: map[string]string{"name": "ci", "auto_groups": `["c"]`},
 		},
 		{
 			// Imported unreported: the flag is null in state, the configured
@@ -579,7 +581,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				state[n] = tftypes.NewValue(at, nil)
 			}
 			state["id"] = tftypes.NewValue(tftypes.String, "u1")
-			state["name"] = tftypes.NewValue(tftypes.String, "ci")
+			state["name"] = tftypes.NewValue(tftypes.String, liveName)
 			state["email"] = tftypes.NewValue(tftypes.String, "")
 			state["role"] = tftypes.NewValue(tftypes.String, role)
 			state["is_service_user"] = tftypes.NewValue(tftypes.Bool, !c.regular)

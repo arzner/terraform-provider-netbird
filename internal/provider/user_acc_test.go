@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -577,21 +578,27 @@ func Test_User_UnreportedBlockFlag(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var writes []string
+	deleted := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
+			if deleted {
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
 			// The fallback: no issue method, unblocked, active.
 			_, _ = io.WriteString(w, `[{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":[],`+
 				`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"","last_login":"0001-01-01T00:00:00Z"}]`)
 			return
 		}
-		writes = append(writes, r.Method+" "+r.URL.Path)
-		if r.Method == http.MethodDelete {
+		if r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1" {
+			deleted = true
 			_, _ = io.WriteString(w, `{}`)
 			return
 		}
+		writes = append(writes, r.Method+" "+r.URL.Path)
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"message":"unexpected","code":400}`)
 	}))
@@ -614,6 +621,14 @@ resource "netbird_user" "ci" {
 `
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !deleted {
+				return fmt.Errorf("the destroy did not delete the user")
+			}
+			return nil
+		},
 		Steps: []resource.TestStep{
 			{
 				Config: provider,
@@ -657,6 +672,98 @@ resource "netbird_user" "ci" {
 				Config:             user,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// The caller can change its groups while NetBird does not report its
+// profile (#112): the name, email and issue method it read empty are known
+// only after the update, whose answer can report them again.
+func Test_User_CallerProfileReappears(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	var mu sync.Mutex
+	groups, reported, deleted := `[]`, false, false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		user := func() string {
+			name, email, issued := "", "", ""
+			if reported {
+				name, email, issued = "Alice", "alice@example.com", "api"
+			}
+			return fmt.Sprintf(`{"id":"u1","email":%q,"name":%q,"role":"admin","status":"active","auto_groups":%s,`+
+				`"is_blocked":false,"is_current":true,"is_service_user":false,"issued":%q,"last_login":"0001-01-01T00:00:00Z"}`, email, name, groups, issued)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
+			if deleted {
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			_, _ = io.WriteString(w, "["+user()+"]")
+		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1":
+			var body api.UserRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			b, _ := json.Marshal(body.AutoGroups)
+			groups, reported = string(b), true // the identity provider answers again
+			_, _ = io.WriteString(w, user())
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
+			deleted = true
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+		}
+	}))
+	defer srv.Close()
+	config := func(autoGroups string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+resource "netbird_user" "me" {
+  auto_groups = %s
+}
+`, srv.URL, autoGroups)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !deleted {
+				return fmt.Errorf("the destroy did not delete the user")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:             config(`[]`),
+				ResourceName:       "netbird_user.me",
+				ImportState:        true,
+				ImportStateId:      "u1",
+				ImportStatePersist: true,
+			},
+			{
+				Config: config(`["c"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("netbird_user.me", plancheck.ResourceActionUpdate),
+					plancheck.ExpectUnknownValue("netbird_user.me", tfjsonpath.New("name")),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("netbird_user.me", "name", "Alice"),
+					resource.TestCheckResourceAttr("netbird_user.me", "email", "alice@example.com"),
+					resource.TestCheckResourceAttr("netbird_user.me", "auto_groups.0", "c"),
+				),
 			},
 		},
 	})

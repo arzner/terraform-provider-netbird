@@ -315,7 +315,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		}{{"name", data.Name, live.Name}, {"email", data.Email, live.Email}} {
 			if !f.planned.IsNull() && !f.planned.IsUnknown() && f.planned.ValueString() != f.live {
 				resp.Diagnostics.AddAttributeError(path.Root(f.name), "User not fully reported",
-					fmt.Sprintf("NetBird did not report this user's %s (#112), so the planned %q cannot be checked, and NetBird does not change it. Nothing was written. Leave %s out of the configuration and plan again until #112 is fixed.", f.name, f.planned.ValueString(), f.name))
+					"NetBird did not report this user's "+f.name+" (#112), so the planned one cannot be checked, and NetBird does not change it. Nothing was written. Leave "+f.name+" out of the configuration and plan again until #112 is fixed.")
 			}
 		}
 		if resp.Diagnostics.HasError() {
@@ -452,6 +452,22 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 		if state.IsServiceUser.ValueBool() && plan.Role.Equal(types.StringValue("owner")) && !state.Role.Equal(plan.Role) {
 			resp.Diagnostics.AddAttributeError(path.Root("role"), "A service user cannot be an owner",
 				"NetBird refuses the owner role for a service user; choose another role.")
+		}
+		// A user whose profile NetBird did not report (#112) read with an
+		// empty issue method, and a regular one with an empty name and email
+		// (a service user's come from NetBird's store); the answer to an
+		// update can report them again, so they are known only after it.
+		unreported := state.Issued.IsNull() || state.Issued.ValueString() == ""
+		if unreported && !req.Plan.Raw.Equal(req.State.Raw) {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("issued"), types.StringUnknown())...)
+		}
+		if unreported && !state.IsServiceUser.ValueBool() && !req.Plan.Raw.Equal(req.State.Raw) {
+			if config.Name.IsNull() {
+				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("name"), types.StringUnknown())...)
+			}
+			if config.Email.IsNull() {
+				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("email"), types.StringUnknown())...)
+			}
 		}
 		return
 	}

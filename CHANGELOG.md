@@ -105,7 +105,8 @@ it is based on.
   authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
   an update of such a user is refused instead of unblocking it unseen, and when the answer to an
   update leaves the flag out and a new read cannot establish it either, the apply reports the
-  update as not verified. Blocking the account owner is refused at plan
+  update as not verified. For such a user the issue method, and a regular user's name and email
+  when left out, are known only after an update, since its answer can report them again. Blocking the account owner is refused at plan
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.
