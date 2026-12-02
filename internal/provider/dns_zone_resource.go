@@ -254,7 +254,7 @@ func (r *DNSZone) Delete(ctx context.Context, req resource.DeleteRequest, resp *
 	}
 
 	err := r.client.DNSZones.DeleteZone(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting DNS Zone", err.Error())
 	}
 }

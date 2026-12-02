@@ -415,7 +415,7 @@ func (r *SetupKey) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 	}
 
 	err := r.client.SetupKeys.Delete(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting SetupKey", err.Error())
 	}
 }

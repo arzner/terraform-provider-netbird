@@ -1655,7 +1655,7 @@ func (r *ReverseProxyService) Delete(ctx context.Context, req resource.DeleteReq
 		return
 	}
 
-	if err := r.client.ReverseProxyServices.Delete(ctx, data.Id.ValueString()); err != nil {
+	if err := deleteError(r.client.ReverseProxyServices.Delete(ctx, data.Id.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Error deleting reverse proxy service", err.Error())
 	}
 }
