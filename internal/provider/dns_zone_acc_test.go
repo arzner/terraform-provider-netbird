@@ -157,9 +157,28 @@ func Test_DNSZone_DomainReplaces(t *testing.T) {
 				ExpectError: regexp.MustCompile(`(?s)Invalid Attribute Value Length.*name`),
 			},
 			{
-				// A group that does not exist is found before the replacement.
-				Config:      strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), `distribution_groups = ["nosuchgroup0000000000"]`, 1),
-				ExpectError: regexp.MustCompile(`Distribution group not found`),
+				// A group that does not exist fails the create of the new
+				// zone; with create_before_destroy the old zone is untouched.
+				Config: strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()),
+					"distribution_groups = [\"nosuchgroup0000000000\"]\n  lifecycle {\n    create_before_destroy = true\n  }", 1),
+				ExpectError: regexp.MustCompile(`(?i)not found`),
+			},
+			{
+				// The old zone and its record are still there.
+				PreConfig: func() {
+					zone, err := testClient().DNSZones.GetZone(context.Background(), firstZone)
+					if err != nil {
+						t.Fatalf("the old zone is gone: %v", err)
+					}
+					if zone.Domain != "before.local" {
+						t.Fatalf("expected the old zone's domain, found %s", zone.Domain)
+					}
+					if _, err := testClient().DNSZones.GetRecord(context.Background(), firstZone, firstRecord); err != nil {
+						t.Fatalf("the old zone's record is gone: %v", err)
+					}
+				},
+				Config:   testDNSRecordResource(zoneName, "before.local", rName, "www", "A", "192.168.1.1", 300),
+				PlanOnly: true,
 			},
 			{
 				// Left out on an in-place change, the groups are kept.
@@ -178,12 +197,6 @@ func Test_DNSZone_DomainReplaces(t *testing.T) {
 					}
 					return nil
 				},
-			},
-			{
-				// A real group ID with a suffix the lookup URL would drop is
-				// refused at plan time without a request.
-				Config:      strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()+"#old"), 1),
-				ExpectError: regexp.MustCompile(`Invalid group ID`),
 			},
 			{
 				// The new zone's group is created by the same apply, so its

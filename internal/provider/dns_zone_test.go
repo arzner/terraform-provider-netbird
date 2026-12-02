@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -97,103 +96,11 @@ func Test_zoneDomain(t *testing.T) {
 }
 
 // Test_dnsZone_groupLookupStaysOnEndpoint: a group ID with path segments is
-// refused without a request.
-func Test_dnsZone_groupLookupStaysOnEndpoint(t *testing.T) {
-	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.EscapedPath())
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
-	}))
-	defer srv.Close()
-	ctx := context.Background()
-	r := &DNSZone{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
-	var sch resource.SchemaResponse
-	r.Schema(ctx, resource.SchemaRequest{}, &sch)
-	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
-	if !ok {
-		t.Fatal("schema type is not an object")
-	}
-	value := func(domain string, groups ...string) tftypes.Value {
-		values := map[string]tftypes.Value{}
-		for n, at := range typ.AttributeTypes {
-			values[n] = tftypes.NewValue(at, nil)
-		}
-		values["id"] = tftypes.NewValue(tftypes.String, "z1")
-		values["name"] = tftypes.NewValue(tftypes.String, "z")
-		values["domain"] = tftypes.NewValue(tftypes.String, domain)
-		var g []tftypes.Value
-		for _, id := range groups {
-			g = append(g, tftypes.NewValue(tftypes.String, id))
-		}
-		values["distribution_groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, g)
-		return tftypes.NewValue(typ, values)
-	}
-	config := value("after.local", "../../api/users")
-	req := resource.ModifyPlanRequest{
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: config},
-		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: config},
-		State:  tfsdk.State{Schema: sch.Schema, Raw: value("before.local", "g1")},
-	}
-	resp := resource.ModifyPlanResponse{Plan: req.Plan}
-	r.ModifyPlan(ctx, req, &resp)
-	if !resp.Diagnostics.HasError() {
-		t.Fatal("expected the missing group to be refused")
-	}
-	if len(paths) != 0 {
-		t.Errorf("expected no request for a path-like group ID, found %v", paths)
-	}
-}
 
-// Test_dnsZone_groupLookupStopsOnServerError: after a lookup the server
-// cannot answer, the plan fails without looking up the other groups.
-func Test_dnsZone_groupLookupStopsOnServerError(t *testing.T) {
-	requests := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, `{"message":"unavailable","code":503}`)
-	}))
-	defer srv.Close()
-	ctx := context.Background()
-	r := &DNSZone{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
-	var sch resource.SchemaResponse
-	r.Schema(ctx, resource.SchemaRequest{}, &sch)
-	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
-	if !ok {
-		t.Fatal("schema type is not an object")
-	}
-	value := func(domain string, groups ...string) tftypes.Value {
-		values := map[string]tftypes.Value{}
-		for n, at := range typ.AttributeTypes {
-			values[n] = tftypes.NewValue(at, nil)
-		}
-		values["id"] = tftypes.NewValue(tftypes.String, "z1")
-		values["name"] = tftypes.NewValue(tftypes.String, "z")
-		values["domain"] = tftypes.NewValue(tftypes.String, domain)
-		var g []tftypes.Value
-		for _, id := range groups {
-			g = append(g, tftypes.NewValue(tftypes.String, id))
-		}
-		values["distribution_groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, g)
-		return tftypes.NewValue(typ, values)
-	}
-	config := value("after.local", "g1", "g2")
-	req := resource.ModifyPlanRequest{
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: config},
-		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: config},
-		State:  tfsdk.State{Schema: sch.Schema, Raw: value("before.local", "g1")},
-	}
-	resp := resource.ModifyPlanResponse{Plan: req.Plan}
-	r.ModifyPlan(ctx, req, &resp)
-	if !resp.Diagnostics.HasError() || requests != 1 {
-		t.Errorf("expected the plan refused after one request, found %v after %d requests", resp.Diagnostics, requests)
-	}
-}
-
-// Test_dnsZone_firstCreateSendsNoRequest: a first create looks up no group,
-// as the endpoint may not be known yet and nothing is deleted.
-func Test_dnsZone_firstCreateSendsNoRequest(t *testing.T) {
+// Test_dnsZone_planSendsNoRequest: neither a create nor a replacement for a
+// new domain sends a request at plan time; whether the groups exist is the
+// server's to say.
+func Test_dnsZone_planSendsNoRequest(t *testing.T) {
 	requests := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests++
@@ -216,14 +123,19 @@ func Test_dnsZone_firstCreateSendsNoRequest(t *testing.T) {
 	values["domain"] = tftypes.NewValue(tftypes.String, "new.local")
 	values["distribution_groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "g1")})
 	config := tftypes.NewValue(typ, values)
-	req := resource.ModifyPlanRequest{
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: config},
-		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: config},
-		State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
-	}
-	resp := resource.ModifyPlanResponse{Plan: req.Plan}
-	r.ModifyPlan(ctx, req, &resp)
-	if resp.Diagnostics.HasError() || requests != 0 {
-		t.Errorf("expected a first create planned without requests, found %v after %d requests", resp.Diagnostics, requests)
+	values["id"] = tftypes.NewValue(tftypes.String, "z1")
+	values["domain"] = tftypes.NewValue(tftypes.String, "old.local")
+	existing := tftypes.NewValue(typ, values)
+	for name, prior := range map[string]tftypes.Value{"create": tftypes.NewValue(typ, nil), "replacement": existing} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: config},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: config},
+			State:  tfsdk.State{Schema: sch.Schema, Raw: prior},
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		if resp.Diagnostics.HasError() || requests != 0 {
+			t.Errorf("%s: expected a plan without requests, found %v after %d requests", name, resp.Diagnostics, requests)
+		}
 	}
 }
