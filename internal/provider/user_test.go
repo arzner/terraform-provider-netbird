@@ -146,6 +146,14 @@ func Test_user_modifyPlanNameEmail(t *testing.T) {
 		"unchanged name":                     {object("alice", "a@example.com", false), object("alice", "a@example.com", false), ""},
 		"name and email left out":            {object("alice", "a@example.com", false), object(nil, nil, false), ""},
 		"existing user blocked":              {object("ci", "", true), blocked(object("ci", nil, true)), ""},
+		"owner blocked":                      {with(owner(object("Alice", "a@example.com", false)), "is_blocked", tftypes.NewValue(tftypes.Bool, false)), blocked(owner(object("Alice", nil, false))), "The owner cannot be blocked"},
+		// NetBird refuses only blocking an unblocked owner; an unreported
+		// flag (#112) may already be set.
+		"owner with an unreported flag kept blocked": {owner(object("Alice", "a@example.com", false)), blocked(owner(object("Alice", nil, false))), ""},
+		"unknown role left out on an update": {with(object("ci", "", true), "role", tftypes.NewValue(tftypes.String, "unknown")),
+			blocked(object("ci", nil, true)), "Role not accepted by NetBird"},
+		"unknown role replaced on an update": {with(object("ci", "", true), "role", tftypes.NewValue(tftypes.String, "unknown")),
+			with(object("ci", nil, true), "role", tftypes.NewValue(tftypes.String, "user")), ""},
 		// Not fully reported (#112): the update refuses it with the reason.
 		"unreported name and email": {with(object("", "", false), "issued", tftypes.NewValue(tftypes.String, "")), object("alice", "a@example.com", false), ""},
 		// A service user's name is reported even then: a rename is refused
@@ -540,6 +548,15 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			// Configured, but ignore_changes keeps the unreported flag out of
 			// the plan: the flag sent would be NetBird's fallback.
 			name: "a block flag kept out of the plan is not written", issued: "", nullBlock: true, keepBlock: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantError: "User not fully reported",
+		},
+		{
+			// ignore_changes keeps a flag from an older read against the
+			// configured one: the user may have been blocked since.
+			name: "a block flag ignore_changes keeps from an older read is not written", issued: "", keepBlock: true,
 			configure: func(values map[string]tftypes.Value) {
 				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
 			},
