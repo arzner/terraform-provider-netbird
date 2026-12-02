@@ -397,6 +397,10 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 	if !req.State.Raw.IsNull() {
 		// Unknown values are checked by the update, before it writes.
 		resp.Diagnostics.Append(immutableUserChanges(plan, state)...)
+		if state.Role.Equal(types.StringValue("owner")) && plan.IsBlocked.Equal(types.BoolValue(true)) && !state.IsBlocked.Equal(plan.IsBlocked) {
+			resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "The owner cannot be blocked",
+				"NetBird refuses to block the account owner; transfer ownership in NetBird first.")
+		}
 		if state.IsServiceUser.ValueBool() && plan.Role.Equal(types.StringValue("owner")) && !state.Role.Equal(plan.Role) {
 			resp.Diagnostics.AddAttributeError(path.Root("role"), "A service user cannot be an owner",
 				"NetBird refuses the owner role for a service user; choose another role.")
@@ -487,14 +491,40 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 
 // userResourceAPIToTerraform maps a user for the resource: an
 // is_service_user the API omits keeps a known prior kind and otherwise, as
-// on import, stays null. A block flag the server did not report keeps a
-// known prior value, which is the one the provider last set or read.
+// on import, stays null.
+//
+// For a user an external identity provider does not return, NetBird reports
+// no block flag (it says unblocked and active) and no name or email of a
+// regular user (#112). Those keep the value the provider last set or read,
+// or stay null when none is known, as on import; a kept block reads as the
+// blocked status, NetBird's own rule.
 func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) diag.Diagnostics {
 	prior := data.IsServiceUser
-	priorBlocked := data.IsBlocked
+	priorBlocked, priorName, priorEmail := data.IsBlocked, data.Name, data.Email
 	d := userAPIToTerraform(ctx, user, data)
-	if !blockReported(user) && !priorBlocked.IsNull() && !priorBlocked.IsUnknown() {
-		data.IsBlocked = priorBlocked
+	if !blockReported(user) {
+		known := func(v attr.Value) bool { return !v.IsNull() && !v.IsUnknown() }
+		data.IsBlocked = types.BoolNull()
+		if known(priorBlocked) {
+			data.IsBlocked = priorBlocked
+		}
+		if data.IsBlocked.ValueBool() {
+			data.Status = types.StringValue(string(api.UserStatusBlocked))
+		}
+		if user.IsServiceUser == nil || !*user.IsServiceUser {
+			if user.Name == "" {
+				data.Name = types.StringNull()
+				if known(priorName) {
+					data.Name = priorName
+				}
+			}
+			if user.Email == "" {
+				data.Email = types.StringNull()
+				if known(priorEmail) {
+					data.Email = priorEmail
+				}
+			}
+		}
 	}
 	// Compatibility: a response without the flag keeps a known kind; with
 	// none known (an import) the kind stays unreported, as in the data

@@ -393,7 +393,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		{
 			// The server stores the flag but answers without it: the state
 			// keeps the value sent.
-			name: "a block flag the response leaves out keeps the value sent", issued: "", blocked: true,
+			name: "a block flag the response leaves out keeps the value sent", issued: "", blocked: false,
 			configure: func(values map[string]tftypes.Value) {
 				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
 			},
@@ -491,6 +491,11 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				if !got.Equal(types.BoolValue(*c.wantBlocked)) {
 					t.Fatalf("expected is_blocked %t in the state, found %s (%v)", *c.wantBlocked, got, resp.Diagnostics)
 				}
+				var status types.String
+				resp.Diagnostics.Append(resp.State.GetAttribute(ctx, path.Root("status"), &status)...)
+				if *c.wantBlocked && !status.Equal(types.StringValue("blocked")) {
+					t.Fatalf("expected the blocked status in the state, found %s", status)
+				}
 			}
 		})
 	}
@@ -506,7 +511,8 @@ func Test_userResourceAPIToTerraform_unreportedBlock(t *testing.T) {
 		want   types.Bool
 	}{
 		"unreported keeps the prior": {nil, types.BoolValue(true), types.BoolValue(true)},
-		"unreported without a prior": {nil, types.BoolUnknown(), types.BoolValue(false)},
+		"unreported without a prior": {nil, types.BoolUnknown(), types.BoolNull()},
+		"unreported on import":       {nil, types.BoolNull(), types.BoolNull()},
 		"reported wins":              {&api1, types.BoolValue(true), types.BoolValue(false)},
 	} {
 		data := UserModel{IsBlocked: c.prior, AutoGroups: types.ListNull(types.StringType)}
@@ -517,5 +523,26 @@ func Test_userResourceAPIToTerraform_unreportedBlock(t *testing.T) {
 		if !data.IsBlocked.Equal(c.want) {
 			t.Errorf("%s: expected %s, found %s", name, c.want, data.IsBlocked)
 		}
+	}
+}
+
+// A regular user's name and email the server leaves out keep a known prior
+// value and are otherwise null, so an unchanged configuration is no rename.
+func Test_userResourceAPIToTerraform_unreportedProfile(t *testing.T) {
+	no := false
+	u := &api.User{Id: "u1", Role: "user", Status: api.UserStatusActive, IsServiceUser: &no}
+	data := UserModel{Name: types.StringValue("Alice"), Email: types.StringValue("alice@example.com"), IsBlocked: types.BoolValue(false), AutoGroups: types.ListNull(types.StringType)}
+	if d := userResourceAPIToTerraform(context.Background(), u, &data); d.HasError() {
+		t.Fatal(d)
+	}
+	if data.Name.ValueString() != "Alice" || data.Email.ValueString() != "alice@example.com" {
+		t.Errorf("expected the known name and email kept, found %s and %s", data.Name, data.Email)
+	}
+	imported := UserModel{IsServiceUser: types.BoolUnknown(), AutoGroups: types.ListNull(types.StringType)}
+	if d := userResourceAPIToTerraform(context.Background(), u, &imported); d.HasError() {
+		t.Fatal(d)
+	}
+	if !imported.Name.IsNull() || !imported.Email.IsNull() || !imported.IsBlocked.IsNull() {
+		t.Errorf("expected null name, email and block flag on import, found %s, %s and %s", imported.Name, imported.Email, imported.IsBlocked)
 	}
 }
