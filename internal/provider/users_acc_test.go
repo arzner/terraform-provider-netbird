@@ -519,6 +519,14 @@ resource "netbird_user" "ci" {
 	}
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if exists {
+				return fmt.Errorf("the destroy did not delete the user")
+			}
+			return nil
+		},
 		Steps: []resource.TestStep{
 			{
 				Config: config(false),
@@ -527,6 +535,12 @@ resource "netbird_user" "ci" {
 			{
 				Config: config(true),
 				Check:  resource.TestCheckResourceAttr("netbird_user.ci", "last_login", updated),
+			},
+			{
+				// A read keeps the fractions too.
+				ResourceName:      "netbird_user.ci",
+				ImportState:       true,
+				ImportStateVerify: true,
 			},
 		},
 	})
