@@ -30,8 +30,12 @@ func Test_dataSourceExamples(t *testing.T) {
 			t.Errorf("%s: %s", name, diags.Error())
 			continue
 		}
+		body, ok := f.Body.(*hclsyntax.Body)
+		if !ok {
+			t.Fatalf("%s: unexpected body type %T", name, f.Body)
+		}
 		uses := false
-		for _, b := range f.Body.(*hclsyntax.Body).Blocks {
+		for _, b := range body.Blocks {
 			switch {
 			case b.Type == "resource":
 				t.Errorf("%s: the data source example declares a resource; use data %q", name, name)
