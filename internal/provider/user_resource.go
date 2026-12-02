@@ -131,7 +131,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, NetBird does not report the flag for users the provider does not return, such as service users, and lists them as unblocked (#112); for those the provider keeps the value it last knew, and an update needs `is_blocked` configured and planned as configured.",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, NetBird does not report the flag for users the provider does not return, such as service users, and lists them as unblocked (#112); the provider refuses to update such a user, since the update sends the flag and could unblock it.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -292,6 +292,15 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		resp.Diagnostics.AddError("Error reading User", err.Error())
 		return
 	}
+	if !blockReported(live) {
+		// The flag goes out with every change, and the answer comes from the
+		// same incomplete listing: an update could unblock a blocked user
+		// unseen, or store a flag it then reads back wrong.
+		resp.Diagnostics.AddError("User not fully reported",
+			"NetBird did not report this user's block flag, name or email: with an external identity provider it leaves them out for users the provider does not return, such as service users (#112). "+
+				"An update sends the block flag with every change and could unblock the user, so nothing was written. Change the user in NetBird until #112 is fixed.")
+		return
+	}
 	current := state
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, live, &current)...)
 	if resp.Diagnostics.HasError() {
@@ -309,15 +318,6 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 
 	// The request replaces role, groups and block flag together: what the
 	// configuration leaves out is sent as the server has it now, in its order.
-	if !blockReported(live) && (config.IsBlocked.IsNull() || !data.IsBlocked.Equal(config.IsBlocked)) {
-		// The flag goes out with every change. Unreported, only a value the
-		// configuration sets and the plan carries is known to be intended;
-		// anything else could unblock a blocked user unseen.
-		resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "Block state not reported",
-			"NetBird did not report whether this user is blocked: with an external identity provider it leaves the flag out for users the provider does not return, such as service users (#112). "+
-				"The update sends the flag with every change, so it could unblock a blocked user. Nothing was written; set is_blocked in the configuration, without ignore_changes, to apply the change.")
-		return
-	}
 	userReq := api.UserRequest{
 		AutoGroups: stringListDefault(ctx, data.AutoGroups, live.AutoGroups),
 		IsBlocked:  boolDefault(data.IsBlocked, live.IsBlocked),
@@ -465,11 +465,15 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 	var d diag.Diagnostics
 	// A value the server never reported (null in state) is not compared.
 	changed := func(p, s attr.Value) bool { return !p.IsNull() && !p.IsUnknown() && !s.IsNull() && !p.Equal(s) }
-	if changed(plan.Email, state.Email) {
+	// A user NetBird does not fully report (#112) reads with an empty name
+	// and email; the update refuses it with the reason, so they are not
+	// compared here.
+	reported := !state.Issued.IsNull() && !state.Issued.IsUnknown() && state.Issued.ValueString() != ""
+	if reported && changed(plan.Email, state.Email) {
 		d.AddAttributeError(path.Root("email"), "Email cannot be changed",
 			"NetBird does not change a user's email. Keep the current email in the configuration, or leave it out.")
 	}
-	if changed(plan.Name, state.Name) {
+	if reported && changed(plan.Name, state.Name) {
 		if state.IsServiceUser.ValueBool() {
 			d.AddAttributeError(path.Root("name"), "Name cannot be changed",
 				"NetBird does not change a service user's name. Keep the current name, or declare a new netbird_user under the new name (with new tokens) and remove this one.")
@@ -492,40 +496,9 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 // userResourceAPIToTerraform maps a user for the resource: an
 // is_service_user the API omits keeps a known prior kind and otherwise, as
 // on import, stays null.
-//
-// For a user an external identity provider does not return, NetBird reports
-// no block flag (it says unblocked and active) and no name or email of a
-// regular user (#112). Those keep the value the provider last set or read,
-// or stay null when none is known, as on import; a kept block reads as the
-// blocked status, NetBird's own rule.
 func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) diag.Diagnostics {
 	prior := data.IsServiceUser
-	priorBlocked, priorName, priorEmail := data.IsBlocked, data.Name, data.Email
 	d := userAPIToTerraform(ctx, user, data)
-	if !blockReported(user) {
-		known := func(v attr.Value) bool { return !v.IsNull() && !v.IsUnknown() }
-		data.IsBlocked = types.BoolNull()
-		if known(priorBlocked) {
-			data.IsBlocked = priorBlocked
-		}
-		if data.IsBlocked.ValueBool() {
-			data.Status = types.StringValue(string(api.UserStatusBlocked))
-		}
-		if user.IsServiceUser == nil || !*user.IsServiceUser {
-			if user.Name == "" {
-				data.Name = types.StringNull()
-				if known(priorName) {
-					data.Name = priorName
-				}
-			}
-			if user.Email == "" {
-				data.Email = types.StringNull()
-				if known(priorEmail) {
-					data.Email = priorEmail
-				}
-			}
-		}
-	}
 	// Compatibility: a response without the flag keeps a known kind; with
 	// none known (an import) the kind stays unreported, as in the data
 	// sources. Current servers always send it.
