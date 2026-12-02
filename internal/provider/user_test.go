@@ -375,6 +375,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		afterWrite string
 		// wantState is what the state must end with, by attribute.
 		wantState map[string]string
+		// wantDetail is part of the error's detail.
+		wantDetail string
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -397,13 +399,16 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			},
 			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
 			wantError: "User updated, but not verified",
-			wantState: map[string]string{"role": "admin"},
+			// The read after the answer reports other groups: it is the
+			// latest, so the state takes it.
+			wantState: map[string]string{"role": "admin", "auto_groups": `["c"]`},
 		},
 		{
 			name: "a refused read after an incomplete answer is not verified", issued: "api", afterWrite: "denied",
-			wantBody:  `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
-			wantError: "User updated, but not verified",
-			wantState: map[string]string{"role": "admin"},
+			wantBody:   `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			wantError:  "User updated, but not verified",
+			wantState:  map[string]string{"role": "admin"},
+			wantDetail: "permission denied",
 		},
 		{
 			name: "a user not fully reported is not written", issued: "",
@@ -445,7 +450,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 						w.WriteHeader(http.StatusForbidden)
 						_, _ = io.WriteString(w, `{"message":"permission denied","code":403}`)
 					case c.afterWrite == "none":
-						_, _ = io.WriteString(w, "["+incomplete(answer)+"]")
+						_, _ = io.WriteString(w, "["+strings.Replace(incomplete(answer), `"auto_groups":["b","a"]`, `"auto_groups":["c"]`, 1)+"]")
 					default:
 						_, _ = io.WriteString(w, "["+answer+"]")
 					}
@@ -512,7 +517,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			if c.wantError != "" {
 				found := false
 				for _, d := range resp.Diagnostics.Errors() {
-					found = found || d.Summary() == c.wantError
+					found = found || (d.Summary() == c.wantError && strings.Contains(d.Detail(), c.wantDetail))
 				}
 				want := []string{}
 				if c.wantBody != "" {

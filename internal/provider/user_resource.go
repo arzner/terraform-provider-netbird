@@ -78,7 +78,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal, unless `ignore_changes` covers `name`: Terraform then plans the replacement without showing the provider the new name, and the replacement deletes the old user with all its tokens. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.",
+				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; this holds for in-place updates: an explicit `-replace` destroys the old user with all its tokens, whatever the configuration says. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -131,7 +131,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, NetBird does not report the flag for users the provider does not return, such as service users, and lists them as unblocked (#112); the provider refuses to update such a user, since the update sends the flag and could unblock it.",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112); the provider refuses to update such a user, since the update sends the flag and could unblock it.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},

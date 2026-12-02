@@ -60,7 +60,7 @@ func (d *UserDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 				Computed:            true,
 			},
 			"status": schema.StringAttribute{
-				MarkdownDescription: "User status (active, invited or blocked). With an external identity provider, NetBird reports a user the provider does not return as active and unblocked, whatever its block flag (#112).",
+				MarkdownDescription: "User status (active, invited or blocked). With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird reports it as active and unblocked, whatever its block flag (#112).",
 				Computed:            true,
 			},
 			"issued": schema.StringAttribute{

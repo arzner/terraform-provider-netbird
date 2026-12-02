@@ -81,8 +81,8 @@ it is based on.
 - `netbird_user`: a change the API cannot make is no longer planned as an update that is silently
   lost or as a replacement that deletes the user and its tokens. NetBird does not change a user's
   name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
-  for a value known only at apply, by the update before it writes (#56); only `-replace` with `ignore_changes` on `name` hides
-  the new name from the provider, and so still replaces the user. For a service user under
+  for a value known only at apply, by the update before it writes (#56). This holds for in-place updates: an explicit `-replace`
+  destroys the old user with its tokens whatever the configuration says. For a service user under
   another name or a user of the other kind, declare a new `netbird_user`; a regular user's name
   comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
   out, a new user is a regular user and an existing one, such as an imported identity provider
@@ -95,8 +95,9 @@ it is based on.
   demote it and clear them; a new user still gets `user` and no groups. An update checks the user
   as it is on the server before writing, and stops when an attribute the plan shows unchanged
   changed after the plan; what the configuration leaves out is sent as the server has it then.
-  With an external identity provider, NetBird does not report the block flag of users the provider
-  does not return, such as service users, and lists them as unblocked and active (#112): since the update request always carries the flag,
+  With an external identity provider, when the provider returns profiles but not this user's (as
+  for service users), NetBird does not report its block flag and lists it as unblocked and active
+  (#112): since the update request always carries the flag,
   an update of such a user is refused instead of unblocking it unseen, and when the answer to an
   update leaves the flag out and a new read cannot establish it either, the apply reports the
   update as not verified. Blocking the account owner is refused at plan
