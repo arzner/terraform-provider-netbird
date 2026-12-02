@@ -37,7 +37,7 @@ locals {
 ### Optional
 
 - `issued` (String) Only return groups issued by this source (`api`, `integration` or `jwt`)
-- `name` (String) Only return groups with this name. `""` matches a group without a name, which JWT group sync creates from an empty group claim.
+- `name` (String) Only return groups with this name. `""` matches a group without a name, which JWT group sync creates from a group claim such as `[""]`.
 
 ### Read-Only
 

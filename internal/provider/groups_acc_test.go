@@ -124,6 +124,15 @@ data "netbird_groups" "%s" {
 		dsCase(t, cfg, checkGroupsMatchAPI(ds, func(g api.Group) bool { return g.Issued != nil && *g.Issued == issuer }, true))
 	}
 
+	// name = "" passes the plan and returns the nameless groups the server
+	// holds, which may be none here.
+	noName := fmt.Sprintf(`
+data "netbird_groups" "%s" {
+  name = ""
+}
+`, rName)
+	dsCase(t, noName, checkGroupsMatchAPI(ds, func(g api.Group) bool { return g.Name == "" }, true))
+
 	// A network resource attached to the group is listed with it.
 	withResource := fmt.Sprintf(`
 resource "netbird_group" "%[1]s" {

@@ -56,7 +56,7 @@ func (d *GroupsDataSource) Schema(ctx context.Context, req datasource.SchemaRequ
 			"See [NetBird Docs](https://docs.netbird.io/how-to/manage-network-access#groups) for more information.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Only return groups with this name. `\"\"` matches a group without a name, which JWT group sync creates from an empty group claim.",
+				MarkdownDescription: "Only return groups with this name. `\"\"` matches a group without a name, which JWT group sync creates from a group claim such as `[\"\"]`.",
 				Optional:            true,
 			},
 			"issued": schema.StringAttribute{
