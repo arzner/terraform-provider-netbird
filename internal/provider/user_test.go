@@ -50,7 +50,7 @@ func Test_userAPIToTerraform(t *testing.T) {
 				Id:            types.StringValue("r1"),
 				Name:          types.StringValue("sk"),
 				AutoGroups:    types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1")}),
-				LastLogin:     types.StringValue(timeNow.Format(time.RFC3339)),
+				LastLogin:     types.StringValue(timeNow.Format(time.RFC3339Nano)),
 				IsBlocked:     types.BoolValue(true),
 				IsCurrent:     types.BoolValue(true),
 				IsServiceUser: types.BoolValue(true),

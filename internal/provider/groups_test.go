@@ -21,6 +21,8 @@ func Test_filterGroups(t *testing.T) {
 		{Id: "g4", Name: "Legacy"},
 		// IdP and JWT groups can share a name; every one is returned.
 		{Id: "g5", Name: "NetbirdUsersRrdDyn", Issued: &jwt},
+		// JWT group sync keeps an empty group claim as a nameless group.
+		{Id: "g6", Name: "", Issued: &jwt},
 	}
 
 	cases := []struct {
@@ -31,12 +33,17 @@ func Test_filterGroups(t *testing.T) {
 		{
 			name:     "no filter returns every group",
 			filter:   GroupsModel{},
-			expected: []string{"g1", "g2", "g3", "g4", "g5"},
+			expected: []string{"g1", "g2", "g3", "g4", "g5", "g6"},
 		},
 		{
 			name:     "issued",
 			filter:   GroupsModel{Issued: types.StringValue("jwt")},
-			expected: []string{"g2", "g3", "g5"},
+			expected: []string{"g2", "g3", "g5", "g6"},
+		},
+		{
+			name:     "an empty name matches a group without one",
+			filter:   GroupsModel{Name: types.StringValue("")},
+			expected: []string{"g6"},
 		},
 		{
 			name:     "every group sharing a name",

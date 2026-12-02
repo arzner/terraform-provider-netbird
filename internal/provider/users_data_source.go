@@ -65,46 +65,43 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 		MarkdownDescription: "List Users matching all the given filters (at least one). Unlike `netbird_user`, matching nothing is not an error.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Only return users with this name",
+				MarkdownDescription: "Only return users with this name; `\"\"` matches users without a name, such as unnamed service users",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"email": schema.StringAttribute{
-				MarkdownDescription: "Only return the user with this email",
+				MarkdownDescription: "Only return users with this email; `\"\"` matches users without an email, such as service users",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"role": schema.StringAttribute{
-				MarkdownDescription: "Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`)",
+				MarkdownDescription: "Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`, or `unknown`, which NetBird stores for an invitation with a role it does not know)",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.OneOf(userRoles...)},
+				Validators:          []validator.String{stringvalidator.OneOf(append(slices.Clone(userRoles), "unknown")...)},
 			},
 			"status": schema.StringAttribute{
-				MarkdownDescription: "Only return users with this status (`active`, `invited` or `blocked`). With an external identity provider, NetBird reports a user the provider does not return as `active` and not blocked, so `status`, `is_blocked` and `issued` reflect what NetBird reports.",
+				MarkdownDescription: "Only return users with this status (`active`, `invited` or `blocked`). The filters match what NetBird reports. With an external identity provider, NetBird combines its own records with the provider's answer, so for a user the provider does not return, `status` and `is_blocked` can differ from the provider's own state.",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.OneOf("active", "invited", "blocked")},
 			},
 			"issued": schema.StringAttribute{
-				MarkdownDescription: "Only return users issued by this source (`api` or `integration`)",
+				MarkdownDescription: "Only return users issued by this source (`api` or `integration`). `\"\"` matches users NetBird reports without one: with an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user without an issuer.",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.OneOf("api", "integration")},
+				Validators:          []validator.String{stringvalidator.OneOf("api", "integration", "")},
 			},
 			"is_service_user": schema.BoolAttribute{
 				MarkdownDescription: "Only return service users (`true`) or regular users (`false`)",
 				Optional:            true,
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "Only return blocked (`true`) or unblocked (`false`) users",
+				MarkdownDescription: "Only return blocked (`true`) or unblocked (`false`) users, as NetBird reports them. With an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user as unblocked even when it is blocked (#112), so `false` can select a blocked service user.",
 				Optional:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more",
+				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused).",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Validators: []validator.List{
 					listvalidator.SizeAtLeast(1),
 					listvalidator.NoNullValues(),
-					listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 			},
 			"ids": schema.ListAttribute{
@@ -299,8 +296,10 @@ func usersAPIToTerraform(ctx context.Context, users []api.User, data *UsersModel
 	return ret
 }
 
-// userRoles are the roles NetBird knows (v0.83, v0.82: StrRoleToUserRole);
-// the server refuses any other.
+// userRoles are the roles NetBird knows (v0.84, v0.83: StrRoleToUserRole);
+// the server refuses any other when it creates or updates a user. An
+// accepted invitation is the exception: it stores an unknown role as
+// "unknown", which is why the role filter also accepts that value.
 var userRoles = []string{"owner", "admin", "user", "billing_admin", "auditor", "network_admin", "agent_network_admin", "usage_viewer"}
 
 // maxUsersResponse bounds what is read from the users endpoint.

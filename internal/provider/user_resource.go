@@ -84,10 +84,11 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"last_login": schema.StringAttribute{
-				// No UseStateForUnknown: the user can log in between plan and
-				// apply, and the update then returns a time the plan did not show.
 				MarkdownDescription: "User Last Login timedate",
 				Computed:            true,
+				// No UseStateForUnknown: a login between plan and apply, or a
+				// state written before fractional seconds were kept, would make
+				// the update answer differ from the plan.
 			},
 			"role": schema.StringAttribute{
 				MarkdownDescription: "User's NetBird account role (" + strings.Join(userRoles, "|") + "). Left out, a new user gets `user` and an existing one keeps its role.",
@@ -167,7 +168,7 @@ func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) di
 	data.Name = types.StringValue(user.Name)
 	data.LastLogin = types.StringNull()
 	if user.LastLogin != nil {
-		data.LastLogin = types.StringValue(user.LastLogin.Format(time.RFC3339))
+		data.LastLogin = types.StringValue(user.LastLogin.Format(time.RFC3339Nano))
 	}
 	data.Email = types.StringValue(user.Email)
 	data.IsBlocked = types.BoolValue(user.IsBlocked)

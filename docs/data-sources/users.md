@@ -34,14 +34,14 @@ data "netbird_users" "service" {
 
 ### Optional
 
-- `auto_groups` (List of String) Only return users having all these auto group IDs, even if they have more
-- `email` (String) Only return the user with this email
-- `is_blocked` (Boolean) Only return blocked (`true`) or unblocked (`false`) users
+- `auto_groups` (List of String) Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused).
+- `email` (String) Only return users with this email; `""` matches users without an email, such as service users
+- `is_blocked` (Boolean) Only return blocked (`true`) or unblocked (`false`) users, as NetBird reports them. With an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user as unblocked even when it is blocked (#112), so `false` can select a blocked service user.
 - `is_service_user` (Boolean) Only return service users (`true`) or regular users (`false`)
-- `issued` (String) Only return users issued by this source (`api` or `integration`)
-- `name` (String) Only return users with this name
-- `role` (String) Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`)
-- `status` (String) Only return users with this status (`active`, `invited` or `blocked`). With an external identity provider, NetBird reports a user the provider does not return as `active` and not blocked, so `status`, `is_blocked` and `issued` reflect what NetBird reports.
+- `issued` (String) Only return users issued by this source (`api` or `integration`). `""` matches users NetBird reports without one: with an external identity provider, when the users it and NetBird's integrations return are not empty but leave a user out (as service users), NetBird reports that user without an issuer.
+- `name` (String) Only return users with this name; `""` matches users without a name, such as unnamed service users
+- `role` (String) Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`, or `unknown`, which NetBird stores for an invitation with a role it does not know)
+- `status` (String) Only return users with this status (`active`, `invited` or `blocked`). The filters match what NetBird reports. With an external identity provider, NetBird combines its own records with the provider's answer, so for a user the provider does not return, `status` and `is_blocked` can differ from the provider's own state.
 
 ### Read-Only
 

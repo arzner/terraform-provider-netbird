@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -111,11 +112,82 @@ data "netbird_groups" "%s" {
 	dsCase(t, byIssuer, checkGroupsAgainstAPI(ds, func(g api.Group) bool {
 		return g.Issued != nil && *g.Issued == api.GroupIssuedApi
 	}))
+
+	// The other issuers are accepted through Terraform and return what the
+	// server holds, which may be nothing here.
+	for _, issuer := range []api.GroupIssued{api.GroupIssuedIntegration, api.GroupIssuedJwt} {
+		cfg := fmt.Sprintf(`
+data "netbird_groups" "%s" {
+  issued = %q
+}
+`, rName, issuer)
+		dsCase(t, cfg, checkGroupsMatchAPI(ds, func(g api.Group) bool { return g.Issued != nil && *g.Issued == issuer }, true))
+	}
+
+	// name = "" passes the plan and returns the nameless groups the server
+	// holds, which may be none here.
+	noName := fmt.Sprintf(`
+data "netbird_groups" "%s" {
+  name = ""
+}
+`, rName)
+	dsCase(t, noName, checkGroupsMatchAPI(ds, func(g api.Group) bool { return g.Name == "" }, true))
+
+	// A network resource attached to the group is listed with it.
+	withResource := fmt.Sprintf(`
+resource "netbird_group" "%[1]s" {
+  name = %[1]q
+}
+
+resource "netbird_network_resource" "%[1]s" {
+  network_id = %[2]q
+  name       = %[1]q
+  address    = "example.com"
+  groups     = [netbird_group.%[1]s.id]
+}
+
+data "netbird_groups" "%[1]s" {
+  name       = %[1]q
+  depends_on = [netbird_network_resource.%[1]s]
+}
+`, rName, e2eNetworkID())
+	dsCase(t, withResource, resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckResourceAttr(ds, "groups.0.resources.#", "1"),
+		resource.TestCheckResourceAttrPair(ds, "groups.0.resources.0", "netbird_network_resource."+rName, "id"),
+		checkGroupsAgainstAPI(ds, func(g api.Group) bool { return g.Name == rName }),
+	))
+
+	// A block without a selector is refused at plan time, also when its read
+	// is deferred to apply, before the dependency is created.
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: fmt.Sprintf(`
+resource "netbird_group" "%[1]s" {
+  name = %[1]q
+}
+
+data "netbird_groups" "%[1]s" {
+  depends_on = [netbird_group.%[1]s]
+}
+`, rName),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`(?s)Missing Attribute Configuration.*At least one of these attributes must be configured`),
+		}},
+	})
 }
 
 // checkGroupsAgainstAPI asserts the data source returned exactly the API groups
 // keep selects, sorted by ID, with every attribute mapped from the API value.
+// At least one group must match, or the case tests nothing.
 func checkGroupsAgainstAPI(ds string, keep func(api.Group) bool) resource.TestCheckFunc {
+	return checkGroupsMatchAPI(ds, keep, false)
+}
+
+// checkGroupsMatchAPI is checkGroupsAgainstAPI; with allowNone, no match is
+// an empty result rather than an error.
+func checkGroupsMatchAPI(ds string, keep func(api.Group) bool, allowNone bool) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		groups, err := testClient().Groups.List(context.Background())
 		if err != nil {
@@ -127,7 +199,7 @@ func checkGroupsAgainstAPI(ds string, keep func(api.Group) bool) resource.TestCh
 				want = append(want, g)
 			}
 		}
-		if len(want) == 0 {
+		if len(want) == 0 && !allowNone {
 			return fmt.Errorf("no API group matches, the case tests nothing")
 		}
 		// The data source lists groups by ID; memberships are compared as sets.

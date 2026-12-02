@@ -18,7 +18,7 @@ import (
 // Test_filterUsers checks each users filter in isolation and combined.
 func Test_filterUsers(t *testing.T) {
 	yes, no := true, false
-	apiIssued, integration := "api", "integration"
+	apiIssued, integration, none := "api", "integration", ""
 	users := []api.User{
 		{Id: "u1", Name: "Alice", Email: "alice@example.com", Role: "admin", Status: api.UserStatusActive,
 			Issued: &apiIssued, IsServiceUser: &no, AutoGroups: []string{"g1", "g2"}},
@@ -27,6 +27,16 @@ func Test_filterUsers(t *testing.T) {
 		{Id: "u3", Name: "ci", Role: "user", Status: api.UserStatusActive, Issued: &apiIssued, IsServiceUser: &yes},
 		// Optional pointers left unset must not crash the filter.
 		{Id: "u4", Name: "Carol", Role: "user", Status: api.UserStatusInvited},
+		// u5 and u6 each match only one of status = active and issued = api.
+		{Id: "u5", Name: "Dave", Email: "dave@example.com", Role: "user", Status: api.UserStatusActive,
+			Issued: &integration, IsServiceUser: &no},
+		{Id: "u6", Name: "Erin", Email: "erin@example.com", Role: "admin", Status: api.UserStatusInvited,
+			Issued: &apiIssued, IsServiceUser: &no},
+		// A service user created without a name: no name, no email.
+		{Id: "u7", Role: "user", Status: api.UserStatusActive, Issued: &apiIssued, IsServiceUser: &yes},
+		// Listed through an external identity provider that does not return
+		// it: the server sends an empty issuer.
+		{Id: "u8", Name: "svc", Role: "user", Status: api.UserStatusActive, Issued: &none, IsServiceUser: &yes},
 	}
 
 	cases := []struct {
@@ -37,27 +47,52 @@ func Test_filterUsers(t *testing.T) {
 		{
 			name:     "no filter returns every user",
 			filter:   UsersModel{},
-			expected: []string{"u1", "u2", "u3", "u4"},
+			expected: []string{"u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8"},
 		},
 		{
 			name:     "service users",
 			filter:   UsersModel{IsServiceUser: types.BoolValue(true)},
-			expected: []string{"u3"},
+			expected: []string{"u3", "u7", "u8"},
 		},
 		{
 			name:     "a user without is_service_user matches neither selector",
 			filter:   UsersModel{IsServiceUser: types.BoolValue(false)},
-			expected: []string{"u1", "u2"},
+			expected: []string{"u1", "u2", "u5", "u6"},
 		},
 		{
 			name:     "role and is_blocked are both required",
 			filter:   UsersModel{Role: types.StringValue("user"), IsBlocked: types.BoolValue(false)},
-			expected: []string{"u3", "u4"},
+			expected: []string{"u3", "u4", "u5", "u7", "u8"},
 		},
 		{
 			name:     "status and issued",
 			filter:   UsersModel{Status: types.StringValue("active"), Issued: types.StringValue("api")},
-			expected: []string{"u1", "u3"},
+			expected: []string{"u1", "u3", "u7"},
+		},
+		{
+			name:     "status alone",
+			filter:   UsersModel{Status: types.StringValue("active")},
+			expected: []string{"u1", "u3", "u5", "u7", "u8"},
+		},
+		{
+			name:     "issued alone",
+			filter:   UsersModel{Issued: types.StringValue("api")},
+			expected: []string{"u1", "u3", "u6", "u7"},
+		},
+		{
+			name:     "an empty issued matches users without one",
+			filter:   UsersModel{Issued: types.StringValue("")},
+			expected: []string{"u4", "u8"},
+		},
+		{
+			name:     "an empty name matches users without one",
+			filter:   UsersModel{Name: types.StringValue("")},
+			expected: []string{"u7"},
+		},
+		{
+			name:     "an empty email matches users without one",
+			filter:   UsersModel{Email: types.StringValue("")},
+			expected: []string{"u3", "u4", "u7", "u8"},
 		},
 		{
 			name: "auto_groups contains all listed ids",
@@ -111,7 +146,8 @@ func Test_filterUsers(t *testing.T) {
 func Test_usersAPIToTerraform(t *testing.T) {
 	yes, no := true, false
 	issued := "api"
-	login := time.Date(2026, 9, 30, 8, 0, 0, 0, time.UTC)
+	// Fractional seconds are kept, as the server reports them.
+	login := time.Date(2026, 9, 30, 8, 0, 35, 477782000, time.UTC)
 	users := []api.User{
 		{Id: "u1", Name: "Alice", Email: "alice@example.com", Role: "admin", Status: api.UserStatusActive,
 			Issued: &issued, IsServiceUser: &no, IsCurrent: &yes, LastLogin: &login, AutoGroups: []string{"g1"}},
@@ -128,7 +164,7 @@ func Test_usersAPIToTerraform(t *testing.T) {
 		t.Fatalf("Expected ids [u1], found %v", ids)
 	}
 	if len(data.Users) != 1 || data.Users[0].Email.ValueString() != "alice@example.com" ||
-		data.Users[0].LastLogin.ValueString() != "2026-09-30T08:00:00Z" || !data.Users[0].IsCurrent.ValueBool() {
+		data.Users[0].LastLogin.ValueString() != "2026-09-30T08:00:35.477782Z" || !data.Users[0].IsCurrent.ValueBool() {
 		t.Fatalf("Unexpected user mapping: %#v", data.Users)
 	}
 }

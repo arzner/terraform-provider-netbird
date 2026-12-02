@@ -48,10 +48,13 @@ it is based on.
   target sets an action, a left-out action while two current targets share a path), is a plan
   warning, since the plan cannot tell an update from a replacement, and the update stops before
   writing.
-- Data sources `netbird_groups` and `netbird_users`, listing groups and users with optional
-  filters, sorted by ID (#7; upstream [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225)
-  by Benjamin Dupuis). `netbird_users` lets the server filter on `is_service_user`, and refuses
-  an unknown `role` and an empty group ID at plan time.
+- Data sources `netbird_groups` and `netbird_users`, listing the groups and users that match
+  every configured filter (at least one is required), sorted by ID (#7; upstream
+  [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225) by Benjamin Dupuis).
+  `netbird_users` lets the server filter on `is_service_user`, matches `name = ""`,
+  `email = ""` and `issued = ""` against users without one, and refuses a `role` NetBird does not
+  report at plan time; `netbird_groups` matches `name = ""` against a group without a
+  name, which JWT group sync can create.
 - `netbird_account_settings`: `user_email_mapping_enabled` (NetBird Cloud only), resolving user
   IDs to email addresses in streamed activity and network traffic events; left out, the
   account's value is kept. Also in the data source. A self-hosted server does not store it and
@@ -106,6 +109,9 @@ it is based on.
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.
+- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
+  reports instead of cutting them off. The resource plans it as known after apply on an update,
+  so a login between plan and apply no longer fails the apply with an inconsistent result.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the
