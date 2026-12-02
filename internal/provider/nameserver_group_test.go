@@ -191,12 +191,13 @@ func Test_nameserverDomainProblem(t *testing.T) {
 		"":                                                    false,
 		"-bad.example":                                        false,
 		"a..b":                                                false,
-		// Plain ASCII labels are limited to 63 characters, the whole name by
-		// the API's 255, a trailing dot included.
+		// Plain ASCII labels are limited to 63 characters; the server does not
+		// limit the whole name, although the API spec says 255.
 		strings.Repeat("a", 64) + ".example": false,
 		strings.Repeat("a", 63) + ".example": true,
 		longDomain():                         true,
-		longDomain() + ".":                   false,
+		longDomain() + ".":                   true,
+		longDomain() + ".d":                  true,
 	} {
 		if got := nameserverDomainProblem(d) == ""; got != ok {
 			t.Errorf("%q: expected valid %v, found %v (%s)", d, ok, got, nameserverDomainProblem(d))

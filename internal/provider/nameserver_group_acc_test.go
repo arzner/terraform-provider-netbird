@@ -191,12 +191,6 @@ func Test_NameserverGroup_SingleLabelDomain(t *testing.T) {
 				ExpectError: regexp.MustCompile(`(?s)Null List Value`),
 			},
 			{
-				// 256 characters with the trailing dot: over the API's limit.
-				Config:      config(fmt.Sprintf(`[%q]`, longDomain()+".")),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`(?s)Invalid domain name.*at most 255`),
-			},
-			{
 				// Updated in place, with a 255-character name too; listed in
 				// the order an import reads them.
 				Config:           config(fmt.Sprintf(`[%q, "consul.", "lan"]`, longDomain())),

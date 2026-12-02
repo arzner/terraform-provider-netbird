@@ -76,7 +76,8 @@ it is based on.
 
 - `netbird_nameserver_group`: `domains` accepts single-label match domains such as `lan` or
   `consul`, and mixed-case names such as EKS endpoints; the plan checks them the way the server
-  does (no wildcards, an optional trailing dot, at most 255 characters, no null elements) (#53; upstream
+  does (no wildcards, an optional trailing dot, labels of at most 63 characters), and a null element
+  is refused (#53; upstream
   [#145](https://github.com/netbirdio/terraform-provider-netbird/issues/145),
   [#146](https://github.com/netbirdio/terraform-provider-netbird/issues/146)).
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
