@@ -132,7 +132,7 @@ func filterGroups(groups []api.Group, data GroupsModel) []api.Group {
 		if g.Issued != nil {
 			issued = string(*g.Issued)
 		}
-		if matchString(g.Name, data.Name) < 0 || matchString(issued, data.Issued) < 0 {
+		if matchName(g.Name, data.Name) < 0 || matchString(issued, data.Issued) < 0 {
 			continue
 		}
 		filtered = append(filtered, g)

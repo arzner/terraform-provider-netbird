@@ -213,3 +213,22 @@ func Test_listUsers_serviceUserQuery(t *testing.T) {
 		t.Errorf("expected the queries %v, found %v", want, got)
 	}
 }
+
+// Terraform hands configured strings over in Unicode normal form C, while
+// NetBird keeps the spelling it was given; a name or email spelled
+// decomposed still matches.
+func Test_filterUsers_unicodeNormalForm(t *testing.T) {
+	users := []api.User{
+		{Id: "u1", Name: "René", Email: "rené@example.com", Role: "user", Status: api.UserStatusActive},
+		{Id: "u2", Name: "Rene", Email: "rene@example.com", Role: "user", Status: api.UserStatusActive},
+	}
+	got, d := filterUsers(context.Background(), users, UsersModel{
+		Name: types.StringValue("René"), Email: types.StringValue("rené@example.com"),
+	})
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	if len(got) != 1 || got[0].Id != "u1" {
+		t.Errorf("expected u1, found %v", got)
+	}
+}

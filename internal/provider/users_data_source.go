@@ -211,8 +211,8 @@ func filterUsers(ctx context.Context, users []api.User, data UsersModel) ([]api.
 		} else if data.IsServiceUser.IsNull() || data.IsServiceUser.IsUnknown() {
 			serviceUser = 0
 		}
-		match := matchString(u.Name, data.Name) +
-			matchString(u.Email, data.Email) +
+		match := matchName(u.Name, data.Name) +
+			matchName(u.Email, data.Email) +
 			matchString(u.Role, data.Role) +
 			matchString(string(u.Status), data.Status) +
 			matchString(issued, data.Issued) +
