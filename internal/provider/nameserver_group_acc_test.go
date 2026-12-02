@@ -181,7 +181,20 @@ func Test_NameserverGroup_SingleLabelDomain(t *testing.T) {
 				// A wildcard is refused at plan time. Not the last step, so the
 				// teardown runs with a valid configuration.
 				Config:      config(`["*.lan"]`),
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Invalid domain name.*Wildcards are not allowed`),
+			},
+			{
+				// A null element would drop every domain; refused at plan time.
+				Config:      config(`["lan", null]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)Null List Value`),
+			},
+			{
+				// 256 characters with the trailing dot: over the API's limit.
+				Config:      config(fmt.Sprintf(`[%q]`, longDomain()+".")),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)Invalid domain name.*at most 255`),
 			},
 			{
 				// Updated in place, with a 255-character name too; listed in

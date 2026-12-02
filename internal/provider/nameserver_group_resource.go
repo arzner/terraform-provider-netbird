@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -93,7 +94,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				Optional:            true,
 				Computed:            true,
 				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
-				Validators:          []validator.List{listvalidator.ValueStringsAre(nameserverDomain{})},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(nameserverDomain{})},
 			},
 			"nameservers": schema.ListNestedAttribute{
 				MarkdownDescription: "Nameserver list",
@@ -396,10 +397,17 @@ func (nameserverDomain) ValidateString(_ context.Context, req validator.StringRe
 	}
 }
 
+// maxNameserverDomainLength is the API's maxLength for a match domain
+// (openapi.yml, v0.84.1 and v0.83.2), counted on the string as sent.
+const maxNameserverDomainLength = 255
+
 // nameserverDomainProblem returns why the server refuses a match domain, or "".
 func nameserverDomainProblem(d string) string {
 	if strings.HasPrefix(d, "*.") {
 		return "Wildcards are not allowed in nameserver match domains."
+	}
+	if n := utf8.RuneCountInString(d); n > maxNameserverDomainLength {
+		return fmt.Sprintf("%q has %d characters; the API takes at most %d, a trailing dot included.", d, n, maxNameserverDomainLength)
 	}
 	if _, err := nbdomain.ValidateDomains([]string{strings.TrimSuffix(d, ".")}); err != nil {
 		return fmt.Sprintf("%q is not a valid domain: %s.", d, err)
