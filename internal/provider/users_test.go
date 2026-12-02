@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,7 +11,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -269,5 +273,45 @@ func Test_filterUsers_ambiguousAutoGroup(t *testing.T) {
 	})
 	if !d.HasError() {
 		t.Error("expected the ambiguous selector refused")
+	}
+}
+
+// The server-side is_service_user filter must not hide a user whose auto
+// group ID makes the selector ambiguous: with auto_groups set the read
+// lists every user.
+func Test_usersDataSource_ambiguityBeforeServiceFilter(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		regular := `{"id":"u1","name":"a","email":"","role":"user","status":"active","auto_groups":["Café"],"is_blocked":false,"is_service_user":false}`
+		service := `{"id":"u2","name":"b","email":"","role":"user","status":"active","auto_groups":["Café"],"is_blocked":false,"is_service_user":true}`
+		switch r.URL.Query().Get("service_user") {
+		case "true":
+			_, _ = io.WriteString(w, "["+service+"]")
+		case "false":
+			_, _ = io.WriteString(w, "["+regular+"]")
+		default:
+			_, _ = io.WriteString(w, "["+regular+","+service+"]")
+		}
+	}))
+	defer srv.Close()
+	d := &UsersDataSource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch datasource.SchemaResponse
+	d.Schema(ctx, datasource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+	values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "Café")})
+	config := tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+	resp := datasource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}
+	d.Read(ctx, datasource.ReadRequest{Config: config}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Error("expected the ambiguous auto group refused")
 	}
 }

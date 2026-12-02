@@ -274,7 +274,14 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	users, err := listUsers(ctx, d.client, data.IsServiceUser)
+	// With auto_groups set, every user is listed: the check for group IDs
+	// Unicode makes ambiguous must see the users the server-side
+	// is_service_user filter would leave out (filterUsers applies it).
+	serviceUser := data.IsServiceUser
+	if !data.AutoGroups.IsNull() {
+		serviceUser = types.BoolNull()
+	}
+	users, err := listUsers(ctx, d.client, serviceUser)
 	if err != nil {
 		resp.Diagnostics.AddError("Error listing users", err.Error())
 		return
