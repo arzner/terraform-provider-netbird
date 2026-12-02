@@ -65,14 +65,12 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 		MarkdownDescription: "List Users matching all the given filters (at least one). Unlike `netbird_user`, matching nothing is not an error.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Only return users with this name",
+				MarkdownDescription: "Only return users with this name; `\"\"` matches users without a name, such as unnamed service users",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"email": schema.StringAttribute{
-				MarkdownDescription: "Only return the user with this email",
+				MarkdownDescription: "Only return users with this email; `\"\"` matches users without an email, such as service users",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"role": schema.StringAttribute{
 				MarkdownDescription: "Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`)",
@@ -80,7 +78,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Validators:          []validator.String{stringvalidator.OneOf(userRoles...)},
 			},
 			"status": schema.StringAttribute{
-				MarkdownDescription: "Only return users with this status (`active`, `invited` or `blocked`). With an external identity provider, NetBird reports a user the provider does not return as `active` and not blocked, so `status`, `is_blocked` and `issued` reflect what NetBird reports.",
+				MarkdownDescription: "Only return users with this status (`active`, `invited` or `blocked`). The filters match what NetBird reports. With an external identity provider, NetBird combines its own records with the provider's answer, so for a user the provider does not return, `status` and `is_blocked` can differ from the provider's own state.",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.OneOf("active", "invited", "blocked")},
 			},

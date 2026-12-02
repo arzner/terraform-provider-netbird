@@ -47,6 +47,39 @@ data "netbird_users" "%[1]s" {
 		checkUsersAgainstAPI(ds, func(u api.User) bool { return u.Name == rName }),
 	))
 
+	// Two users behind one selector: both are returned, in ID order, each
+	// with its own attributes. The group is new, so nothing else matches.
+	twoUsers := fmt.Sprintf(`
+resource "netbird_group" "%[1]s" {
+  name = %[1]q
+}
+
+resource "netbird_user" "%[1]s_a" {
+  name            = "%[1]s-a"
+  is_service_user = true
+  role            = "user"
+  auto_groups     = [netbird_group.%[1]s.id]
+}
+
+resource "netbird_user" "%[1]s_b" {
+  name            = "%[1]s-b"
+  is_service_user = true
+  role            = "admin"
+  auto_groups     = [netbird_group.%[1]s.id]
+}
+
+data "netbird_users" "%[1]s" {
+  auto_groups = [netbird_group.%[1]s.id]
+  depends_on  = [netbird_user.%[1]s_a, netbird_user.%[1]s_b]
+}
+`, rName)
+	dsCase(t, twoUsers, resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckResourceAttr(ds, "ids.#", "2"),
+		checkUsersAgainstAPI(ds, func(u api.User) bool {
+			return u.Name == rName+"-a" || u.Name == rName+"-b"
+		}),
+	))
+
 	// Selectors that would match nothing or everything by mistake are refused
 	// before any request: a null or empty auto group, an empty list, a role
 	// the server does not know.
