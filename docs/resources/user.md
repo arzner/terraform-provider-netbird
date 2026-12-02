@@ -44,8 +44,8 @@ resource "netbird_user" "real_user" {
 - `email` (String) User Email. NetBird does not change a user's email: a change is refused at plan time, or by the apply before it writes when the value is known only then.
 - `is_blocked` (Boolean) If set to true then user is blocked and can't use the system. With an external identity provider, NetBird reports a service user as unblocked even when it is blocked, so `is_blocked = true` on a service user does not read back there (#112).
 - `is_service_user` (Boolean) If set to true, creates a Service Account User. Left out, a new user is a regular user and an existing one keeps what it is, as for an imported identity provider user. NetBird does not change a user's kind, so a change is refused; declare a new `netbird_user` of the other kind and remove the old one.
-- `name` (String) User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal. A new regular user is an invitation and needs `name` and `email`.
-- `role` (String) User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin). Left out, a new user gets `user` and an existing one keeps its role.
+- `name` (String) User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.
+- `role` (String) User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin|agent_network_admin|usage_viewer). Left out, a new user gets `user` and an existing one keeps its role.
 
 ### Read-Only
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -77,22 +78,23 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal. A new regular user is an invitation and needs `name` and `email`.",
+				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"last_login": schema.StringAttribute{
+				// No UseStateForUnknown: the user can log in between plan and
+				// apply, and the update then returns a time the plan did not show.
 				MarkdownDescription: "User Last Login timedate",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"role": schema.StringAttribute{
-				MarkdownDescription: "User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin). Left out, a new user gets `user` and an existing one keeps its role.",
+				MarkdownDescription: "User's NetBird account role (" + strings.Join(userRoles, "|") + "). Left out, a new user gets `user` and an existing one keeps its role.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.String{stringvalidator.OneOf("owner", "admin", "user", "billing_admin", "auditor", "network_admin")},
+				Validators:          []validator.String{stringvalidator.OneOf(userRoles...)},
 			},
 			"status": schema.StringAttribute{
 				// No UseStateForUnknown: status tracks is_blocked, so keeping the
@@ -275,8 +277,9 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	var state UserModel
+	var state, config UserModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -302,11 +305,29 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), api.UserRequest{
+	// The request replaces role, groups and block flag together: what the
+	// configuration leaves out is sent as the server has it now, in its order.
+	if config.IsBlocked.IsNull() && !blockReported(live) {
+		resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "Block state not reported",
+			"NetBird did not report whether this user is blocked: with an external identity provider it leaves the flag out for users the provider does not return, such as service users (#112). "+
+				"The update sends the flag with every change, so it would unblock a blocked user. Nothing was written; set is_blocked explicitly to apply the change.")
+		return
+	}
+	userReq := api.UserRequest{
 		AutoGroups: stringListDefault(ctx, data.AutoGroups, live.AutoGroups),
 		IsBlocked:  boolDefault(data.IsBlocked, live.IsBlocked),
 		Role:       stringValueOr(data.Role, live.Role),
-	})
+	}
+	if config.AutoGroups.IsNull() {
+		userReq.AutoGroups = live.AutoGroups
+	}
+	if config.IsBlocked.IsNull() {
+		userReq.IsBlocked = live.IsBlocked
+	}
+	if config.Role.IsNull() {
+		userReq.Role = live.Role
+	}
+	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), userReq)
 
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating User", err.Error())
@@ -475,6 +496,15 @@ func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserM
 		}
 	}
 	return d
+}
+
+// blockReported reports whether the server said if the user is blocked. A
+// stored user always has an issue method (the column defaults to "api"); the
+// server leaves it, with the block flag, out of the users an external
+// identity provider does not return (management/server/user.go, v0.84.1 and
+// v0.83.2), and reports them unblocked.
+func blockReported(u *api.User) bool {
+	return u.Issued != nil && *u.Issued != ""
 }
 
 // stringValueOr returns a known value, or fallback for a null or unknown one.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -307,20 +308,29 @@ func Test_User_ImportKeepsRoleAndGroups(t *testing.T) {
 	createdID := created.Id
 	t.Cleanup(func() { _ = testClient().Users.Delete(context.Background(), createdID) })
 	config := fmt.Sprintf(`resource "netbird_user" %q {}`, rName)
-	kept := func(*terraform.State) error {
-		users, err := testClient().Users.List(context.Background())
-		if err != nil {
-			return err
-		}
-		for _, u := range users {
-			if u.Id == createdID {
-				if u.Role != "admin" || len(u.AutoGroups) != 1 || u.AutoGroups[0] != e2eGroupNotAllID() {
-					return fmt.Errorf("expected role admin and auto group %s on the server, found role %s and %v", e2eGroupNotAllID(), u.Role, u.AutoGroups)
-				}
-				return nil
+	imported := fmt.Sprintf(`
+import {
+  to = netbird_user.%s
+  id = %q
+}
+`, rName, createdID) + config
+	// onServer checks the user's role and groups as NetBird has them.
+	onServer := func(role string, groups ...string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			users, err := testClient().Users.List(context.Background())
+			if err != nil {
+				return err
 			}
+			for _, u := range users {
+				if u.Id == createdID {
+					if u.Role != role || !slices.Equal(u.AutoGroups, groups) {
+						return fmt.Errorf("expected role %s and auto groups %v on the server, found role %s and %v", role, groups, u.Role, u.AutoGroups)
+					}
+					return nil
+				}
+			}
+			return fmt.Errorf("user %s is not on the server", createdID)
 		}
-		return fmt.Errorf("user %s is not on the server", createdID)
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -328,28 +338,57 @@ func Test_User_ImportKeepsRoleAndGroups(t *testing.T) {
 		CheckDestroy:             testCheckAbsentFromList(testClient().Users.List, func(u api.User) string { return u.Id }, &createdID),
 		Steps: []resource.TestStep{
 			{
-				Config:             config,
-				ResourceName:       rNameFull,
-				ImportState:        true,
-				ImportStateKind:    resource.ImportBlockWithID,
-				ImportStateId:      createdID,
-				ImportStatePersist: true,
-				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
+				// Imported under an empty configuration: nothing to change.
+				Config: imported,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
 					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("role"), knownvalue.StringExact("admin")),
 				}},
-			},
-			{
-				// Managed with the same configuration: nothing to change.
-				Config: config,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "role", "admin"),
 					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "1"),
-					kept,
+					onServer("admin", e2eGroupNotAllID()),
 				),
+			},
+			{
+				// Managed with the same configuration: still nothing to change.
+				Config:           config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Check:            onServer("admin", e2eGroupNotAllID()),
+			},
+			{
+				// A service user cannot become an owner.
+				Config:      fmt.Sprintf(`resource "netbird_user" %q { role = "owner" }`, rName),
+				ExpectError: regexp.MustCompile(`A service user cannot be an owner`),
+			},
+			{
+				// The groups change on the server after a plan that changes only
+				// the role: the apply writes nothing, so the outside change and
+				// the role survive.
+				Config: fmt.Sprintf(`resource "netbird_user" %q { role = "user" }`, rName),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull), userChangedOutside{id: createdID, role: "admin", groups: []string{}},
+				}},
+				ExpectError: regexp.MustCompile(`User changed after the plan`),
+			},
+			{
+				Config:           config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Check:            onServer("admin"),
 			},
 		},
 	})
+}
+
+// userChangedOutside changes a user's role and groups through the API, as an
+// operator would between plan and apply.
+type userChangedOutside struct {
+	id, role string
+	groups   []string
+}
+
+func (c userChangedOutside) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	_, resp.Error = testClient().Users.Update(ctx, c.id, api.UserRequest{Role: c.role, AutoGroups: c.groups})
 }
 
 // Test_User_RegularUserDefaultKind: with is_service_user left out, a new user

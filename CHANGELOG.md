@@ -93,7 +93,12 @@ it is based on.
   user: left out, an imported or existing user keeps its role and groups, where an apply used to
   demote it and clear them; a new user still gets `user` and no groups. An update checks the user
   as it is on the server before writing, and stops when an attribute the plan shows unchanged
-  changed after the plan.
+  changed after the plan; what the configuration leaves out is sent as the server has it then.
+  Because the update request always carries the block flag, an update with `is_blocked` left out
+  is refused when NetBird does not report the flag (with an external identity provider, for users
+  the provider does not return, such as service users, #112), instead of unblocking the user.
+  `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird knows too, and
+  `last_login` is known only after an update, since the user can log in between plan and apply.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -339,6 +342,121 @@ func Test_staleUserPlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if d := staleUserPlan(ctx, tc.plan, tc.state, tc.current); d.HasError() != tc.wantError {
 				t.Errorf("expected error %v, found %v", tc.wantError, d)
+			}
+		})
+	}
+}
+
+// The update sends what the configuration leaves out as the server has it
+// now, and refuses to send a block flag the server did not report.
+func Test_user_updateSendsLiveValues(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		// issued is the live user's issue method; "" leaves it out, as the
+		// server does for a user the external identity provider omits.
+		issued    string
+		blocked   bool
+		configure func(values map[string]tftypes.Value)
+		wantBody  string // "" expects no write
+		wantError string
+	}{
+		{
+			name: "left out values follow the server", issued: "api", blocked: true,
+			wantBody: `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+		},
+		{
+			name: "an unreported block flag is not sent", issued: "",
+			wantError: "Block state not reported",
+		},
+		{
+			name: "a configured block flag is sent", issued: "",
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
+			},
+			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			issued := ""
+			if c.issued != "" {
+				issued = `"issued":"` + c.issued + `",`
+			}
+			live := `{"id":"u1","name":"ci","email":"","role":"user","status":"active",` + issued +
+				`"auto_groups":["b","a"],"is_service_user":true,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
+			var bodies []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
+					_, _ = io.WriteString(w, "["+live+"]")
+					return
+				}
+				b, _ := io.ReadAll(r.Body)
+				bodies = append(bodies, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(b)))
+				_, _ = io.WriteString(w, strings.Replace(live, `"role":"user"`, `"role":"admin"`, 1))
+			}))
+			defer srv.Close()
+			r := &User{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+			if !ok {
+				t.Fatal("schema type is not an object")
+			}
+			groups := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+				tftypes.NewValue(tftypes.String, "a"), tftypes.NewValue(tftypes.String, "b"),
+			})
+			// config: only the role, and what the case adds.
+			config := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				config[n] = tftypes.NewValue(at, nil)
+			}
+			config["role"] = tftypes.NewValue(tftypes.String, "admin")
+			if c.configure != nil {
+				c.configure(config)
+			}
+			// state and plan: the user as last read, the plan with the new role.
+			state := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				state[n] = tftypes.NewValue(at, nil)
+			}
+			state["id"] = tftypes.NewValue(tftypes.String, "u1")
+			state["name"] = tftypes.NewValue(tftypes.String, "ci")
+			state["email"] = tftypes.NewValue(tftypes.String, "")
+			state["role"] = tftypes.NewValue(tftypes.String, "user")
+			state["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+			state["is_blocked"] = tftypes.NewValue(tftypes.Bool, c.blocked)
+			state["auto_groups"] = groups
+			plan := map[string]tftypes.Value{}
+			for n, v := range state {
+				plan[n] = v
+			}
+			plan["role"] = config["role"]
+			if !config["is_blocked"].IsNull() {
+				plan["is_blocked"] = config["is_blocked"]
+			}
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)}}
+			r.Update(ctx, resource.UpdateRequest{
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, plan)},
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, config)},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)},
+			}, &resp)
+			if c.wantError != "" {
+				found := false
+				for _, d := range resp.Diagnostics.Errors() {
+					found = found || d.Summary() == c.wantError
+				}
+				if !found || len(bodies) != 0 {
+					t.Fatalf("expected %q without a write, found %v and %v", c.wantError, resp.Diagnostics, bodies)
+				}
+				return
+			}
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected errors: %v", resp.Diagnostics)
+			}
+			if want := []string{"PUT /api/users/u1 " + c.wantBody}; !slices.Equal(bodies, want) {
+				t.Fatalf("expected %v, found %v", want, bodies)
 			}
 		})
 	}
