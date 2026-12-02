@@ -3,32 +3,43 @@ package provider
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"testing"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 )
 
 // Test_dataSourceExamples checks that every data source example, which the
 // docs copy, uses the data source it documents and declares no resource.
+// The examples are parsed, so a commented-out block counts for nothing.
 func Test_dataSourceExamples(t *testing.T) {
 	dirs, err := filepath.Glob(filepath.Join("..", "..", "examples", "data-sources", "*"))
 	if err != nil || len(dirs) == 0 {
 		t.Fatalf("no data source examples found: %v", err)
 	}
-	resourceBlock := regexp.MustCompile(`(?m)^\s*resource\s+"`)
 	for _, dir := range dirs {
 		name := filepath.Base(dir)
-		raw, err := os.ReadFile(filepath.Join(dir, "data-source.tf"))
+		file := filepath.Join(dir, "data-source.tf")
+		raw, err := os.ReadFile(file)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		example := string(raw)
-		if resourceBlock.MatchString(example) {
-			t.Errorf("%s: the data source example declares a resource; use data %q", name, name)
+		f, diags := hclsyntax.ParseConfig(raw, file, hcl.InitialPos)
+		if diags.HasErrors() {
+			t.Errorf("%s: %s", name, diags.Error())
+			continue
 		}
-		// A block on its own line: a commented-out declaration does not count.
-		dataBlock := regexp.MustCompile(`(?m)^\s*data\s+"` + regexp.QuoteMeta(name) + `"\s+"`)
-		if !dataBlock.MatchString(example) {
+		uses := false
+		for _, b := range f.Body.(*hclsyntax.Body).Blocks {
+			switch {
+			case b.Type == "resource":
+				t.Errorf("%s: the data source example declares a resource; use data %q", name, name)
+			case b.Type == "data" && len(b.Labels) == 2 && b.Labels[0] == name:
+				uses = true
+			}
+		}
+		if !uses {
 			t.Errorf("%s: the data source example does not use data %q", name, name)
 		}
 	}
