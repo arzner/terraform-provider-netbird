@@ -105,14 +105,14 @@ it is based on.
   `netbird_user` data source, except for the user the provider
   authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
   an update of such a user is refused instead of unblocking it unseen, unless `is_blocked` is
-  configured: the configured flag is sent and kept as sent, and planned again on the next read,
+  planned (configured and not kept by `ignore_changes`): the planned flag is sent and kept as sent, and planned again on the next read,
   which leaves it out again. When the answer to an
   update leaves an unconfigured flag out and a new read cannot establish it either, the apply reports the
   update as not verified. The issue method is known only after an update, since its
   answer can report it again or leave it out; a regular user's name and email, left out, are known only after
   any update, since they come from the identity provider. For the caller not fully reported, a
   planned regular user's name or email (configured, or kept by `ignore_changes`) is refused, since
-  NetBird's fallback cannot confirm it. While the profile is not reported, the plan compares a
+  NetBird's fallback cannot confirm it; for another regular user it must match what NetBird lists. While the profile is not reported, the plan compares a
   configured email with the locally stored one NetBird lists instead, when that is not empty
   (#112). When the answer to an update reports another name, email, role, groups or block flag
   than planned (changed meanwhile by another writer or the identity provider), the state takes

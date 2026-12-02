@@ -56,7 +56,7 @@ func (d *UserDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 				Computed:            true,
 			},
 			"role": schema.StringAttribute{
-				MarkdownDescription: "User's NetBird account role (" + strings.Join(userRoles, "|") + ").",
+				MarkdownDescription: "User's NetBird account role (" + strings.Join(userRoles, "|") + "), or `unknown`, which NetBird stores for an invitation with a role it does not know.",
 				Computed:            true,
 			},
 			"status": schema.StringAttribute{

@@ -486,11 +486,37 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 				ExpectError: regexp.MustCompile("Email cannot be changed"),
 			},
 			{
+				PreConfig: func() {
+					if err := onServer(nil); err != nil {
+						t.Fatal(err)
+					}
+				},
 				Config: config(email, "user"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
 					onServer,
 				),
+			},
+		},
+	})
+}
+
+// Test_User_NullAutoGroup: a null auto group is refused at plan time,
+// before anything is sent.
+func Test_User_NullAutoGroup(t *testing.T) {
+	testE2E(t)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `resource "netbird_user" "null_group" {
+  name            = "null-group"
+  is_service_user = true
+  auto_groups     = [null]
+}`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)Null List Value.*auto_groups`),
 			},
 		},
 	})

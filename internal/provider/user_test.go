@@ -395,6 +395,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		// keepName plans the name from the state, as ignore_changes does,
 		// whatever the configuration says.
 		keepName bool
+		// keepBlock does the same for the block flag.
+		keepBlock bool
 		// renamed has the answer to the write report another name, as when
 		// the identity provider renamed the user meanwhile.
 		renamed bool
@@ -535,6 +537,35 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			wantState: map[string]string{"is_blocked": "false", "role": "admin"},
 		},
 		{
+			// Configured, but ignore_changes keeps the unreported flag out of
+			// the plan: the flag sent would be NetBird's fallback.
+			name: "a block flag kept out of the plan is not written", issued: "", nullBlock: true, keepBlock: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantError: "User not fully reported",
+		},
+		{
+			// Another regular user: an email matching what NetBird lists is
+			// written with the configured flag.
+			name: "a regular user's listed email passes with a configured flag", issued: "", regular: true, noName: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+				values["email"] = tftypes.NewValue(tftypes.String, "")
+			},
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantState: map[string]string{"is_blocked": "true", "email": ""},
+		},
+		{
+			// A name NetBird's fallback does not list cannot be confirmed.
+			name: "a regular user's unlisted name is refused", issued: "", regular: true, noName: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+				values["name"] = tftypes.NewValue(tftypes.String, "Alice")
+			},
+			wantError: "User not fully reported",
+		},
+		{
 			name: "a user not fully reported is not written", issued: "",
 			wantError: "User not fully reported",
 		},
@@ -670,7 +701,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				plan["role"] = config["role"]
 			}
 			for _, n := range []string{"is_blocked", "auto_groups", "name"} {
-				if !config[n].IsNull() && (n != "name" || !c.keepName) {
+				if !config[n].IsNull() && (n != "name" || !c.keepName) && (n != "is_blocked" || !c.keepBlock) {
 					plan[n] = config[n]
 				}
 			}

@@ -134,7 +134,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, sent as configured and planned again after the next read. Without it, an update of such a user is refused, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, sent as configured and planned again after the next read; a regular user's name and email, if planned, must then match what NetBird lists. Without a planned flag (left out, or kept by `ignore_changes`), an update of such a user is refused, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
@@ -295,31 +295,32 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		resp.Diagnostics.AddError("Error reading User", err.Error())
 		return
 	}
-	if !blockReported(live) && config.IsBlocked.IsNull() {
+	if !blockReported(live) && (config.IsBlocked.IsNull() || data.IsBlocked.IsNull() || data.IsBlocked.IsUnknown()) {
 		// The flag goes out with every change, and the answer comes from the
 		// same incomplete listing: an update could unblock a blocked user
-		// unseen. A configured flag is the operator's choice and is sent.
+		// unseen. A configured and planned flag is the operator's choice and
+		// is sent; one kept out of the plan (ignore_changes) is not known.
 		resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "User not fully reported",
 			"NetBird did not report this user's block flag: with an external identity provider it lists users the provider does not return, such as service users, as unblocked (#112). "+
 				"An update sends the block flag with every change and could unblock the user, so nothing was written. Configure is_blocked, or change the user in NetBird until #112 is fixed.")
 		return
 	}
-	// The caller passes the check above with its profile still left out.
-	// A regular user's name and email then read as NetBird's fallback (an
-	// empty name, the locally stored email), not as the identity provider
-	// has them, and the answer to the write can report the real ones: a
-	// planned value cannot be confirmed, so it is refused. A service user's
-	// come from NetBird's store and are compared. The plan, not the
-	// configuration, holds what the state is to end with (under
-	// ignore_changes the two differ).
+	// A user passes the check above with its profile still left out: the
+	// caller, or one with a planned block flag. A regular user's name and
+	// email then read as NetBird's fallback (an empty name, the locally
+	// stored email), not as the identity provider has them. For the caller
+	// the answer to the write can report the real ones, so a planned value
+	// cannot be confirmed and is refused; otherwise a planned value must
+	// match what NetBird lists. The plan, not the configuration, holds what
+	// the state is to end with (under ignore_changes the two differ).
 	if live.Issued == nil || *live.Issued == "" {
-		service := live.IsServiceUser != nil && *live.IsServiceUser
+		strict := (live.IsServiceUser == nil || !*live.IsServiceUser) && live.IsCurrent != nil && *live.IsCurrent
 		for _, f := range []struct {
 			name    string
 			planned types.String
 			live    string
 		}{{"name", data.Name, live.Name}, {"email", data.Email, live.Email}} {
-			if !f.planned.IsNull() && !f.planned.IsUnknown() && (!service || f.planned.ValueString() != f.live) {
+			if !f.planned.IsNull() && !f.planned.IsUnknown() && (strict || f.planned.ValueString() != f.live) {
 				resp.Diagnostics.AddAttributeError(path.Root(f.name), "User not fully reported",
 					"NetBird did not report this user's "+f.name+" (#112), so the planned one cannot be checked, and NetBird does not change it. Nothing was written. Leave "+f.name+" out of the configuration (and out of ignore_changes) and plan again until #112 is fixed.")
 			}
@@ -353,7 +354,10 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if config.AutoGroups.IsNull() {
 		userReq.AutoGroups = live.AutoGroups
 	}
-	if config.IsBlocked.IsNull() {
+	// An unreported live flag never gets here unconfigured (the check
+	// above), so the live flag sent is one NetBird reported.
+	sentPlanned := !config.IsBlocked.IsNull()
+	if !sentPlanned {
 		userReq.IsBlocked = live.IsBlocked
 	}
 	if config.Role.IsNull() {
@@ -381,7 +385,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		if err == nil {
 			user = again // the latest the server reported
 		}
-		if !blockReported(user) && config.IsBlocked.IsNull() {
+		if !blockReported(user) && !sentPlanned {
 			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 			detail := "NetBird took the update, but its answer did not report the user's block flag (#112), and "
@@ -531,7 +535,7 @@ func newUserProblems(config UserModel) diag.Diagnostics {
 	if config.IsBlocked.Equal(types.BoolValue(true)) {
 		d.AddAttributeError(path.Root("is_blocked"), "Cannot create a blocked user",
 			"NetBird creates users unblocked (the create request has no block flag); create the user first, then set is_blocked = true. "+
-				"With an external identity provider, a user the provider does not return, such as a service user, cannot be updated here (#112); block it in NetBird.")
+				"With an external identity provider that does not return the user, such as a service user, NetBird does not report the flag (#112): the configured one is still sent, and planned again after each read.")
 	}
 	if config.Role.Equal(types.StringValue("owner")) {
 		detail := "NetBird does not invite an owner; invite the user with another role and transfer ownership in NetBird."
