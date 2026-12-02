@@ -74,6 +74,16 @@ it is based on.
 
 ### Fixed
 
+- `netbird_dns_zone`: changing `domain` replaces the zone instead of planning an update the
+  server refuses. The server deletes the old zone's records; a `netbird_dns_record` whose
+  `zone_id` refers to the zone is created again in the new zone when the same apply replaces it
+  (check the plan: `-target` or `ignore_changes` can leave it out) and its name lies within the new
+  domain, spelled with the same case; other records are lost. For values known at plan time, these create rules are
+  checked before the old zone is deleted: the domain format (no wildcard or trailing dot), a name
+  of at most 255 bytes, and at least one distribution group. Whether the new domain is free and
+  the groups exist is checked only by the server; `lifecycle { create_before_destroy = true }`
+  creates the new zone first, so a refused create leaves the old one in place (#57; upstream
+  [#188](https://github.com/netbirdio/terraform-provider-netbird/issues/188)).
 - `netbird_nameserver_group`: `domains` accepts single-label match domains such as `lan` or
   `consul`, and mixed-case names such as EKS endpoints; the plan checks them the way the server
   does (no wildcards, an optional trailing dot, labels of at most 63 characters), and a null element
