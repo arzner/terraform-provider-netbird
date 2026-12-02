@@ -442,6 +442,22 @@ type schemaDoc struct {
 	AdditionalProperties *schemaDoc `yaml:"-"`
 	// OpenMap is set by additionalProperties: true.
 	OpenMap bool `yaml:"-"`
+	// Unmodeled holds keywords that add or restrict members in ways the
+	// comparison does not follow; a schema with any of them is refused.
+	If                    any `yaml:"if"`
+	Then                  any `yaml:"then"`
+	Else                  any `yaml:"else"`
+	Not                   any `yaml:"not"`
+	PatternProperties     any `yaml:"patternProperties"`
+	DependentSchemas      any `yaml:"dependentSchemas"`
+	UnevaluatedProperties any `yaml:"unevaluatedProperties"`
+}
+
+// unmodeled reports whether the schema uses a keyword the comparison does
+// not follow.
+func (d schemaDoc) unmodeled() bool {
+	return d.If != nil || d.Then != nil || d.Else != nil || d.Not != nil ||
+		d.PatternProperties != nil || d.DependentSchemas != nil || d.UnevaluatedProperties != nil
 }
 
 // UnmarshalYAML decodes a schema, keeping additionalProperties only when it
@@ -456,12 +472,17 @@ func (d *schemaDoc) UnmarshalYAML(n *yaml.Node) error {
 		return err
 	}
 	*d = schemaDoc(out.plain)
-	if out.AdditionalProperties.Kind == yaml.ScalarNode && out.AdditionalProperties.Value == "true" {
+	ap := &out.AdditionalProperties
+	// A YAML alias stands for the node it names.
+	for ap.Kind == yaml.AliasNode && ap.Alias != nil {
+		ap = ap.Alias
+	}
+	if ap.Kind == yaml.ScalarNode && ap.Value == "true" {
 		d.OpenMap = true
 	}
-	if out.AdditionalProperties.Kind == yaml.MappingNode {
+	if ap.Kind == yaml.MappingNode {
 		var v schemaDoc
-		if err := out.AdditionalProperties.Decode(&v); err != nil {
+		if err := ap.Decode(&v); err != nil {
 			return err
 		}
 		d.AdditionalProperties = &v
@@ -498,7 +519,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		return specProperty{}, false
 	}
 	d, ok := alternativesAsParts(d)
-	if !ok {
+	if !ok || d.unmodeled() {
 		return specProperty{}, false
 	}
 	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0}
@@ -525,7 +546,8 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 			return specProperty{}, false
 		}
 		out.items, out.inline, out.array = item.ref, item.inline, true
-		out.itemReadOnly = item.readOnly
+		// Read-only items of items are read-only items too.
+		out.itemReadOnly = item.readOnly || item.itemReadOnly
 	}
 	if len(d.Properties) > 0 || (len(d.AllOf) > 1 && objectParts(d.AllOf)) ||
 		(d.Ref != "" && len(d.AllOf) > 0 && objectParts(d.AllOf)) {
@@ -560,9 +582,30 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 			out.itemReadOnly, out.isMap = resolved.itemReadOnly, resolved.isMap
 		}
 	}
+	// A map and named members in different parts (or a referenced map with
+	// members beside the reference): one attribute cannot model both.
+	hasMap, hasNamed := out.isMap, len(d.Properties) > 0
+	if out.ref != "" && !out.array {
+		if props, ok := s.properties(out.ref); ok && len(props) > 0 {
+			hasNamed = true
+		}
+	}
+	if out.ref != "" && out.isMap {
+		hasMap = true
+	}
 	for _, part := range d.AllOf {
 		p, ok := s.property(part, depth+1)
 		if !ok {
+			return specProperty{}, false
+		}
+		if p.isMap {
+			hasMap = true
+		} else if m := p.members(); m != nil && !p.array {
+			if props, ok := s.propertiesOf(*m); ok && len(props) > 0 {
+				hasNamed = true
+			}
+		}
+		if hasMap && hasNamed {
 			return specProperty{}, false
 		}
 		out.readOnly = out.readOnly || p.readOnly
@@ -582,6 +625,9 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		case len(d.AllOf) == 1 && out.inline == nil:
 			out.inline = p.inline
 		}
+	}
+	if hasMap && hasNamed {
+		return specProperty{}, false
 	}
 	return out, true
 }
@@ -645,28 +691,32 @@ func (s openAPISpec) propertiesOf(doc schemaDoc) (map[string]specProperty, bool)
 // owner of the first component they are reached through.
 func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]specProperty, bool) {
 	out := map[string]specProperty{}
-	var walk func(d schemaDoc, owner string, depth int) bool
-	walk = func(d schemaDoc, owner string, depth int) bool {
+	// ro is set inside a read-only schema: every member of it is read-only.
+	var walk func(d schemaDoc, owner string, depth int, ro bool) bool
+	walk = func(d schemaDoc, owner string, depth int, ro bool) bool {
 		if depth > 16 {
 			return false
 		}
 		d, ok := alternativesAsParts(d)
-		if !ok {
+		if !ok || d.unmodeled() || d.AdditionalProperties != nil || d.OpenMap {
+			// A schema whose members are a map's values, or that adds or
+			// restricts members in ways not followed here, is not compared.
 			return false
 		}
+		ro = ro || d.ReadOnly
 		if d.Ref != "" {
 			inner, ok := s.schemas[refName(d.Ref)]
 			o := owner
 			if o == "" {
 				o = s.canonical(refName(d.Ref))
 			}
-			if !ok || !walk(inner, o, depth+1) {
+			if !ok || !walk(inner, o, depth+1, ro) {
 				return false
 			}
 			// Members beside the reference count too.
 		}
 		for _, part := range d.AllOf {
-			if !walk(part, owner, depth+1) {
+			if !walk(part, owner, depth+1, ro) {
 				return false
 			}
 		}
@@ -675,6 +725,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 			if !ok {
 				return false
 			}
+			prop.readOnly = prop.readOnly || ro
 			prop.owner = owner
 			// A property repeated across allOf parts keeps every restriction.
 			if prev, seen := out[p]; seen {
@@ -704,7 +755,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 		}
 		return true
 	}
-	if !walk(doc, owner, 0) {
+	if !walk(doc, owner, 0, false) {
 		return nil, false
 	}
 	return out, true
@@ -1044,7 +1095,11 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 		label = w.spec.canonical(prop.items)
 		props, ok = w.spec.properties(prop.items)
 	case prop.array:
-		return // an array of scalars
+		// An array of scalars: only its items' read-only flag to check.
+		if prop.itemReadOnly && a.configurable {
+			w.t.Errorf("%s: the items of %s are read-only in the spec but %q is configurable", typeName, key, a.name)
+		}
+		return
 	case prop.inline != nil && (len(prop.inline.AllOf) > 0 || prop.inline.Ref != ""):
 		// A composition, or a reference with members of its own beside it:
 		// the union of every part, keyed by the parent.
@@ -1456,5 +1511,90 @@ func Test_schemaMembers_mapOfObjects(t *testing.T) {
 	}, nil)
 	if _, ok := members["headers"].children["value"]; !ok {
 		t.Errorf("expected the map's object members, found %+v", members["headers"])
+	}
+}
+
+// Shapes the comparison cannot follow are refused rather than passed: a
+// conditional schema, a map composed with named members, a read-only or
+// map-valued root, and read-only items of items reach the result; a YAML
+// alias stands for the schema it names.
+func Test_specResolver_refusesUnfollowed(t *testing.T) {
+	var doc struct {
+		Schemas map[string]schemaDoc `yaml:"schemas"`
+	}
+	const fixture = `
+schemas:
+  Header: &header
+    type: object
+    properties:
+      v: {type: string}
+  StringMap:
+    type: object
+    additionalProperties: {type: string}
+  Conditional:
+    type: object
+    properties:
+      start: {type: integer}
+    if: {properties: {start: {const: 443}}}
+    then: {properties: {inclusive: {type: boolean}}}
+  ComposedMap:
+    allOf:
+      - $ref: '#/components/schemas/StringMap'
+      - type: object
+        properties:
+          reserved: {type: string, readOnly: true}
+  MapRoot:
+    type: object
+    additionalProperties: {type: object, properties: {x: {type: string}}}
+  ReadOnlyPart:
+    readOnly: true
+    type: object
+    properties:
+      name: {type: string}
+  Update:
+    allOf:
+      - $ref: '#/components/schemas/ReadOnlyPart'
+  Holder:
+    type: object
+    properties:
+      conditional: {$ref: '#/components/schemas/Conditional'}
+      composedMap: {$ref: '#/components/schemas/ComposedMap'}
+      refMapWithMember:
+        allOf:
+          - $ref: '#/components/schemas/StringMap'
+        properties:
+          reserved: {type: string}
+      aliased:
+        type: object
+        additionalProperties: *header
+      groups:
+        type: object
+        additionalProperties:
+          type: array
+          items: {type: string, readOnly: true}
+`
+	if err := yaml.Unmarshal([]byte(fixture), &doc); err != nil {
+		t.Fatal(err)
+	}
+	s := openAPISpec{schemas: doc.Schemas}
+	for _, name := range []string{"Conditional", "MapRoot"} {
+		if _, ok := s.properties(name); ok {
+			t.Errorf("%s: expected the schema refused", name)
+		}
+	}
+	if props, ok := s.properties("Update"); !ok || !props["name"].readOnly {
+		t.Errorf("Update: expected name read-only through its read-only part, found %+v (%v)", props["name"], ok)
+	}
+	holder := s.schemas["Holder"]
+	for _, name := range []string{"conditional", "composedMap", "refMapWithMember"} {
+		if _, ok := s.property(holder.Properties[name], 0); ok {
+			t.Errorf("%s: expected the property refused", name)
+		}
+	}
+	if p, ok := s.property(holder.Properties["aliased"], 0); !ok || !p.isMap || p.inline == nil {
+		t.Errorf("aliased: expected a map of the aliased object, found %+v (%v)", p, ok)
+	}
+	if p, ok := s.property(holder.Properties["groups"], 0); !ok || !p.itemReadOnly {
+		t.Errorf("groups: expected read-only items of items, found %+v (%v)", p, ok)
 	}
 }
