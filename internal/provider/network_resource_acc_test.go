@@ -301,6 +301,22 @@ func (c groupGetsResource) CheckPlan(ctx context.Context, _ plancheck.CheckPlanR
 	_, resp.Error = testClient().Groups.Update(ctx, *c.group, api.GroupRequest{Name: c.name, Resources: &resources})
 }
 
+// testGroupListings is how many times the group lists the resource.
+func testGroupListings(t *testing.T, groupID, resourceID string) int {
+	t.Helper()
+	g, err := testClient().Groups.Get(context.Background(), groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, res := range g.Resources {
+		if res.Id == resourceID {
+			n++
+		}
+	}
+	return n
+}
+
 // Test_NetworkResource_EmptyGroups: groups = [] removes the resource from
 // every group, also from one that lists it twice.
 func Test_NetworkResource_EmptyGroups(t *testing.T) {
@@ -340,9 +356,8 @@ resource "netbird_group" "%[1]s" {
 				ExpectError: regexp.MustCompile(`Null Set Value`),
 			},
 			{
-				// A group listing the resource twice keeps it after one
-				// update (#113): the apply reports it, and the next apply
-				// removes the second entry.
+				// A group listing the resource twice (#113) would keep
+				// pointing at it after a delete: the destroy is refused.
 				PreConfig: func() {
 					res, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), createdID)
 					if err != nil {
@@ -357,23 +372,29 @@ resource "netbird_group" "%[1]s" {
 						t.Fatal(err)
 					}
 				},
+				Config:      group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", fmt.Sprintf("[netbird_group.%s.id]", rName), rName),
+				Destroy:     true,
+				ExpectError: regexp.MustCompile(`Network resource listed twice in a group`),
+			},
+			{
+				// The resource and both entries survived the refused destroy.
+				// The update keeps it in that group after one update: the
+				// apply reports it, and the next apply removes the second entry.
+				PreConfig: func() {
+					if _, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), createdID); err != nil {
+						t.Fatalf("expected the resource to survive the refused destroy: %v", err)
+					}
+					if n := testGroupListings(t, groupID, createdID); n != 2 {
+						t.Fatalf("expected the group to list the resource twice after the refused destroy, found %d", n)
+					}
+				},
 				Config:      group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", "[]", rName),
 				ExpectError: regexp.MustCompile(`Network resource groups differ after the update`),
 			},
 			{
 				// The first apply removed exactly one of the two entries.
 				PreConfig: func() {
-					g, err := testClient().Groups.Get(context.Background(), groupID)
-					if err != nil {
-						t.Fatal(err)
-					}
-					n := 0
-					for _, res := range g.Resources {
-						if res.Id == createdID {
-							n++
-						}
-					}
-					if n != 1 {
+					if n := testGroupListings(t, groupID, createdID); n != 1 {
 						t.Fatalf("expected the group to list the resource once after the first apply, found %d", n)
 					}
 				},

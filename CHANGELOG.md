@@ -79,7 +79,9 @@ it is based on.
   update keeps the groups the resource has when it reads them just before writing, including ones
   a `netbird_group` adds, instead of removing them; `[]` removes all. A group that lists the
   resource more than once keeps it after an apply, which reports it; each apply removes one entry
-  (#113), and a destroy is refused until no group lists it twice. A null element in `groups` is refused at plan time (#55; upstream
+  (#113), and a destroy is refused while the read just before the delete shows a group listing it
+  twice, or fails. Both see the groups at one moment, so a change in NetBird between that read and
+  the write is not caught. A null element in `groups` is refused at plan time (#55; upstream
   [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
   [#156](https://github.com/netbirdio/terraform-provider-netbird/issues/156),
   [#230](https://github.com/netbirdio/terraform-provider-netbird/issues/230)).

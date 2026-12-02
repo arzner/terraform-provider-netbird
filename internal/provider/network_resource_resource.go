@@ -94,7 +94,7 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group; a group that lists the resource more than once keeps it until each entry is removed, one per apply, and the apply reports it (#113); a destroy is refused while a group lists it twice, since the delete would leave that group pointing at a deleted resource. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
+				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group; a group that lists the resource more than once keeps it until each entry is removed, one per apply, and the apply reports it (#113); a destroy is refused while a group lists it twice when it reads the resource just before deleting it, since the delete would leave that group pointing at a deleted resource. Both checks see the groups at one moment: a group attached in NetBird between that read and the write is detached by an update, and one listing the resource twice from then on is not caught by the destroy. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -295,16 +295,23 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 	// The delete removes one entry per group (#113): a group that lists the
 	// resource twice would keep pointing at a deleted resource, and NetBird
 	// then refuses to delete that group. Such a group is reported while the
-	// resource still exists. A failed read is left to the delete.
-	if live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString()); err == nil {
-		if dup := duplicateGroupIDs(live.Groups); len(dup) > 0 {
-			resp.Diagnostics.AddError("Network resource listed twice in a group",
-				fmt.Sprintf("The groups %v list this resource more than once, and deleting it would leave them pointing at a deleted resource (#113). Nothing was deleted; remove the extra entries in NetBird, or apply groups = [] once per extra entry, then destroy again.", dup))
+	// resource still exists. A resource already gone needs no delete; any
+	// other failed read leaves the resource and the state as they are.
+	live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
+	if err != nil {
+		if strings.Contains(err.Error(), "not found") {
 			return
 		}
+		resp.Diagnostics.AddError("Error reading NetworkResource before deleting it", err.Error()+". Nothing was deleted.")
+		return
+	}
+	if dup := duplicateGroupIDs(live.Groups); len(dup) > 0 {
+		resp.Diagnostics.AddError("Network resource listed twice in a group",
+			fmt.Sprintf("The groups %v list this resource more than once, and deleting it would leave them pointing at a deleted resource (#113). Nothing was deleted; remove the extra entries in NetBird, or apply groups = [] once per extra entry, then destroy again.", dup))
+		return
 	}
 
-	err := r.client.Networks.Resources(data.NetworkId.ValueString()).Delete(ctx, data.Id.ValueString())
+	err = r.client.Networks.Resources(data.NetworkId.ValueString()).Delete(ctx, data.Id.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error deleting NetworkResource", err.Error())
 	}

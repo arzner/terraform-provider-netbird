@@ -14,15 +14,18 @@ import (
 )
 
 // A group that lists the resource twice keeps one entry after the delete
-// (#113): the delete is refused before it is sent. Otherwise it goes ahead.
+// (#113): the delete is refused before it is sent, and so it is when the
+// read fails. Otherwise it goes ahead.
 func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		groups     string
+		groups     string // "" answers the read with 503
 		wantDelete bool
+		wantError  bool
 	}{
-		"listed twice": {`[{"id":"g1","name":"a"},{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false},
-		"listed once":  {`[{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, true},
+		"listed twice": {`[{"id":"g1","name":"a"},{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false, true},
+		"listed once":  {`[{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, true, false},
+		"read failed":  {"", false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			deleted := false
@@ -34,6 +37,16 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path != "/api/networks/n1/resources/r1" {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+					return
+				}
+				if tc.groups == "" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"message":"unavailable","code":503}`)
+					return
+				}
 				_, _ = io.WriteString(w, `{"id":"r1","name":"r","type":"subnet","address":"10.0.0.0/24","enabled":true,"groups":`+tc.groups+`}`)
 			}))
 			defer srv.Close()
@@ -56,7 +69,7 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 			if deleted != tc.wantDelete {
 				t.Fatalf("expected delete sent %v, found %v (%v)", tc.wantDelete, deleted, resp.Diagnostics)
 			}
-			if resp.Diagnostics.HasError() == tc.wantDelete {
+			if resp.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
 			}
 		})
