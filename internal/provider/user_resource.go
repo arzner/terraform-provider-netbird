@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -118,6 +119,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"is_current": schema.BoolAttribute{
 				// No UseStateForUnknown: it depends on the token of the run,
@@ -132,7 +134,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, and refuses to update such a user, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, sent as configured and planned again after the next read. Without it, an update of such a user is refused, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
@@ -293,13 +295,13 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		resp.Diagnostics.AddError("Error reading User", err.Error())
 		return
 	}
-	if !blockReported(live) {
+	if !blockReported(live) && config.IsBlocked.IsNull() {
 		// The flag goes out with every change, and the answer comes from the
 		// same incomplete listing: an update could unblock a blocked user
-		// unseen, or store a flag it then reads back wrong.
-		resp.Diagnostics.AddError("User not fully reported",
+		// unseen. A configured flag is the operator's choice and is sent.
+		resp.Diagnostics.AddAttributeError(path.Root("is_blocked"), "User not fully reported",
 			"NetBird did not report this user's block flag: with an external identity provider it lists users the provider does not return, such as service users, as unblocked (#112). "+
-				"An update sends the block flag with every change and could unblock the user, so nothing was written. Change the user in NetBird until #112 is fixed.")
+				"An update sends the block flag with every change and could unblock the user, so nothing was written. Configure is_blocked, or change the user in NetBird until #112 is fixed.")
 		return
 	}
 	// The caller passes the check above with its profile still left out.
@@ -356,13 +358,13 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	if config.Role.IsNull() {
 		userReq.Role = live.Role
-		// NetBird can hold a role it does not accept in a write, such as
-		// "unknown" from an invitation with an unrecognized role.
-		if !slices.Contains(userRoles, live.Role) {
-			resp.Diagnostics.AddAttributeError(path.Root("role"), "Role not accepted by NetBird",
-				"NetBird holds a role for this user that it refuses in an update, and the update sends the role with every change. Nothing was written; configure a supported role.")
-			return
-		}
+	}
+	// NetBird can hold a role it does not accept in a write, such as
+	// "unknown" from an invitation with an unrecognized role.
+	if !slices.Contains(userRoles, userReq.Role) {
+		resp.Diagnostics.AddAttributeError(path.Root("role"), "Role not accepted by NetBird",
+			"The update would send a role NetBird refuses, such as one it holds for this user from an invitation, and the update sends the role with every change. Nothing was written; configure a supported role.")
+		return
 	}
 	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), userReq)
 
@@ -372,13 +374,14 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 
 	// The answer comes from a new listing, which can leave the user out
-	// even though the read before the write had it; read once more.
+	// even though the read before the write had it; read once more. A
+	// configured flag was sent and NetBird stores it, so it is known.
 	if !blockReported(user) {
 		again, err := findUser(ctx, r.client, data.Id.ValueString())
 		if err == nil {
 			user = again // the latest the server reported
 		}
-		if err != nil || !blockReported(user) {
+		if !blockReported(user) && config.IsBlocked.IsNull() {
 			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 			detail := "NetBird took the update, but its answer did not report the user's block flag (#112), and "
@@ -392,12 +395,6 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 			return
 		}
 	}
-	// The answer can leave out the caller's profile even when the read before
-	// the write had it. The write does not change name, email or issue
-	// method, so they are as that read reported them.
-	if (user.Issued == nil || *user.Issued == "") && live.Issued != nil && *live.Issued != "" {
-		user.Name, user.Email, user.Issued = live.Name, live.Email, live.Issued
-	}
 	// The answer comes from a fresh listing: another writer or the identity
 	// provider can have changed the user since the read. The write is
 	// stored either way, so the state takes the answer and the mismatch is
@@ -406,6 +403,9 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	if !blockReported(user) {
+		data.IsBlocked = types.BoolValue(userReq.IsBlocked)
 	}
 	for _, f := range []struct {
 		name         string
@@ -485,16 +485,14 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 			resp.Diagnostics.AddAttributeError(path.Root("role"), "A service user cannot be an owner",
 				"NetBird refuses the owner role for a service user; choose another role.")
 		}
-		// A user whose profile NetBird did not report (#112) read with an
-		// empty issue method, and the answer to an update can report it
-		// again. A regular user's name and email come from the identity
+		// The answer to an update comes from a new listing, which can report
+		// a profile the read before left out (#112), or leave out one it had:
+		// the issue method is known only after an update. A regular user's name and email come from the identity
 		// provider and the answer to an update can report others (a profile
 		// reported again, or renamed there), so left out they are known only
 		// after an update; a service user's come from NetBird's store.
 		if !req.Plan.Raw.Equal(req.State.Raw) {
-			if state.Issued.IsNull() || state.Issued.ValueString() == "" {
-				resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("issued"), types.StringUnknown())...)
-			}
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("issued"), types.StringUnknown())...)
 			if !state.IsServiceUser.ValueBool() {
 				if config.Name.IsNull() {
 					resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("name"), types.StringUnknown())...)
@@ -685,7 +683,9 @@ func staleUserPlan(ctx context.Context, plan, state, current UserModel) diag.Dia
 		{"auto_groups", plan.AutoGroups, state.AutoGroups, current.AutoGroups},
 		{"is_blocked", plan.IsBlocked, state.IsBlocked, current.IsBlocked},
 	} {
-		if f.plan.IsUnknown() || f.state.IsNull() || !same(f.plan, f.state) || same(f.state, f.current) {
+		// A value the server did not report (a block flag, #112) is not
+		// known to have changed.
+		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || !same(f.plan, f.state) || same(f.state, f.current) {
 			continue
 		}
 		d.AddAttributeError(path.Root(f.name), "User changed after the plan",

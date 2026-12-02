@@ -421,14 +421,23 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		},
 		{
 			name: "an answer that stays incomplete is not verified", issued: "api", afterWrite: "none",
-			configure: func(values map[string]tftypes.Value) {
-				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
-			},
-			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
 			wantError: "User updated, but not verified",
 			// The read after the answer reports other groups: it is the
 			// latest, so the state takes it.
 			wantState: map[string]string{"role": "admin", "auto_groups": `["c"]`},
+		},
+		{
+			// The configured flag was sent and NetBird stores it: known
+			// though the answer and the read after it leave it out. The read
+			// reports other groups, which is reported.
+			name: "a configured block flag is known after an incomplete answer", issued: "api", afterWrite: "none",
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantError: "User updated, but its auto_groups differs",
+			wantState: map[string]string{"is_blocked": "true", "role": "admin", "auto_groups": `["c"]`},
 		},
 		{
 			name: "a refused read after an incomplete answer is not verified", issued: "api", afterWrite: "denied",
@@ -440,14 +449,14 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		{
 			// The caller: NetBird refuses a blocked one, so its flag is known.
 			// An admin changing its own groups; the answer leaves out its
-			// profile, which the read before the write had, and the write
-			// does not change.
+			// profile, which the read before the write had. The name left out
+			// is planned unknown, and the state takes the answer.
 			name: "the caller's groups are written though the answer is incomplete", issued: "api", current: true, regular: true, afterWrite: "retry",
 			configure: func(values map[string]tftypes.Value) {
 				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
 			},
 			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
-			wantState: map[string]string{"name": "ci", "issued": "api", "role": "admin", "auto_groups": `["c"]`, "is_blocked": "false"},
+			wantState: map[string]string{"name": "", "issued": "<null>", "role": "admin", "auto_groups": `["c"]`, "is_blocked": "false"},
 		},
 		{
 			// A caller not fully reported is written too.
@@ -517,25 +526,27 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		},
 		{
 			// Imported unreported: the flag is null in state, the configured
-			// false planned; the update refuses before writing.
-			name: "a null block flag planned from the configuration is not written", issued: "", nullBlock: true,
+			// false planned and sent, and known after the write.
+			name: "a null block flag planned from the configuration is written", issued: "", nullBlock: true,
 			configure: func(values map[string]tftypes.Value) {
 				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
 			},
-			wantError: "User not fully reported",
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			wantState: map[string]string{"is_blocked": "false", "role": "admin"},
 		},
 		{
 			name: "a user not fully reported is not written", issued: "",
 			wantError: "User not fully reported",
 		},
 		{
-			// Even a configured flag: the answer would come from the same
-			// incomplete listing.
-			name: "a configured block flag does not lift the refusal", issued: "",
+			// A configured flag is the operator's choice: sent, and known
+			// after the write though the server reports it unblocked.
+			name: "a configured block flag lifts the refusal", issued: "", blocked: true,
 			configure: func(values map[string]tftypes.Value) {
-				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
 			},
-			wantError: "User not fully reported",
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantState: map[string]string{"is_blocked": "true", "role": "admin"},
 		},
 	}
 	for _, c := range cases {

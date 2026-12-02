@@ -12,6 +12,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -434,6 +435,31 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_user." + rName
 	var createdID string
+	config := func(email, role string) string {
+		return fmt.Sprintf(`resource "netbird_user" %q {
+  name  = %q
+  email = %q
+  role  = %q
+}`, rName, rName, email, role)
+	}
+	email := rName + "@example.com"
+	// onServer checks the user NetBird holds: still the one created, with
+	// its email and role.
+	onServer := func(*terraform.State) error {
+		users, err := testClient().Users.List(context.Background())
+		if err != nil {
+			return err
+		}
+		for _, u := range users {
+			if u.Id == createdID {
+				if u.IsServiceUser == nil || *u.IsServiceUser || u.Role != "user" || u.Email != email {
+					return fmt.Errorf("expected a regular user with role user and email %s, found %+v", email, u)
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("user %s is not on the server", createdID)
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -443,30 +469,29 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 				Config: fmt.Sprintf(`resource "netbird_user" %q {
   name  = %q
   email = %q
-}`, rName, rName, rName+"@example.com"),
+}`, rName, rName, email),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "is_service_user", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "role", "user"),
 					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "0"),
-					func(*terraform.State) error {
-						users, err := testClient().Users.List(context.Background())
-						if err != nil {
-							return err
-						}
-						for _, u := range users {
-							if u.Id == createdID {
-								if u.IsServiceUser == nil || *u.IsServiceUser || u.Role != "user" || u.Email != rName+"@example.com" {
-									return fmt.Errorf("expected a regular user with role user and email %s@example.com, found %+v", rName, u)
-								}
-								return nil
-							}
-						}
-						return fmt.Errorf("user %s is not on the server", createdID)
-					},
+					onServer,
 				),
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// NetBird cannot change an email: the change is refused with
+				// the role change beside it, and nothing is written.
+				Config:      config(rName+"-new@example.com", "admin"),
+				ExpectError: regexp.MustCompile("Email cannot be changed"),
+			},
+			{
+				Config: config(email, "user"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					onServer,
+				),
+			},
 		},
 	})
 }
@@ -568,9 +593,9 @@ resource "netbird_user" "owner" {
 }
 
 // A user imported while NetBird does not report its block flag (#112) has
-// it null; configuring is_blocked = false alone plans an update, which is
-// refused before anything is written, and the data source reads the flag
-// and status as null too. An external identity provider is needed for
+// it null; configuring is_blocked = false alone plans an update, which
+// sends the configured flag and keeps it as sent, and the data source reads
+// the flag and status as null too. An external identity provider is needed for
 // that, so a server stand-in reports the user as NetBird's fallback does.
 func Test_User_UnreportedBlockFlag(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
@@ -598,7 +623,14 @@ func Test_User_UnreportedBlockFlag(t *testing.T) {
 			_, _ = io.WriteString(w, `{}`)
 			return
 		}
-		writes = append(writes, r.Method+" "+r.URL.Path)
+		b, _ := io.ReadAll(r.Body)
+		writes = append(writes, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(b)))
+		if r.Method == http.MethodPut && r.URL.Path == "/api/users/u1" {
+			// The answer comes from the same incomplete listing.
+			_, _ = io.WriteString(w, `{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":[],`+
+				`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"","last_login":"0001-01-01T00:00:00Z"}`)
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = io.WriteString(w, `{"message":"unexpected","code":400}`)
 	}))
@@ -658,17 +690,25 @@ resource "netbird_user" "ci" {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction("netbird_user.ci", plancheck.ResourceActionUpdate),
 				}},
-				ExpectError: regexp.MustCompile(`User not fully reported`),
+				// The next read leaves the flag out again (#112).
+				ExpectNonEmptyPlan: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("netbird_user.ci", "is_blocked", "false"),
+					func(*terraform.State) error {
+						mu.Lock()
+						defer mu.Unlock()
+						want := []string{`PUT /api/users/u1 {"auto_groups":[],"is_blocked":false,"role":"user"}`}
+						if !slices.Equal(writes, want) {
+							return fmt.Errorf("expected %v, found %v", want, writes)
+						}
+						return nil
+					},
+				),
 			},
 			{
-				// Nothing was written; the destroy that follows deletes it.
-				PreConfig: func() {
-					mu.Lock()
-					defer mu.Unlock()
-					if len(writes) != 0 {
-						t.Fatalf("expected no write, found %v", writes)
-					}
-				},
+				// The flag is unreported again on the next read, so the
+				// configured one is planned again; the destroy that follows
+				// deletes the user.
 				Config:             user,
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,

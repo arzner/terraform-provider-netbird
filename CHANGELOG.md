@@ -104,10 +104,12 @@ it is based on.
   (#112): the flag (and `status`) then reads as null, in the resource and the
   `netbird_user` data source, except for the user the provider
   authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
-  an update of such a user is refused instead of unblocking it unseen, and when the answer to an
-  update leaves the flag out and a new read cannot establish it either, the apply reports the
-  update as not verified. For such a user the issue method is known only after an update, since its
-  answer can report it again; a regular user's name and email, left out, are known only after
+  an update of such a user is refused instead of unblocking it unseen, unless `is_blocked` is
+  configured: the configured flag is sent and kept as sent, and planned again on the next read,
+  which leaves it out again. When the answer to an
+  update leaves an unconfigured flag out and a new read cannot establish it either, the apply reports the
+  update as not verified. The issue method is known only after an update, since its
+  answer can report it again or leave it out; a regular user's name and email, left out, are known only after
   any update, since they come from the identity provider. For the caller not fully reported, a
   planned regular user's name or email (configured, or kept by `ignore_changes`) is refused, since
   NetBird's fallback cannot confirm it. While the profile is not reported, the plan compares a
@@ -115,7 +117,7 @@ it is based on.
   (#112). When the answer to an update reports another name, email, role, groups or block flag
   than planned (changed meanwhile by another writer or the identity provider), the state takes
   the answer and the apply reports it. An update of a user holding a role NetBird refuses in a
-  write, such as `unknown` from an invitation, is refused unless `role` is configured. Blocking the account owner is refused at plan
+  write, such as `unknown` from an invitation, is refused unless a supported `role` is configured. Blocking the account owner is refused at plan
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.
