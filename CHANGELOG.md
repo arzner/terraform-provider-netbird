@@ -76,8 +76,9 @@ it is based on.
 
 - `netbird_dns_zone`: changing `domain` replaces the zone instead of planning an update the
   server refuses. The server deletes the old zone's records; a `netbird_dns_record` whose
-  `zone_id` refers to the zone is created again in the new zone when its name lies within the new
-  domain, other records are lost. For values known at plan time, these create rules are
+  `zone_id` refers to the zone is created again in the new zone when the same apply replaces it
+  (check the plan: `-target` or `ignore_changes` can leave it out) and its name lies within the new
+  domain, spelled with the same case; other records are lost. For values known at plan time, these create rules are
   checked before the old zone is deleted: the domain format (no wildcard or trailing dot), a name
   of at most 255 bytes, and at least one distribution group. Whether the new domain is free and
   the groups exist is checked only by the server; `lifecycle { create_before_destroy = true }`

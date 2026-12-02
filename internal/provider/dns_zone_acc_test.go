@@ -139,8 +139,8 @@ func Test_DNSZone_DomainReplaces(t *testing.T) {
 				ExpectError: regexp.MustCompile(`Invalid zone domain`),
 			},
 			{
-				// So do no groups, an empty set, a null group and a name the
-				// server refuses, on a replacement.
+				// So do no groups, an empty set, a null or empty group and a
+				// name the server refuses, on a replacement.
 				Config:      strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), "", 1),
 				ExpectError: regexp.MustCompile(`Distribution groups required`),
 			},
@@ -150,7 +150,11 @@ func Test_DNSZone_DomainReplaces(t *testing.T) {
 			},
 			{
 				Config:      strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), "distribution_groups = [null]", 1),
-				ExpectError: regexp.MustCompile(`Null Set Value|null`),
+				ExpectError: regexp.MustCompile(`(?s)Null Set Value.*distribution_groups`),
+			},
+			{
+				Config:      strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("distribution_groups = [%q]", e2eGroupAllID()), `distribution_groups = [""]`, 1),
+				ExpectError: regexp.MustCompile(`(?s)Invalid Attribute Value Length.*distribution_groups`),
 			},
 			{
 				Config:      strings.Replace(testDNSRecordResource(zoneName, "after.local", rName, "www", "A", "192.168.1.1", 300), fmt.Sprintf("name                = %q", zoneName), fmt.Sprintf("name                = %q", strings.Repeat("n", 256)), 1),
