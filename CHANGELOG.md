@@ -81,7 +81,8 @@ it is based on.
 - `netbird_user`: a change the API cannot make is no longer planned as an update that is silently
   lost or as a replacement that deletes the user and its tokens. NetBird does not change a user's
   name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
-  for a value known only at apply, by the update before it writes (#56). For a service user under
+  for a value known only at apply, by the update before it writes (#56); only `-replace` with `ignore_changes` on `name` hides
+  the new name from the provider, and so still replaces the user. For a service user under
   another name or a user of the other kind, declare a new `netbird_user`; a regular user's name
   comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
   out, a new user is a regular user and an existing one, such as an imported identity provider
@@ -96,8 +97,9 @@ it is based on.
   changed after the plan; what the configuration leaves out is sent as the server has it then.
   With an external identity provider, NetBird does not report the block flag of users the provider
   does not return, such as service users, and lists them as unblocked and active (#112): since the update request always carries the flag,
-  an update of such a user is refused instead of unblocking it unseen, and an update whose answer
-  leaves the flag out is reported as not verified. Blocking the account owner is refused at plan
+  an update of such a user is refused instead of unblocking it unseen, and when the answer to an
+  update leaves the flag out and a new read cannot establish it either, the apply reports the
+  update as not verified. Blocking the account owner is refused at plan
   time. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.

@@ -147,7 +147,8 @@ func Test_user_modifyPlanNameEmail(t *testing.T) {
 		"unreported name and email": {with(object("", "", false), "issued", tftypes.NewValue(tftypes.String, "")), object("alice", "a@example.com", false), ""},
 		// A service user's name is reported even then: a rename is refused
 		// at plan time, also under -replace, which skips the update.
-		"unreported service user renamed": {with(object("ci", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci2", nil, true), "Name cannot be changed"},
+		"unreported service user renamed":       {with(object("ci", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci2", nil, true), "Name cannot be changed"},
+		"unreported unnamed service user named": {with(object("", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci", nil, true), "Name cannot be changed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := resource.ModifyPlanRequest{
@@ -366,9 +367,14 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		configure func(values map[string]tftypes.Value)
 		wantBody  string // "" expects no write
 		wantError string
-		// afterWrite is what the answer to the write and every later read
-		// report as the issue method; nil keeps issued.
-		afterWrite *string
+		// afterWrite is how complete the answer to the write and the reads
+		// after it are: "" both complete; "retry" an incomplete answer and
+		// a complete read; "none" both incomplete; "denied" an incomplete
+		// answer and a refused read. Incomplete leaves out the issue method
+		// and reads as unblocked, as NetBird's fallback does (#112).
+		afterWrite string
+		// wantState is what the state must end with, by attribute.
+		wantState map[string]string
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -376,13 +382,28 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		},
 		{
 			// The listing that answers the write leaves the user out, but a
-			// new read has it again.
-			name: "an incomplete answer is read again", issued: "api", afterWrite: valPtr(""),
-			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			// new read has it again: the state takes the read.
+			name: "an incomplete answer is read again", issued: "api", afterWrite: "retry",
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantState: map[string]string{"is_blocked": "true", "issued": "api", "role": "admin"},
 		},
 		{
-			name: "an answer that stays incomplete is not verified", issued: "api", afterWrite: valPtr("none"),
-			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`, wantError: "User updated, but not verified",
+			name: "an answer that stays incomplete is not verified", issued: "api", afterWrite: "none",
+			configure: func(values map[string]tftypes.Value) {
+				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
+			},
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":true,"role":"admin"}`,
+			wantError: "User updated, but not verified",
+			wantState: map[string]string{"role": "admin"},
+		},
+		{
+			name: "a refused read after an incomplete answer is not verified", issued: "api", afterWrite: "denied",
+			wantBody:  `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+			wantError: "User updated, but not verified",
+			wantState: map[string]string{"role": "admin"},
 		},
 		{
 			name: "a user not fully reported is not written", issued: "",
@@ -407,16 +428,23 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			live := `{"id":"u1","name":"ci","email":"","role":"user","status":"active",` + issued +
 				`"auto_groups":["b","a"],"is_service_user":true,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
 			var bodies []string
-			// incomplete drops the issue method from a user.
-			incomplete := func(u string) string { return strings.Replace(u, issued, "", 1) }
+			// incomplete is NetBird's fallback for a user: no issue method,
+			// unblocked.
+			incomplete := func(u string) string {
+				return strings.Replace(strings.Replace(u, issued, "", 1), `"is_blocked":true`, `"is_blocked":false`, 1)
+			}
+			// answer is the user after the write: the new role and block flag.
+			answer := ""
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				answer := strings.Replace(live, `"role":"user"`, `"role":"admin"`, 1)
 				if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
 					switch {
 					case len(bodies) == 0:
 						_, _ = io.WriteString(w, "["+live+"]")
-					case c.afterWrite != nil && *c.afterWrite == "none":
+					case c.afterWrite == "denied":
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `{"message":"permission denied","code":403}`)
+					case c.afterWrite == "none":
 						_, _ = io.WriteString(w, "["+incomplete(answer)+"]")
 					default:
 						_, _ = io.WriteString(w, "["+answer+"]")
@@ -424,9 +452,14 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 					return
 				}
 				b, _ := io.ReadAll(r.Body)
-				bodies = append(bodies, r.Method+" "+r.URL.Path+" "+strings.TrimSpace(string(b)))
-				if c.afterWrite != nil {
-					answer = incomplete(answer)
+				body := strings.TrimSpace(string(b))
+				bodies = append(bodies, r.Method+" "+r.URL.Path+" "+body)
+				answer = strings.Replace(live, `"role":"user"`, `"role":"admin"`, 1)
+				answer = strings.Replace(answer, `"is_blocked":`+strconv.FormatBool(c.blocked),
+					`"is_blocked":`+strconv.FormatBool(strings.Contains(body, `"is_blocked":true`)), 1)
+				if c.afterWrite != "" {
+					_, _ = io.WriteString(w, incomplete(answer))
+					return
 				}
 				_, _ = io.WriteString(w, answer)
 			}))
@@ -488,13 +521,20 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				if !found || !slices.Equal(bodies, want) {
 					t.Fatalf("expected %q after %v, found %v and %v", c.wantError, want, resp.Diagnostics, bodies)
 				}
-				return
+			} else {
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("unexpected errors: %v", resp.Diagnostics)
+				}
+				if want := []string{"PUT /api/users/u1 " + c.wantBody}; !slices.Equal(bodies, want) {
+					t.Fatalf("expected %v, found %v", want, bodies)
+				}
 			}
-			if resp.Diagnostics.HasError() {
-				t.Fatalf("unexpected errors: %v", resp.Diagnostics)
-			}
-			if want := []string{"PUT /api/users/u1 " + c.wantBody}; !slices.Equal(bodies, want) {
-				t.Fatalf("expected %v, found %v", want, bodies)
+			for name, want := range c.wantState {
+				var got attr.Value
+				resp.State.GetAttribute(ctx, path.Root(name), &got)
+				if got == nil || strings.Trim(got.String(), `"`) != want {
+					t.Errorf("expected %s %s in the state, found %v", name, want, got)
+				}
 			}
 		})
 	}

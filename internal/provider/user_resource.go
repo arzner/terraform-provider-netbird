@@ -78,7 +78,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.",
+				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal, unless `ignore_changes` covers `name`: Terraform then plans the replacement without showing the provider the new name, and the replacement deletes the old user with all its tokens. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -342,13 +342,21 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// The answer comes from a new listing, which can leave the user out
 	// even though the read before the write had it; read once more.
 	if !blockReported(user) {
-		if again, err := findUser(ctx, r.client, data.Id.ValueString()); err == nil && blockReported(again) {
-			user = again
-		} else {
+		again, err := findUser(ctx, r.client, data.Id.ValueString())
+		if err == nil {
+			user = again // the latest the server reported
+		}
+		if err != nil || !blockReported(user) {
 			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			detail := "NetBird took the update, but its answer did not report the user's block flag (#112), and "
+			if err != nil {
+				detail += "reading the user again failed: " + err.Error() + "."
+			} else {
+				detail += "neither did a new read."
+			}
 			resp.Diagnostics.AddError("User updated, but not verified",
-				"NetBird took the update, but its answer and a new read did not report the user's block flag (#112), so the state holds what NetBird reported. Check the user in NetBird.")
+				detail+" The state holds what NetBird reported; check the user in NetBird.")
 			return
 		}
 	}
@@ -482,12 +490,14 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 	// name or email; the update refuses it with the reason, so an empty one
 	// is not compared. A value it does report (a service user's name) is.
 	reported := !state.Issued.IsNull() && !state.Issued.IsUnknown() && state.Issued.ValueString() != ""
+	// A service user's name is its stored one, even "", in every answer.
 	shown := func(s types.String) bool { return reported || s.ValueString() != "" }
+	nameShown := shown(state.Name) || state.IsServiceUser.ValueBool()
 	if shown(state.Email) && changed(plan.Email, state.Email) {
 		d.AddAttributeError(path.Root("email"), "Email cannot be changed",
 			"NetBird does not change a user's email. Keep the current email in the configuration, or leave it out.")
 	}
-	if shown(state.Name) && changed(plan.Name, state.Name) {
+	if nameShown && changed(plan.Name, state.Name) {
 		if state.IsServiceUser.ValueBool() {
 			d.AddAttributeError(path.Root("name"), "Name cannot be changed",
 				"NetBird does not change a service user's name. Keep the current name, or declare a new netbird_user under the new name (with new tokens) and remove this one.")
