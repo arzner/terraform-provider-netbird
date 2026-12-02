@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -249,6 +250,32 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 			return
 		}
 		groups = current
+		// The read shows the other attributes too: one the plan keeps as it
+		// was (ignore_changes keeps it whatever the configuration says) but
+		// that changed since must not be written back, such as re-enabling
+		// a resource disabled in NetBird.
+		var now NetworkResourceModel
+		resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, live, &now)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for _, f := range []struct {
+			name               string
+			planned, was, live attr.Value
+		}{
+			{"name", data.Name, prior.Name, now.Name},
+			{"description", data.Description, prior.Description, now.Description},
+			{"address", data.Address, prior.Address, now.Address},
+			{"enabled", data.Enabled, prior.Enabled, now.Enabled},
+		} {
+			if f.planned.Equal(f.was) && !f.live.Equal(f.was) && !(f.name == "description" && networkResourceDescription(f.live) == networkResourceDescription(f.was)) {
+				resp.Diagnostics.AddAttributeError(path.Root(f.name), "Network resource changed after the plan",
+					fmt.Sprintf("The resource's %s is %s now, not %s as planned; it changed outside Terraform. Nothing was changed. Run plan again.", f.name, f.live, f.was))
+			}
+		}
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 
 	networkResourceReq := api.NetworkResourceRequest{
@@ -325,6 +352,15 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 // status, such as a gateway's 503.
 func networkResourceGone(err error, id string) bool {
 	return netbird.IsNotFound(err) && strings.Contains(err.Error(), "network resource: "+id+" not found")
+}
+
+// networkResourceDescription reads a description as the server stores it:
+// a null one is empty.
+func networkResourceDescription(v attr.Value) string {
+	if s, ok := v.(types.String); ok {
+		return s.ValueString()
+	}
+	return ""
 }
 
 // duplicateGroupIDs returns, sorted, the IDs of groups the server reports

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -147,6 +148,72 @@ func Test_networkResource_readKeepsOnTokenNotFound(t *testing.T) {
 			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
 			if resp.State.Raw.IsNull() != tc.wantGone || resp.Diagnostics.HasError() == tc.wantGone {
 				t.Fatalf("expected gone %v, found state null %v and %v", tc.wantGone, resp.State.Raw.IsNull(), resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// An update with groups left out reads the resource first; an attribute the
+// plan keeps as it was but that changed since stops it before the write, and
+// one the plan changes goes through.
+func Test_networkResource_updateRefusesChangedSincePlan(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		liveEnabled, planEnabled bool
+		wantWrite                bool
+	}{
+		"disabled since the plan":     {false, true, false},
+		"unchanged":                   {true, true, true},
+		"disabled by the plan itself": {true, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			wrote := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPut {
+					wrote = true
+				}
+				enabled := tc.liveEnabled
+				if wrote {
+					enabled = tc.planEnabled
+				}
+				_, _ = fmt.Fprintf(w, `{"id":"r1","name":"new","type":"subnet","address":"10.0.0.0/24","description":"","enabled":%t,"groups":[{"id":"g1","name":"a"}]}`, enabled)
+			}))
+			defer srv.Close()
+			r := &NetworkResource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+			if !ok {
+				t.Fatal("schema type is not an object")
+			}
+			groups := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "g1")})
+			state := map[string]tftypes.Value{
+				"id": tftypes.NewValue(tftypes.String, "r1"), "network_id": tftypes.NewValue(tftypes.String, "n1"),
+				"name": tftypes.NewValue(tftypes.String, "old"), "description": tftypes.NewValue(tftypes.String, ""),
+				"address": tftypes.NewValue(tftypes.String, "10.0.0.0/24"), "enabled": tftypes.NewValue(tftypes.Bool, true),
+				"groups": groups,
+			}
+			plan, config := map[string]tftypes.Value{}, map[string]tftypes.Value{}
+			for n, v := range state {
+				plan[n] = v
+				config[n] = tftypes.NewValue(typ.AttributeTypes[n], nil)
+			}
+			plan["name"] = tftypes.NewValue(tftypes.String, "new")
+			plan["groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue)
+			plan["enabled"] = tftypes.NewValue(tftypes.Bool, tc.planEnabled)
+			config["name"] = plan["name"]
+			config["address"] = plan["address"]
+			config["network_id"] = plan["network_id"]
+			config["enabled"] = plan["enabled"]
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)}}
+			r.Update(ctx, resource.UpdateRequest{
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, plan)},
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, config)},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)},
+			}, &resp)
+			if wrote != tc.wantWrite || resp.Diagnostics.HasError() == tc.wantWrite {
+				t.Fatalf("expected write %v, found %v with %v", tc.wantWrite, wrote, resp.Diagnostics)
 			}
 		})
 	}
