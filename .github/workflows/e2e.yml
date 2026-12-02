@@ -307,6 +307,8 @@ jobs:
       - run: go mod download github.com/netbirdio/netbird
       - env:
           TF_ACC: "1"
+          # The spec check compares the schema with this line's API spec.
+          NB_SPEC_VERSION: ${{ env.NB_PREVIOUS_VERSION }}
         run: |
           echo "server images: $NB_PREVIOUS_VERSION; provider library: $(go list -m -f '{{.Version}}' github.com/netbirdio/netbird)"
           go test -v -tags e2e -timeout 40m ./internal/provider/

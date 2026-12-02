@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -399,12 +400,25 @@ type openAPISpec struct {
 	schemas map[string]schemaDoc
 }
 
-// loadSpec reads openapi.yml from the netbird module go.mod pins.
+// loadSpec reads openapi.yml from the netbird module go.mod pins, or from
+// the release NB_SPEC_VERSION names (the job against the previous NetBird
+// minor sets it, so that line's spec is compared too).
 func loadSpec(t *testing.T) openAPISpec {
 	t.Helper()
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}} {{.Version}}", "github.com/netbirdio/netbird").Output()
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}} {{.Version}}", "github.com/netbirdio/netbird")
+	if v := os.Getenv("NB_SPEC_VERSION"); v != "" {
+		cmd = exec.Command("go", "mod", "download", "-json", "github.com/netbirdio/netbird@"+v)
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("locate the netbird module (run `go mod download`): %v", err)
+	}
+	if os.Getenv("NB_SPEC_VERSION") != "" {
+		var mod struct{ Dir, Version string }
+		if err := json.Unmarshal(out, &mod); err != nil {
+			t.Fatalf("locate the netbird module: %v", err)
+		}
+		out = []byte(mod.Dir + " " + mod.Version)
 	}
 	fields := strings.Fields(string(out))
 	if len(fields) != 2 || fields[0] == "" {
@@ -425,6 +439,7 @@ func loadSpec(t *testing.T) openAPISpec {
 	if len(doc.Components.Schemas) == 0 {
 		t.Fatal("the OpenAPI spec has no component schemas")
 	}
+	t.Logf("comparing with the OpenAPI spec of NetBird %s", fields[1])
 	return openAPISpec{version: fields[1], schemas: doc.Components.Schemas}
 }
 
