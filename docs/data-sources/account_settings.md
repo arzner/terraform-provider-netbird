@@ -52,6 +52,7 @@ data "netbird_account_settings" "example" {}
 - `regular_users_view_blocked` (Boolean) Allows blocking regular users from viewing parts of the system.
 - `routing_peer_dns_resolution_enabled` (Boolean) Enables or disables DNS resolution on the routing peers
 - `user_approval_required` (Boolean) Enables manual approval for new users joining via domain matching. When enabled, users are blocked with pending approval status until explicitly approved by an admin.
+- `user_email_mapping_enabled` (Boolean) (Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84 does not report it at all.
 
 <a id="nestedatt--dashboard_features"></a>
 ### Nested Schema for `dashboard_features`
