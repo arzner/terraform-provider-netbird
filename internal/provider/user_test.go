@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -384,6 +385,16 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		current bool
 		// nullBlock leaves the block flag null in state, as read unreported.
 		nullBlock bool
+		// regular makes the user a regular admin rather than a service user
+		// with role user: an incomplete listing leaves out its name, where
+		// a service user's comes from NetBird's store.
+		regular bool
+		// noName leaves the live user's name out, as an incomplete listing
+		// does for a regular user.
+		noName bool
+		// keepName plans the name from the state, as ignore_changes does,
+		// whatever the configuration says.
+		keepName bool
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -419,22 +430,41 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		},
 		{
 			// The caller: NetBird refuses a blocked one, so its flag is known.
-			// The caller changes only its groups; NetBird would refuse it a
-			// new role.
-			name: "the caller is written though not fully reported", issued: "", current: true,
+			// An admin changing its own groups; the answer leaves out its
+			// profile, which the read before the write had, and the write
+			// does not change.
+			name: "the caller's groups are written though the answer is incomplete", issued: "api", current: true, regular: true, afterWrite: "retry",
 			configure: func(values map[string]tftypes.Value) {
-				values["role"] = tftypes.NewValue(tftypes.String, "user")
 				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
 			},
-			wantBody: `{"auto_groups":["c"],"is_blocked":false,"role":"user"}`,
+			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
+			wantState: map[string]string{"name": "ci", "issued": "api", "role": "admin", "auto_groups": `["c"]`, "is_blocked": "false"},
 		},
 		{
-			// Its name is left out too, so a configured one cannot be checked.
-			name: "the caller's unreported name is not written", issued: "", current: true,
+			// A caller not fully reported is written too.
+			name: "the caller is written though not fully reported", issued: "", current: true, regular: true,
 			configure: func(values map[string]tftypes.Value) {
-				values["name"] = tftypes.NewValue(tftypes.String, "Changed")
+				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
+			},
+			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
+			wantState: map[string]string{"role": "admin", "auto_groups": `["c"]`},
+		},
+		{
+			// Its name is left out too, so a planned one cannot be checked.
+			name: "the caller's unreported name is not written", issued: "", current: true, regular: true, noName: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["name"] = tftypes.NewValue(tftypes.String, "Alice")
 			},
 			wantError: "User not fully reported",
+		},
+		{
+			// Under ignore_changes the plan keeps the reported name: the
+			// configured one is not what the state is to end with.
+			name: "the caller's ignored name does not stop the write", issued: "", current: true, keepName: true,
+			configure: func(values map[string]tftypes.Value) {
+				values["name"] = tftypes.NewValue(tftypes.String, "old-ci")
+			},
+			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
 		},
 		{
 			// Imported unreported: the flag is null in state, the configured
@@ -465,13 +495,26 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			if c.issued != "" {
 				issued = `"issued":"` + c.issued + `",`
 			}
-			live := `{"id":"u1","name":"ci","email":"","role":"user","status":"active",` + issued +
-				`"auto_groups":["b","a"],"is_service_user":true,"is_current":` + strconv.FormatBool(c.current) + `,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
+			liveName, role := "ci", "user"
+			if c.noName {
+				liveName = ""
+			}
+			if c.regular || c.current {
+				role = "admin" // NetBird refuses the caller a new role
+			}
+			live := `{"id":"u1","name":"` + liveName + `","email":"","role":"` + role + `","status":"active",` + issued +
+				`"auto_groups":["b","a"],"is_service_user":` + strconv.FormatBool(!c.regular) + `,"is_current":` + strconv.FormatBool(c.current) + `,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
 			var bodies []string
 			// incomplete is NetBird's fallback for a user: no issue method,
 			// unblocked.
+			// A regular user's name comes from the identity provider and is
+			// left out with the rest.
 			incomplete := func(u string) string {
-				return strings.Replace(strings.Replace(u, issued, "", 1), `"is_blocked":true`, `"is_blocked":false`, 1)
+				u = strings.Replace(strings.Replace(u, issued, "", 1), `"is_blocked":true`, `"is_blocked":false`, 1)
+				if c.regular {
+					u = strings.Replace(u, `"name":"ci"`, `"name":""`, 1)
+				}
+				return u
 			}
 			// answer is the user after the write: the new role and block flag.
 			answer := ""
@@ -494,7 +537,14 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				b, _ := io.ReadAll(r.Body)
 				body := strings.TrimSpace(string(b))
 				bodies = append(bodies, r.Method+" "+r.URL.Path+" "+body)
-				answer = strings.Replace(live, `"role":"user"`, `"role":"admin"`, 1)
+				// The answer holds the role and groups sent.
+				var sent api.UserRequest
+				if err := json.Unmarshal(b, &sent); err != nil {
+					t.Errorf("request body: %v", err)
+				}
+				sentGroups, _ := json.Marshal(sent.AutoGroups)
+				answer = strings.Replace(live, `"role":"`+role+`"`, `"role":"`+sent.Role+`"`, 1)
+				answer = strings.Replace(answer, `"auto_groups":["b","a"]`, `"auto_groups":`+string(sentGroups), 1)
 				answer = strings.Replace(answer, `"is_blocked":`+strconv.FormatBool(c.blocked),
 					`"is_blocked":`+strconv.FormatBool(strings.Contains(body, `"is_blocked":true`)), 1)
 				if c.afterWrite != "" {
@@ -531,8 +581,11 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			state["id"] = tftypes.NewValue(tftypes.String, "u1")
 			state["name"] = tftypes.NewValue(tftypes.String, "ci")
 			state["email"] = tftypes.NewValue(tftypes.String, "")
-			state["role"] = tftypes.NewValue(tftypes.String, "user")
-			state["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+			state["role"] = tftypes.NewValue(tftypes.String, role)
+			state["is_service_user"] = tftypes.NewValue(tftypes.Bool, !c.regular)
+			if c.issued != "" {
+				state["issued"] = tftypes.NewValue(tftypes.String, c.issued)
+			}
 			state["is_blocked"] = tftypes.NewValue(tftypes.Bool, c.blocked)
 			state["auto_groups"] = groups
 			if c.nullBlock {
@@ -544,7 +597,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			}
 			plan["role"] = config["role"]
 			for _, n := range []string{"is_blocked", "auto_groups", "name"} {
-				if !config[n].IsNull() {
+				if !config[n].IsNull() && (n != "name" || !c.keepName) {
 					plan[n] = config[n]
 				}
 			}

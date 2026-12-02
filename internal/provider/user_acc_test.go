@@ -5,8 +5,13 @@ package provider
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"regexp"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -556,6 +561,102 @@ resource "netbird_user" "owner" {
 `, ownerID),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`The owner cannot be blocked`),
+			},
+		},
+	})
+}
+
+// A user imported while NetBird does not report its block flag (#112) has
+// it null; configuring is_blocked = false alone plans an update, which is
+// refused before anything is written, and the data source reads the flag
+// and status as null too. An external identity provider is needed for
+// that, so a server stand-in reports the user as NetBird's fallback does.
+func Test_User_UnreportedBlockFlag(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	var mu sync.Mutex
+	var writes []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
+			// The fallback: no issue method, unblocked, active.
+			_, _ = io.WriteString(w, `[{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":[],`+
+				`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"","last_login":"0001-01-01T00:00:00Z"}]`)
+			return
+		}
+		writes = append(writes, r.Method+" "+r.URL.Path)
+		if r.Method == http.MethodDelete {
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"message":"unexpected","code":400}`)
+	}))
+	defer srv.Close()
+	provider := fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+data "netbird_user" "ci" {
+  id = "u1"
+}
+`, srv.URL)
+	user := provider + `
+resource "netbird_user" "ci" {
+  is_service_user = true
+  is_blocked      = false
+}
+`
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: provider,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("data.netbird_user.ci", "is_blocked"),
+					resource.TestCheckNoResourceAttr("data.netbird_user.ci", "status"),
+				),
+			},
+			{
+				Config:             user,
+				ResourceName:       "netbird_user.ci",
+				ImportState:        true,
+				ImportStateId:      "u1",
+				ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected one imported user, found %d", len(states))
+					}
+					if v, ok := states[0].Attributes["is_blocked"]; ok && v != "" {
+						return fmt.Errorf("expected is_blocked null after the import, found %q", v)
+					}
+					return nil
+				},
+			},
+			{
+				Config: user,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("netbird_user.ci", plancheck.ResourceActionUpdate),
+				}},
+				ExpectError: regexp.MustCompile(`User not fully reported`),
+			},
+			{
+				// Nothing was written; the destroy that follows deletes it.
+				PreConfig: func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if len(writes) != 0 {
+						t.Fatalf("expected no write, found %v", writes)
+					}
+				},
+				Config:             user,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
 			},
 		},
 	})

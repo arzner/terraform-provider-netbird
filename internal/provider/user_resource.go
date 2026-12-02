@@ -302,17 +302,19 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 	// The caller passes the check above with its profile still left out:
-	// a configured name or email cannot be checked against an empty one, and
-	// the write would leave it unchanged.
+	// a planned name or email cannot be checked against an empty one, and
+	// the write would leave it unchanged. The plan, not the configuration,
+	// holds what the state is to end with (under ignore_changes the two
+	// differ).
 	if live.Issued == nil || *live.Issued == "" {
 		for _, f := range []struct {
-			name       string
-			configured types.String
-			live       string
-		}{{"name", config.Name, live.Name}, {"email", config.Email, live.Email}} {
-			if !f.configured.IsNull() && !f.configured.IsUnknown() && f.configured.ValueString() != f.live {
+			name    string
+			planned types.String
+			live    string
+		}{{"name", data.Name, live.Name}, {"email", data.Email, live.Email}} {
+			if !f.planned.IsNull() && !f.planned.IsUnknown() && f.planned.ValueString() != f.live {
 				resp.Diagnostics.AddAttributeError(path.Root(f.name), "User not fully reported",
-					"NetBird did not report this user's "+f.name+" (#112), so the configured one cannot be checked, and NetBird does not change it. Nothing was written; leave "+f.name+" out until #112 is fixed.")
+					fmt.Sprintf("NetBird did not report this user's %s (#112), so the planned %q cannot be checked, and NetBird does not change it. Nothing was written. Leave %s out of the configuration and plan again until #112 is fixed.", f.name, f.planned.ValueString(), f.name))
 			}
 		}
 		if resp.Diagnostics.HasError() {
@@ -377,6 +379,12 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 				detail+" The state holds what NetBird reported; check the user in NetBird.")
 			return
 		}
+	}
+	// The answer can leave out the caller's profile even when the read before
+	// the write had it. The write does not change name, email or issue
+	// method, so they are as that read reported them.
+	if (user.Issued == nil || *user.Issued == "") && live.Issued != nil && *live.Issued != "" {
+		user.Name, user.Email, user.Issued = live.Name, live.Email, live.Issued
 	}
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {

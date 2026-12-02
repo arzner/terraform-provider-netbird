@@ -47,4 +47,4 @@ data "netbird_user" "example" {
 - `issued` (String) User issue method
 - `last_login` (String) User Last Login timedate
 - `role` (String) User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin|agent_network_admin|usage_viewer).
-- `status` (String) User status (active, invited or blocked). With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the block flag (#112), and this is null, as is `is_blocked`.
+- `status` (String) User status (active, invited or blocked). With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the block flag (#112), and this is null, as is `is_blocked`; except for the user the provider's token belongs to (`is_current`), whom NetBird refuses while blocked, so it is known unblocked.
