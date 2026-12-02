@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -1968,6 +1969,107 @@ func Test_preserveTargetPlanValues_options(t *testing.T) {
 	}
 }
 
+// Order and pairing follow what the proxy routes: a path left out is "/",
+// an explicit "" is its own; targets that differ in options or action pair
+// by them; equal targets are interchangeable.
+func Test_preserveTargetPlanValues_pairing(t *testing.T) {
+	ctx := context.Background()
+	type spec struct {
+		id      string
+		path    *string // nil: left out
+		enabled bool
+		action  string
+		timeout string // "": no options
+	}
+	optionsOf := func(timeout string) types.Object {
+		if timeout == "" {
+			return types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes)
+		}
+		attrs := map[string]attr.Value{}
+		for n, at := range (ReverseProxyTargetOptionsModel{}).TFType().AttrTypes {
+			if mt, ok := at.(types.MapType); ok {
+				attrs[n] = types.MapNull(mt.ElemType)
+				continue
+			}
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["request_timeout"] = types.StringValue(timeout)
+		return types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs)
+	}
+	list := func(specs ...spec) types.List {
+		var targets []ReverseProxyServiceTargetModel
+		for _, sp := range specs {
+			targets = append(targets, ReverseProxyServiceTargetModel{
+				TargetId: types.StringValue(sp.id), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+				Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringPointerValue(sp.path),
+				Enabled: types.BoolValue(sp.enabled), AccessAction: types.StringValue(sp.action), Options: optionsOf(sp.timeout),
+			})
+		}
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	root, empty, x := valPtr("/"), valPtr(""), valPtr("/x")
+	describe := func(l types.List) []string {
+		var models []ReverseProxyServiceTargetModel
+		l.ElementsAs(ctx, &models, false)
+		var out []string
+		for _, m := range models {
+			timeout := ""
+			if !m.Options.IsNull() {
+				if v, ok := m.Options.Attributes()["request_timeout"].(types.String); ok {
+					timeout = v.ValueString()
+				}
+			}
+			out = append(out, fmt.Sprintf("%s %s %t %s %s", m.TargetId.ValueString(), m.Path, m.Enabled.ValueBool(), m.AccessAction.ValueString(), timeout))
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		planned, live, want []spec
+	}{
+		"a left-out path routes as /": {
+			[]spec{{"a", nil, true, "inherit", ""}, {"b", root, true, "inherit", ""}},
+			[]spec{{"b", root, true, "inherit", ""}, {"a", nil, true, "inherit", ""}},
+			[]spec{{"b", root, true, "inherit", ""}, {"a", nil, true, "inherit", ""}},
+		},
+		"options swapped between \"\" and /": {
+			[]spec{{"a", empty, true, "inherit", "2s"}, {"a", root, true, "inherit", "5s"}},
+			[]spec{{"a", root, true, "inherit", "2s"}, {"a", empty, true, "inherit", "5s"}},
+			[]spec{{"a", root, true, "inherit", "2s"}, {"a", empty, true, "inherit", "5s"}},
+		},
+		"no options pairs with no options": {
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "inherit", "5s"}},
+			[]spec{{"a", root, false, "inherit", "5s"}, {"a", root, false, "inherit", ""}},
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "inherit", "5s"}},
+		},
+		"actions pair by action": {
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "block", ""}},
+			[]spec{{"a", root, false, "block", ""}, {"a", root, false, "inherit", ""}},
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "block", ""}},
+		},
+		"equal targets serve alike": {
+			[]spec{{"x", x, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}},
+			[]spec{{"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"x", x, true, "inherit", ""}},
+			[]spec{{"x", x, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}},
+		},
+	} {
+		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if g, w := describe(got), describe(list(tc.want...)); !slices.Equal(g, w) {
+			t.Errorf("%s: expected %v, found %v", name, w, g)
+		}
+	}
+}
+
 // Read keeps the stored target order when the server returns the same
 // targets in another order.
 func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
@@ -1975,7 +2077,7 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
-			`"targets":[{"target_id":"b","target_type":"peer","port":9191,"protocol":"http","path":"/b","enabled":true},`+
+			`"targets":[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/b","enabled":false},`+
 			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}],`+
 			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
 	}))
@@ -1995,7 +2097,7 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("a target is not an object")
 	}
-	// The server changed b's port: it must read at b's stored index.
+	// b was disabled on the server: it must read so at b's stored index.
 	target := func(id string, port int) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range targetType.AttributeTypes {
@@ -2026,7 +2128,7 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
 	targets.ElementsAs(ctx, &got, false)
 	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
-		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9191 {
-		t.Errorf("expected the stored order a, b with b's new port, found %+v", got)
+		got[1].TargetId.ValueString() != "b" || got[1].Enabled.ValueBool() {
+		t.Errorf("expected the stored order a, b with b disabled, found %+v", got)
 	}
 }

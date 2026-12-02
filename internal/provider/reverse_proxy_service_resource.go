@@ -3,9 +3,9 @@ package provider
 import (
 	"context"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -927,12 +927,21 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 		return apiTargets, ret
 	}
 
+	// The server loads targets without an order. The targets keep the
+	// planned order when they pair one to one without doubt: each means the
+	// same as its planned counterpart, or each is the only one of its
+	// endpoint (ID, path as routed, port and protocol) on both sides. Then a
+	// change made outside Terraform shows as that change, not as a reorder.
+	// Not when the planned order changes which target serves a path, which
+	// is a change in routing; nor when a target was added or removed.
 	matches := matchPlanTargetIndexes(planModels, apiModels)
-	// The proxy routes by the path as the server stores it; the loop below
-	// gives targets their planned spelling, so keep the stored one.
-	routes := make([]routeKey, len(apiModels))
-	for i, m := range apiModels {
-		routes[i] = routeKey{path: m.Path.ValueString(), enabled: m.Enabled.ValueBool()}
+	reorder := false
+	perm, ok := sameTargets(planModels, apiModels)
+	if !ok && uniqueEndpoints(planModels, apiModels, matches) {
+		perm, ok = matches, true
+	}
+	if ok && !swapsRouting(apiModels, perm) {
+		matches, reorder = perm, true
 	}
 	for i, apiModel := range apiModels {
 		j, ok := matches[i]
@@ -946,7 +955,8 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 		if !planModel.Host.IsNull() && !planModel.Host.IsUnknown() && serverResolvesHost(apiModel.TargetType.ValueString()) {
 			apiModels[i].Host = planModel.Host
 		}
-		if !planModel.Path.IsNull() && !planModel.Path.IsUnknown() {
+		// The planned spelling of the path, where it routes the same.
+		if !planModel.Path.IsNull() && !planModel.Path.IsUnknown() && routePath(planModel.Path) == routePath(apiModel.Path) {
 			apiModels[i].Path = planModel.Path
 		}
 		if !planModel.Options.IsNull() && !planModel.Options.IsUnknown() {
@@ -956,12 +966,7 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 		}
 	}
 
-	// The server loads targets without an order: when every target pairs
-	// with a planned or stored one, they keep that order. Otherwise a target
-	// was added or removed, and the API order stands. So does it when two
-	// enabled targets on one path swapped: the later one serves that path,
-	// so the swap changed routing and must show.
-	if len(matches) == len(apiModels) && len(apiModels) == len(planModels) && !swapsRouting(routes, matches) {
+	if reorder {
 		ordered := make([]ReverseProxyServiceTargetModel, len(apiModels))
 		for i, j := range matches {
 			ordered[j] = apiModels[i]
@@ -974,34 +979,126 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	return result, ret
 }
 
-// routeKey is what routing needs of a target: the path as the server
-// stores it, and whether the target is enabled.
-type routeKey struct {
-	path    string
-	enabled bool
+// routePath is the path a target routes as: the server's "/" for a target
+// without one. An explicit "" is a path of its own to the proxy.
+func routePath(p types.String) string {
+	if p.IsNull() {
+		return "/"
+	}
+	return p.ValueString()
+}
+
+// sameTargets pairs each API target with a planned one that means the same
+// (API index to planned index), taking planned targets in order and, among
+// equal API targets, the first one left. It reports false unless every
+// target on both sides pairs.
+func sameTargets(planned, live []ReverseProxyServiceTargetModel) (map[int]int, bool) {
+	if len(planned) != len(live) {
+		return nil, false
+	}
+	out := map[int]int{}
+	taken := make([]bool, len(live))
+	for j, p := range planned {
+		found := false
+		for i, l := range live {
+			if !taken[i] && sameTarget(p, l) {
+				out[i], taken[i], found = j, true, true
+				break
+			}
+		}
+		if !found {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// endpointKey identifies a target's endpoint: ID, type, path as routed,
+// port and protocol.
+func endpointKey(t ReverseProxyServiceTargetModel) string {
+	return fmt.Sprintf("%s|%s|%q|%s|%s", t.TargetId.ValueString(), t.TargetType.ValueString(), routePath(t.Path), t.Port.String(), t.Protocol.ValueString())
+}
+
+// uniqueEndpoints reports whether matches pairs every target on both sides
+// with one of the same endpoint, and no two planned targets share one: then
+// the pairing has no alternative.
+func uniqueEndpoints(planned, live []ReverseProxyServiceTargetModel, matches map[int]int) bool {
+	if len(planned) != len(live) || len(matches) != len(live) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, p := range planned {
+		if p.Path.IsUnknown() || seen[endpointKey(p)] {
+			return false
+		}
+		seen[endpointKey(p)] = true
+	}
+	for i, j := range matches {
+		if endpointKey(live[i]) != endpointKey(planned[j]) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameTarget reports whether an API target is the planned one: every field
+// the plan knows means what the server has. A host the server looks up and
+// a value the plan does not know yet are not compared.
+func sameTarget(p, l ReverseProxyServiceTargetModel) bool {
+	known := func(v attr.Value) bool { return !v.IsNull() && !v.IsUnknown() }
+	if !p.TargetId.Equal(l.TargetId) || !p.TargetType.Equal(l.TargetType) || !p.Port.Equal(l.Port) || !p.Protocol.Equal(l.Protocol) {
+		return false
+	}
+	if !p.Path.IsUnknown() && routePath(p.Path) != routePath(l.Path) {
+		return false
+	}
+	if known(p.Enabled) && !p.Enabled.Equal(l.Enabled) {
+		return false
+	}
+	if known(p.AccessAction) && !p.AccessAction.Equal(l.AccessAction) {
+		return false
+	}
+	if known(p.Host) && !serverResolvesHost(l.TargetType.ValueString()) && !p.Host.Equal(l.Host) {
+		return false
+	}
+	switch {
+	case p.Options.IsUnknown():
+		return true
+	case p.Options.IsNull():
+		return l.Options.IsNull()
+	}
+	return sameOptions(p.Options, l.Options)
 }
 
 // swapsRouting reports whether putting API targets in their planned order
-// (matches: API index to planned index) changes which target serves a path.
-// NetBird routes a path to the last enabled target listed for it, and keeps
-// "" and "/" apart.
-func swapsRouting(routes []routeKey, matches map[int]int) bool {
-	// serving is, per path, the API index of the target that serves it when
-	// the targets are listed by position.
+// (perm: API index to planned index) changes which target serves a path.
+// NetBird routes a path to the last enabled target listed for it; equal
+// targets serve alike.
+func swapsRouting(live []ReverseProxyServiceTargetModel, perm map[int]int) bool {
 	serving := func(position func(i int) int) map[string]int {
-		last := map[string]int{}
-		at := map[string]int{}
-		for i, r := range routes {
-			if !r.enabled {
+		last, at := map[string]int{}, map[string]int{}
+		for i, l := range live {
+			if !l.Enabled.ValueBool() {
 				continue
 			}
-			if p, ok := at[r.path]; !ok || position(i) > p {
-				at[r.path], last[r.path] = position(i), i
+			k := routePath(l.Path)
+			if p, ok := at[k]; !ok || position(i) > p {
+				at[k], last[k] = position(i), i
 			}
 		}
 		return last
 	}
-	return !maps.Equal(serving(func(i int) int { return i }), serving(func(i int) int { return matches[i] }))
+	before, after := serving(func(i int) int { return i }), serving(func(i int) int { return perm[i] })
+	if len(before) != len(after) {
+		return true
+	}
+	for k, i := range before {
+		j, ok := after[k]
+		if !ok || !reflect.DeepEqual(live[i], live[j]) {
+			return true
+		}
+	}
+	return false
 }
 
 // serverResolvesHost reports whether NetBird replaces a target's host with
