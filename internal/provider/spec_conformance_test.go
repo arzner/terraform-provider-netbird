@@ -366,11 +366,16 @@ type specProperty struct {
 	// object, with no component name of its own; for a composition of several
 	// parts it holds all of them.
 	inline *schemaDoc
-	// array is set when the property is an array (directly or through a
-	// reference): items and inline then describe its items.
+	// array is set when the property is an array or a map (directly or
+	// through a reference or composition): items and inline then describe its
+	// items or values.
 	array bool
 	// itemReadOnly is set when an array's item schema is read-only.
 	itemReadOnly bool
+	// owner is the outermost component the property was found in when a
+	// schema without a name of its own was resolved, so nested keys and
+	// renames follow the component; empty for members defined inline.
+	owner string
 }
 
 type openAPISpec struct {
@@ -410,9 +415,53 @@ func loadSpec(t *testing.T) openAPISpec {
 type schemaDoc struct {
 	Ref        string               `yaml:"$ref"`
 	AllOf      []schemaDoc          `yaml:"allOf"`
+	OneOf      []schemaDoc          `yaml:"oneOf"`
+	AnyOf      []schemaDoc          `yaml:"anyOf"`
 	ReadOnly   bool                 `yaml:"readOnly"`
 	Properties map[string]schemaDoc `yaml:"properties"`
 	Items      *schemaDoc           `yaml:"items"`
+	// AdditionalProperties is the value schema of a map; nil for a plain
+	// object or when the spec only says true or false.
+	AdditionalProperties *schemaDoc `yaml:"-"`
+}
+
+// UnmarshalYAML decodes a schema, keeping additionalProperties only when it
+// is a schema rather than a boolean.
+func (d *schemaDoc) UnmarshalYAML(n *yaml.Node) error {
+	type plain schemaDoc
+	var out struct {
+		plain                `yaml:",inline"`
+		AdditionalProperties yaml.Node `yaml:"additionalProperties"`
+	}
+	if err := n.Decode(&out); err != nil {
+		return err
+	}
+	*d = schemaDoc(out.plain)
+	if out.AdditionalProperties.Kind == yaml.MappingNode {
+		var v schemaDoc
+		if err := out.AdditionalProperties.Decode(&v); err != nil {
+			return err
+		}
+		d.AdditionalProperties = &v
+	}
+	return nil
+}
+
+// alternativesAsParts folds a single-branch oneOf or anyOf into allOf, where
+// it means the same. Several branches are a choice the comparison cannot
+// make, so the schema does not resolve and the test says so.
+func alternativesAsParts(d schemaDoc) (schemaDoc, bool) {
+	for _, alts := range [][]schemaDoc{d.OneOf, d.AnyOf} {
+		switch len(alts) {
+		case 0:
+		case 1:
+			d.AllOf = append(slices.Clone(d.AllOf), alts[0])
+		default:
+			return d, false
+		}
+	}
+	d.OneOf, d.AnyOf = nil, nil
+	return d, true
 }
 
 func refName(ref string) string {
@@ -426,7 +475,15 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 	if depth > 16 {
 		return specProperty{}, false
 	}
+	d, ok := alternativesAsParts(d)
+	if !ok {
+		return specProperty{}, false
+	}
 	out := specProperty{readOnly: d.ReadOnly}
+	if d.Items == nil && d.AdditionalProperties != nil {
+		// A map: its values are what a nested attribute models.
+		d.Items = d.AdditionalProperties
+	}
 	if d.Items != nil {
 		item, ok := s.property(*d.Items, depth+1)
 		if !ok {
@@ -471,11 +528,20 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		out.readOnly = out.readOnly || p.readOnly
 		if len(d.AllOf) == 1 && out.ref == "" {
 			out.ref = p.ref
-			if !out.array && p.array {
-				out.items, out.inline, out.array = p.items, p.inline, true
-			} else if out.inline == nil {
-				out.inline = p.inline
+		}
+		switch {
+		case p.array && !out.array:
+			// An array in any part makes the property one; the composition's
+			// other parts only annotate it.
+			out.items, out.inline, out.array = p.items, p.inline, true
+			out.itemReadOnly = p.itemReadOnly
+		case p.array:
+			out.itemReadOnly = out.itemReadOnly || p.itemReadOnly
+			if out.items == "" {
+				out.items = p.items
 			}
+		case len(d.AllOf) == 1 && out.inline == nil:
+			out.inline = p.inline
 		}
 	}
 	return out, true
@@ -499,6 +565,7 @@ func (p specProperty) members() *schemaDoc {
 // reference to a component or an inline object.
 func objectParts(parts []schemaDoc) bool {
 	for _, part := range parts {
+		part, _ = alternativesAsParts(part)
 		if part.Ref != "" || len(part.Properties) > 0 || objectParts(part.AllOf) {
 			return true
 		}
@@ -512,26 +579,41 @@ func (s openAPISpec) properties(name string) (map[string]specProperty, bool) {
 	if !ok {
 		return nil, false
 	}
-	return s.propertiesOf(doc)
+	return s.propertiesOwned(doc, name)
 }
 
 // propertiesOf resolves the properties of a schema, named or inline.
 func (s openAPISpec) propertiesOf(doc schemaDoc) (map[string]specProperty, bool) {
+	return s.propertiesOwned(doc, "")
+}
+
+// propertiesOwned resolves the properties of a schema; owner is the
+// component it is, empty for an inline schema, whose members then take the
+// owner of the first component they are reached through.
+func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]specProperty, bool) {
 	out := map[string]specProperty{}
-	var walk func(d schemaDoc, depth int) bool
-	walk = func(d schemaDoc, depth int) bool {
+	var walk func(d schemaDoc, owner string, depth int) bool
+	walk = func(d schemaDoc, owner string, depth int) bool {
 		if depth > 16 {
+			return false
+		}
+		d, ok := alternativesAsParts(d)
+		if !ok {
 			return false
 		}
 		if d.Ref != "" {
 			inner, ok := s.schemas[refName(d.Ref)]
-			if !ok || !walk(inner, depth+1) {
+			o := owner
+			if o == "" {
+				o = refName(d.Ref)
+			}
+			if !ok || !walk(inner, o, depth+1) {
 				return false
 			}
 			// Members beside the reference count too.
 		}
 		for _, part := range d.AllOf {
-			if !walk(part, depth+1) {
+			if !walk(part, owner, depth+1) {
 				return false
 			}
 		}
@@ -540,6 +622,7 @@ func (s openAPISpec) propertiesOf(doc schemaDoc) (map[string]specProperty, bool)
 			if !ok {
 				return false
 			}
+			prop.owner = owner
 			// A property repeated across allOf parts keeps every restriction.
 			if prev, seen := out[p]; seen {
 				prop.readOnly = prop.readOnly || prev.readOnly
@@ -557,12 +640,15 @@ func (s openAPISpec) propertiesOf(doc schemaDoc) (map[string]specProperty, bool)
 					prop.inline = prev.inline
 				}
 				prop.array = prop.array || prev.array
+				if prev.owner != "" {
+					prop.owner = prev.owner
+				}
 			}
 			out[p] = prop
 		}
 		return true
 	}
-	if !walk(doc, 0) {
+	if !walk(doc, owner, 0) {
 		return nil, false
 	}
 	return out, true
@@ -766,8 +852,20 @@ schemas:
 		}
 		want[name] = specProperty{inline: got.inline, array: w.array, ref: got.ref, items: got.items}
 	}
+	// Every member of a named schema is owned by it, whichever part defines it.
+	for name, got := range props {
+		if got.owner != "Request" {
+			t.Errorf("%s: expected the owner Request, found %q", name, got.owner)
+		}
+	}
+	// An inline composition's members keep the component they come from.
+	if members, ok := s.propertiesOf(*props["mixedItems"].inline); !ok || members["a"].owner != "Child" || members["d"].owner != "" {
+		t.Errorf("mixedItems: expected a owned by Child and d inline, found %+v", members)
+	}
 	for name, w := range want {
-		if got := props[name]; got != w {
+		got := props[name]
+		got.owner = ""
+		if got != w {
 			t.Errorf("%s: expected %+v, found %+v", name, w, got)
 		}
 	}
@@ -830,7 +928,7 @@ func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrIn
 		w.t.Errorf("%s: specProjected maps %s to its member %q, which the spec does not have", typeName, key, leaf)
 	} else if (lp.readOnly || prop.readOnly || (prop.array && prop.itemReadOnly)) && a.configurable {
 		w.t.Errorf("%s: %s.%s is read-only in the spec but %q, which holds it, is configurable", typeName, key, leaf, a.name)
-	} else if lp.members() != nil {
+	} else if !w.singleValue(lp) {
 		w.t.Errorf("%s: specProjected maps %s to %q, which is not a single value in the spec", typeName, key, leaf)
 	}
 	for _, name := range sortedKeys(props) {
@@ -868,7 +966,7 @@ func (w *specWalk) checkNested(typeName, key string, prop specProperty, a attrIn
 		w.checkScalar(typeName, key, prop, a)
 		return
 	}
-	label := key
+	parentKey, label := key, key
 	var props map[string]specProperty
 	var ok bool
 	switch {
@@ -907,8 +1005,12 @@ func (w *specWalk) checkNested(typeName, key string, prop specProperty, a attrIn
 		p := props[name]
 		p.readOnly = p.readOnly || prop.readOnly || (prop.array && prop.itemReadOnly)
 		// Keys name the component, so every use of a shared component maps
-		// the same way.
+		// the same way; a member of a composed schema keeps the key of the
+		// component it comes from.
 		key := label + "." + name
+		if p.owner != "" && label == parentKey {
+			key = p.owner + "." + name
+		}
 		w.checked[key] = true
 		if specNestedFlattened[key] {
 			// The provider spreads this array's item members over the parent.
@@ -938,9 +1040,26 @@ func (w *specWalk) checkNested(typeName, key string, prop specProperty, a attrIn
 		if p.readOnly && c.configurable {
 			w.t.Errorf("%s: %s is read-only in the spec but %q is configurable", typeName, key, c.name)
 		}
-		claimAttr(w.t, typeName, claims, key, c.name)
+		// The claim names the path it came by: two flattened arrays of one
+		// component reach the same key.
+		claimAttr(w.t, typeName, claims, parentKey+" > "+key, c.name)
 		w.checkNested(typeName, key, p, c, depth+1, nil)
 	}
+}
+
+// singleValue reports whether a property holds one value: not an array or
+// map, and with no members, whether it is written inline or refers to a
+// component.
+func (w *specWalk) singleValue(p specProperty) bool {
+	if p.array {
+		return false
+	}
+	m := p.members()
+	if m == nil {
+		return true
+	}
+	props, ok := w.spec.propertiesOf(*m)
+	return ok && len(props) == 0
 }
 
 // objectItems reports whether an array property's items have members.
@@ -1000,6 +1119,64 @@ schemas:
     type: object
     properties:
       path: {type: string}
+  Wrapped:
+    type: object
+    properties:
+      # The array inside a composition of several parts.
+      ranges:
+        allOf:
+          - type: array
+            items: {$ref: '#/components/schemas/RulePortRange'}
+          - description: port ranges
+      # Read-only items inside a single-part composition.
+      frozen:
+        allOf:
+          - type: array
+            items: {$ref: '#/components/schemas/Frozen'}
+      # Items given as a single-branch oneOf.
+      alternatives:
+        type: array
+        items:
+          oneOf:
+            - $ref: '#/components/schemas/RulePortRange'
+      # Items composed of a component and a constraint on one of its members.
+      rules:
+        type: array
+        items:
+          allOf:
+            - $ref: '#/components/schemas/Item'
+            - properties:
+                name: {maxLength: 3}
+      # A map whose values are objects.
+      headers:
+        type: object
+        additionalProperties:
+          $ref: '#/components/schemas/RulePortRange'
+  Item:
+    type: object
+    properties:
+      name: {type: string}
+      sourceResource: {type: string}
+  Versions:
+    type: object
+    properties:
+      named: {$ref: '#/components/schemas/MinVersion'}
+      listed: {type: object, properties: {min_version: {type: array, items: {type: string}}}}
+  MinVersion:
+    type: object
+    properties:
+      min_version: {$ref: '#/components/schemas/VersionString'}
+  VersionString:
+    type: string
+  TwoLists:
+    type: object
+    properties:
+      processes:
+        type: array
+        items: {$ref: '#/components/schemas/Proc'}
+      more:
+        type: array
+        items: {$ref: '#/components/schemas/Proc'}
 `
 	if err := yaml.Unmarshal([]byte(fixture), &doc); err != nil {
 		t.Fatal(err)
@@ -1041,5 +1218,40 @@ schemas:
 	rec = &specRecorder{}
 	walk = &specWalk{t: rec, spec: spec, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}}
 	walk.checkNested("test", "Top.check", specProperty{ref: "Check"}, block, 1, nil)
+	expect(rec.errs, "both map to \"path\"")
+
+	// Compositions and alternatives must not hide the members they wrap.
+	endOnly := attrInfo{name: "port_range", configurable: true, children: map[string]attrInfo{"end": leaf("end")}}
+	expect(run("Wrapped", "ranges", endOnly), "RulePortRange.start")
+	expect(run("Wrapped", "alternatives", endOnly), "RulePortRange.start")
+	expect(run("Wrapped", "headers", endOnly), "RulePortRange.start")
+	expect(run("Wrapped", "frozen", leaf("frozen")), "items of Wrapped.frozen are read-only")
+	// Members of a composed item keep their component's key, so its renames
+	// apply.
+	specRenamed["Item.sourceResource"] = "source_resource"
+	defer delete(specRenamed, "Item.sourceResource")
+	rules := attrInfo{name: "rule", configurable: true, children: map[string]attrInfo{"name": leaf("name"), "source_resource": leaf("source_resource")}}
+	if errs := run("Wrapped", "rules", rules); len(errs) != 0 {
+		t.Errorf("expected the composed item to map through its component's renames, found %v", errs)
+	}
+
+	// A projection must name a single value, whatever its spelling.
+	specProjected["Versions.named"] = "min_version"
+	specProjected["Versions.listed"] = "min_version"
+	defer delete(specProjected, "Versions.named")
+	defer delete(specProjected, "Versions.listed")
+	if errs := run("Versions", "named", leaf("named")); len(errs) != 0 {
+		t.Errorf("expected a named scalar to be a single value, found %v", errs)
+	}
+	expect(run("Versions", "listed", leaf("listed")), "not a single value")
+
+	// Two flattened arrays of one component claim the same attributes.
+	specNestedFlattened["TwoLists.processes"] = true
+	specNestedFlattened["TwoLists.more"] = true
+	defer delete(specNestedFlattened, "TwoLists.processes")
+	defer delete(specNestedFlattened, "TwoLists.more")
+	rec = &specRecorder{}
+	walk = &specWalk{t: rec, spec: spec, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}}
+	walk.checkNested("test", "Top.lists", specProperty{ref: "TwoLists"}, attrInfo{name: "lists", configurable: true, children: map[string]attrInfo{"path": leaf("path")}}, 1, nil)
 	expect(rec.errs, "both map to \"path\"")
 }
