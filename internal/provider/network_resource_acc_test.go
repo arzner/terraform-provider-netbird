@@ -302,12 +302,17 @@ func (c groupGetsResource) CheckPlan(ctx context.Context, _ plancheck.CheckPlanR
 }
 
 // Test_NetworkResource_EmptyGroups: groups = [] removes the resource from
-// every group.
+// every group, also from one that lists it twice.
 func Test_NetworkResource_EmptyGroups(t *testing.T) {
 	testE2E(t)
 	rName := "nre" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_network_resource." + rName
-	var createdID string
+	var createdID, groupID string
+	group := fmt.Sprintf(`
+resource "netbird_group" "%[1]s" {
+  name = %[1]q
+}
+`, rName)
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -321,6 +326,22 @@ func Test_NetworkResource_EmptyGroups(t *testing.T) {
 			},
 			{
 				Config: testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", "[]", rName),
+				Check:  resource.TestCheckResourceAttr(rNameFull, "groups.#", "0"),
+			},
+			{
+				Config: group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", fmt.Sprintf("[netbird_group.%s.id]", rName), rName),
+				Check:  testRecordID("netbird_group."+rName, &groupID),
+			},
+			{
+				// The server keeps a resource listed twice in a group and
+				// removes one entry per update.
+				PreConfig: func() {
+					resources := []api.Resource{{Id: createdID, Type: api.ResourceTypeSubnet}, {Id: createdID, Type: api.ResourceTypeSubnet}}
+					if _, err := testClient().Groups.Update(context.Background(), groupID, api.GroupRequest{Name: rName, Resources: &resources}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: group + testNetworkResourceResource(rName, e2eNetworkID(), "10.78.0.0/24", "[]", rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "groups.#", "0"),
 					func(*terraform.State) error {

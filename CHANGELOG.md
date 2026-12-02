@@ -75,9 +75,10 @@ it is based on.
 ### Fixed
 
 - `netbird_network_resource`: `groups` is optional. A resource can exist without groups, for
-  access through policies that name it as `destination_resource`, and with `groups` left out an update keeps the
-  groups the resource has, including ones a `netbird_group` adds, instead of removing them;
-  `[]` removes all (#55; upstream
+  access through policies that name it as `destination_resource`, and with `groups` left out an
+  update keeps the groups the resource has when it reads them just before writing, including ones
+  a `netbird_group` adds, instead of removing them; `[]` removes all, also from a group that lists
+  the resource twice. A null element in `groups` is refused at plan time (#55; upstream
   [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
   [#156](https://github.com/netbirdio/terraform-provider-netbird/issues/156),
   [#230](https://github.com/netbirdio/terraform-provider-netbird/issues/230)).

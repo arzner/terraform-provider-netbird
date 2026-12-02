@@ -94,11 +94,11 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has, including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
+				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Validators:          []validator.Set{setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+				Validators:          []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 		},
 	}
@@ -257,10 +257,26 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		Groups:      groups,
 	}
 
-	networkResource, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
-	if err != nil {
-		resp.Diagnostics.AddError("Error updating NetworkResource", err.Error())
-		return
+	// A group can list the resource twice (the groups API takes duplicate
+	// resources), and the server removes one entry per update, so the
+	// update is repeated while the resource is still in a group not sent.
+	var networkResource *api.NetworkResource
+	for attempt := 1; ; attempt++ {
+		var err error
+		networkResource, err = r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
+		if err != nil {
+			resp.Diagnostics.AddError("Error updating NetworkResource", err.Error())
+			return
+		}
+		left := slices.DeleteFunc(resourceGroupIDs(networkResource.Groups), func(g string) bool { return slices.Contains(groups, g) })
+		if len(left) == 0 {
+			break
+		}
+		if attempt == maxGroupRemovalAttempts {
+			resp.Diagnostics.AddError("Network resource still in groups",
+				fmt.Sprintf("After %d updates the resource is still in the groups %v, which list it more than once. Remove it from them in NetBird.", attempt, sortedCopy(left)))
+			return
+		}
 	}
 
 	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, networkResource, &data)...)
@@ -271,6 +287,10 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
+
+// maxGroupRemovalAttempts bounds the updates that remove a resource from
+// groups listing it more than once.
+const maxGroupRemovalAttempts = 8
 
 func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var data NetworkResourceModel
