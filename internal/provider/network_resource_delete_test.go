@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // A group that lists the resource twice keeps one entry after the delete
@@ -174,12 +176,14 @@ func Test_networkResource_updateRefusesChangedSincePlan(t *testing.T) {
 			wrote := false
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				enabled := tc.liveEnabled
 				if r.Method == http.MethodPut {
 					wrote = true
-				}
-				enabled := tc.liveEnabled
-				if wrote {
-					enabled = tc.planEnabled
+					var body api.NetworkResourceRequest
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("request body: %v", err)
+					}
+					enabled = body.Enabled // the server stores what it is sent
 				}
 				_, _ = fmt.Fprintf(w, `{"id":"r1","name":"new","type":"subnet","address":"10.0.0.0/24","description":"","enabled":%t,"groups":[{"id":"g1","name":"a"}]}`, enabled)
 			}))

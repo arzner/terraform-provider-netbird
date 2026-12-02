@@ -70,6 +70,32 @@ func Test_NetworkResource_Create(t *testing.T) {
 				ImportStateIdFunc: testImportIDFrom(rNameFull, "/", "network_id", "id"),
 			},
 			{
+				// enabled ignored, a rename planned while the resource is
+				// enabled, and the resource disabled in NetBird before the
+				// apply: the update stops instead of enabling it again.
+				Config: testNetworkResourceIgnoringEnabled(rName, rName+"-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					resourceGetsDisabled{id: &createdID},
+				}},
+				ExpectError: regexp.MustCompile(`changed after the plan`),
+			},
+			{
+				// Nothing was written: the old name stays and the resource
+				// stays disabled; with enabled ignored the plan keeps it so.
+				PreConfig: func() {
+					res, err := testClient().Networks.Resources(e2eNetworkID()).Get(context.Background(), createdID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if res.Name != rName || res.Enabled {
+						t.Fatalf("expected %s disabled on the server, found %s with enabled %t", rName, res.Name, res.Enabled)
+					}
+				},
+				Config:   testNetworkResourceIgnoringEnabled(rName, rName),
+				PlanOnly: true,
+			},
+			{
 				// Deleted in NetBird: the refresh finds it gone, so the plan
 				// creates it again.
 				PreConfig: func() {
@@ -157,6 +183,35 @@ func testNetworkResourceResource(rName, networkID, address, groups, name string)
 	groups = %s
 	name = "%s"
 }`, rName, networkID, address, groups, name)
+}
+
+// testNetworkResourceIgnoringEnabled is the Create test's resource under
+// another name, with enabled under ignore_changes.
+func testNetworkResourceIgnoringEnabled(rName, name string) string {
+	return fmt.Sprintf(`resource "netbird_network_resource" "%s" {
+  network_id = %q
+  address    = "example.com"
+  groups     = [%q, %q]
+  name       = %q
+  lifecycle {
+    ignore_changes = [enabled]
+  }
+}`, rName, e2eNetworkID(), e2eGroupNotAllID(), e2eGroupAllID(), name)
+}
+
+// resourceGetsDisabled is a plan check that disables a network resource
+// through the API between plan and apply, as an operator would.
+type resourceGetsDisabled struct{ id *string }
+
+func (c resourceGetsDisabled) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	res, err := testClient().Networks.Resources(e2eNetworkID()).Get(ctx, *c.id)
+	if err != nil {
+		resp.Error = err
+		return
+	}
+	_, resp.Error = testClient().Networks.Resources(e2eNetworkID()).Update(ctx, *c.id, api.NetworkResourceRequest{
+		Name: res.Name, Description: res.Description, Address: res.Address, Enabled: false, Groups: resourceGroupIDs(res.Groups),
+	})
 }
 
 // Test_NetworkResource_WithoutGroups: a resource can exist without groups,
