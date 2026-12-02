@@ -147,8 +147,9 @@ func Test_user_modifyPlanNameEmail(t *testing.T) {
 		"unreported name and email": {with(object("", "", false), "issued", tftypes.NewValue(tftypes.String, "")), object("alice", "a@example.com", false), ""},
 		// A service user's name is reported even then: a rename is refused
 		// at plan time, also under -replace, which skips the update.
-		"unreported service user renamed":       {with(object("ci", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci2", nil, true), "Name cannot be changed"},
-		"unreported unnamed service user named": {with(object("", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci", nil, true), "Name cannot be changed"},
+		"unreported service user renamed":        {with(object("ci", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci2", nil, true), "Name cannot be changed"},
+		"unreported service user given an email": {with(object("ci", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci", "ci@example.com", true), "Email cannot be changed"},
+		"unreported unnamed service user named":  {with(object("", "", true), "issued", tftypes.NewValue(tftypes.String, "")), object("ci", nil, true), "Name cannot be changed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := resource.ModifyPlanRequest{
@@ -377,6 +378,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		wantState map[string]string
 		// wantDetail is part of the error's detail.
 		wantDetail string
+		// current marks the user as the caller.
+		current bool
 	}{
 		{
 			name: "left out values follow the server", issued: "api", blocked: true,
@@ -411,6 +414,11 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			wantDetail: "permission denied",
 		},
 		{
+			// The caller: NetBird refuses a blocked one, so its flag is known.
+			name: "the caller is written though not fully reported", issued: "", current: true,
+			wantBody: `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
+		},
+		{
 			name: "a user not fully reported is not written", issued: "",
 			wantError: "User not fully reported",
 		},
@@ -431,7 +439,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				issued = `"issued":"` + c.issued + `",`
 			}
 			live := `{"id":"u1","name":"ci","email":"","role":"user","status":"active",` + issued +
-				`"auto_groups":["b","a"],"is_service_user":true,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
+				`"auto_groups":["b","a"],"is_service_user":true,"is_current":` + strconv.FormatBool(c.current) + `,"is_blocked":` + strconv.FormatBool(c.blocked) + `}`
 			var bodies []string
 			// incomplete is NetBird's fallback for a user: no issue method,
 			// unblocked.
@@ -542,5 +550,30 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A block flag the server does not report reads as null, with the status,
+// except for the caller, whom NetBird would refuse if blocked.
+func Test_userResourceAPIToTerraform_unreportedBlock(t *testing.T) {
+	yes, no, api1, none := true, false, "api", ""
+	for name, c := range map[string]struct {
+		issued      *string
+		current     *bool
+		wantBlocked types.Bool
+	}{
+		"reported":          {&api1, &no, types.BoolValue(false)},
+		"not reported":      {&none, &no, types.BoolNull()},
+		"no issue method":   {nil, nil, types.BoolNull()},
+		"the caller anyway": {&none, &yes, types.BoolValue(false)},
+	} {
+		data := UserModel{AutoGroups: types.ListNull(types.StringType)}
+		u := &api.User{Id: "u1", Role: "user", Status: api.UserStatusActive, Issued: c.issued, IsCurrent: c.current, IsServiceUser: valPtr(true)}
+		if d := userResourceAPIToTerraform(context.Background(), u, &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if !data.IsBlocked.Equal(c.wantBlocked) || data.Status.IsNull() != c.wantBlocked.IsNull() {
+			t.Errorf("%s: expected is_blocked %s with status null %t, found %s and %s", name, c.wantBlocked, c.wantBlocked.IsNull(), data.IsBlocked, data.Status)
+		}
 	}
 }

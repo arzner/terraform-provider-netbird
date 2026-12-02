@@ -78,7 +78,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; this holds for in-place updates: applying a replacement plan, such as one from `-replace`, deletes the old user and all its personal access tokens. A new regular user needs `name` and `email`: NetBird invites the user, or, with its embedded identity provider, creates a local account with a generated password.",
+				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; this holds for in-place updates: applying a replacement plan, such as one from `-replace`, deletes the old user and all its personal access tokens. A new regular user needs `name` and `email`: NetBird invites the user through an identity provider that can create users (not all can; Keycloak, for one, cannot), or, with its embedded identity provider, creates a local account with a generated password.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -131,10 +131,10 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112); the provider refuses to update such a user, since the update sends the flag and could unblock it.",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the flag and lists the user as unblocked (#112): the provider then reads it as null (and `status` too), so a configured value plans an update, and refuses to update such a user, since the update sends the flag and could unblock it. The user the provider authenticates as is the exception: NetBird refuses a blocked caller, so it is not blocked.",
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
 			},
 		},
 	}
@@ -493,7 +493,9 @@ func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 	// A service user's name is its stored one, even "", in every answer.
 	shown := func(s types.String) bool { return reported || s.ValueString() != "" }
 	nameShown := shown(state.Name) || state.IsServiceUser.ValueBool()
-	if shown(state.Email) && changed(plan.Email, state.Email) {
+	// A service user has no email, so its "" is its email too.
+	emailShown := shown(state.Email) || state.IsServiceUser.ValueBool()
+	if emailShown && changed(plan.Email, state.Email) {
 		d.AddAttributeError(path.Root("email"), "Email cannot be changed",
 			"NetBird does not change a user's email. Keep the current email in the configuration, or leave it out.")
 	}
@@ -532,6 +534,13 @@ func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserM
 			data.IsServiceUser = types.BoolNull()
 		}
 	}
+	// A block flag the server did not report is not known: the fallback's
+	// false and active could hide a blocked user (#112). Null, a configured
+	// value plans an update, which refuses such a user with the reason.
+	if !blockReported(user) {
+		data.IsBlocked = types.BoolNull()
+		data.Status = types.StringNull()
+	}
 	return d
 }
 
@@ -540,8 +549,11 @@ func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserM
 // server leaves it, with the block flag, out of the users an external
 // identity provider does not return (management/server/user.go, v0.84.1 and
 // v0.83.2), and reports them unblocked.
+//
+// The caller is the exception: NetBird refuses a blocked caller before it
+// lists anything, so the caller is not blocked.
 func blockReported(u *api.User) bool {
-	return u.Issued != nil && *u.Issued != ""
+	return (u.Issued != nil && *u.Issued != "") || (u.IsCurrent != nil && *u.IsCurrent)
 }
 
 // stringValueOr returns a known value, or fallback for a null or unknown one.

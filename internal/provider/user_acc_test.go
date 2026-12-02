@@ -362,6 +362,31 @@ import {
 				ExpectError: regexp.MustCompile(`A service user cannot be an owner`),
 			},
 			{
+				// Blocking alone keeps the role and groups the configuration
+				// leaves out.
+				Config: fmt.Sprintf(`resource "netbird_user" %q { is_blocked = true }`, rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "id", createdID),
+					resource.TestCheckResourceAttr(rNameFull, "role", "admin"),
+					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "1"),
+					resource.TestCheckResourceAttr(rNameFull, "auto_groups.0", e2eGroupNotAllID()),
+					resource.TestCheckResourceAttr(rNameFull, "is_blocked", "true"),
+					onServer("admin", e2eGroupNotAllID()),
+					func(*terraform.State) error {
+						users, err := testClient().Users.List(context.Background())
+						if err != nil {
+							return err
+						}
+						for _, u := range users {
+							if u.Id == createdID && !u.IsBlocked {
+								return fmt.Errorf("expected user %s blocked on the server", createdID)
+							}
+						}
+						return nil
+					},
+				),
+			},
+			{
 				// The groups change on the server after a plan that changes only
 				// the role: the apply writes nothing, so the outside change and
 				// the role survive.

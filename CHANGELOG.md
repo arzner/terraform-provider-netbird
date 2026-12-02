@@ -92,12 +92,13 @@ it is based on.
   has no block flag), the `owner` role, a service user with an email, or a regular user without a
   name and email. `role` and `auto_groups` no longer default to `user` and `[]` for an existing
   user: left out, an imported or existing user keeps its role and groups, where an apply used to
-  demote it and clear them; a new user still gets `user` and no groups. An update checks the user
-  as it is on the server before writing, and stops when an attribute the plan shows unchanged
-  changed after the plan; what the configuration leaves out is sent as the server has it then.
+  demote it and clear them; a new user still gets `user` and no groups. An update reads the user
+  just before writing, and stops when an attribute the plan shows unchanged changed by then (a
+  change between that read and the write is not seen); what the configuration leaves out is sent as the server has it then.
   With an external identity provider, when the provider returns profiles but not this user's (as
   for service users), NetBird does not report its block flag and lists it as unblocked and active
-  (#112): since the update request always carries the flag,
+  (#112): the flag (and `status`) then reads as null, except for the user the provider
+  authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
   an update of such a user is refused instead of unblocking it unseen, and when the answer to an
   update leaves the flag out and a new read cannot establish it either, the apply reports the
   update as not verified. Blocking the account owner is refused at plan
