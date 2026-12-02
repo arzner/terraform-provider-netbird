@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -103,6 +104,8 @@ func Test_accountAPIToTerraform(t *testing.T) {
 						PeerApprovalEnabled:                false,
 						UserApprovalRequired:               false,
 						NetworkTrafficLogsGroups:           nil,
+						// A server before v0.84 leaves the field out.
+						UserEmailMappingEnabled: nil,
 					},
 				},
 			},
@@ -121,6 +124,7 @@ func Test_accountAPIToTerraform(t *testing.T) {
 				PeerApprovalEnabled:                types.BoolValue(false),
 				NetworkTrafficLogsEnabled:          types.BoolValue(false),
 				NetworkTrafficPacketCounterEnabled: types.BoolValue(false),
+				UserEmailMappingEnabled:            types.BoolNull(),
 				AutoUpdateVersion:                  types.StringNull(),
 				DnsDomain:                          types.StringNull(),
 				NetworkRange:                       types.StringNull(),
@@ -163,6 +167,7 @@ func Test_accountAPIToTerraform(t *testing.T) {
 						PeerApprovalEnabled:                true,
 						UserApprovalRequired:               true,
 						NetworkTrafficLogsGroups:           []string{"group1"},
+						UserEmailMappingEnabled:            valPtr(true),
 					},
 				},
 			},
@@ -181,6 +186,7 @@ func Test_accountAPIToTerraform(t *testing.T) {
 				PeerApprovalEnabled:                types.BoolValue(true),
 				NetworkTrafficLogsEnabled:          types.BoolValue(true),
 				NetworkTrafficPacketCounterEnabled: types.BoolValue(true),
+				UserEmailMappingEnabled:            types.BoolValue(true),
 				AutoUpdateVersion:                  types.StringValue("latest"),
 				DnsDomain:                          types.StringValue("custom.com"),
 				NetworkRange:                       types.StringValue("100.64.0.0/10"),
@@ -434,6 +440,46 @@ func Test_accountTerraformToAPI_withoutExtra(t *testing.T) {
 	if out.Extra == nil || !out.Extra.PeerApprovalEnabled {
 		t.Fatalf("extra: expected peer_approval_enabled true, found %#v", out.Extra)
 	}
+}
+
+func Test_accountTerraformToAPI_userEmailMapping(t *testing.T) {
+	cases := []struct {
+		name    string
+		current *bool
+		planned types.Bool
+		want    *bool
+	}{
+		{"left out keeps the account's value", valPtr(true), types.BoolNull(), valPtr(true)},
+		{"unknown keeps the account's value", valPtr(true), types.BoolUnknown(), valPtr(true)},
+		{"configured replaces the account's value", valPtr(true), types.BoolValue(false), valPtr(false)},
+		{"left out on a server that does not report it sends nothing", nil, types.BoolNull(), nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			account := &api.Account{Id: "a", Settings: api.AccountSettings{
+				Extra: &api.AccountExtraSettings{UserEmailMappingEnabled: c.current},
+			}}
+			data := AccountSettingsModel{
+				Id:                       types.StringValue("a"),
+				UserEmailMappingEnabled:  c.planned,
+				NetworkTrafficLogsGroups: types.ListNull(types.StringType),
+			}
+
+			out := accountTerraformToAPI(context.Background(), account, data).Settings
+
+			if !reflect.DeepEqual(out.Extra.UserEmailMappingEnabled, c.want) {
+				t.Errorf("user_email_mapping_enabled: expected %v, found %v", boolPtrString(c.want), boolPtrString(out.Extra.UserEmailMappingEnabled))
+			}
+		})
+	}
+}
+
+// boolPtrString shows a *bool by its value, "<nil>" when absent.
+func boolPtrString(b *bool) string {
+	if b == nil {
+		return "<nil>"
+	}
+	return strconv.FormatBool(*b)
 }
 
 // dashboardAgentNetwork reads dashboard_features.agent_network, nil when the
