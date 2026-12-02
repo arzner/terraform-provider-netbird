@@ -73,9 +73,9 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 			},
 			"role": schema.StringAttribute{
-				MarkdownDescription: "Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`)",
+				MarkdownDescription: "Only return users with this role (`owner`, `admin`, `user`, `billing_admin`, `auditor`, `network_admin`, `agent_network_admin` or `usage_viewer`, or `unknown`, which NetBird stores for an invitation with a role it does not know)",
 				Optional:            true,
-				Validators:          []validator.String{stringvalidator.OneOf(userRoles...)},
+				Validators:          []validator.String{stringvalidator.OneOf(append(slices.Clone(userRoles), "unknown")...)},
 			},
 			"status": schema.StringAttribute{
 				MarkdownDescription: "Only return users with this status (`active`, `invited` or `blocked`). The filters match what NetBird reports. With an external identity provider, NetBird combines its own records with the provider's answer, so for a user the provider does not return, `status` and `is_blocked` can differ from the provider's own state.",
@@ -92,7 +92,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "Only return blocked (`true`) or unblocked (`false`) users",
+				MarkdownDescription: "Only return blocked (`true`) or unblocked (`false`) users, as NetBird reports them. With an external identity provider that returns some users, NetBird reports the users it does not return, such as service users, as unblocked even when they are blocked (#112), so `false` can select a blocked service user.",
 				Optional:            true,
 			},
 			"auto_groups": schema.ListAttribute{
@@ -102,7 +102,6 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Validators: []validator.List{
 					listvalidator.SizeAtLeast(1),
 					listvalidator.NoNullValues(),
-					listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 			},
 			"ids": schema.ListAttribute{

@@ -114,8 +114,8 @@ data "netbird_users" "%[1]s_noname" {
 	))
 
 	// Selectors that would match nothing or everything by mistake are refused
-	// before any request: a null or empty auto group, an empty list, a role
-	// the server does not know.
+	// before any request: a null auto group, an empty list, a role the server
+	// does not know.
 	refused := func(selector, want string) resource.TestStep {
 		return resource.TestStep{
 			Config: fmt.Sprintf(`
@@ -132,7 +132,6 @@ data "netbird_users" "%s" {
 		Steps: []resource.TestStep{
 			refused(`auto_groups = [null]`, `Null List Value`),
 			refused(`auto_groups = []`, `(?s)Invalid Attribute Value.*auto_groups`),
-			refused(`auto_groups = [""]`, `(?s)Invalid Attribute Value Length.*auto_groups`),
 			refused(`role = "admn"`, `(?s)Invalid Attribute Value Match.*role`),
 			{
 				// A read deferred to apply by depends_on is still refused at
@@ -222,6 +221,7 @@ data "netbird_users" "%[1]s" {
 		{"status", "invited", func(u api.User) bool { return u.Status == api.UserStatusInvited }},
 		{"issued", "integration", func(u api.User) bool { return u.Issued != nil && *u.Issued == "integration" }},
 		{"issued", "", func(u api.User) bool { return u.Issued == nil || *u.Issued == "" }},
+		{"role", "unknown", func(u api.User) bool { return u.Role == "unknown" }},
 	} {
 		cfg := fmt.Sprintf(`
 data "netbird_users" "%s" {
@@ -230,6 +230,14 @@ data "netbird_users" "%s" {
 `, rName, sel.attr, sel.value)
 		dsCase(t, cfg, checkUsersMatchAPI(ds, sel.keep, true))
 	}
+
+	// An empty group ID, which a user can be created with, is a selector too.
+	emptyGroup := fmt.Sprintf(`
+data "netbird_users" "%s" {
+  auto_groups = [""]
+}
+`, rName)
+	dsCase(t, emptyGroup, checkUsersMatchAPI(ds, func(u api.User) bool { return slices.Contains(u.AutoGroups, "") }, true))
 }
 
 // checkUsersAgainstAPI asserts the data source returned exactly the API users
