@@ -133,6 +133,7 @@ may work but are not promised.
 
 | Provider | Tested with NetBird | Supported NetBird |
 | --- | --- | --- |
+| Unreleased (`main`) | v0.84.1, v0.83.2 | 0.84, 0.83 |
 | 0.1.x | v0.83.2, v0.82.1 | 0.83, 0.82 |
 
 A new NetBird release is adopted by bumping the dependency, which runs the
