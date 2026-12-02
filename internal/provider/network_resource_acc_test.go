@@ -381,7 +381,8 @@ resource "netbird_group" "%[1]s" {
 				ResourceName:      rNameFull,
 				ImportState:       true,
 				ImportStateVerify: true,
-				ImportStateId:     e2eNetworkID() + "/" + createdID,
+				// createdID is known only once the steps run.
+				ImportStateIdFunc: func(*terraform.State) (string, error) { return e2eNetworkID() + "/" + createdID, nil },
 			},
 			{
 				// The resource and both entries survived the refused destroy.

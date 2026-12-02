@@ -35,6 +35,11 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			deleted := false
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/networks/n1/resources/r1" {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+					return
+				}
 				gone := func() {
 					w.WriteHeader(http.StatusNotFound)
 					_, _ = io.WriteString(w, `{"message":"network resource: r1 not found","code":404}`)
@@ -92,6 +97,47 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 			}
 			if resp.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// Read drops the resource from state only on its own not-found answer: a
+// revoked token is a 404 too and must keep it.
+func Test_networkResource_readKeepsOnTokenNotFound(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		message  string
+		wantGone bool
+	}{
+		"token not found":    {"invalid token: pat: abc not found", false},
+		"resource not found": {"network resource: r1 not found", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"`+tc.message+`","code":404}`)
+			}))
+			defer srv.Close()
+			r := &NetworkResource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+			if !ok {
+				t.Fatal("schema type is not an object")
+			}
+			values := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				values[n] = tftypes.NewValue(at, nil)
+			}
+			values["id"] = tftypes.NewValue(tftypes.String, "r1")
+			values["network_id"] = tftypes.NewValue(tftypes.String, "n1")
+			state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+			resp := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+			if resp.State.Raw.IsNull() != tc.wantGone || resp.Diagnostics.HasError() == tc.wantGone {
+				t.Fatalf("expected gone %v, found state null %v and %v", tc.wantGone, resp.State.Raw.IsNull(), resp.Diagnostics)
 			}
 		})
 	}
