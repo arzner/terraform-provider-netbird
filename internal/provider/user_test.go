@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -223,11 +224,16 @@ func Test_user_planRegularByDefault(t *testing.T) {
 }
 
 // A name known only at apply that resolves to another name is refused by the
-// update before it sends anything.
+// update before it writes anything; it only reads the user.
 func Test_user_updateRefusesResolvedRename(t *testing.T) {
 	ctx := context.Background()
 	requests := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"u1","name":"ci","email":"","role":"user","status":"active","auto_groups":[],"is_service_user":true,"is_blocked":false}]`)
+			return
+		}
 		requests++
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -298,5 +304,42 @@ func Test_user_createRefusesResolvedBlock(t *testing.T) {
 	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: v}, Config: tfsdk.Config{Schema: sch.Schema, Raw: v}}, &resp)
 	if !resp.Diagnostics.HasError() || requests != 0 {
 		t.Errorf("expected the create refused without a request, found %v after %d requests", resp.Diagnostics, requests)
+	}
+}
+
+// staleUserPlan refuses an attribute the plan shows unchanged that changed on
+// the server since; a planned change and an unchanged server pass, and the
+// auto group order does not count.
+func Test_staleUserPlan(t *testing.T) {
+	ctx := context.Background()
+	groups := func(ids ...string) types.List {
+		v := make([]attr.Value, len(ids))
+		for i, id := range ids {
+			v[i] = types.StringValue(id)
+		}
+		return types.ListValueMust(types.StringType, v)
+	}
+	user := func(role string, autoGroups types.List) UserModel {
+		return UserModel{
+			Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+			Role: types.StringValue(role), AutoGroups: autoGroups, IsBlocked: types.BoolValue(false),
+		}
+	}
+	for name, tc := range map[string]struct {
+		plan, state, current UserModel
+		wantError            bool
+	}{
+		"unchanged everywhere":          {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false},
+		"changed on the server only":    {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true},
+		"planned change wins":           {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), false},
+		"groups changed on the server":  {user("user", groups("a")), user("user", groups("a")), user("user", groups("a", "b")), true},
+		"groups in another order":       {user("user", groups("a", "b")), user("user", groups("a", "b")), user("user", groups("b", "a")), false},
+		"unknown planned value is left": {user("user", types.ListUnknown(types.StringType)), user("user", groups("a")), user("user", groups("b")), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if d := staleUserPlan(ctx, tc.plan, tc.state, tc.current); d.HasError() != tc.wantError {
+				t.Errorf("expected error %v, found %v", tc.wantError, d)
+			}
+		})
 	}
 }

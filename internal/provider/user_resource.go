@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -15,10 +16,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -78,7 +77,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one. A new regular user is an invitation and needs `name` and `email`.",
+				MarkdownDescription: "User Name. NetBird does not change a user's name, so a change is refused at plan time (or by the apply before it writes, for a value known only then); for a service user under a new name, declare a new `netbird_user` (with new tokens) and remove the old one; `-replace` does not get around the refusal. A new regular user is an invitation and needs `name` and `email`.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -89,10 +88,9 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"role": schema.StringAttribute{
-				MarkdownDescription: "User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin).",
+				MarkdownDescription: "User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin). Left out, a new user gets `user` and an existing one keeps its role.",
 				Optional:            true,
 				Computed:            true,
-				Default:             stringdefault.StaticString("user"),
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:          []validator.String{stringvalidator.OneOf("owner", "admin", "user", "billing_admin", "auditor", "network_admin")},
 			},
@@ -111,11 +109,10 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user",
+				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user. Left out, a new user gets none and an existing one keeps its groups.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
 			},
 			"is_current": schema.BoolAttribute{
@@ -130,7 +127,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system. With an external identity provider, NetBird reports a service user as unblocked even when it is blocked, so `is_blocked = true` on a service user does not read back there (#112).",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -210,7 +207,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 	userReq := api.UserCreateRequest{
 		AutoGroups:    stringListDefault(ctx, data.AutoGroups, []string{}),
 		IsServiceUser: data.IsServiceUser.ValueBool(),
-		Role:          data.Role.ValueString(),
+		Role:          stringValueOr(data.Role, defaultUserRole),
 		Email:         stringDefaultPointer(data.Email, nil),
 		Name:          stringDefaultPointer(data.Name, nil),
 	}
@@ -278,21 +275,37 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	// Values not known at plan time are checked now, before any write.
 	var state UserModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if d := immutableUserChanges(data, state); d.HasError() {
+	// The checks run against the user as it is now, not as the plan saw it:
+	// a saved plan can be applied after the user changed on the server.
+	live, err := findUser(ctx, r.client, data.Id.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading User", err.Error())
+		return
+	}
+	current := state
+	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, live, &current)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(staleUserPlan(ctx, data, state, current)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Values not known at plan time are checked now, before any write.
+	if d := immutableUserChanges(data, current); d.HasError() {
 		resp.Diagnostics.Append(d...)
 		return
 	}
 
 	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), api.UserRequest{
-		AutoGroups: stringListDefault(ctx, data.AutoGroups, []string{}),
-		IsBlocked:  data.IsBlocked.ValueBool(),
-		Role:       data.Role.ValueString(),
+		AutoGroups: stringListDefault(ctx, data.AutoGroups, live.AutoGroups),
+		IsBlocked:  boolDefault(data.IsBlocked, live.IsBlocked),
+		Role:       stringValueOr(data.Role, live.Role),
 	})
 
 	if err != nil {
@@ -358,12 +371,23 @@ func (r *User) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, r
 	if !req.State.Raw.IsNull() {
 		// Unknown values are checked by the update, before it writes.
 		resp.Diagnostics.Append(immutableUserChanges(plan, state)...)
+		if state.IsServiceUser.ValueBool() && plan.Role.Equal(types.StringValue("owner")) && !state.Role.Equal(plan.Role) {
+			resp.Diagnostics.AddAttributeError(path.Root("role"), "A service user cannot be an owner",
+				"NetBird refuses the owner role for a service user; choose another role.")
+		}
 		return
 	}
 
-	// Left out, a new user is a regular user: plan it as such.
+	// Left out, a new user is a regular user with the user role and no auto
+	// groups: plan it as such. An existing user keeps what it has instead.
 	if config.IsServiceUser.IsNull() {
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("is_service_user"), types.BoolValue(false))...)
+	}
+	if config.Role.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("role"), types.StringValue(defaultUserRole))...)
+	}
+	if config.AutoGroups.IsNull() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("auto_groups"), types.ListValueMust(types.StringType, []attr.Value{}))...)
 	}
 	resp.Diagnostics.Append(newUserProblems(config)...)
 }
@@ -379,7 +403,8 @@ func newUserProblems(config UserModel) diag.Diagnostics {
 	regular := config.IsServiceUser.IsNull() || config.IsServiceUser.Equal(types.BoolValue(false))
 	if config.IsBlocked.Equal(types.BoolValue(true)) {
 		d.AddAttributeError(path.Root("is_blocked"), "Cannot create a blocked user",
-			"NetBird creates users unblocked (the create request has no block flag); create the user first, then set is_blocked = true.")
+			"NetBird creates users unblocked (the create request has no block flag); create the user first, then set is_blocked = true. "+
+				"A service user on a server with an external identity provider reads as unblocked even once blocked (#112).")
 	}
 	if config.Role.Equal(types.StringValue("owner")) {
 		detail := "NetBird does not invite an owner; invite the user with another role and transfer ownership in NetBird."
@@ -450,4 +475,79 @@ func userResourceAPIToTerraform(ctx context.Context, user *api.User, data *UserM
 		}
 	}
 	return d
+}
+
+// stringValueOr returns a known value, or fallback for a null or unknown one.
+func stringValueOr(v types.String, fallback string) string {
+	if v.IsNull() || v.IsUnknown() {
+		return fallback
+	}
+	return v.ValueString()
+}
+
+// defaultUserRole is the role a new user gets when the configuration has none.
+const defaultUserRole = "user"
+
+// findUser returns the user with the given ID. The API has no single-user
+// GET, so the list is searched.
+func findUser(ctx context.Context, client *netbird.Client, id string) (*api.User, error) {
+	users, err := client.Users.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range users {
+		if users[i].Id == id {
+			return &users[i], nil
+		}
+	}
+	return nil, fmt.Errorf("user %s not found", id)
+}
+
+// staleUserPlan reports an attribute the plan shows unchanged that changed on
+// the server after the plan was made: sending the planned value would revert
+// a change the plan never showed, and keeping the server's would contradict
+// the plan. A new plan shows the change.
+func staleUserPlan(ctx context.Context, plan, state, current UserModel) diag.Diagnostics {
+	var d diag.Diagnostics
+	same := func(a, b attr.Value) bool {
+		if la, ok := a.(types.List); ok {
+			if lb, ok := b.(types.List); ok {
+				return sameStringSet(ctx, la, lb)
+			}
+		}
+		return a.Equal(b)
+	}
+	for _, f := range []struct {
+		name                 string
+		plan, state, current attr.Value
+	}{
+		{"name", plan.Name, state.Name, current.Name},
+		{"email", plan.Email, state.Email, current.Email},
+		{"is_service_user", plan.IsServiceUser, state.IsServiceUser, current.IsServiceUser},
+		{"role", plan.Role, state.Role, current.Role},
+		{"auto_groups", plan.AutoGroups, state.AutoGroups, current.AutoGroups},
+		{"is_blocked", plan.IsBlocked, state.IsBlocked, current.IsBlocked},
+	} {
+		if f.plan.IsUnknown() || f.state.IsNull() || !same(f.plan, f.state) || same(f.state, f.current) {
+			continue
+		}
+		d.AddAttributeError(path.Root(f.name), "User changed after the plan",
+			"This user's "+f.name+" changed on the server after the plan was made, so nothing was written. Run plan again to see the change.")
+	}
+	return d
+}
+
+// sameStringSet reports whether two known string lists hold the same
+// elements, in any order.
+func sameStringSet(ctx context.Context, a, b types.List) bool {
+	if a.IsNull() || a.IsUnknown() || b.IsNull() || b.IsUnknown() {
+		return a.Equal(b)
+	}
+	var as, bs []string
+	if a.ElementsAs(ctx, &as, false).HasError() || b.ElementsAs(ctx, &bs, false).HasError() {
+		return false
+	}
+	slices.Sort(as)
+	slices.Sort(bs)
+	return slices.Equal(as, bs)
 }

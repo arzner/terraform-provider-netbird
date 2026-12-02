@@ -86,9 +86,14 @@ it is based on.
   comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
   out, a new user is a regular user and an existing one, such as an imported identity provider
   user, keeps what it is (#64; upstream [#140](https://github.com/netbirdio/terraform-provider-netbird/issues/140)).
-  A new user is refused at plan time when it cannot be created as configured: `is_blocked = true`
-  (the create request has no block flag), the `owner` role, a service user with an email, or a
-  regular user without a name and email.
+  A new user that cannot be created as configured is refused at plan time, or, for a value known
+  only at apply, by the create before it sends anything: `is_blocked = true` (the create request
+  has no block flag), the `owner` role, a service user with an email, or a regular user without a
+  name and email. `role` and `auto_groups` no longer default to `user` and `[]` for an existing
+  user: left out, an imported or existing user keeps its role and groups, where an apply used to
+  demote it and clear them; a new user still gets `user` and no groups. An update checks the user
+  as it is on the server before writing, and stops when an attribute the plan shows unchanged
+  changed after the plan.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

@@ -288,3 +288,111 @@ resource "netbird_user" %q {
 		},
 	})
 }
+
+// Test_User_ImportKeepsRoleAndGroups: an import with role and auto_groups
+// left out adopts the user's values. Defaults applied to an existing user
+// would demote this admin and clear its groups.
+func Test_User_ImportKeepsRoleAndGroups(t *testing.T) {
+	testE2E(t)
+	testEnsureManagementRunning(t)
+	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_user." + rName
+	name := rName
+	created, err := testClient().Users.Create(context.Background(), api.UserCreateRequest{
+		Name: &name, Role: "admin", IsServiceUser: true, AutoGroups: []string{e2eGroupNotAllID()},
+	})
+	if err != nil {
+		t.Fatalf("create the user to import: %v", err)
+	}
+	createdID := created.Id
+	t.Cleanup(func() { _ = testClient().Users.Delete(context.Background(), createdID) })
+	config := fmt.Sprintf(`resource "netbird_user" %q {}`, rName)
+	kept := func(*terraform.State) error {
+		users, err := testClient().Users.List(context.Background())
+		if err != nil {
+			return err
+		}
+		for _, u := range users {
+			if u.Id == createdID {
+				if u.Role != "admin" || len(u.AutoGroups) != 1 || u.AutoGroups[0] != e2eGroupNotAllID() {
+					return fmt.Errorf("expected role admin and auto group %s on the server, found role %s and %v", e2eGroupNotAllID(), u.Role, u.AutoGroups)
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("user %s is not on the server", createdID)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckAbsentFromList(testClient().Users.List, func(u api.User) string { return u.Id }, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config:             config,
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStateKind:    resource.ImportBlockWithID,
+				ImportStateId:      createdID,
+				ImportStatePersist: true,
+				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("role"), knownvalue.StringExact("admin")),
+				}},
+			},
+			{
+				// Managed with the same configuration: nothing to change.
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "role", "admin"),
+					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "1"),
+					kept,
+				),
+			},
+		},
+	})
+}
+
+// Test_User_RegularUserDefaultKind: with is_service_user left out, a new user
+// is created as a regular user. The harness's embedded identity provider
+// creates the local account, so the invitation applies here.
+func Test_User_RegularUserDefaultKind(t *testing.T) {
+	testE2E(t)
+	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_user." + rName
+	var createdID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckAbsentFromList(testClient().Users.List, func(u api.User) string { return u.Id }, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`resource "netbird_user" %q {
+  name  = %q
+  email = %q
+}`, rName, rName, rName+"@example.com"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "is_service_user", "false"),
+					resource.TestCheckResourceAttr(rNameFull, "role", "user"),
+					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "0"),
+					func(*terraform.State) error {
+						users, err := testClient().Users.List(context.Background())
+						if err != nil {
+							return err
+						}
+						for _, u := range users {
+							if u.Id == createdID {
+								if u.IsServiceUser == nil || *u.IsServiceUser || u.Role != "user" || u.Email != rName+"@example.com" {
+									return fmt.Errorf("expected a regular user with role user and email %s@example.com, found %+v", rName, u)
+								}
+								return nil
+							}
+						}
+						return fmt.Errorf("user %s is not on the server", createdID)
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
