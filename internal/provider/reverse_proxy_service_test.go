@@ -1841,6 +1841,71 @@ func Test_preserveTargetPlanValues_order(t *testing.T) {
 	}
 }
 
+// Two targets equal in all but the enabled flag pair by it, whatever the
+// order; two enabled targets on one path keep the API order, since the later
+// one serves the path and a swap changed routing.
+func Test_preserveTargetPlanValues_routing(t *testing.T) {
+	ctx := context.Background()
+	target := func(id, path string, enabled bool) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue(id), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue(path),
+			Enabled: types.BoolValue(enabled), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+	}
+	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	type out struct {
+		id      string
+		enabled bool
+	}
+	for name, tc := range map[string]struct {
+		planned, live []ReverseProxyServiceTargetModel
+		want          []out
+	}{
+		"enabled flag pairs before position": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("a", "/", false)},
+			[]ReverseProxyServiceTargetModel{target("a", "/", false), target("a", "/", true)},
+			[]out{{"a", true}, {"a", false}},
+		},
+		"enabled targets on one path swapped": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "/", true)},
+			[]out{{"b", true}, {"a", true}},
+		},
+		"a disabled target swapped on one path": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", false)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", false), target("a", "/", true)},
+			[]out{{"a", true}, {"b", false}},
+		},
+		"enabled targets on other paths swapped": {
+			[]ReverseProxyServiceTargetModel{target("a", "/a", true), target("b", "/b", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/b", true), target("a", "/a", true)},
+			[]out{{"a", true}, {"b", true}},
+		},
+	} {
+		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var models []ReverseProxyServiceTargetModel
+		got.ElementsAs(ctx, &models, false)
+		var found []out
+		for _, m := range models {
+			found = append(found, out{m.TargetId.ValueString(), m.Enabled.ValueBool()})
+		}
+		if !slices.Equal(found, tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, found)
+		}
+	}
+}
+
 // Read keeps the stored target order when the server returns the same
 // targets in another order.
 func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
@@ -1848,8 +1913,8 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
-			`"targets":[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/","enabled":true},`+
-			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/","enabled":true}],`+
+			`"targets":[{"target_id":"b","target_type":"peer","port":9191,"protocol":"http","path":"/b","enabled":true},`+
+			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}],`+
 			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
 	}))
 	defer srv.Close()
@@ -1868,6 +1933,7 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("a target is not an object")
 	}
+	// The server changed b's port: it must read at b's stored index.
 	target := func(id string, port int) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range targetType.AttributeTypes {
@@ -1877,7 +1943,7 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 		values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
 		values["port"] = tftypes.NewValue(tftypes.Number, port)
 		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
-		values["path"] = tftypes.NewValue(tftypes.String, "/")
+		values["path"] = tftypes.NewValue(tftypes.String, "/"+id)
 		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
 		return tftypes.NewValue(targetType, values)
 	}
@@ -1897,7 +1963,8 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	var targets types.List
 	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
 	targets.ElementsAs(ctx, &got, false)
-	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 || got[1].TargetId.ValueString() != "b" {
-		t.Errorf("expected the stored order a, b, found %+v", got)
+	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
+		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9191 {
+		t.Errorf("expected the stored order a, b with b's new port, found %+v", got)
 	}
 }

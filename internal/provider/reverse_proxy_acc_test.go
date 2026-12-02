@@ -383,6 +383,24 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 				),
 			},
 			{Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080), PlanOnly: true},
+			{
+				// An import has no order to keep: the targets are those in state.
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"targets"},
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected one imported instance, found %d", len(states))
+					}
+					got, err := targetsByKey(states[0].Attributes)
+					if err != nil {
+						return err
+					}
+					if len(got) != 2 {
+						return fmt.Errorf("expected 2 imported targets, found %v", got)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }
@@ -530,25 +548,28 @@ func testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2 string) 
 }
 
 // testReverseProxyServiceTargetsInOrder is the two-target service with the
-// targets in the given order.
+// targets in the given order. Each target has a path of its own: on one path
+// the later enabled target serves it, so the order would be routing.
 func testReverseProxyServiceTargetsInOrder(rName, domain, firstID string, firstPort int, secondID string, secondPort int) string {
 	return fmt.Sprintf(`
-resource "netbird_reverse_proxy_service" "%s" {
-  name   = %q
-  domain = %q
+resource "netbird_reverse_proxy_service" "%[1]s" {
+  name   = %[1]q
+  domain = %[2]q
 
   targets = [
     {
-      target_id   = %q
+      target_id   = %[3]q
       target_type = "peer"
-      port        = %d
+      port        = %[4]d
       protocol    = "http"
+      path        = "/p%[4]d"
     },
     {
-      target_id   = %q
+      target_id   = %[5]q
       target_type = "peer"
-      port        = %d
+      port        = %[6]d
       protocol    = "http"
+      path        = "/p%[6]d"
     },
   ]
 
@@ -558,7 +579,7 @@ resource "netbird_reverse_proxy_service" "%s" {
       password = "multitest"
     }
   }
-}`, rName, rName, domain, firstID, firstPort, secondID, secondPort)
+}`, rName, domain, firstID, firstPort, secondID, secondPort)
 }
 
 func testReverseProxyServiceWithDataSource(rName, domain, peerID string) string {
@@ -1489,8 +1510,9 @@ data "netbird_reverse_proxy_service" "test" {
   id = netbird_reverse_proxy_service.%s.id
 }`, rName)}),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "targets.0.options.direct_upstream", "true"),
-					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "targets.1.access_action", "block"),
+					// The data source keeps the server's order, which is not fixed.
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"options.direct_upstream": "true"}),
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"access_action": "block"}),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "access_restrictions.crowdsec_mode", crowdsec),
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.options.direct_upstream", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.1.access_action", "block"),

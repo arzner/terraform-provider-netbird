@@ -74,9 +74,10 @@ it is based on.
 
 ### Fixed
 
-- `netbird_reverse_proxy_service`: targets keep the configured (or stored) order when every target
-  the server returns pairs with one; the server loads them without an order, so an unchanged
-  service could plan a reordering or fail the apply with an inconsistent result (#50).
+- `netbird_reverse_proxy_service`: a refresh keeps the stored target order when every target the
+  server returns pairs with one; the server loads them without an order, so an unchanged service
+  could plan a reordering (#50). Two enabled targets on one path keep the server's order, since the
+  later one serves the path and a swap is a change in routing.
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

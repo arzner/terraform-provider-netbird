@@ -951,8 +951,10 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 
 	// The server loads targets without an order: when every target pairs
 	// with a planned or stored one, they keep that order. Otherwise a target
-	// was added or removed, and the API order stands.
-	if len(matches) == len(apiModels) && len(apiModels) == len(planModels) {
+	// was added or removed, and the API order stands. So does it when two
+	// enabled targets on one path swapped: the later one serves that path,
+	// so the swap changed routing and must show.
+	if len(matches) == len(apiModels) && len(apiModels) == len(planModels) && !swapsRouting(apiModels, matches) {
 		ordered := make([]ReverseProxyServiceTargetModel, len(apiModels))
 		for i, j := range matches {
 			ordered[j] = apiModels[i]
@@ -963,6 +965,22 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	result, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), apiModels)
 	ret.Append(d...)
 	return result, ret
+}
+
+// swapsRouting reports whether pairing API targets with planned ones
+// (matches: API index to planned index) reverses the order of two enabled
+// targets on one path. NetBird routes a path to the last enabled target
+// listed for it.
+func swapsRouting(live []ReverseProxyServiceTargetModel, matches map[int]int) bool {
+	for a := range live {
+		for b := a + 1; b < len(live); b++ {
+			if live[a].Enabled.ValueBool() && live[b].Enabled.ValueBool() &&
+				targetLocation(live[a].Path) == targetLocation(live[b].Path) && matches[a] > matches[b] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // serverResolvesHost reports whether NetBird replaces a target's host with
@@ -1058,6 +1076,11 @@ func matchPlanTargetIndexes(planned, live []ReverseProxyServiceTargetModel) map[
 				// update response, an unchanged refresh) the one at the same
 				// position wins; otherwise a target was added or removed, and
 				// equals pair in their relative order.
+				// The enabled flag decides first: targets equal in all else
+				// that differ in it would otherwise read as both flags flipped.
+				if same := slices.DeleteFunc(slices.Clone(found), func(i int) bool { return !p.Enabled.Equal(live[i].Enabled) }); len(same) > 0 {
+					found = same
+				}
 				pick := found[0]
 				for _, i := range found {
 					if i == j && len(planned) == len(live) {
