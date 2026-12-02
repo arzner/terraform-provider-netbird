@@ -94,7 +94,7 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
+				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group; a group that lists the resource more than once keeps it until each entry is removed, one per apply, and the apply reports it (#113). A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -278,7 +278,7 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	// second request would undo whatever changed meanwhile.
 	if got := resourceGroupIDs(networkResource.Groups); !unmanaged && !sameStrings(groups, got) {
 		resp.Diagnostics.AddError("Network resource groups differ after the update",
-			fmt.Sprintf("The update sent the groups %v and NetBird answered with %v. A group that lists the resource more than once keeps it after an update (#113); each apply removes one entry. Apply again, or remove the extra entries in NetBird.", sortedCopy(groups), sortedCopy(got)))
+			fmt.Sprintf("The update sent the groups %v and NetBird answered with %v; the state holds the answer. Review a fresh plan: another writer may have changed the groups meanwhile, or a group that lists the resource more than once keeps it after an update (#113), and each apply removes one entry, so apply again or remove the extra entries in NetBird.", sortedCopy(groups), sortedCopy(got)))
 	}
 }
 
