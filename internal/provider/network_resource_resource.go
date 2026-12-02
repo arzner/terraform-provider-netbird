@@ -94,7 +94,7 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				Default:             booldefault.StaticBool(true),
 			},
 			"groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group. Groups the plan carries unchanged, as under `ignore_changes`, are checked against the resource's groups just before writing, and an update stops with nothing changed if they differ; plan again then. A group that lists the resource more than once keeps it until each entry is removed, one per apply, and the apply reports it (#113); a destroy is refused while a group lists it twice when it reads the resource just before deleting it, since the delete would leave that group pointing at a deleted resource. Both checks see the groups at one moment: a group attached in NetBird between that read and the write is detached by an update, and one listing the resource twice from then on is not caught by the destroy. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
+				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group. Groups the plan carries unchanged, as under `ignore_changes`, are checked against the resource's groups just before writing, and an update stops with nothing changed if they differ; plan again then. Removing the resource from a group that lists it more than once removes one entry per apply, and the apply reports the group still listing it (#113); an update that keeps that group, or leaves `groups` out, keeps every entry without a notice; a destroy is refused while a group lists it twice when it reads the resource just before deleting it, since the delete would leave that group pointing at a deleted resource. Both checks see the groups at one moment: a group attached in NetBird between that read and the write is detached by an update, and one listing the resource twice from then on is not caught by the destroy. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
@@ -319,11 +319,12 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 	}
 }
 
-// networkResourceGone reports whether err says this network resource does
-// not exist. Other not-found errors, such as a token NetBird no longer
-// knows, say nothing about the resource.
+// networkResourceGone reports whether err is NetBird's 404 for this network
+// resource. Other not-found errors, such as a token NetBird no longer knows,
+// say nothing about the resource, and neither does the same text in another
+// status, such as a gateway's 503.
 func networkResourceGone(err error, id string) bool {
-	return strings.Contains(err.Error(), "network resource: "+id+" not found")
+	return netbird.IsNotFound(err) && strings.Contains(err.Error(), "network resource: "+id+" not found")
 }
 
 // duplicateGroupIDs returns, sorted, the IDs of groups the server reports

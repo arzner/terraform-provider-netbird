@@ -19,7 +19,7 @@ import (
 func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
-		groups     string // or an error answer: "503", "pat", "gone"
+		groups     string // or an error answer: "503", "503 gone", "pat", "gone"
 		deleteGone bool   // the delete answers that the resource is gone
 		wantDelete bool
 		wantError  bool
@@ -27,6 +27,8 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 		"listed twice": {`[{"id":"g1","name":"a"},{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false, false, true},
 		"listed once":  {`[{"id":"g1","name":"a"},{"id":"g2","name":"b"}]`, false, true, false},
 		"read failed":  {"503", false, false, true},
+		// The resource's text in another status is not NetBird's 404.
+		"gateway error": {"503 gone", false, false, true},
 		// A revoked token is a 404 too, but not about the resource.
 		"token not found": {"pat", false, false, true},
 		"already gone":    {"gone", false, false, false},
@@ -42,7 +44,7 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 				}
 				gone := func() {
 					w.WriteHeader(http.StatusNotFound)
-					_, _ = io.WriteString(w, `{"message":"network resource: r1 not found","code":404}`)
+					_, _ = io.WriteString(w, `{"message":"failed to get network resource: network resource: r1 not found","code":404}`)
 				}
 				if r.Method == http.MethodDelete {
 					deleted = true
@@ -64,6 +66,10 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 				case "503":
 					w.WriteHeader(http.StatusServiceUnavailable)
 					_, _ = io.WriteString(w, `{"message":"unavailable","code":503}`)
+					return
+				case "503 gone":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"message":"network resource: r1 not found","code":503}`)
 					return
 				case "pat":
 					w.WriteHeader(http.StatusNotFound)
@@ -102,22 +108,25 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 	}
 }
 
-// Read drops the resource from state only on its own not-found answer: a
-// revoked token is a 404 too and must keep it.
+// Read drops the resource from state only on NetBird's 404 for it: a
+// revoked token is a 404 too, and a gateway can repeat the text in another
+// status; both keep it.
 func Test_networkResource_readKeepsOnTokenNotFound(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
+		status   int
 		message  string
 		wantGone bool
 	}{
-		"token not found":    {"invalid token: pat: abc not found", false},
-		"resource not found": {"network resource: r1 not found", true},
+		"token not found":    {http.StatusNotFound, "invalid token: pat: abc not found", false},
+		"resource not found": {http.StatusNotFound, "failed to get network resource: network resource: r1 not found", true},
+		"gateway error":      {http.StatusServiceUnavailable, "network resource: r1 not found", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusNotFound)
-				_, _ = io.WriteString(w, `{"message":"`+tc.message+`","code":404}`)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"message":"`+tc.message+`","code":0}`)
 			}))
 			defer srv.Close()
 			r := &NetworkResource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}

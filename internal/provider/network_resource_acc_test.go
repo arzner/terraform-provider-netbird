@@ -23,7 +23,7 @@ func Test_NetworkResource_Create(t *testing.T) {
 	testE2E(t)
 	rName := "nre" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_network_resource." + rName
-	var createdID string
+	var createdID, deletedID string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -68,6 +68,29 @@ func Test_NetworkResource_Create(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 				ImportStateIdFunc: testImportIDFrom(rNameFull, "/", "network_id", "id"),
+			},
+			{
+				// Deleted in NetBird: the refresh finds it gone, so the plan
+				// creates it again.
+				PreConfig: func() {
+					deletedID = createdID
+					if err := testClient().Networks.Resources(e2eNetworkID()).Delete(context.Background(), createdID); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: testNetworkResourceResource(rName, e2eNetworkID(), `example.com`, fmt.Sprintf("[%q, %q]", e2eGroupNotAllID(), e2eGroupAllID()), rName),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionCreate)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					func(*terraform.State) error {
+						if createdID == deletedID {
+							return fmt.Errorf("expected a new network resource, found the deleted ID %s", deletedID)
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})

@@ -77,9 +77,10 @@ it is based on.
 - `netbird_network_resource`: `groups` is optional. A resource can exist without groups, for
   access through policies that name it as `destination_resource`, and with `groups` left out an
   update keeps the groups the resource has when it reads them just before writing, including ones
-  a `netbird_group` adds, instead of removing them; `[]` removes all. A group that lists the
-  resource more than once keeps it after an apply, which reports it; each apply removes one entry
-  (#113), and a destroy is refused while the read just before the delete shows a group listing it
+  a `netbird_group` adds, instead of removing them; `[]` removes all. Removing the resource
+  from a group that lists it more than once removes one entry per apply, which reports the group
+  still listing it (#113); an update that keeps that group keeps every entry without a notice;
+  and a destroy is refused while the read just before the delete shows a group listing it
   twice, or fails for another reason than the resource being gone. Both see the groups at one moment, so a change in NetBird between that read and
   the write is not caught. A null element in `groups` is refused at plan time (#55; upstream
   [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
