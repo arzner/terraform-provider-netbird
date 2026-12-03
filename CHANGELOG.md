@@ -92,6 +92,13 @@ it is based on.
   since the server stores it as `[]`, which allows every local user: write `[]` for that. An empty
   key is refused as well, as it names no group. A null element in `sources` or `destinations` is
   refused too: it used to send the whole list as null, which the server refused (#97).
+- Docs: `netbird_dns_settings` and `netbird_account_settings` say that a destroy leaves the
+  settings on the server; `netbird_peer` describes adopting a peer, a new `id` (and its limits),
+  what a destroy deletes and what makes NetBird refuse it, and how to stop managing one, or one
+  instance of several, without deleting it (#99).
+- `netbird_dns_record`: `ttl` takes 0 to 2147483647, the largest TTL resolvers honour and a
+  32-bit NetBird server or peer can take; it was limited to 60 to 86400, while the server's own
+  check refuses only a negative TTL (#96).
 - Docs: the import examples of `netbird_dns_record` (`zone_id:record_id`) and `netbird_dns_zone`
   imported the wrong resource; the resources that support import without an example
   (`netbird_peer`, `netbird_identity_provider`, `netbird_scim`, `netbird_reverse_proxy_domain`,
