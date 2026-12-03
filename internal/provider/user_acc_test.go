@@ -848,8 +848,9 @@ resource "netbird_user" "ci" {
 
 // userStandIn is a server stand-in for one service user u1: it lists the
 // user as the JSON userJSON returns, records every write, and answers a
-// PUT through put (nil refuses it).
-func userStandIn(t *testing.T, userJSON func() string, put func(api.UserRequest) string) (*httptest.Server, func() []string, *sync.Mutex) {
+// PUT through put (nil refuses it). The returned check fails unless the
+// destroy deleted the user.
+func userStandIn(t *testing.T, userJSON func() string, put func(api.UserRequest) string) (*httptest.Server, func() []string, *sync.Mutex, resource.TestCheckFunc) {
 	var mu sync.Mutex
 	var writes []string
 	deleted := false
@@ -884,10 +885,17 @@ func userStandIn(t *testing.T, userJSON func() string, put func(api.UserRequest)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(writes)
-	}, &mu
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(writes)
+		}, &mu, func(*terraform.State) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !deleted {
+				return fmt.Errorf("the destroy did not delete the user")
+			}
+			return nil
+		}
 }
 
 // ignore_changes on one auto group keeps it from the last read in the plan.
@@ -898,7 +906,7 @@ func Test_User_PartlyIgnoredGroupsChangedAfterPlan(t *testing.T) {
 		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
 	}
 	first := "g1"
-	srv, writes, srvMu := userStandIn(t, func() string {
+	srv, writes, srvMu, gone := userStandIn(t, func() string {
 		return `{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":["` + first + `","g2"],` +
 			`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`
 	}, nil)
@@ -920,6 +928,7 @@ resource "netbird_user" "ci" {
 	}
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             gone,
 		Steps: []resource.TestStep{
 			{
 				Config:             config(`["g1", "g2"]`),
@@ -968,7 +977,7 @@ func Test_User_UnknownRoleFixedByConfiguring(t *testing.T) {
 		return fmt.Sprintf(`{"id":"u1","email":"alice@example.com","name":"Alice","role":%q,"status":"active","auto_groups":[],`+
 			`"is_blocked":%t,"is_current":false,"is_service_user":false,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`, role, blocked)
 	}
-	srv, writes, _ := userStandIn(t, user, func(body api.UserRequest) string {
+	srv, writes, _, gone := userStandIn(t, user, func(body api.UserRequest) string {
 		role, blocked = body.Role, body.IsBlocked
 		return user()
 	})
@@ -987,6 +996,7 @@ resource "netbird_user" "ci" {
 	var id string
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             gone,
 		Steps: []resource.TestStep{
 			{
 				Config:             config(``),

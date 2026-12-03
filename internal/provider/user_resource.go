@@ -114,7 +114,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user. Left out, a new user gets none and an existing one keeps its groups.",
+				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user. Left out, a new user gets none and an existing one keeps its groups. The update sends the whole list: with `ignore_changes` on some of its elements, an element the server changed after the plan is written back when the planned list equals the configured one, since the provider cannot tell the two apart.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,

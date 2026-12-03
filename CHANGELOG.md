@@ -101,6 +101,9 @@ it is based on.
   demote it and clear them; a new user still gets `user` and no groups. An update reads the user
   just before writing, and stops when an attribute the plan shows unchanged changed by then (a
   change between that read and the write is not seen); what the configuration leaves out is sent as the server has it then.
+  With `ignore_changes` on part of `auto_groups`, a planned list equal to the configured one
+  cannot be told from a configured change: a group the server changed after the plan is then
+  written back.
   With an external identity provider, when the provider returns profiles but not this user's (as
   for service users), NetBird does not report its block flag and lists it as unblocked and active
   (#112): the flag (and `status`) then reads as null, in the resource and the

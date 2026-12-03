@@ -486,7 +486,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "c")})
 			},
 			wantBody:  `{"auto_groups":["c"],"is_blocked":false,"role":"admin"}`,
-			wantState: map[string]string{"name": "", "issued": "<null>", "role": "admin", "auto_groups": `["c"]`, "is_blocked": "false"},
+			wantState: map[string]string{"name": "", "issued": "", "role": "admin", "auto_groups": `["c"]`, "is_blocked": "false"},
 		},
 		{
 			// A caller not fully reported is written too.
@@ -641,7 +641,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			// A regular user's name comes from the identity provider and is
 			// left out with the rest.
 			incomplete := func(u string) string {
-				u = strings.Replace(strings.Replace(u, issued, "", 1), `"is_blocked":true`, `"is_blocked":false`, 1)
+				u = strings.Replace(strings.Replace(u, issued, `"issued":"",`, 1), `"is_blocked":true`, `"is_blocked":false`, 1)
 				if c.regular {
 					u = strings.Replace(u, `"name":"ci"`, `"name":""`, 1)
 				}
