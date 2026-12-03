@@ -544,11 +544,11 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.AuthorizedGroups, diag = types.MapValue(mapElemType, mapValues)
 			ret.Append(diag...)
 		} else {
-			// The server leaves an empty map out of the response. A netbird-ssh
-			// rule without one has no restriction, which is the empty map, also
-			// on import; other protocols have no map.
+			// The server leaves an empty map out of the response: a planned
+			// or stored empty map stays empty.
 			ruleModel.AuthorizedGroups = types.MapNull(mapElemType)
-			if r.Protocol == api.PolicyRuleProtocolNetbirdSsh {
+			if priorGroups, ok := prior.Attributes()["authorized_groups"].(types.Map); ok && r.Protocol == api.PolicyRuleProtocolNetbirdSsh &&
+				!priorGroups.IsNull() && !priorGroups.IsUnknown() && len(priorGroups.Elements()) == 0 {
 				ruleModel.AuthorizedGroups = types.MapValueMust(mapElemType, map[string]attr.Value{})
 			}
 		}

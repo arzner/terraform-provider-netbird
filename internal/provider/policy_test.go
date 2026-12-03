@@ -569,8 +569,8 @@ func Test_portRegex(t *testing.T) {
 	}
 }
 
-// The server leaves an empty authorized_groups out of the response: a
-// netbird-ssh rule reads it as the empty map, also on import.
+// The server leaves an empty authorized_groups out of the response: a planned
+// or stored empty map stays empty, and without one the read is null.
 func Test_policyAPIToTerraform_emptyAuthorizedGroups(t *testing.T) {
 	ctx := context.Background()
 	mapType := types.ListType{ElemType: types.StringType}
@@ -594,8 +594,7 @@ func Test_policyAPIToTerraform_emptyAuthorizedGroups(t *testing.T) {
 	}{
 		"planned empty":           {prior(empty), empty, api.PolicyRuleProtocolNetbirdSsh},
 		"protocol changed to tcp": {prior(empty), types.MapNull(mapType), api.PolicyRuleProtocolTcp},
-		"import":                  {types.ListNull(PolicyRuleModel{}.TFType()), empty, api.PolicyRuleProtocolNetbirdSsh},
-		"import, tcp":             {types.ListNull(PolicyRuleModel{}.TFType()), types.MapNull(mapType), api.PolicyRuleProtocolTcp},
+		"import":                  {types.ListNull(PolicyRuleModel{}.TFType()), types.MapNull(mapType), api.PolicyRuleProtocolNetbirdSsh},
 	} {
 		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
 		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{

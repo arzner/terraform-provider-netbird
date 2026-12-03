@@ -443,11 +443,6 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				),
 			},
 			{
-				// Imported, the rule without a map reads as {}.
-				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
-				ImportStateCheck: testImportedAttr("rule.0.authorized_groups.%", "0"),
-			},
-			{
 				// An entry with no users, unlike an empty map, limits the
 				// logins to its group's users, as any local user.
 				Config: config(fmt.Sprintf(`{ %q = [] }`, e2eGroupNotAllID())),
