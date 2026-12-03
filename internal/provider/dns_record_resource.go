@@ -87,23 +87,23 @@ func (r *DNSRecord) Schema(ctx context.Context, req resource.SchemaRequest, resp
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"ttl": schema.Int64Attribute{
-				MarkdownDescription: "Time to live in seconds, 0 to 2147483647, the DNS maximum (RFC 2181). NetBird refuses only a negative TTL.",
+				MarkdownDescription: "Time to live in seconds, 0 to 2147483647. Resolvers cap a larger TTL at 2147483647 (RFC 8767), and a 32-bit NetBird server or peer cannot take one; NetBird's own check refuses only a negative TTL.",
 				Optional:            true,
 				Computed:            true,
 				Default:             int64default.StaticInt64(300),
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 				// The server refuses only a negative TTL (records/record.go,
-				// v0.84.1 and v0.83.2). Above 2^31-1, which DNS treats as the
-				// maximum (RFC 2181, RFC 8767), a 32-bit server refuses the
-				// request and a 32-bit peer drops the record.
+				// v0.84.1 and v0.83.2). Above 2^31-1, which resolvers cap a TTL
+				// at (RFC 8767), a 32-bit server refuses the request and a 32-bit
+				// peer drops the record.
 				Validators: []validator.Int64{int64validator.Between(0, maxDNSRecordTTL)},
 			},
 		},
 	}
 }
 
-// maxDNSRecordTTL is the DNS maximum TTL, which every server and peer build
-// holds in its int.
+// maxDNSRecordTTL is the largest TTL resolvers honour (RFC 8767), which every
+// server and peer build holds in its int.
 const maxDNSRecordTTL = math.MaxInt32
 
 func (r *DNSRecord) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

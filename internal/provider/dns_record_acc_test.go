@@ -71,7 +71,7 @@ func Test_DNSRecord_Update(t *testing.T) {
 			},
 			{
 				// TTLs outside 60 to 86400, which the server accepts, up to the
-				// DNS maximum; a TTL change updates the record in place.
+				// provider limit; a TTL change updates the record in place.
 				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 172800),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &recordID),
