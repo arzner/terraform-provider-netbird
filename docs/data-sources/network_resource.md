@@ -18,7 +18,7 @@ data "netbird_network" "example" {
 }
 
 data "netbird_network_resource" "example" {
-  network_id = netbird_network.example.id
+  network_id = data.netbird_network.example.id
   name       = "TF Test"
 }
 ```

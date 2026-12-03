@@ -439,7 +439,7 @@ func (r *Peer) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 		return
 	}
 
-	if err := r.client.Peers.Delete(ctx, data.Id.ValueString()); err != nil {
+	if err := deleteError(r.client.Peers.Delete(ctx, data.Id.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Error deleting Peer", err.Error())
 	}
 }
