@@ -621,3 +621,55 @@ func Test_policyRuleGroupsNoNull(t *testing.T) {
 		}
 	}
 }
+
+// The server returns an empty sources or destinations list, and an
+// authorized_groups entry with no users, as null: a planned [] stays [].
+func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
+	ctx := context.Background()
+	strList := types.ListType{ElemType: types.StringType}
+	emptyList := types.ListValueMust(types.StringType, []attr.Value{})
+	rule := func(sources, destinations types.List) types.List {
+		attrs := map[string]attr.Value{}
+		for n, at := range (PolicyRuleModel{}).TFType().AttrTypes {
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["sources"], attrs["destinations"] = sources, destinations
+		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
+	}
+	var none []api.GroupMinimum
+	for name, tc := range map[string]struct {
+		prior        types.List
+		wantSources  types.List
+		wantNoUsers  types.List
+		wantDestNull bool
+	}{
+		"planned empty": {rule(emptyList, emptyList), emptyList, emptyList, false},
+		"import":        {types.ListNull(PolicyRuleModel{}.TFType()), types.ListNull(types.StringType), emptyList, true},
+	} {
+		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
+		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
+			Id: valPtr("r1"), Name: "r", Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolNetbirdSsh, Enabled: true,
+			Sources: &none, Destinations: &none, AuthorizedGroups: &map[string][]string{"g1": nil},
+		}}}
+		if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var rules []PolicyRuleModel
+		data.Rules.ElementsAs(ctx, &rules, false)
+		if len(rules) != 1 {
+			t.Fatalf("%s: expected one rule, found %v", name, rules)
+		}
+		r := rules[0]
+		if !r.Sources.Equal(tc.wantSources) || r.Destinations.IsNull() != tc.wantDestNull {
+			t.Errorf("%s: sources %v, destinations %v", name, r.Sources, r.Destinations)
+		}
+		want := types.MapValueMust(strList, map[string]attr.Value{"g1": tc.wantNoUsers})
+		if !r.AuthorizedGroups.Equal(want) {
+			t.Errorf("%s: authorized_groups: expected %v, found %v", name, want, r.AuthorizedGroups)
+		}
+	}
+}

@@ -114,7 +114,7 @@ func (d *PolicyDataSource) Schema(ctx context.Context, req datasource.SchemaRequ
 							Computed: true,
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set, it has an entry for every group in `sources`, and on an enabled `accept` rule any other key grants its group's users access too. Not set, every active NetBird user (not only those in `sources`) may log in as any local user, while the rule's sources still decide which peers can reach the destination; a temporary SSH access policy created by the server is the exception, as it names its user itself. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set, it has an entry for every group in `sources`, and any other key authorizes its group's users too. Not set, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide; NetBird 0.84 and later take these logins only from enabled `accept` rules, while 0.83 takes them from an enabled `drop` rule as well, authorizing its users while the rule's firewall entry drops their traffic; a temporary SSH access policy created by the server is the exception, as it names its user itself. Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Computed:            true,
 						},

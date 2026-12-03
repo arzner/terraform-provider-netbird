@@ -120,6 +120,16 @@ func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfig
 	}
 }
 
+// keepEmptyList keeps a planned or stored empty list that the server returns
+// as null: it serializes an empty group list as null (policies_handler.go,
+// v0.83.2 and v0.84.1).
+func keepEmptyList(prior, current types.List) types.List {
+	if current.IsNull() && !prior.IsNull() && !prior.IsUnknown() && len(prior.Elements()) == 0 {
+		return prior
+	}
+	return current
+}
+
 const portStringRegex = "^([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
 
 func NewPolicy() resource.Resource {
@@ -329,7 +339,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and on an enabled `accept` rule any other key grants its group's users access too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user, while the rule's sources still decide which peers can reach the destination; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide; NetBird 0.84 and later take these logins only from enabled `accept` rules, while 0.83 takes them from an enabled `drop` rule as well, authorizing its users while the rule's firewall entry drops their traffic; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
@@ -427,6 +437,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				sources = append(sources, v.Id)
 			}
 			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
+			ruleModel.Sources = keepEmptyList(objectListAttr(prior, "sources"), ruleModel.Sources)
 			ret.Append(diag...)
 		} else {
 			ruleModel.Sources = types.ListNull(types.StringType)
@@ -437,6 +448,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				destinations = append(destinations, v.Id)
 			}
 			ruleModel.Destinations, diag = sortedStringList(ctx, objectListAttr(prior, "destinations"), destinations)
+			ruleModel.Destinations = keepEmptyList(objectListAttr(prior, "destinations"), ruleModel.Destinations)
 			ret.Append(diag...)
 		} else {
 			ruleModel.Destinations = types.ListNull(types.StringType)
@@ -487,6 +499,9 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			priorEntries := priorGroups.Elements()
 			for k, v := range *r.AuthorizedGroups {
 				priorList, _ := priorEntries[k].(types.List)
+				if v == nil {
+					v = []string{} // every local user, as an empty list
+				}
 				listVal, d := sortedStringList(ctx, priorList, v)
 				ret.Append(d...)
 				mapValues[k] = listVal
