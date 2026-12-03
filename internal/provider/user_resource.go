@@ -335,7 +335,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(staleUserPlan(ctx, data, state, current)...)
+	resp.Diagnostics.Append(staleUserPlan(ctx, data, config, state, current)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -368,7 +368,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// "unknown" from an invitation with an unrecognized role.
 	if !slices.Contains(userRoles, userReq.Role) {
 		resp.Diagnostics.AddAttributeError(path.Root("role"), "Role not accepted by NetBird",
-			"The update would send a role NetBird refuses, such as one it holds for this user from an invitation, and the update sends the role with every change. Nothing was written; configure a supported role.")
+			"The update would send a role NetBird refuses, such as one it holds for this user from an invitation, and the update sends the role with every change. Nothing was written; configure a supported role, and let the plan change it (not under ignore_changes).")
 		return
 	}
 	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), userReq)
@@ -668,8 +668,11 @@ func findUser(ctx context.Context, client *netbird.Client, id string) (*api.User
 // staleUserPlan reports an attribute the plan shows unchanged that changed on
 // the server after the plan was made: sending the planned value would revert
 // a change the plan never showed, and keeping the server's would contradict
-// the plan. A new plan shows the change.
-func staleUserPlan(ctx context.Context, plan, state, current UserModel) diag.Diagnostics {
+// the plan. A new plan shows the change. A planned change counts only when
+// it is the configured value: ignore_changes on part of a list plans a
+// value that keeps an element from the last read, which the server may have
+// changed since.
+func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) diag.Diagnostics {
 	var d diag.Diagnostics
 	same := func(a, b attr.Value) bool {
 		if la, ok := a.(types.List); ok {
@@ -680,19 +683,20 @@ func staleUserPlan(ctx context.Context, plan, state, current UserModel) diag.Dia
 		return a.Equal(b)
 	}
 	for _, f := range []struct {
-		name                 string
-		plan, state, current attr.Value
+		name                         string
+		plan, config, state, current attr.Value
 	}{
-		{"name", plan.Name, state.Name, current.Name},
-		{"email", plan.Email, state.Email, current.Email},
-		{"is_service_user", plan.IsServiceUser, state.IsServiceUser, current.IsServiceUser},
-		{"role", plan.Role, state.Role, current.Role},
-		{"auto_groups", plan.AutoGroups, state.AutoGroups, current.AutoGroups},
-		{"is_blocked", plan.IsBlocked, state.IsBlocked, current.IsBlocked},
+		{"name", plan.Name, config.Name, state.Name, current.Name},
+		{"email", plan.Email, config.Email, state.Email, current.Email},
+		{"is_service_user", plan.IsServiceUser, config.IsServiceUser, state.IsServiceUser, current.IsServiceUser},
+		{"role", plan.Role, config.Role, state.Role, current.Role},
+		{"auto_groups", plan.AutoGroups, config.AutoGroups, state.AutoGroups, current.AutoGroups},
+		{"is_blocked", plan.IsBlocked, config.IsBlocked, state.IsBlocked, current.IsBlocked},
 	} {
 		// A value the server did not report (a block flag, #112) is not
 		// known to have changed.
-		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || !same(f.plan, f.state) || same(f.state, f.current) {
+		planned := !same(f.plan, f.state) && same(f.plan, f.config)
+		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || planned || same(f.state, f.current) {
 			continue
 		}
 		d.AddAttributeError(path.Root(f.name), "User changed after the plan",

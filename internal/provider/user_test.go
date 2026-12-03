@@ -346,16 +346,27 @@ func Test_staleUserPlan(t *testing.T) {
 	for name, tc := range map[string]struct {
 		plan, state, current UserModel
 		wantError            bool
+		// config is the configuration; unset, the plan's.
+		config *UserModel
 	}{
-		"unchanged everywhere":          {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false},
-		"changed on the server only":    {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true},
-		"planned change wins":           {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), false},
-		"groups changed on the server":  {user("user", groups("a")), user("user", groups("a")), user("user", groups("a", "b")), true},
-		"groups in another order":       {user("user", groups("a", "b")), user("user", groups("a", "b")), user("user", groups("b", "a")), false},
-		"unknown planned value is left": {user("user", types.ListUnknown(types.StringType)), user("user", groups("a")), user("user", groups("b")), false},
+		"unchanged everywhere":          {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false, nil},
+		"changed on the server only":    {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
+		"planned change wins":           {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), false, nil},
+		"groups changed on the server":  {user("user", groups("a")), user("user", groups("a")), user("user", groups("a", "b")), true, nil},
+		"groups in another order":       {user("user", groups("a", "b")), user("user", groups("a", "b")), user("user", groups("b", "a")), false, nil},
+		"unknown planned value is left": {user("user", types.ListUnknown(types.StringType)), user("user", groups("a")), user("user", groups("b")), false, nil},
+		// ignore_changes = [auto_groups[0]] kept g1 from the last read; the
+		// server changed it to g0 since.
+		"partly ignored list changed on the server": {user("user", groups("g1", "g4")), user("user", groups("g1", "g2")), user("user", groups("g0", "g2")), true,
+			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("g9", "g4"), IsBlocked: types.BoolValue(false)}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if d := staleUserPlan(ctx, tc.plan, tc.state, tc.current); d.HasError() != tc.wantError {
+			config := tc.plan
+			if tc.config != nil {
+				config = *tc.config
+			}
+			if d := staleUserPlan(ctx, tc.plan, config, tc.state, tc.current); d.HasError() != tc.wantError {
 				t.Errorf("expected error %v, found %v", tc.wantError, d)
 			}
 		})
@@ -585,7 +596,7 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		{
 			// A configured flag is the operator's choice: sent, and known
 			// after the write though the server reports it unblocked.
-			name: "a configured block flag lifts the refusal", issued: "", blocked: true,
+			name: "a configured block flag lifts the refusal", issued: "",
 			configure: func(values map[string]tftypes.Value) {
 				values["is_blocked"] = tftypes.NewValue(tftypes.Bool, true)
 			},

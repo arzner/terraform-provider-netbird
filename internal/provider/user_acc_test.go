@@ -846,6 +846,184 @@ resource "netbird_user" "ci" {
 	})
 }
 
+// userStandIn is a server stand-in for one service user u1: it lists the
+// user as the JSON userJSON returns, records every write, and answers a
+// PUT through put (nil refuses it).
+func userStandIn(t *testing.T, userJSON func() string, put func(api.UserRequest) string) (*httptest.Server, func() []string, *sync.Mutex) {
+	var mu sync.Mutex
+	var writes []string
+	deleted := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
+			if deleted {
+				_, _ = io.WriteString(w, `[]`)
+				return
+			}
+			_, _ = io.WriteString(w, "["+userJSON()+"]")
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
+			deleted = true
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1" && put != nil:
+			b, _ := io.ReadAll(r.Body)
+			writes = append(writes, "PUT "+strings.TrimSpace(string(b)))
+			var body api.UserRequest
+			if err := json.Unmarshal(b, &body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = io.WriteString(w, put(body))
+		default:
+			writes = append(writes, r.Method+" "+r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"unexpected","code":400}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(writes)
+	}, &mu
+}
+
+// ignore_changes on one auto group keeps it from the last read in the plan.
+// When the server changes that group after the plan, the saved plan would
+// write the old one back: the update is refused and nothing is written.
+func Test_User_PartlyIgnoredGroupsChangedAfterPlan(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	first := "g1"
+	srv, writes, srvMu := userStandIn(t, func() string {
+		return `{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":["` + first + `","g2"],` +
+			`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`
+	}, nil)
+	config := func(groups string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+resource "netbird_user" "ci" {
+  is_service_user = true
+  auto_groups     = %s
+  lifecycle {
+    ignore_changes = [auto_groups[0]]
+  }
+}
+`, srv.URL, groups)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:             config(`["g1", "g2"]`),
+				ResourceName:       "netbird_user.ci",
+				ImportState:        true,
+				ImportStateId:      "u1",
+				ImportStatePersist: true,
+			},
+			{
+				Config: config(`["g9", "g4"]`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue("netbird_user.ci", tfjsonpath.New("auto_groups"),
+						knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("g1"), knownvalue.StringExact("g4")})),
+					stopReportingBlock{func() {
+						srvMu.Lock()
+						defer srvMu.Unlock()
+						first = "g0"
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`User changed after the plan`),
+			},
+			{
+				PreConfig: func() {
+					if w := writes(); len(w) != 0 {
+						t.Fatalf("expected no write, found %v", w)
+					}
+				},
+				Config:             config(`["g9", "g4"]`),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// A user NetBird holds with the role "unknown" (from an invitation with a
+// role it does not know): an update that leaves role out is refused before
+// anything is written, and configuring a supported role fixes the user.
+func Test_User_UnknownRoleFixedByConfiguring(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	role, blocked := "unknown", false
+	user := func() string {
+		return fmt.Sprintf(`{"id":"u1","email":"","name":"ci","role":%q,"status":"active","auto_groups":[],`+
+			`"is_blocked":%t,"is_current":false,"is_service_user":true,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`, role, blocked)
+	}
+	srv, writes, _ := userStandIn(t, user, func(body api.UserRequest) string {
+		role, blocked = body.Role, body.IsBlocked
+		return user()
+	})
+	config := func(attrs string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+resource "netbird_user" "ci" {
+  is_service_user = true
+  %s
+}
+`, srv.URL, attrs)
+	}
+	var id string
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:             config(``),
+				ResourceName:       "netbird_user.ci",
+				ImportState:        true,
+				ImportStateId:      "u1",
+				ImportStatePersist: true,
+			},
+			{
+				Config:      config(`is_blocked = true`),
+				ExpectError: regexp.MustCompile(`Role not accepted by NetBird`),
+			},
+			{
+				PreConfig: func() {
+					if w := writes(); len(w) != 0 {
+						t.Fatalf("expected no write, found %v", w)
+					}
+				},
+				Config: config("is_blocked = true\n  role = \"user\""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID("netbird_user.ci", &id),
+					resource.TestCheckResourceAttr("netbird_user.ci", "id", "u1"),
+					resource.TestCheckResourceAttr("netbird_user.ci", "role", "user"),
+					resource.TestCheckResourceAttr("netbird_user.ci", "is_blocked", "true"),
+					func(*terraform.State) error {
+						want := []string{`PUT {"auto_groups":[],"is_blocked":true,"role":"user"}`}
+						if w := writes(); !slices.Equal(w, want) {
+							return fmt.Errorf("expected %v, found %v", want, w)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
 // stopReportingBlock switches the server stand-in between plan and apply.
 type stopReportingBlock struct{ switchOver func() }
 
