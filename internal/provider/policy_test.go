@@ -3,7 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"reflect"
@@ -585,6 +588,36 @@ func Test_policyAPIToTerraform_emptyAuthorizedGroups(t *testing.T) {
 		data.Rules.ElementsAs(ctx, &rules, false)
 		if len(rules) != 1 || !rules[0].AuthorizedGroups.Equal(tc.want) {
 			t.Errorf("%s: expected %v, found %v", name, tc.want, rules)
+		}
+	}
+}
+
+// A null element in sources or destinations is refused at plan time: the
+// request would carry no list, and the server refuses the rule.
+func Test_policyRuleGroupsNoNull(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Policy{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	block, ok := sch.Schema.Blocks["rule"].(schema.ListNestedBlock)
+	if !ok {
+		t.Fatal("rule is not a list block")
+	}
+	for _, name := range []string{"sources", "destinations"} {
+		la, ok := block.NestedObject.Attributes[name].(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s is not a list", name)
+		}
+		value := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1"), types.StringNull()})
+		found := false
+		for _, v := range la.Validators {
+			var resp validator.ListResponse
+			v.ValidateList(ctx, validator.ListRequest{Path: path.Root(name), ConfigValue: value}, &resp)
+			for _, d := range resp.Diagnostics.Errors() {
+				found = found || d.Summary() == "Null List Value"
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected a null element refused", name)
 		}
 	}
 }

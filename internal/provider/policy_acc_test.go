@@ -11,7 +11,10 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 func Test_Policy_Create_Groups(t *testing.T) {
@@ -382,8 +385,10 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				// An empty map: the server leaves it out of the response and
 				// the configured {} stays.
 				Config: config("{}"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups"), knownvalue.MapExact(map[string]knownvalue.Check{})),
+				},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(rNameFull, "rule.0.authorized_groups.%", "0"),
 					func(*terraform.State) error {
 						policy, err := testClient().Policies.Get(context.Background(), createdID)
 						if err != nil {
