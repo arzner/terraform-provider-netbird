@@ -48,6 +48,15 @@ it is based on.
   target sets an action, a left-out action while two current targets share a path), is a plan
   warning, since the plan cannot tell an update from a replacement, and the update stops before
   writing.
+- Data sources `netbird_groups` and `netbird_users`, listing the groups and users that match
+  every configured filter (at least one is required), sorted by ID (#7; upstream
+  [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225) by Benjamin Dupuis).
+  `netbird_users` lets the server filter on `is_service_user` (unless an `auto_groups` ID is
+  non-ASCII or holds `;`, `` ` `` or `K`, which other characters normalize to: then every user is
+  listed to check the ID is not ambiguous), matches `name = ""`,
+  `email = ""` and `issued = ""` against users without one, and refuses a `role` NetBird does not
+  report at plan time; `netbird_groups` matches `name = ""` against a group without a
+  name, which JWT group sync can create.
 - `netbird_account_settings`: `user_email_mapping_enabled` (NetBird Cloud only), resolving user
   IDs to email addresses in streamed activity and network traffic events; left out, the
   account's value is kept. Also in the data source. A self-hosted server does not store it and
@@ -88,6 +97,61 @@ it is based on.
   [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
   [#156](https://github.com/netbirdio/terraform-provider-netbird/issues/156),
   [#230](https://github.com/netbirdio/terraform-provider-netbird/issues/230)).
+- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
+  reports instead of cutting them off. The resource plans it as known after apply on an update,
+  so a login between plan and apply no longer fails the apply with an inconsistent result.
+- A destroy no longer fails when the object disappeared between the refresh and the delete: a
+  delete the Management API answers with a 404 error counts as done in every resource, and so does
+  a group delete answered with 400 when the group's lookup answers 404, since NetBird answers 400
+  for a group that is gone (#100; upstream [#196](https://github.com/netbirdio/terraform-provider-netbird/pull/196)).
+  A 404 from a proxy in front of NetBird fails when its body is empty, text or HTML, but a proxy
+  that answers 404 with a JSON body (for example `{"error":"route not found"}`) is read as
+  NetBird's and the object leaves the state while it stays. Other known limits, all rare: a
+  revoked token makes NetBird answer 404 for every request, so a destroy with it drops the objects
+  from the state while they stay, and so does a refresh of the resources whose read counts a 404 as
+  gone (a check of the token when the provider starts is planned in #111); a peer whose delete
+  races a concurrent policy delete can get the policy's 404 and stay, and so can a regular user
+  whose peer is deleted while the user's delete runs. `netbird_network_resource` is stricter: it
+  counts only NetBird's not-found answer for that resource, so a revoked token, or a resource
+  moved to another network after the plan with the old network deleted, fails the destroy and
+  keeps the state.
+- `netbird_reverse_proxy_service`: a refresh keeps the stored target order when the server
+  returns exactly the stored targets in another order; the server loads them without an order, so
+  an unchanged service could plan a reordering (#50). When a target was added, removed or changed
+  outside Terraform, or the stored order would change which target serves a path (the last
+  enabled one listed for it), the server's order stands with the change.
+- `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
+  variable) no longer fails the apply with an inconsistent result. The server reports no groups as
+  null; a side without groups or a resource reads as `[]`, also on import and in the
+  `netbird_policy` data source, since NetBird needs one of the two on each side (#59; upstream
+  [#103](https://github.com/netbirdio/terraform-provider-netbird/issues/103)).
+- Docs: the examples of the `netbird_dns_settings`, `netbird_network` and `netbird_network_router`
+  data sources declared resources instead of data sources; a unit test now checks every data
+  source example (#65; upstream
+  [#113](https://github.com/netbirdio/terraform-provider-netbird/issues/113),
+  [#114](https://github.com/netbirdio/terraform-provider-netbird/pull/114)).
+- `netbird_posture_check` and `netbird_policy`: an empty description no longer fails the apply.
+  The server reports `""` for a description that is not set, so a posture check created without
+  one, and a policy or rule with `description = ""`, read back differently from the plan. An empty
+  value from the server now keeps the planned or stored spelling (`""` or none) (#58, #59; upstream
+  [#153](https://github.com/netbirdio/terraform-provider-netbird/pull/153),
+  [#154](https://github.com/netbirdio/terraform-provider-netbird/pull/154)).
+- `netbird_dns_zone`: changing `domain` replaces the zone instead of planning an update the
+  server refuses. The server deletes the old zone's records; a `netbird_dns_record` whose
+  `zone_id` refers to the zone is created again in the new zone when the same apply replaces it
+  (check the plan: `-target` or `ignore_changes` can leave it out) and its name lies within the new
+  domain, spelled with the same case; other records are lost. For values known at plan time, these create rules are
+  checked before the old zone is deleted: the domain format (no wildcard or trailing dot), a name
+  of at most 255 bytes, and at least one distribution group. Whether the new domain is free and
+  the groups exist is checked only by the server; `lifecycle { create_before_destroy = true }`
+  creates the new zone first, so a refused create leaves the old one in place (#57; upstream
+  [#188](https://github.com/netbirdio/terraform-provider-netbird/issues/188)).
+- `netbird_nameserver_group`: `domains` accepts single-label match domains such as `lan` or
+  `consul`, and mixed-case names such as EKS endpoints; the plan checks them the way the server
+  does (no wildcards, an optional trailing dot, labels of at most 63 characters), and a null element
+  is refused (#53; upstream
+  [#145](https://github.com/netbirdio/terraform-provider-netbird/issues/145),
+  [#146](https://github.com/netbirdio/terraform-provider-netbird/issues/146)).
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

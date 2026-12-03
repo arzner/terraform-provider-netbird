@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -22,12 +23,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
+	nbdomain "github.com/netbirdio/netbird/shared/management/domain"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &DNSZone{}
 var _ resource.ResourceWithImportState = &DNSZone{}
+var _ resource.ResourceWithModifyPlan = &DNSZone{}
 
 func NewDNSZone() resource.Resource {
 	return &DNSZone{}
@@ -66,12 +69,13 @@ func (r *DNSZone) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 			"name": schema.StringAttribute{
 				MarkdownDescription: "DNS Zone name identifier",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+				Validators:          []validator.String{stringvalidator.LengthBetween(1, 255)},
 			},
 			"domain": schema.StringAttribute{
-				MarkdownDescription: "Zone domain (FQDN)",
+				MarkdownDescription: "Zone domain (FQDN, no wildcard, no trailing dot; a known value is checked at plan time the way the server does). The server does not change the domain of a zone, so a new domain replaces the zone. The server deletes the old zone with all its records. A `netbird_dns_record` in the same configuration whose `zone_id` refers to this zone is normally replaced in the new zone by the same apply (its name has to lie within the new domain, as the domain itself or a name under it, spelled with the same case: the server compares names exactly); check that the plan shows it replaced, as a targeted apply (`-target`) without it or `ignore_changes = [zone_id]` (or `all`) on it leaves it out. Any other record, added outside Terraform, with a literal zone ID or in another state, is lost. The plan does not check that the new domain is free or that the distribution groups exist: a domain used by another zone or by the peer DNS domain, or a group that does not exist, fails the create after the old zone is deleted, unless `lifecycle { create_before_destroy = true }` is set, which creates the new zone first. That keeps the old zone; to keep its records from this configuration too, set it on each `netbird_dns_record` as well, since Terraform does not carry it over to them.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+				Validators:          []validator.String{zoneDomain{}},
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "DNS Zone status",
@@ -88,7 +92,8 @@ func (r *DNSZone) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"distribution_groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs that define groups of peers that will resolve this zone",
+				MarkdownDescription: "Group IDs that define groups of peers that will resolve this zone. Needed to create the zone, also when a new domain replaces it. Left out on an existing zone, the update sends the groups from the state, so a change made on the server since the last refresh is overwritten.",
+				Validators:          []validator.Set{setvalidator.SizeAtLeast(1), setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -249,11 +254,67 @@ func (r *DNSZone) Delete(ctx context.Context, req resource.DeleteRequest, resp *
 	}
 
 	err := r.client.DNSZones.DeleteZone(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting DNS Zone", err.Error())
 	}
 }
 
 func (r *DNSZone) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// zoneDomain checks a zone domain the way the server does (v0.83, v0.82:
+// Zone.Validate, domain.IsValidDomainNoWildcard): a domain replacement
+// deletes the old zone first, so a domain the server refuses must fail the
+// plan instead.
+type zoneDomain struct{}
+
+func (zoneDomain) Description(context.Context) string {
+	return "must be a domain name without a wildcard or a trailing dot"
+}
+
+func (v zoneDomain) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (zoneDomain) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if !nbdomain.IsValidDomainNoWildcard(req.ConfigValue.ValueString()) {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid zone domain",
+			"The server refuses this zone domain: it must be a domain name without a wildcard or a trailing dot.")
+	}
+}
+
+// ModifyPlan refuses a create, or a replacement for a new domain, without
+// distribution_groups: the server needs at least one group to create a zone,
+// and a replacement would delete the old zone before that create fails.
+func (r *DNSZone) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var configured types.Set
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("distribution_groups"), &configured)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	creates := req.State.Raw.IsNull()
+	replaces := false
+	if !creates {
+		var planned, current types.String
+		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("domain"), &planned)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("domain"), &current)...)
+		// A domain not known yet also forces the replacement (RequiresReplace
+		// compares it with the state).
+		replaces = planned.IsUnknown() || !planned.Equal(current)
+	}
+	if !creates && !replaces {
+		return
+	}
+	if configured.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("distribution_groups"), "Distribution groups required",
+			"Creating the zone, also to replace it for a new domain, needs at least one group in distribution_groups.")
+	}
+	// Whether the groups exist is left to the server: a lookup at plan time
+	// would need the groups endpoint and the final provider address, and
+	// cannot see every plan Terraform makes for a replacement.
 }

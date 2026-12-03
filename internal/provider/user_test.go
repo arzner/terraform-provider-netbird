@@ -36,7 +36,7 @@ func Test_userAPIToTerraform(t *testing.T) {
 				Id:            types.StringValue("r1"),
 				Name:          types.StringValue("sk"),
 				AutoGroups:    types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1")}),
-				LastLogin:     types.StringValue(timeNow.Format(time.RFC3339)),
+				LastLogin:     types.StringValue(timeNow.Format(time.RFC3339Nano)),
 				IsBlocked:     types.BoolValue(true),
 				IsCurrent:     types.BoolValue(true),
 				IsServiceUser: types.BoolValue(true),
@@ -58,5 +58,17 @@ func Test_userAPIToTerraform(t *testing.T) {
 		if !reflect.DeepEqual(out, c.expected) {
 			t.Fatalf("Expected:\n%#v\nFound:\n%#v", c.expected, out)
 		}
+	}
+}
+
+func Test_userAPIToTerraform_keepsConfiguredServiceUser(t *testing.T) {
+	// is_service_user is Required on netbird_user: an API response without it
+	// must leave the configured value in place, not null it.
+	out := UserModel{IsServiceUser: types.BoolValue(true)}
+	if d := userAPIToTerraform(context.Background(), &api.User{Id: "r1", Status: api.UserStatusActive}, &out); d.HasError() {
+		t.Fatalf("Expected no error diagnostics, found %d errors", d.ErrorsCount())
+	}
+	if !out.IsServiceUser.Equal(types.BoolValue(true)) {
+		t.Fatalf("Expected the configured is_service_user to be kept, found %s", out.IsServiceUser)
 	}
 }
