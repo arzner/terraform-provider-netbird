@@ -58,8 +58,9 @@ func sourcesWithoutAuthorizedUsers(sources *[]string, groups types.Map) []string
 	return missing
 }
 
-// ValidateConfig checks authorized_groups at plan time for the values
-// already known: only for netbird-ssh, and an entry for every source.
+// ValidateConfig refuses null local users in authorized_groups. The checks
+// across attributes are made on the plan (ModifyPlan), where ignore_changes
+// has already put back the values from the state.
 func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var rules types.List
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rule"), &rules)...)
@@ -73,10 +74,6 @@ func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfig
 		}
 		attrs := obj.Attributes()
 		groups, _ := attrs["authorized_groups"].(types.Map)
-		protocol, _ := attrs["protocol"].(types.String)
-		if protocol.IsNull() {
-			protocol = types.StringValue("all") // the schema default
-		}
 		if groups.IsNull() || groups.IsUnknown() {
 			continue
 		}
@@ -98,14 +95,6 @@ func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfig
 				}
 			}
 		}
-		if !protocol.IsUnknown() && protocol.ValueString() != "netbird-ssh" {
-			resp.Diagnostics.AddAttributeError(at, "authorized_groups needs netbird-ssh",
-				fmt.Sprintf("authorized_groups applies only to protocol netbird-ssh, and the server ignores it for %q.", protocol.ValueString()))
-			continue
-		}
-		// With the protocol not known yet, only netbird-ssh can take the
-		// map, so the source entries are checked already.
-		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
 	}
 }
 
@@ -131,8 +120,10 @@ func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path) diag.Diag
 	return diags
 }
 
-// ModifyPlan checks the source entries again on the plan, which differs from
-// the configuration where ignore_changes keeps a source from the state.
+// ModifyPlan checks authorized_groups against the planned rule: only for
+// netbird-ssh, and with an entry for every source. The plan, not the
+// configuration, holds what is sent: ignore_changes can keep a protocol or a
+// source from the state.
 func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -148,10 +139,20 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 			continue
 		}
 		attrs := obj.Attributes()
-		if protocol, _ := attrs["protocol"].(types.String); protocol.ValueString() != "netbird-ssh" {
+		groups, _ := attrs["authorized_groups"].(types.Map)
+		if groups.IsNull() || groups.IsUnknown() {
 			continue
 		}
-		resp.Diagnostics.Append(checkAuthorizedSources(attrs, path.Root("rule").AtListIndex(i).AtName("authorized_groups"))...)
+		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
+		protocol, _ := attrs["protocol"].(types.String)
+		if !protocol.IsNull() && !protocol.IsUnknown() && protocol.ValueString() != "netbird-ssh" {
+			resp.Diagnostics.AddAttributeError(at, "authorized_groups needs netbird-ssh",
+				fmt.Sprintf("authorized_groups applies only to protocol netbird-ssh, and the server ignores it for %q.", protocol.ValueString()))
+			continue
+		}
+		// With the protocol not known yet, only netbird-ssh can take the
+		// map, so the source entries are checked already.
+		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
 	}
 }
 

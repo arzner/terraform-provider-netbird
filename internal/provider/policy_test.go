@@ -510,16 +510,13 @@ func Test_policyValidateConfigAuthorizedGroups(t *testing.T) {
 		config    tftypes.Value
 		wantError bool
 	}{
-		"every source":                     {config("netbird-ssh", "g1", "g2"), false},
-		"an extra key":                     {config("netbird-ssh", "g1", "g2", "g3"), false},
-		"a source left out":                {config("netbird-ssh", "g1"), true},
-		"not netbird-ssh":                  {config("tcp", "g1", "g2"), true},
-		"protocol left out":                {config("", "g1", "g2"), true}, // the default all
-		"protocol unknown, complete":       {withProtocol(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), false},
-		"protocol unknown, source missing": {withProtocol(config("netbird-ssh", "g1"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), true},
-		"null users":                       {nullUsers(config("netbird-ssh", "g1", "g2")), true},
-		"null user":                        {userList(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, nil)), true},
-		"unknown user":                     {userList(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), false},
+		"every source": {config("netbird-ssh", "g1", "g2"), false},
+		"null users":   {nullUsers(config("netbird-ssh", "g1", "g2")), true},
+		"null user":    {userList(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, nil)), true},
+		"unknown user": {userList(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), false},
+		// Checked on the plan instead, which ignore_changes can make differ.
+		"a source left out, in the configuration": {config("netbird-ssh", "g1"), false},
+		"not netbird-ssh, in the configuration":   {config("tcp", "g1", "g2"), false},
 	} {
 		resp := resource.ValidateConfigResponse{}
 		r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: tc.config}}, &resp)
@@ -527,15 +524,19 @@ func Test_policyValidateConfigAuthorizedGroups(t *testing.T) {
 			t.Errorf("%s: expected error %v, found %v", name, tc.wantError, resp.Diagnostics)
 		}
 	}
-	// The plan can keep a source the configuration changed (ignore_changes),
-	// so the source entries are checked on it as well.
+	// The plan holds what is sent: ignore_changes can keep a protocol or a
+	// source the configuration changed.
 	for name, tc := range map[string]struct {
 		plan      tftypes.Value
 		wantError bool
 	}{
-		"every source":      {config("netbird-ssh", "g1", "g2"), false},
-		"a source left out": {config("netbird-ssh", "g1"), true},
-		"not netbird-ssh":   {config("tcp", "g1"), false},
+		"every source":                     {config("netbird-ssh", "g1", "g2"), false},
+		"an extra key":                     {config("netbird-ssh", "g1", "g2", "g3"), false},
+		"a source left out":                {config("netbird-ssh", "g1"), true},
+		"not netbird-ssh":                  {config("tcp", "g1", "g2"), true},
+		"the default all":                  {config("all", "g1", "g2"), true},
+		"protocol unknown, complete":       {withProtocol(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), false},
+		"protocol unknown, source missing": {withProtocol(config("netbird-ssh", "g1"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), true},
 	} {
 		resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: tc.plan}}
 		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: tc.plan}}, &resp)

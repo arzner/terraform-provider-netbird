@@ -467,7 +467,11 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 					},
 				),
 			},
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				// ImportStateVerify takes an empty list for a missing one.
+				ImportStateCheck: testImportedAttr("rule.0.authorized_groups."+e2eGroupNotAllID()+".#", "0"),
+			},
 			{
 				// No source groups: the server returns the empty list as
 				// null, and the configured [] stays.
@@ -490,10 +494,15 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				),
 			},
 			{
-				// No destination groups, the same way.
-				Config: configRule(source, `[]`, fmt.Sprintf(`{ %q = ["root"] }`, e2eGroupNotAllID())),
+				// No destination groups, the same way, read by the data source
+				// too.
+				Config: configRule(source, `[]`, fmt.Sprintf(`{ %q = ["root"] }`, e2eGroupNotAllID())) + fmt.Sprintf(`
+data "netbird_policy" %[1]q {
+  id = netbird_policy.%[1]s.id
+}`, rName),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("destinations"), knownvalue.ListExact([]knownvalue.Check{})),
+					statecheck.ExpectKnownValue("data.netbird_policy."+rName, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("destinations"), knownvalue.ListExact([]knownvalue.Check{})),
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
@@ -514,19 +523,36 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				),
 			},
 			// Imported, the empty list comes back as one.
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateCheck: testImportedAttr("rule.0.destinations.#", "0"),
+			},
 		},
 	})
 }
 
+// testImportedAttr checks an attribute of the imported instance.
+func testImportedAttr(key, want string) resource.ImportStateCheckFunc {
+	return func(is []*terraform.InstanceState) error {
+		if len(is) != 1 {
+			return fmt.Errorf("expected one imported instance, found %d", len(is))
+		}
+		if got, ok := is[0].Attributes[key]; !ok || got != want {
+			return fmt.Errorf("imported %s: expected %q, found %q (set %v)", key, want, got, ok)
+		}
+		return nil
+	}
+}
+
 // Test_Policy_AuthorizedGroupsIgnoredSource: with ignore_changes on sources,
 // the plan keeps the source from the state while the configuration names
-// another, so the entry for it is checked on the plan.
+// another, so the entries are checked on the plan.
 func Test_Policy_AuthorizedGroupsIgnoredSource(t *testing.T) {
 	testE2E(t)
 	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
 	var createdID string
-	config := func(group string) string {
+	config := func(source, groups string) string {
 		return fmt.Sprintf(`resource "netbird_policy" %q {
   name    = %q
   enabled = true
@@ -537,15 +563,85 @@ func Test_Policy_AuthorizedGroupsIgnoredSource(t *testing.T) {
     bidirectional     = false
     enabled           = true
     protocol          = "netbird-ssh"
-    sources           = [%[4]q]
-    destinations      = [%[5]q]
-    authorized_groups = { %[4]q = ["root"] }
+    sources           = [%q]
+    destinations      = [%q]
+    authorized_groups = %s
   }
 
   lifecycle {
     ignore_changes = [rule[0].sources]
   }
-}`, rName, rName, rName, group, e2eGroupAllID())
+}`, rName, rName, rName, source, e2eGroupAllID(), groups)
+	}
+	first, second := e2eGroupNotAllID(), e2eGroupAllID()
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(first, fmt.Sprintf(`{ %q = ["root"] }`, first)),
+				Check:  testRecordID(rNameFull, &createdID),
+			},
+			{
+				// The configuration names another source, but the plan keeps
+				// the first, which the map covers: the update goes through.
+				Config: config(second, fmt.Sprintf(`{ %q = ["admin"] }`, first)),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					func(*terraform.State) error {
+						policy, err := testClient().Policies.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if len(policy.Rules) != 1 || policy.Rules[0].AuthorizedGroups == nil {
+							return fmt.Errorf("expected one rule with authorized groups, found %+v", policy.Rules)
+						}
+						if got := *policy.Rules[0].AuthorizedGroups; !slices.Equal(got[first], []string{"admin"}) {
+							return fmt.Errorf("authorized groups on the server: %v", got)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// The map covers only the configured source, not the one the
+				// plan keeps.
+				Config:      config(second, fmt.Sprintf(`{ %q = ["root"] }`, second)),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`authorized_groups incomplete`),
+			},
+		},
+	})
+}
+
+// Test_Policy_AuthorizedGroupsIgnoredProtocol: with ignore_changes on the
+// protocol, the plan keeps tcp, which the server ignores the map for.
+func Test_Policy_AuthorizedGroupsIgnoredProtocol(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	var createdID string
+	config := func(protocol, groups string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name          = %q
+    action        = "accept"
+    bidirectional = false
+    enabled       = true
+    protocol      = %q
+    ports         = ["22"]
+    sources       = [%q]
+    destinations  = [%q]
+    %s
+  }
+
+  lifecycle {
+    ignore_changes = [rule[0].protocol]
+  }
+}`, rName, rName, rName, protocol, e2eGroupNotAllID(), e2eGroupAllID(), groups)
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -553,15 +649,13 @@ func Test_Policy_AuthorizedGroupsIgnoredSource(t *testing.T) {
 		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
 		Steps: []resource.TestStep{
 			{
-				Config: config(e2eGroupNotAllID()),
+				Config: config("tcp", ""),
 				Check:  testRecordID("netbird_policy."+rName, &createdID),
 			},
 			{
-				// The plan keeps the first group as the source, which the
-				// map no longer has an entry for.
-				Config:      config(e2eGroupAllID()),
+				Config:      config("netbird-ssh", fmt.Sprintf(`authorized_groups = { %q = ["root"] }`, e2eGroupNotAllID())),
 				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`authorized_groups incomplete`),
+				ExpectError: regexp.MustCompile(`authorized_groups needs netbird-ssh`),
 			},
 		},
 	})
