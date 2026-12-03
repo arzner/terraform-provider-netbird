@@ -339,7 +339,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide; NetBird 0.84 and later take these logins only from enabled `accept` rules, while 0.83 takes them from an enabled `drop` rule as well, authorizing its users while the rule's firewall entry drops their traffic; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide. Whether an enabled `drop` rule authorizes these logins depends on the NetBird version that computes the destination's network map: 0.83 does, while 0.84 and later (the server, or a peer that computes its own map) take them only from `accept` rules, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
@@ -440,7 +440,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.Sources = keepEmptyList(objectListAttr(prior, "sources"), ruleModel.Sources)
 			ret.Append(diag...)
 		} else {
-			ruleModel.Sources = types.ListNull(types.StringType)
+			ruleModel.Sources = keepEmptyList(objectListAttr(prior, "sources"), types.ListNull(types.StringType))
 		}
 		if r.Destinations != nil {
 			var destinations []string
@@ -451,7 +451,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.Destinations = keepEmptyList(objectListAttr(prior, "destinations"), ruleModel.Destinations)
 			ret.Append(diag...)
 		} else {
-			ruleModel.Destinations = types.ListNull(types.StringType)
+			ruleModel.Destinations = keepEmptyList(objectListAttr(prior, "destinations"), types.ListNull(types.StringType))
 		}
 		if r.Ports != nil {
 			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)

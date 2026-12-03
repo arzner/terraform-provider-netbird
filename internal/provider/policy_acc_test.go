@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -354,6 +355,14 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				Config:      config(fmt.Sprintf(`{ %q = [null] }`, e2eGroupNotAllID())),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`Local user required`),
+			},
+			{
+				// The server ignores the map on any other protocol, so it is
+				// refused at plan time.
+				Config: strings.Replace(config(fmt.Sprintf(`{ %q = ["root"] }`, e2eGroupNotAllID())),
+					`"netbird-ssh"`, `"tcp"`, 1),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`authorized_groups needs netbird-ssh`),
 			},
 			{
 				// The source group has no entry: refused at plan time.

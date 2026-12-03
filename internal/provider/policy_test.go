@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -640,7 +641,14 @@ func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
 		attrs["sources"], attrs["destinations"] = sources, destinations
 		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
 	}
-	var none []api.GroupMinimum
+	// The response as the client decodes it: the server writes an empty
+	// group list, and an entry without users, as null.
+	var policy api.Policy
+	if err := json.Unmarshal([]byte(`{"id": "p1", "name": "p", "enabled": true, "rules": [{"id": "r1", "name": "r",
+		"action": "accept", "protocol": "netbird-ssh", "enabled": true, "bidirectional": false,
+		"sources": null, "destinations": null, "authorized_groups": {"g1": null}}]}`), &policy); err != nil {
+		t.Fatal(err)
+	}
 	for name, tc := range map[string]struct {
 		prior        types.List
 		wantSources  types.List
@@ -651,11 +659,7 @@ func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
 		"import":        {types.ListNull(PolicyRuleModel{}.TFType()), types.ListNull(types.StringType), emptyList, true},
 	} {
 		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
-		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
-			Id: valPtr("r1"), Name: "r", Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolNetbirdSsh, Enabled: true,
-			Sources: &none, Destinations: &none, AuthorizedGroups: &map[string][]string{"g1": nil},
-		}}}
-		if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
+		if d := policyAPIToTerraform(ctx, &policy, &data); d.HasError() {
 			t.Fatalf("%s: %v", name, d)
 		}
 		var rules []PolicyRuleModel
