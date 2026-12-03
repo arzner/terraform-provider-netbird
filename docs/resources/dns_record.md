@@ -62,7 +62,7 @@ resource "netbird_dns_record" "wildcard" {
 
 ### Optional
 
-- `ttl` (Number) Time to live in seconds
+- `ttl` (Number) Time to live in seconds, 0 to 2147483647. Resolvers cap a larger TTL at 2147483647 (RFC 8767), and a 32-bit NetBird server or peer cannot take one; NetBird's own check refuses only a negative TTL.
 
 ### Read-Only
 

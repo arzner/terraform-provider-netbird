@@ -85,6 +85,9 @@ it is based on.
 
 ### Fixed
 
+- `netbird_dns_record`: `ttl` takes 0 to 2147483647, the largest TTL resolvers honour and a
+  32-bit NetBird server or peer can take; it was limited to 60 to 86400, while the server's own
+  check refuses only a negative TTL (#96).
 - Docs: the import examples of `netbird_dns_record` (`zone_id:record_id`) and `netbird_dns_zone`
   imported the wrong resource; the resources that support import without an example
   (`netbird_peer`, `netbird_identity_provider`, `netbird_scim`, `netbird_reverse_proxy_domain`,
