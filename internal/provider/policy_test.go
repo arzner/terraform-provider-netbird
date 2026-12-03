@@ -623,12 +623,13 @@ func Test_policyRuleGroupsNoNull(t *testing.T) {
 	}
 }
 
-// The server returns an empty sources or destinations list, and an
-// authorized_groups entry with no users, as null: a planned [] stays [].
+// The server returns an empty sources or destinations list as null: a planned
+// or stored [] stays [], unless the rule now names a resource on that side.
 func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
 	ctx := context.Background()
 	strList := types.ListType{ElemType: types.StringType}
 	emptyList := types.ListValueMust(types.StringType, []attr.Value{})
+	nullList := types.ListNull(types.StringType)
 	rule := func(sources, destinations types.List) types.List {
 		attrs := map[string]attr.Value{}
 		for n, at := range (PolicyRuleModel{}).TFType().AttrTypes {
@@ -641,23 +642,25 @@ func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
 		attrs["sources"], attrs["destinations"] = sources, destinations
 		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
 	}
-	// The response as the client decodes it: the server writes an empty
-	// group list, and an entry without users, as null.
-	var policy api.Policy
-	if err := json.Unmarshal([]byte(`{"id": "p1", "name": "p", "enabled": true, "rules": [{"id": "r1", "name": "r",
-		"action": "accept", "protocol": "netbird-ssh", "enabled": true, "bidirectional": false,
-		"sources": null, "destinations": null, "authorized_groups": {"g1": null}}]}`), &policy); err != nil {
-		t.Fatal(err)
-	}
+	// Responses as the client decodes them. An entry without users comes
+	// back as [] from both server versions; null is read the same way.
+	const groups = `"sources": null, "destinations": null, "authorized_groups": {"g1": null}`
+	const destResource = `"sources": null, "destinations": null, "destinationResource": {"id": "h1", "type": "host"}`
 	for name, tc := range map[string]struct {
-		prior        types.List
-		wantSources  types.List
-		wantNoUsers  types.List
-		wantDestNull bool
+		prior            types.List
+		response         string
+		wantSources      types.List
+		wantDestinations types.List
 	}{
-		"planned empty": {rule(emptyList, emptyList), emptyList, emptyList, false},
-		"import":        {types.ListNull(PolicyRuleModel{}.TFType()), types.ListNull(types.StringType), emptyList, true},
+		"planned empty":          {rule(emptyList, emptyList), groups, emptyList, emptyList},
+		"import":                 {types.ListNull(PolicyRuleModel{}.TFType()), groups, nullList, nullList},
+		"destination now a host": {rule(emptyList, emptyList), destResource, emptyList, nullList},
 	} {
+		var policy api.Policy
+		if err := json.Unmarshal([]byte(`{"id": "p1", "name": "p", "enabled": true, "rules": [{"id": "r1", "name": "r",
+			"action": "accept", "protocol": "netbird-ssh", "enabled": true, "bidirectional": false, `+tc.response+`}]}`), &policy); err != nil {
+			t.Fatal(err)
+		}
 		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
 		if d := policyAPIToTerraform(ctx, &policy, &data); d.HasError() {
 			t.Fatalf("%s: %v", name, d)
@@ -668,12 +671,42 @@ func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
 			t.Fatalf("%s: expected one rule, found %v", name, rules)
 		}
 		r := rules[0]
-		if !r.Sources.Equal(tc.wantSources) || r.Destinations.IsNull() != tc.wantDestNull {
+		if !r.Sources.Equal(tc.wantSources) || !r.Destinations.Equal(tc.wantDestinations) {
 			t.Errorf("%s: sources %v, destinations %v", name, r.Sources, r.Destinations)
 		}
-		want := types.MapValueMust(strList, map[string]attr.Value{"g1": tc.wantNoUsers})
-		if !r.AuthorizedGroups.Equal(want) {
-			t.Errorf("%s: authorized_groups: expected %v, found %v", name, want, r.AuthorizedGroups)
+		if tc.response == groups {
+			want := types.MapValueMust(strList, map[string]attr.Value{"g1": emptyList})
+			if !r.AuthorizedGroups.Equal(want) {
+				t.Errorf("%s: authorized_groups: expected %v, found %v", name, want, r.AuthorizedGroups)
+			}
+		}
+	}
+}
+
+// An empty authorized_groups key names no group; a peer would read a map
+// with only that key as no restriction.
+func Test_policyAuthorizedGroupsEmptyKey(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Policy{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	block, ok := sch.Schema.Blocks["rule"].(schema.ListNestedBlock)
+	if !ok {
+		t.Fatalf("rule is %T", sch.Schema.Blocks["rule"])
+	}
+	at, ok := block.NestedObject.Attributes["authorized_groups"].(schema.MapAttribute)
+	if !ok {
+		t.Fatal("authorized_groups is not a MapAttribute")
+	}
+	users := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("root")})
+	mapType := types.ListType{ElemType: types.StringType}
+	for key, wantError := range map[string]bool{"": true, "g1": false} {
+		var resp validator.MapResponse
+		for _, v := range at.Validators {
+			v.ValidateMap(ctx, validator.MapRequest{Path: path.Root("authorized_groups"),
+				ConfigValue: types.MapValueMust(mapType, map[string]attr.Value{key: users})}, &resp)
+		}
+		if resp.Diagnostics.HasError() != wantError {
+			t.Errorf("key %q: expected error %v, found %v", key, wantError, resp.Diagnostics)
 		}
 	}
 }

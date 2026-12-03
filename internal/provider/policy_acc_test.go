@@ -365,6 +365,12 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				ExpectError: regexp.MustCompile(`authorized_groups needs netbird-ssh`),
 			},
 			{
+				// An empty key names no group.
+				Config:      config(fmt.Sprintf(`{ %q = ["root"], "" = ["admin"] }`, e2eGroupNotAllID())),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)authorized_groups.*string\s+length\s+must\s+be\s+at\s+least\s+1`),
+			},
+			{
 				// The source group has no entry: refused at plan time.
 				Config:      config(fmt.Sprintf(`{ %q = ["root"] }`, e2eGroupAllID())),
 				PlanOnly:    true,
@@ -478,6 +484,30 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 						}
 						if len(policy.Rules) != 1 || policy.Rules[0].Sources != nil && len(*policy.Rules[0].Sources) != 0 {
 							return fmt.Errorf("expected a rule with no sources, found %+v", policy.Rules)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// No destination groups, the same way.
+				Config: configRule(source, `[]`, fmt.Sprintf(`{ %q = ["root"] }`, e2eGroupNotAllID())),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("destinations"), knownvalue.ListExact([]knownvalue.Check{})),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					func(*terraform.State) error {
+						policy, err := testClient().Policies.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if len(policy.Rules) != 1 {
+							return fmt.Errorf("expected one rule, found %+v", policy.Rules)
+						}
+						r := policy.Rules[0]
+						if r.Destinations != nil && len(*r.Destinations) != 0 || r.DestinationResource != nil {
+							return fmt.Errorf("expected a rule with no destination, found %+v", r)
 						}
 						return nil
 					},
