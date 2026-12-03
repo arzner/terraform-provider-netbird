@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -442,6 +443,11 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 				),
 			},
 			{
+				// Imported, the rule without a map reads as {}.
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateCheck: testImportedAttr("rule.0.authorized_groups.%", "0"),
+			},
+			{
 				// An entry with no users, unlike an empty map, limits the
 				// logins to its group's users, as any local user.
 				Config: config(fmt.Sprintf(`{ %q = [] }`, e2eGroupNotAllID())),
@@ -605,6 +611,11 @@ func Test_Policy_AuthorizedGroupsIgnoredSource(t *testing.T) {
 				),
 			},
 			{
+				// The import reads the source kept by ignore_changes.
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateCheck: testImportedAttr("rule.0.sources.0", first),
+			},
+			{
 				// The map covers only the configured source, not the one the
 				// plan keeps.
 				Config:      config(second, fmt.Sprintf(`{ %q = ["root"] }`, second)),
@@ -653,9 +664,184 @@ func Test_Policy_AuthorizedGroupsIgnoredProtocol(t *testing.T) {
 				Check:  testRecordID("netbird_policy."+rName, &createdID),
 			},
 			{
+				ResourceName: "netbird_policy." + rName, ImportState: true, ImportStateVerify: true,
+				ImportStateCheck: testImportedAttr("rule.0.protocol", "tcp"),
+			},
+			{
 				Config:      config("netbird-ssh", fmt.Sprintf(`authorized_groups = { %q = ["root"] }`, e2eGroupNotAllID())),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`authorized_groups needs netbird-ssh`),
+			},
+		},
+	})
+}
+
+// Test_Policy_EmptyGroupLists: a rule with sources = [] or destinations = []
+// (for example from an empty variable) applies and plans no change; the
+// server reports no groups as null.
+func Test_Policy_EmptyGroupLists(t *testing.T) {
+	testE2E(t)
+	for _, side := range []string{"sources", "destinations"} {
+		t.Run(side, func(t *testing.T) {
+			rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			rNameFull := "netbird_policy." + rName
+			var createdID string
+			// The other side keeps a group.
+			config := func(groups string) string {
+				c := testPolicyResourceGroups(rName, rName, "desc", "accept", "tcp", "SOURCES", "DESTINATIONS", "443")
+				if side == "sources" {
+					c = strings.Replace(c, `["DESTINATIONS"]`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), 1)
+					return strings.Replace(c, `["SOURCES"]`, groups, 1)
+				}
+				c = strings.Replace(c, `["SOURCES"]`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), 1)
+				return strings.Replace(c, `["DESTINATIONS"]`, groups, 1)
+			}
+			onServer := func(want ...string) resource.TestCheckFunc {
+				return func(*terraform.State) error {
+					policy, err := testClient().Policies.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if len(policy.Rules) != 1 {
+						return fmt.Errorf("expected one rule, found %d", len(policy.Rules))
+					}
+					groups := policy.Rules[0].Sources
+					if side == "destinations" {
+						groups = policy.Rules[0].Destinations
+					}
+					var got []string
+					if groups != nil {
+						for _, g := range *groups {
+							got = append(got, g.Id)
+						}
+					}
+					if !slices.Equal(got, want) {
+						return fmt.Errorf("%s on the server: expected %v, found %v", side, want, got)
+					}
+					return nil
+				}
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+				Steps: []resource.TestStep{
+					{
+						Config: config("[]"),
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side), knownvalue.ListExact([]knownvalue.Check{})),
+						},
+						Check: resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), onServer()),
+					},
+					{
+						Config: config(fmt.Sprintf("[%q]", e2eGroupAllID())),
+						Check:  onServer(e2eGroupAllID()),
+					},
+					{
+						Config: config("[]"),
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side), knownvalue.ListExact([]knownvalue.Check{})),
+						},
+						Check: onServer(),
+					},
+					{
+						// Imported, the empty list reads back as it was.
+						ResourceName:      rNameFull,
+						ImportState:       true,
+						ImportStateVerify: true,
+					},
+					{
+						// Imported through an import block, the configuration
+						// plans no change.
+						Config:          config("[]"),
+						ResourceName:    rNameFull,
+						ImportState:     true,
+						ImportStateKind: resource.ImportBlockWithID,
+					},
+					{
+						// The data source reads the empty list.
+						Config: config("[]") + fmt.Sprintf(`
+data "netbird_policy" "read" {
+  id = netbird_policy.%s.id
+}
+`, rName),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop)}},
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue("data.netbird_policy.read", tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side), knownvalue.ListExact([]knownvalue.Check{})),
+						},
+					},
+				},
+			})
+		})
+	}
+}
+
+// Test_Policy_EmptyRuleDescription: description = "" on a policy and a rule
+// reads back as "" (it used to read as null and fail the apply), and a
+// description left out stays null.
+func Test_Policy_EmptyRuleDescription(t *testing.T) {
+	testE2E(t)
+	rName := "p" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	config := func(policyDescription, ruleDescription string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+  %s
+
+  rule {
+    name          = %q
+    action        = "accept"
+    bidirectional = true
+    enabled       = true
+    protocol      = "all"
+    sources       = [%q]
+    destinations  = [%q]
+    %s
+  }
+}`, rName, rName, policyDescription, rName, e2eGroupAllID(), e2eGroupAllID(), ruleDescription)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// Left out: null in state, empty on the server, null on import.
+				Config: config("", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckNoResourceAttr(rNameFull, "description"),
+					resource.TestCheckNoResourceAttr(rNameFull, "rule.0.description"),
+					func(*terraform.State) error {
+						p, err := testClient().Policies.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						empty := func(v *string) bool { return v == nil || *v == "" }
+						if !empty(p.Description) || len(p.Rules) != 1 || !empty(p.Rules[0].Description) {
+							return fmt.Errorf("expected empty descriptions on the server, found %v", p)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// Only the rule's description set to "": the two map separately.
+				Config: config("", `description = ""`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(rNameFull, "description"),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.description", ""),
+				),
+			},
+			{
+				Config: config(`description = ""`, `description = ""`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "description", ""),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.description", ""),
+				),
 			},
 		},
 	})

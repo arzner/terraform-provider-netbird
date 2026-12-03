@@ -13,22 +13,26 @@ Read DNS Record metadata, see [NetBird Docs](https://docs.netbird.io/manage/dns/
 ## Example Usage
 
 ```terraform
+data "netbird_dns_zone" "example" {
+  domain = "example.local"
+}
+
 # Query by ID
 data "netbird_dns_record" "by_id" {
-  zone_id = netbird_dns_zone.example.id
+  zone_id = data.netbird_dns_zone.example.id
   id      = "d50moeqtvgfc7398k38g"
 }
 
 # Query by name and type
 data "netbird_dns_record" "by_name_and_type" {
-  zone_id = netbird_dns_zone.example.id
+  zone_id = data.netbird_dns_zone.example.id
   name    = "www.example.local"
   type    = "A"
 }
 
 # Query by name only
 data "netbird_dns_record" "by_name" {
-  zone_id = netbird_dns_zone.example.id
+  zone_id = data.netbird_dns_zone.example.id
   name    = "api.example.local"
 }
 ```

@@ -6,7 +6,6 @@ resource "netbird_user" "service_user" {
   is_service_user = true
   name            = "Test"
   auto_groups     = [netbird_group.example.id]
-  is_blocked      = false
   role            = "admin"
 }
 

@@ -144,6 +144,12 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 			continue
 		}
 		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
+		// The schema refuses an empty key in the configuration; ignore_changes
+		// can still keep one from the state.
+		if _, ok := groups.Elements()[""]; ok {
+			resp.Diagnostics.AddAttributeError(at, "authorized_groups has an empty key",
+				"A group ID cannot be empty: it names no group, so the server stores an entry no peer applies.")
+		}
 		protocol, _ := attrs["protocol"].(types.String)
 		if !protocol.IsNull() && !protocol.IsUnknown() && protocol.ValueString() != "netbird-ssh" {
 			resp.Diagnostics.AddAttributeError(at, "authorized_groups needs netbird-ssh",
@@ -154,23 +160,6 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 		// map, so the source entries are checked already.
 		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
 	}
-}
-
-// groupSelector maps one side's group list. The server writes an empty list
-// as null (policies_handler.go, v0.83.2 and v0.84.1), but a rule always has
-// either groups or a resource on each side, so without a resource the list is
-// empty rather than absent.
-func groupSelector(ctx context.Context, prior types.List, groups *[]api.GroupMinimum, resource *api.Resource) (types.List, diag.Diagnostics) {
-	ids := []string{}
-	if groups != nil {
-		for _, g := range *groups {
-			ids = append(ids, g.Id)
-		}
-	}
-	if resource != nil && len(ids) == 0 {
-		return types.ListNull(types.StringType), nil
-	}
-	return sortedStringList(ctx, prior, ids)
 }
 
 const portStringRegex = "^([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
@@ -454,11 +443,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 	var diag diag.Diagnostics
 	data.Id = types.StringValue(*policy.Id)
 	data.Name = types.StringValue(policy.Name)
-	if policy.Description == nil || *policy.Description == "" {
-		data.Description = types.StringNull()
-	} else {
-		data.Description = types.StringValue(*policy.Description)
-	}
+	data.Description = emptyAsPrior(data.Description, policy.Description)
 	data.Enabled = types.BoolValue(policy.Enabled)
 	data.SourcePostureChecks, diag = sortedStringList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
 	ret.Append(diag...)
@@ -472,15 +457,37 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			Protocol:      types.StringValue(string(r.Protocol)),
 			Enabled:       types.BoolValue(r.Enabled),
 			Bidirectional: types.BoolValue(r.Bidirectional),
-			Description:   types.StringPointerValue(r.Description),
+			Description:   emptyAsPrior(objectStringAttr(prior, "description"), r.Description),
 		}
-		if r.Description == nil || *r.Description == "" {
-			ruleModel.Description = types.StringNull()
+		if r.Sources != nil && len(*r.Sources) > 0 {
+			var sources []string
+			for _, v := range *r.Sources {
+				sources = append(sources, v.Id)
+			}
+			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
+			ret.Append(diag...)
+		} else {
+			// The server reports no groups as null. Each side needs groups or a
+			// resource (policies_handler.go, v0.84.1 and v0.83.2), so without a
+			// resource the rule selects an empty group list.
+			ruleModel.Sources = types.ListNull(types.StringType)
+			if r.SourceResource == nil {
+				ruleModel.Sources = types.ListValueMust(types.StringType, []attr.Value{})
+			}
 		}
-		ruleModel.Sources, diag = groupSelector(ctx, objectListAttr(prior, "sources"), r.Sources, r.SourceResource)
-		ret.Append(diag...)
-		ruleModel.Destinations, diag = groupSelector(ctx, objectListAttr(prior, "destinations"), r.Destinations, r.DestinationResource)
-		ret.Append(diag...)
+		if r.Destinations != nil && len(*r.Destinations) > 0 {
+			var destinations []string
+			for _, v := range *r.Destinations {
+				destinations = append(destinations, v.Id)
+			}
+			ruleModel.Destinations, diag = sortedStringList(ctx, objectListAttr(prior, "destinations"), destinations)
+			ret.Append(diag...)
+		} else {
+			ruleModel.Destinations = types.ListNull(types.StringType)
+			if r.DestinationResource == nil {
+				ruleModel.Destinations = types.ListValueMust(types.StringType, []attr.Value{})
+			}
+		}
 		if r.Ports != nil {
 			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
 			ret.Append(diag...)
@@ -537,11 +544,11 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.AuthorizedGroups, diag = types.MapValue(mapElemType, mapValues)
 			ret.Append(diag...)
 		} else {
-			// The server leaves an empty map out of the response: a planned
-			// or stored empty map stays empty.
+			// The server leaves an empty map out of the response. A netbird-ssh
+			// rule without one has no restriction, which is the empty map, also
+			// on import; other protocols have no map.
 			ruleModel.AuthorizedGroups = types.MapNull(mapElemType)
-			if priorGroups, ok := prior.Attributes()["authorized_groups"].(types.Map); ok && r.Protocol == api.PolicyRuleProtocolNetbirdSsh &&
-				!priorGroups.IsNull() && !priorGroups.IsUnknown() && len(priorGroups.Elements()) == 0 {
+			if r.Protocol == api.PolicyRuleProtocolNetbirdSsh {
 				ruleModel.AuthorizedGroups = types.MapValueMust(mapElemType, map[string]attr.Value{})
 			}
 		}
@@ -842,7 +849,7 @@ func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *r
 	}
 
 	err := r.client.Policies.Delete(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting Policy", err.Error())
 	}
 }

@@ -537,6 +537,7 @@ func Test_policyValidateConfigAuthorizedGroups(t *testing.T) {
 		"the default all":                  {config("all", "g1", "g2"), true},
 		"protocol unknown, complete":       {withProtocol(config("netbird-ssh", "g1", "g2"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), false},
 		"protocol unknown, source missing": {withProtocol(config("netbird-ssh", "g1"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue)), true},
+		"an empty key kept from the state": {config("netbird-ssh", "g1", "g2", ""), true},
 	} {
 		resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: tc.plan}}
 		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: tc.plan}}, &resp)
@@ -568,8 +569,8 @@ func Test_portRegex(t *testing.T) {
 	}
 }
 
-// The server leaves an empty authorized_groups out of the response: a planned
-// or stored empty map stays empty, and without one the read is null.
+// The server leaves an empty authorized_groups out of the response: a
+// netbird-ssh rule reads it as the empty map, also on import.
 func Test_policyAPIToTerraform_emptyAuthorizedGroups(t *testing.T) {
 	ctx := context.Background()
 	mapType := types.ListType{ElemType: types.StringType}
@@ -593,7 +594,8 @@ func Test_policyAPIToTerraform_emptyAuthorizedGroups(t *testing.T) {
 	}{
 		"planned empty":           {prior(empty), empty, api.PolicyRuleProtocolNetbirdSsh},
 		"protocol changed to tcp": {prior(empty), types.MapNull(mapType), api.PolicyRuleProtocolTcp},
-		"import":                  {types.ListNull(PolicyRuleModel{}.TFType()), types.MapNull(mapType), api.PolicyRuleProtocolNetbirdSsh},
+		"import":                  {types.ListNull(PolicyRuleModel{}.TFType()), empty, api.PolicyRuleProtocolNetbirdSsh},
+		"import, tcp":             {types.ListNull(PolicyRuleModel{}.TFType()), types.MapNull(mapType), api.PolicyRuleProtocolTcp},
 	} {
 		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
 		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
@@ -640,63 +642,25 @@ func Test_policyRuleGroupsNoNull(t *testing.T) {
 	}
 }
 
-// The server returns an empty sources or destinations list as null: a planned
-// or stored [] stays [], unless the rule now names a resource on that side.
-func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
+// Both server versions return an authorized_groups entry without users as
+// []; a null one, decoded defensively, reads the same way.
+func Test_policyAPIToTerraform_nullUsers(t *testing.T) {
 	ctx := context.Background()
-	strList := types.ListType{ElemType: types.StringType}
-	emptyList := types.ListValueMust(types.StringType, []attr.Value{})
-	nullList := types.ListNull(types.StringType)
-	rule := func(sources, destinations types.List) types.List {
-		attrs := map[string]attr.Value{}
-		for n, at := range (PolicyRuleModel{}).TFType().AttrTypes {
-			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
-			if err != nil {
-				t.Fatal(err)
-			}
-			attrs[n] = v
-		}
-		attrs["sources"], attrs["destinations"] = sources, destinations
-		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
+	var policy api.Policy
+	if err := json.Unmarshal([]byte(`{"id": "p1", "name": "p", "enabled": true, "rules": [{"id": "r1", "name": "r",
+		"action": "accept", "protocol": "netbird-ssh", "enabled": true, "bidirectional": false,
+		"sources": null, "destinations": null, "authorized_groups": {"g1": null}}]}`), &policy); err != nil {
+		t.Fatal(err)
 	}
-	// Responses as the client decodes them. An entry without users comes
-	// back as [] from both server versions; null is read the same way.
-	const groups = `"sources": null, "destinations": null, "authorized_groups": {"g1": null}`
-	const destResource = `"sources": null, "destinations": null, "destinationResource": {"id": "h1", "type": "host"}`
-	for name, tc := range map[string]struct {
-		prior            types.List
-		response         string
-		wantSources      types.List
-		wantDestinations types.List
-	}{
-		"planned empty":          {rule(emptyList, emptyList), groups, emptyList, emptyList},
-		"import":                 {types.ListNull(PolicyRuleModel{}.TFType()), groups, emptyList, emptyList},
-		"destination now a host": {rule(emptyList, emptyList), destResource, emptyList, nullList},
-	} {
-		var policy api.Policy
-		if err := json.Unmarshal([]byte(`{"id": "p1", "name": "p", "enabled": true, "rules": [{"id": "r1", "name": "r",
-			"action": "accept", "protocol": "netbird-ssh", "enabled": true, "bidirectional": false, `+tc.response+`}]}`), &policy); err != nil {
-			t.Fatal(err)
-		}
-		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
-		if d := policyAPIToTerraform(ctx, &policy, &data); d.HasError() {
-			t.Fatalf("%s: %v", name, d)
-		}
-		var rules []PolicyRuleModel
-		data.Rules.ElementsAs(ctx, &rules, false)
-		if len(rules) != 1 {
-			t.Fatalf("%s: expected one rule, found %v", name, rules)
-		}
-		r := rules[0]
-		if !r.Sources.Equal(tc.wantSources) || !r.Destinations.Equal(tc.wantDestinations) {
-			t.Errorf("%s: sources %v, destinations %v", name, r.Sources, r.Destinations)
-		}
-		if tc.response == groups {
-			want := types.MapValueMust(strList, map[string]attr.Value{"g1": emptyList})
-			if !r.AuthorizedGroups.Equal(want) {
-				t.Errorf("%s: authorized_groups: expected %v, found %v", name, want, r.AuthorizedGroups)
-			}
-		}
+	data := PolicyModel{Rules: types.ListNull(PolicyRuleModel{}.TFType()), SourcePostureChecks: types.ListNull(types.StringType)}
+	if d := policyAPIToTerraform(ctx, &policy, &data); d.HasError() {
+		t.Fatal(d)
+	}
+	var rules []PolicyRuleModel
+	data.Rules.ElementsAs(ctx, &rules, false)
+	want := types.MapValueMust(types.ListType{ElemType: types.StringType}, map[string]attr.Value{"g1": types.ListValueMust(types.StringType, []attr.Value{})})
+	if len(rules) != 1 || !rules[0].AuthorizedGroups.Equal(want) {
+		t.Errorf("expected %v, found %v", want, rules)
 	}
 }
 
@@ -724,6 +688,55 @@ func Test_policyAuthorizedGroupsEmptyKey(t *testing.T) {
 		}
 		if resp.Diagnostics.HasError() != wantError {
 			t.Errorf("key %q: expected error %v, found %v", key, wantError, resp.Diagnostics)
+		}
+	}
+}
+
+// policyAPIToTerraform reads a side without groups or a resource as an empty
+// group list, also without prior state (import, data source); a resource
+// selected outside Terraform replaces the empty list.
+func Test_policyAPIToTerraform_emptyGroupLists(t *testing.T) {
+	ctx := context.Background()
+	empty := types.ListValueMust(types.StringType, []attr.Value{})
+	priorRule := func() types.List {
+		attrs := map[string]attr.Value{}
+		for n, at := range (PolicyRuleModel{}).TFType().AttrTypes {
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["sources"], attrs["destinations"] = empty, empty
+		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
+	}
+	policy := func(resource bool) *api.Policy {
+		rule := api.PolicyRule{Id: valPtr("r1"), Name: "r", Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolAll, Enabled: true}
+		if resource {
+			rule.DestinationResource = &api.Resource{Id: "res1", Type: api.ResourceTypeHost}
+		}
+		return &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{rule}}
+	}
+	for name, tc := range map[string]struct {
+		prior                 types.List
+		resource              bool
+		sources, destinations types.List
+	}{
+		"import":                         {types.ListNull(PolicyRuleModel{}.TFType()), false, empty, empty},
+		"import with a resource":         {types.ListNull(PolicyRuleModel{}.TFType()), true, empty, types.ListNull(types.StringType)},
+		"empty lists kept":               {priorRule(), false, empty, empty},
+		"destination resource elsewhere": {priorRule(), true, empty, types.ListNull(types.StringType)},
+	} {
+		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
+		if d := policyAPIToTerraform(ctx, policy(tc.resource), &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var rules []PolicyRuleModel
+		if d := data.Rules.ElementsAs(ctx, &rules, false); d.HasError() || len(rules) != 1 {
+			t.Fatalf("%s: %v %v", name, d, rules)
+		}
+		if !rules[0].Sources.Equal(tc.sources) || !rules[0].Destinations.Equal(tc.destinations) {
+			t.Errorf("%s: expected sources %v and destinations %v, found %v and %v", name, tc.sources, tc.destinations, rules[0].Sources, rules[0].Destinations)
 		}
 	}
 }
