@@ -48,6 +48,15 @@ it is based on.
   target sets an action, a left-out action while two current targets share a path), is a plan
   warning, since the plan cannot tell an update from a replacement, and the update stops before
   writing.
+- Data sources `netbird_groups` and `netbird_users`, listing the groups and users that match
+  every configured filter (at least one is required), sorted by ID (#7; upstream
+  [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225) by Benjamin Dupuis).
+  `netbird_users` lets the server filter on `is_service_user` (unless an `auto_groups` ID is
+  non-ASCII or holds `;`, `` ` `` or `K`, which other characters normalize to: then every user is
+  listed to check the ID is not ambiguous), matches `name = ""`,
+  `email = ""` and `issued = ""` against users without one, and refuses a `role` NetBird does not
+  report at plan time; `netbird_groups` matches `name = ""` against a group without a
+  name, which JWT group sync can create.
 - `netbird_account_settings`: `user_email_mapping_enabled` (NetBird Cloud only), resolving user
   IDs to email addresses in streamed activity and network traffic events; left out, the
   account's value is kept. Also in the data source. A self-hosted server does not store it and
@@ -74,6 +83,9 @@ it is based on.
 
 ### Fixed
 
+- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
+  reports instead of cutting them off. The resource plans it as known after apply on an update,
+  so a login between plan and apply no longer fails the apply with an inconsistent result.
 - A destroy no longer fails when the object disappeared between the refresh and the delete: a
   delete the Management API answers with a 404 error counts as done in every resource, and so does
   a group delete answered with 400 when the group's lookup answers 404, since NetBird answers 400
