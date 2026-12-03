@@ -178,9 +178,9 @@ func Test_Rejects_OutsideValidatorLimits(t *testing.T) {
 		want   *regexp.Regexp
 	}{
 		{
-			// 60 seconds is the shortest TTL the resource accepts.
-			name: "dns_record ttl below the range",
-			want: outOfRange,
+			// The server refuses only a negative TTL.
+			name: "dns_record negative ttl",
+			want: regexp.MustCompile(`(?s)ttl\s+value\s+must\s+be\s+between\s+0\s+and\s+[0-9]+`),
 			config: fmt.Sprintf(`
 resource "netbird_dns_zone" "%[1]s" {
   name   = "%[1]s"
@@ -189,10 +189,10 @@ resource "netbird_dns_zone" "%[1]s" {
 
 resource "netbird_dns_record" "%[1]s" {
   zone_id = netbird_dns_zone.%[1]s.id
-  name    = "www"
+  name    = "www.reject.local"
   type    = "A"
   content = "10.0.0.1"
-  ttl     = 30
+  ttl     = -1
 }`, rName),
 		},
 		{

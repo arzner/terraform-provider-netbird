@@ -5,6 +5,7 @@ package provider
 import (
 	"cmp"
 	"context"
+	"golang.org/x/text/unicode/norm"
 	"maps"
 	"reflect"
 	"slices"
@@ -75,6 +76,20 @@ func matchString(a string, b types.String) int {
 		return 0
 	}
 	if b.ValueString() == a {
+		return 1
+	}
+	return -1000
+}
+
+// matchName is matchString for names and emails, compared in Unicode
+// normal form C: Terraform normalizes configured strings to it, while
+// NetBird keeps the spelling the API or the identity provider supplied, so
+// "Cafe\u0301" from the server must match the configured "Café".
+func matchName(a string, b types.String) int {
+	if b.IsNull() || b.IsUnknown() {
+		return 0
+	}
+	if norm.NFC.String(b.ValueString()) == norm.NFC.String(a) {
 		return 1
 	}
 	return -1000
@@ -306,4 +321,39 @@ func nullUnconfigured[T any](plan, config T) T {
 		}
 	}
 	return out
+}
+
+// compareIDs orders IDs as Terraform shows them: by Unicode normal form C,
+// which Terraform gives every string, then by the stored ID for two that
+// normalize alike.
+func compareIDs(a, b string) int {
+	if c := strings.Compare(norm.NFC.String(a), norm.NFC.String(b)); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+// emptyAsPrior maps a string the server may report as "" when none was set:
+// the server does not tell "" from absent, so an empty value keeps the prior
+// spelling (planned or stored "" stays "", otherwise null), and any other
+// value is taken as it is.
+func emptyAsPrior(prior types.String, v *string) types.String {
+	if v != nil && *v != "" {
+		return types.StringValue(*v)
+	}
+	if !prior.IsNull() && !prior.IsUnknown() && prior.ValueString() == "" {
+		return types.StringValue("")
+	}
+	return types.StringNull()
+}
+
+// objectStringAttr returns a string attribute of an object, or null.
+func objectStringAttr(obj types.Object, name string) types.String {
+	if obj.IsNull() || obj.IsUnknown() {
+		return types.StringNull()
+	}
+	if v, ok := obj.Attributes()[name].(types.String); ok {
+		return v
+	}
+	return types.StringNull()
 }
