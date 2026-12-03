@@ -85,6 +85,10 @@ it is based on.
 
 ### Fixed
 
+- Docs: `netbird_dns_settings` and `netbird_account_settings` say that a destroy leaves the
+  settings on the server; `netbird_peer` describes adopting a peer, a new `id` (and its limits),
+  what a destroy deletes and what makes NetBird refuse it, and how to stop managing one, or one
+  instance of several, without deleting it (#99).
 - `netbird_dns_record`: `ttl` takes 0 to 2147483647, the largest TTL resolvers honour and a
   32-bit NetBird server or peer can take; it was limited to 60 to 86400, while the server's own
   check refuses only a negative TTL (#96).
