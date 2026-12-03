@@ -49,7 +49,9 @@ resource "netbird_peer" "example" {
 - `connected` (Boolean) Peer Connection Status
 - `connection_ip` (String) Peer Public IP
 - `country_code` (String) Peer country code
+- `created_at` (String) When the peer was created (RFC 3339 in UTC, with fractional seconds when the server has them)
 - `dns_label` (String) Peer DNS Label
+- `ephemeral` (Boolean) Whether the peer is ephemeral: NetBird removes it after it has been offline for a while
 - `extra_dns_labels` (List of String) Peer extra DNS Labels
 - `geoname_id` (Number) Peer Location ID
 - `groups` (List of String) Peer groups
@@ -64,3 +66,16 @@ resource "netbird_peer" "example" {
 - `ui_version` (String) Peer  UI Version
 - `user_id` (String) User ID of peer
 - `version` (String) Peer  Version
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# The ID must be the one in the configuration: `id` selects the peer the resource manages.
+terraform import netbird_peer.example peer_id
+
+# For example
+
+terraform import netbird_peer.example d057h0jl0ubs73cftnp0
+```

@@ -312,11 +312,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 	var diag diag.Diagnostics
 	data.Id = types.StringValue(*policy.Id)
 	data.Name = types.StringValue(policy.Name)
-	if policy.Description == nil || *policy.Description == "" {
-		data.Description = types.StringNull()
-	} else {
-		data.Description = types.StringValue(*policy.Description)
-	}
+	data.Description = emptyAsPrior(data.Description, policy.Description)
 	data.Enabled = types.BoolValue(policy.Enabled)
 	data.SourcePostureChecks, diag = sortedStringList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
 	ret.Append(diag...)
@@ -330,12 +326,9 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			Protocol:      types.StringValue(string(r.Protocol)),
 			Enabled:       types.BoolValue(r.Enabled),
 			Bidirectional: types.BoolValue(r.Bidirectional),
-			Description:   types.StringPointerValue(r.Description),
+			Description:   emptyAsPrior(objectStringAttr(prior, "description"), r.Description),
 		}
-		if r.Description == nil || *r.Description == "" {
-			ruleModel.Description = types.StringNull()
-		}
-		if r.Sources != nil {
+		if r.Sources != nil && len(*r.Sources) > 0 {
 			var sources []string
 			for _, v := range *r.Sources {
 				sources = append(sources, v.Id)
@@ -343,9 +336,15 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
 			ret.Append(diag...)
 		} else {
+			// The server reports no groups as null. Each side needs groups or a
+			// resource (policies_handler.go, v0.84.1 and v0.83.2), so without a
+			// resource the rule selects an empty group list.
 			ruleModel.Sources = types.ListNull(types.StringType)
+			if r.SourceResource == nil {
+				ruleModel.Sources = types.ListValueMust(types.StringType, []attr.Value{})
+			}
 		}
-		if r.Destinations != nil {
+		if r.Destinations != nil && len(*r.Destinations) > 0 {
 			var destinations []string
 			for _, v := range *r.Destinations {
 				destinations = append(destinations, v.Id)
@@ -354,6 +353,9 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ret.Append(diag...)
 		} else {
 			ruleModel.Destinations = types.ListNull(types.StringType)
+			if r.DestinationResource == nil {
+				ruleModel.Destinations = types.ListValueMust(types.StringType, []attr.Value{})
+			}
 		}
 		if r.Ports != nil {
 			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
@@ -703,7 +705,7 @@ func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *r
 	}
 
 	err := r.client.Policies.Delete(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting Policy", err.Error())
 	}
 }

@@ -42,6 +42,7 @@ import (
 	"maps"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -163,9 +164,15 @@ func testE2E(t *testing.T) *e2eStack {
 	return e2eEnv
 }
 
+// inviteToken matches the path segment after /api/users/invites/, which in
+// an accept URL is the token; the server logs URLs. It needs no suffix, since
+// the log can be cut off in the middle of a URL.
+var inviteToken = regexp.MustCompile(`(/api/users/invites/)[^/\s"?]+`)
+
 // logTail is the last n lines of a container log, which is as much as a failure
-// report can carry usefully.
+// report can carry usefully, with invitation tokens left out.
 func logTail(log string, n int) string {
+	log = inviteToken.ReplaceAllString(log, "${1}<redacted>")
 	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
