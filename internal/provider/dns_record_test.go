@@ -95,7 +95,7 @@ func Test_dnsRecordTTLValidator(t *testing.T) {
 	if !ok {
 		t.Fatal("ttl is not an Int64Attribute")
 	}
-	// DNS caps a TTL at 2^31-1 (RFC 2181).
+	// The provider caps a TTL at 2^31-1, the API's integer on 32-bit builds.
 	for ttl, wantError := range map[int64]bool{-1: true, 0: false, 30: false, 300: false, 172800: false, math.MaxInt32: false, math.MaxInt32 + 1: true, math.MaxUint32 + 1: true} {
 		var resp validator.Int64Response
 		for _, v := range attr.Validators {

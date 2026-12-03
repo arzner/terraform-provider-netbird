@@ -87,16 +87,16 @@ func (r *DNSRecord) Schema(ctx context.Context, req resource.SchemaRequest, resp
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"ttl": schema.Int64Attribute{
-				MarkdownDescription: "Time to live in seconds, 0 to 2147483647 (the DNS maximum)",
+				MarkdownDescription: "Time to live in seconds, 0 to 2147483647. NetBird refuses only a negative TTL; the upper limit keeps the value within the API's integer on 32-bit builds of the provider and the server.",
 				Optional:            true,
 				Computed:            true,
 				Default:             int64default.StaticInt64(300),
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 				// The server refuses only a negative TTL (records/record.go,
-				// v0.83.2 and v0.82.1). DNS caps a TTL at 2^31-1 (RFC 2181,
-				// section 8), which also fits the int request field of 32-bit
-				// provider and server builds; a larger one is stored but the
-				// peers' resolver skips the record.
+				// v0.84.1 and v0.83.2). The request field is a Go int, so 2^31-1
+				// is the largest TTL every build of the provider and the server
+				// can carry; 64-bit builds would take up to 2^32-1, the DNS
+				// maximum (RFC 8767).
 				Validators: []validator.Int64{int64validator.Between(0, math.MaxInt32)},
 			},
 		},

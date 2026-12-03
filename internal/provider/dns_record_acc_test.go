@@ -11,6 +11,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 func Test_DNSRecord_Create(t *testing.T) {
@@ -51,7 +53,7 @@ func Test_DNSRecord_Update(t *testing.T) {
 	zoneName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rName := "r" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_dns_record." + rName
-	var zoneID string
+	var zoneID, recordID string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -76,19 +78,42 @@ func Test_DNSRecord_Update(t *testing.T) {
 			},
 			{
 				// TTLs outside 60 to 86400, which the server accepts; 0 is not
-				// taken for unset.
+				// taken for unset. A TTL change updates the record in place.
 				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 172800),
-				Check:  testDNSRecordTTLOnServer(rNameFull, &zoneID, 172800),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &recordID),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 172800),
+				),
 			},
 			{
 				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 0),
-				Check:  testDNSRecordTTLOnServer(rNameFull, &zoneID, 0),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &recordID),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 0),
+				),
 			},
 			{
 				ResourceName:      rNameFull,
 				ImportState:       true,
 				ImportStateVerify: true,
 				ImportStateIdFunc: testDNSRecordImportStateIdFunc(rNameFull),
+			},
+			{
+				// The record's destroy deletes it, not the zone's.
+				Config: fmt.Sprintf(`
+resource "netbird_dns_zone" "%s" {
+  name                = "%s"
+  domain              = "test.local"
+  distribution_groups = [%q]
+}
+`, zoneName, zoneName, e2eGroupAllID()),
+				Check: func(*terraform.State) error {
+					_, err := testClient().DNSZones.GetRecord(context.Background(), zoneID, recordID)
+					if !netbird.IsNotFound(err) {
+						return fmt.Errorf("expected record %s deleted, found error %v", recordID, err)
+					}
+					return nil
+				},
 			},
 		},
 	})
