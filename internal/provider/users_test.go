@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,7 +11,12 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -78,6 +84,16 @@ func Test_filterUsers(t *testing.T) {
 			name:     "issued alone",
 			filter:   UsersModel{Issued: types.StringValue("api")},
 			expected: []string{"u1", "u3", "u6", "u7"},
+		},
+		{
+			name:     "invited",
+			filter:   UsersModel{Status: types.StringValue("invited")},
+			expected: []string{"u4", "u6"},
+		},
+		{
+			name:     "issued by an integration",
+			filter:   UsersModel{Issued: types.StringValue("integration")},
+			expected: []string{"u2", "u5"},
 		},
 		{
 			name:     "an empty issued matches users without one",
@@ -211,5 +227,172 @@ func Test_listUsers_serviceUserQuery(t *testing.T) {
 	}
 	if want := []string{"true|true", "false|true", "|false"}; !slices.Equal(got, want) {
 		t.Errorf("expected the queries %v, found %v", want, got)
+	}
+}
+
+// Terraform hands configured strings over in Unicode normal form C, while
+// NetBird keeps the spelling it was given; a name, email or auto group
+// spelled decomposed still matches.
+func Test_filterUsers_unicodeNormalForm(t *testing.T) {
+	users := []api.User{
+		{Id: "u1", Name: "René", Email: "rené@example.com", Role: "user", Status: api.UserStatusActive,
+			AutoGroups: []string{"Café"}},
+		{Id: "u2", Name: "Rene", Email: "rene@example.com", Role: "user", Status: api.UserStatusActive,
+			AutoGroups: []string{"Cafe"}},
+	}
+	got, d := filterUsers(context.Background(), users, UsersModel{
+		Name: types.StringValue("René"), Email: types.StringValue("rené@example.com"),
+		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue("Café")}),
+	})
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	if len(got) != 1 || got[0].Id != "u1" {
+		t.Errorf("expected u1, found %v", got)
+	}
+	// The group selector alone too.
+	got, d = filterUsers(context.Background(), users, UsersModel{
+		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue("Café")}),
+	})
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	if len(got) != 1 || got[0].Id != "u1" {
+		t.Errorf("expected u1 by auto group, found %v", got)
+	}
+}
+
+// Two stored group IDs that differ only in Unicode normal form cannot be
+// told apart from the configuration: the selector is refused.
+func Test_filterUsers_ambiguousAutoGroup(t *testing.T) {
+	composed, decomposed := "Caf\u00e9", "Cafe\u0301"
+	users := []api.User{
+		{Id: "u1", Role: "user", Status: api.UserStatusActive, AutoGroups: []string{composed}},
+		{Id: "u2", Role: "user", Status: api.UserStatusActive, AutoGroups: []string{decomposed}},
+	}
+	_, d := filterUsers(context.Background(), users, UsersModel{
+		AutoGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue(composed)}),
+	})
+	if !hasAttributeError(d, "Ambiguous auto group ID", path.Root("auto_groups")) {
+		t.Errorf("expected the ambiguous selector refused on auto_groups, found %v", d)
+	}
+}
+
+// hasAttributeError reports whether d holds an error with the summary on the
+// attribute.
+func hasAttributeError(d diag.Diagnostics, summary string, p path.Path) bool {
+	for _, e := range d.Errors() {
+		if a, ok := e.(diag.DiagnosticWithPath); ok && e.Summary() == summary && a.Path().Equal(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// The server-side is_service_user filter must not hide a user whose auto
+// group ID makes the selector ambiguous: with auto_groups set the read
+// lists every user.
+func Test_usersDataSource_ambiguityBeforeServiceFilter(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		regular := `{"id":"u1","name":"a","email":"","role":"user","status":"active","auto_groups":["Café"],"is_blocked":false,"is_service_user":false}`
+		service := `{"id":"u2","name":"b","email":"","role":"user","status":"active","auto_groups":["Café"],"is_blocked":false,"is_service_user":true}`
+		switch r.URL.Query().Get("service_user") {
+		case "true":
+			_, _ = io.WriteString(w, "["+service+"]")
+		case "false":
+			_, _ = io.WriteString(w, "["+regular+"]")
+		default:
+			_, _ = io.WriteString(w, "["+regular+","+service+"]")
+		}
+	}))
+	defer srv.Close()
+	d := &UsersDataSource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch datasource.SchemaResponse
+	d.Schema(ctx, datasource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+	values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "Café")})
+	config := tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+	resp := datasource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}
+	d.Read(ctx, datasource.ReadRequest{Config: config}, &resp)
+	if !hasAttributeError(resp.Diagnostics, "Ambiguous auto group ID", path.Root("auto_groups")) {
+		t.Errorf("expected the ambiguous auto group refused on auto_groups, found %v", resp.Diagnostics)
+	}
+}
+
+// An auto group ID in NetBird's ID alphabet has no other normal form: the
+// server keeps filtering service users, and an ID outside it lists all.
+func Test_usersDataSource_serviceFilterQuery(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		group, wantQuery string
+	}{
+		{"d4kfh2hm0ehc73a3fnu0", "true|true"},
+		{"0b8d5a3e-6c1f-4f0e-9a4b-2f6d7c8e9a10", "true|true"},
+		{"Grp", "true|true"},
+		{"Café", "|false"},
+		{"Kelvin", "|false"},
+	} {
+		t.Run(c.group, func(t *testing.T) {
+			var got []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = append(got, r.URL.Query().Get("service_user")+"|"+strconv.FormatBool(r.URL.Query().Has("service_user")))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[{"id":"u1","name":"a","email":"","role":"user","status":"active","auto_groups":[`+strconv.Quote(c.group)+`],"is_blocked":false,"is_service_user":true}]`)
+			}))
+			defer srv.Close()
+			d := &UsersDataSource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch datasource.SchemaResponse
+			d.Schema(ctx, datasource.SchemaRequest{}, &sch)
+			typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+			if !ok {
+				t.Fatal("schema type is not an object")
+			}
+			values := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				values[n] = tftypes.NewValue(at, nil)
+			}
+			values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+			values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, c.group)})
+			config := tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+			resp := datasource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}
+			d.Read(ctx, datasource.ReadRequest{Config: config}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected errors: %v", resp.Diagnostics)
+			}
+			if !slices.Equal(got, []string{c.wantQuery}) {
+				t.Errorf("expected the query %s, found %v", c.wantQuery, got)
+			}
+			var ids []string
+			resp.State.GetAttribute(ctx, path.Root("ids"), &ids)
+			if !slices.Equal(ids, []string{"u1"}) {
+				t.Errorf("expected [u1], found %v", ids)
+			}
+		})
+	}
+}
+
+// Users are ordered as Terraform shows their IDs: by normal form, then by
+// the stored ID.
+func Test_usersAPIToTerraform_normalFormOrder(t *testing.T) {
+	decomposed, composed := "é", "é"
+	users := []api.User{{Id: "z"}, {Id: decomposed}, {Id: composed}, {Id: "a"}}
+	var data UsersModel
+	if d := usersAPIToTerraform(context.Background(), users, &data); d.HasError() {
+		t.Fatalf("Expected no error diagnostics, found %d errors", d.ErrorsCount())
+	}
+	var ids []string
+	data.Ids.ElementsAs(context.Background(), &ids, false)
+	if want := []string{"a", "z", decomposed, composed}; !slices.Equal(ids, want) {
+		t.Fatalf("Expected %q, found %q", want, ids)
 	}
 }

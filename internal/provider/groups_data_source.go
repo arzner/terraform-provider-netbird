@@ -9,7 +9,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"slices"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -92,7 +91,7 @@ func (d *GroupsDataSource) Schema(ctx context.Context, req datasource.SchemaRequ
 							Computed:            true,
 						},
 						"resources": schema.ListAttribute{
-							MarkdownDescription: "List of network resource ids",
+							MarkdownDescription: "IDs of the group's resources: network resources, and peers NetBird holds as resources of type `peer`",
 							ElementType:         types.StringType,
 							Computed:            true,
 						},
@@ -132,7 +131,7 @@ func filterGroups(groups []api.Group, data GroupsModel) []api.Group {
 		if g.Issued != nil {
 			issued = string(*g.Issued)
 		}
-		if matchString(g.Name, data.Name) < 0 || matchString(issued, data.Issued) < 0 {
+		if matchName(g.Name, data.Name) < 0 || matchString(issued, data.Issued) < 0 {
 			continue
 		}
 		filtered = append(filtered, g)
@@ -179,7 +178,7 @@ func (d *GroupsDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 func groupsAPIToTerraform(ctx context.Context, groups []api.Group, data *GroupsModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	groups = slices.Clone(groups)
-	slices.SortFunc(groups, func(a, b api.Group) int { return strings.Compare(a.Id, b.Id) })
+	slices.SortFunc(groups, func(a, b api.Group) int { return compareIDs(a.Id, b.Id) })
 	ids := make([]string, len(groups))
 	data.Groups = make([]GroupModel, len(groups))
 	for i := range groups {

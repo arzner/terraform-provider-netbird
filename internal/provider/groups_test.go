@@ -100,3 +100,23 @@ func Test_groupsAPIToTerraform(t *testing.T) {
 		t.Fatalf("Unexpected group mapping: %#v", data.Groups)
 	}
 }
+
+// A group name spelled decomposed matches the configured name, which
+// Terraform hands over in Unicode normal form C.
+func Test_filterGroups_unicodeNormalForm(t *testing.T) {
+	groups := []api.Group{{Id: "g1", Name: "Café"}, {Id: "g2", Name: "Cafe"}}
+	got := filterGroups(groups, GroupsModel{Name: types.StringValue("Café")})
+	if len(got) != 1 || got[0].Id != "g1" {
+		t.Errorf("expected g1, found %v", got)
+	}
+}
+
+// The integration selector returns exactly the groups an integration issued.
+func Test_filterGroups_integration(t *testing.T) {
+	integration, jwt := api.GroupIssuedIntegration, api.GroupIssuedJwt
+	groups := []api.Group{{Id: "g1", Name: "a", Issued: &integration}, {Id: "g2", Name: "b", Issued: &jwt}, {Id: "g3", Name: "c"}}
+	got := filterGroups(groups, GroupsModel{Issued: types.StringValue("integration")})
+	if len(got) != 1 || got[0].Id != "g1" {
+		t.Errorf("expected g1, found %v", got)
+	}
+}

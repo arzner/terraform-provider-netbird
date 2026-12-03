@@ -7,11 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"golang.org/x/text/unicode/norm"
 	"io"
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -96,7 +97,7 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused).",
+				MarkdownDescription: "Only return users having all these auto group IDs, even if they have more. Set, the list needs at least one element and no null element; leave it out or set it to `null` to not filter by groups (`[]` is refused). IDs are compared after Unicode normalization, as Terraform normalizes configured strings; when users hold two IDs that differ only in their Unicode form, the selector is refused.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Validators: []validator.List{
@@ -199,6 +200,35 @@ func filterUsers(ctx context.Context, users []api.User, data UsersModel) ([]api.
 			return filtered, d
 		}
 	}
+	// Terraform normalizes a configured group ID, so one stored in another
+	// normal form is found through normalizing; two distinct stored IDs
+	// that normalize alike cannot be told apart from the configuration. An
+	// ID no other string shares a normal form with needs no check.
+	stored := map[string]map[string]bool{} // normal form -> stored IDs
+	for _, w := range wantGroups {
+		if !uniqueNormalForm(w) {
+			stored[norm.NFC.String(w)] = map[string]bool{}
+		}
+	}
+	if len(stored) > 0 {
+		for _, u := range users {
+			for _, g := range u.AutoGroups {
+				if seen, ok := stored[norm.NFC.String(g)]; ok {
+					seen[g] = true
+				}
+			}
+		}
+	}
+	for _, w := range wantGroups {
+		if seen := stored[norm.NFC.String(w)]; len(seen) > 1 {
+			d.AddAttributeError(path.Root("auto_groups"), "Ambiguous auto group ID",
+				fmt.Sprintf("Users have %d distinct auto group IDs that read the same as %q once Terraform normalizes Unicode (normal form C), so this selector cannot tell them apart.", len(seen), w))
+			delete(stored, norm.NFC.String(w)) // reported once
+		}
+	}
+	if d.HasError() {
+		return filtered, d
+	}
 	for _, u := range users {
 		issued := ""
 		if u.Issued != nil {
@@ -211,8 +241,8 @@ func filterUsers(ctx context.Context, users []api.User, data UsersModel) ([]api.
 		} else if data.IsServiceUser.IsNull() || data.IsServiceUser.IsUnknown() {
 			serviceUser = 0
 		}
-		match := matchString(u.Name, data.Name) +
-			matchString(u.Email, data.Email) +
+		match := matchName(u.Name, data.Name) +
+			matchName(u.Email, data.Email) +
 			matchString(u.Role, data.Role) +
 			matchString(string(u.Status), data.Status) +
 			matchString(issued, data.Issued) +
@@ -253,7 +283,22 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	users, err := listUsers(ctx, d.client, data.IsServiceUser)
+	// With an auto group ID another string can share a normal form with,
+	// every user is listed: the check for group IDs Unicode makes ambiguous
+	// must see the users the server-side is_service_user filter would leave
+	// out (filterUsers applies it). Otherwise the server filters.
+	serviceUser := data.IsServiceUser
+	if !data.AutoGroups.IsNull() && !data.AutoGroups.IsUnknown() {
+		var ids []string
+		resp.Diagnostics.Append(data.AutoGroups.ElementsAs(ctx, &ids, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if slices.ContainsFunc(ids, func(id string) bool { return !uniqueNormalForm(id) }) {
+			serviceUser = types.BoolNull()
+		}
+	}
+	users, err := listUsers(ctx, d.client, serviceUser)
 	if err != nil {
 		resp.Diagnostics.AddError("Error listing users", err.Error())
 		return
@@ -278,12 +323,12 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 // usersAPIToTerraform converts API users into the Terraform users list.
 //
 // The API returns users in no defined order (the server iterates a map), so
-// they are sorted by ID: an unchanged account gives the same list, and the
-// same index, on every read.
+// they are sorted by ID (compareIDs): an unchanged account gives the same
+// list, and the same index, on every read.
 func usersAPIToTerraform(ctx context.Context, users []api.User, data *UsersModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	users = slices.Clone(users)
-	slices.SortFunc(users, func(a, b api.User) int { return strings.Compare(a.Id, b.Id) })
+	slices.SortFunc(users, func(a, b api.User) int { return compareIDs(a.Id, b.Id) })
 	ids := make([]string, len(users))
 	data.Users = make([]UserModel, len(users))
 	for i := range users {
@@ -335,10 +380,16 @@ func listUsers(ctx context.Context, client *netbird.Client, serviceUser types.Bo
 	return users, nil
 }
 
-// containsAll reports whether have holds every element of want.
+// containsAll reports whether have holds every element of want, compared
+// in Unicode normal form C as matchName does: NetBird keeps a group ID as
+// it was sent, and Terraform hands configured strings over normalized.
 func containsAll(have, want []string) bool {
+	normalized := make([]string, len(have))
+	for i, h := range have {
+		normalized[i] = norm.NFC.String(h)
+	}
 	for _, w := range want {
-		if !slices.Contains(have, w) {
+		if !slices.Contains(normalized, norm.NFC.String(w)) {
 			return false
 		}
 	}
@@ -356,3 +407,17 @@ func (d *UsersDataSource) ConfigValidators(context.Context) []datasource.ConfigV
 }
 
 var _ datasource.DataSourceWithConfigValidators = &UsersDataSource{}
+
+// uniqueNormalForm reports whether no other string has the Unicode normal
+// form C of s. That holds for ASCII, such as NetBird's own IDs and UUIDs,
+// except for the three characters a non-ASCII one normalizes to: U+037E
+// to ";", U+1FEF to "`" and U+212A (Kelvin sign) to "K". Composition never
+// yields ASCII, so a sequence cannot either.
+func uniqueNormalForm(s string) bool {
+	for _, c := range s {
+		if c >= utf8.RuneSelf || c == ';' || c == '`' || c == 'K' {
+			return false
+		}
+	}
+	return true
+}
