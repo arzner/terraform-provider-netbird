@@ -83,6 +83,20 @@ it is based on.
 
 ### Fixed
 
+- `netbird_network_resource`: `groups` is optional. A resource can exist without groups, for
+  access through policies that name it as `destination_resource`, and with `groups` left out an
+  update keeps the groups the resource has when it reads them just before writing, including ones
+  a `netbird_group` adds, instead of removing them; `[]` removes all. Every update reads the resource
+  first and stops when an attribute the plan keeps as it was (as under `ignore_changes`) changed in
+  NetBird since, so a resource disabled there is not enabled again. Removing the resource
+  from a group that lists it more than once removes one entry per apply, which reports the group
+  still listing it (#113); an update that keeps that group keeps every entry without a notice;
+  and a destroy is refused while the read just before the delete shows a group listing it
+  twice, or fails for another reason than the resource being gone. Both see the groups at one moment, so a change in NetBird between that read and
+  the write is not caught. A null element in `groups` is refused at plan time (#55; upstream
+  [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
+  [#156](https://github.com/netbirdio/terraform-provider-netbird/issues/156),
+  [#230](https://github.com/netbirdio/terraform-provider-netbird/issues/230)).
 - `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
   reports instead of cutting them off. The resource plans it as known after apply on an update,
   so a login between plan and apply no longer fails the apply with an inconsistent result.
@@ -97,8 +111,10 @@ it is based on.
   from the state while they stay, and so does a refresh of the resources whose read counts a 404 as
   gone (a check of the token when the provider starts is planned in #111); a peer whose delete
   races a concurrent policy delete can get the policy's 404 and stay, and so can a regular user
-  whose peer is deleted while the user's delete runs; and a network resource moved to another
-  network after the plan, with the old network deleted, gets the old network's 404 and stays.
+  whose peer is deleted while the user's delete runs. `netbird_network_resource` is stricter: it
+  counts only NetBird's not-found answer for that resource, so a revoked token, or a resource
+  moved to another network after the plan with the old network deleted, fails the destroy and
+  keeps the state.
 - `netbird_reverse_proxy_service`: a refresh keeps the stored target order when the server
   returns exactly the stored targets in another order; the server loads them without an order, so
   an unchanged service could plan a reordering (#50). When a target was added, removed or changed

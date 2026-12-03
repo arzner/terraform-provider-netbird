@@ -31,7 +31,6 @@ func Test_deleteNotFound(t *testing.T) {
 		"netbird_identity_provider":     "/api/identity-providers/id",
 		"netbird_nameserver_group":      "/api/dns/nameservers/id",
 		"netbird_network":               "/api/networks/id",
-		"netbird_network_resource":      "/api/networks/network_id/resources/id",
 		"netbird_network_router":        "/api/networks/network_id/routers/id",
 		"netbird_peer":                  "/api/peers/id",
 		"netbird_policy":                "/api/policies/id",
@@ -84,6 +83,9 @@ func Test_deleteNotFound(t *testing.T) {
 			}
 			if strings.HasPrefix(meta.TypeName, "netbird_agent_network") || meta.TypeName == "netbird_reverse_proxy_domain" {
 				continue // they already counted a 404 as deleted
+			}
+			if meta.TypeName == "netbird_network_resource" {
+				continue // it reads the resource first; see network_resource_delete_test.go
 			}
 			if tc.groupOnly && meta.TypeName != "netbird_group" {
 				continue
