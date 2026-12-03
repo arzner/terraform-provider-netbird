@@ -25,37 +25,20 @@ func Test_Peer_Create(t *testing.T) {
 	testE2E(t)
 	rName := "p" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_peer." + rName
+	peerID := testPeerID(t, "peer3")
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// Destroying the resource deletes the peer.
+		CheckDestroy: testCheckGone(testClient().Peers.Get, &peerID),
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
-				Config:       testPeerResource(rName, testPeerID(t, "peer3"), rName),
+				Config:       testPeerResource(rName, peerID, rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
-					// As the server reports them.
-					func(s *terraform.State) error {
-						rs, ok := s.RootModule().Resources[rNameFull]
-						if !ok {
-							return fmt.Errorf("not found: %s", rNameFull)
-						}
-						peer, err := testClient().Peers.Get(context.Background(), rs.Primary.ID)
-						if err != nil {
-							return err
-						}
-						want := map[string]string{
-							"created_at": peer.CreatedAt.UTC().Format(time.RFC3339Nano),
-							"ephemeral":  strconv.FormatBool(peer.Ephemeral),
-						}
-						for k, v := range want {
-							if rs.Primary.Attributes[k] != v {
-								return fmt.Errorf("%s: expected %q from the server, found %q", k, v, rs.Primary.Attributes[k])
-							}
-						}
-						return nil
-					},
+					testPeerCreatedEphemeralOnServer(rNameFull),
 					func(s *terraform.State) error {
 						pID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 						peer, err := testClient().Peers.Get(context.Background(), pID)
@@ -108,8 +91,41 @@ func Test_Peer_Create(t *testing.T) {
 				// between the apply and the import.
 				ImportStateVerifyIgnore: []string{"last_seen"},
 			},
+			{
+				// An update keeps them as the server reports them.
+				Config: testPeerResource(rName, peerID, rName+"x"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "name", rName+"x"),
+					testPeerCreatedEphemeralOnServer(rNameFull),
+				),
+			},
 		},
 	})
+}
+
+// testPeerCreatedEphemeralOnServer compares created_at and ephemeral in
+// state with the server.
+func testPeerCreatedEphemeralOnServer(name string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("not found: %s", name)
+		}
+		peer, err := testClient().Peers.Get(context.Background(), rs.Primary.ID)
+		if err != nil {
+			return err
+		}
+		want := map[string]string{
+			"created_at": peer.CreatedAt.UTC().Format(time.RFC3339Nano),
+			"ephemeral":  strconv.FormatBool(peer.Ephemeral),
+		}
+		for k, v := range want {
+			if rs.Primary.Attributes[k] != v {
+				return fmt.Errorf("%s: expected %q from the server, found %q", k, v, rs.Primary.Attributes[k])
+			}
+		}
+		return nil
+	}
 }
 
 func Test_Peer_Update(t *testing.T) {
