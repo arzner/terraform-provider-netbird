@@ -60,36 +60,39 @@ func Test_DNSRecord_Update(t *testing.T) {
 		CheckDestroy:             testCheckGone(testClient().DNSZones.GetZone, &zoneID),
 		Steps: []resource.TestStep{
 			{
-				Config: testDNSRecordResource(zoneName, "test.local", rName, "www", "A", "192.168.1.1", 300),
+				// An explicit 0 is created as 0, not taken for unset.
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 0),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordAttr(rNameFull, "zone_id", &zoneID),
-					resource.TestCheckResourceAttr(rNameFull, "name", "www.test.local"),
-					resource.TestCheckResourceAttr(rNameFull, "content", "192.168.1.1"),
-					resource.TestCheckResourceAttr(rNameFull, "ttl", "300"),
-				),
-			},
-			{
-				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 600),
-				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &recordID),
 					resource.TestCheckResourceAttr(rNameFull, "name", "api.test.local"),
-					resource.TestCheckResourceAttr(rNameFull, "content", "192.168.1.2"),
-					resource.TestCheckResourceAttr(rNameFull, "ttl", "600"),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 0),
 				),
 			},
 			{
-				// TTLs outside 60 to 86400, which the server accepts; 0 is not
-				// taken for unset. A TTL change updates the record in place.
+				// TTLs outside 60 to 86400, which the server accepts, up to the
+				// largest the request carries; a TTL change updates the record
+				// in place.
 				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 172800),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					testRecordID(rNameFull, &recordID),
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &recordID),
 					testDNSRecordTTLOnServer(rNameFull, &zoneID, 172800),
 				),
 			},
 			{
-				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 0),
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", int(maxDNSRecordTTL)),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &recordID),
-					testDNSRecordTTLOnServer(rNameFull, &zoneID, 0),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, int(maxDNSRecordTTL)),
+				),
+			},
+			{
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "www", "A", "192.168.1.1", 600),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &recordID),
+					resource.TestCheckResourceAttr(rNameFull, "name", "www.test.local"),
+					resource.TestCheckResourceAttr(rNameFull, "content", "192.168.1.1"),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 600),
 				),
 			},
 			{

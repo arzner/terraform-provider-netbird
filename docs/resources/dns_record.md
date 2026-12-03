@@ -62,7 +62,7 @@ resource "netbird_dns_record" "wildcard" {
 
 ### Optional
 
-- `ttl` (Number) Time to live in seconds, 0 to 2147483647. NetBird refuses only a negative TTL; the upper limit keeps the value within the API's integer on 32-bit builds of the provider and the server.
+- `ttl` (Number) Time to live in seconds, 0 to 4294967295, the DNS maximum (2147483647 with a 32-bit build of the provider, whose API integer holds no more). NetBird refuses only a negative TTL.
 
 ### Read-Only
 

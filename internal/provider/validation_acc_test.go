@@ -180,7 +180,7 @@ func Test_Rejects_OutsideValidatorLimits(t *testing.T) {
 		{
 			// The server refuses only a negative TTL.
 			name: "dns_record negative ttl",
-			want: regexp.MustCompile(`(?s)ttl\s+value\s+must\s+be\s+between\s+0\s+and\s+2147483647`),
+			want: regexp.MustCompile(`(?s)ttl\s+value\s+must\s+be\s+between\s+0\s+and\s+[0-9]+`),
 			config: fmt.Sprintf(`
 resource "netbird_dns_zone" "%[1]s" {
   name   = "%[1]s"
