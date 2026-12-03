@@ -360,6 +360,15 @@ func Test_staleUserPlan(t *testing.T) {
 		"partly ignored list changed on the server": {user("user", groups("g1", "g4")), user("user", groups("g1", "g2")), user("user", groups("g0", "g2")), true,
 			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
 				Role: types.StringValue("user"), AutoGroups: groups("g9", "g4"), IsBlocked: types.BoolValue(false)}},
+		// Indices 0 and 1 ignored: the configured groups sort like the
+		// plan, but the plan keeps a from the last read, changed to x since.
+		"partly ignored list in another order": {user("user", groups("a", "b", "d")), user("user", groups("a", "b", "c")), user("user", groups("x", "b", "c")), true,
+			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("b", "a", "d"), IsBlocked: types.BoolValue(false)}},
+		// The server already holds the planned groups: nothing is lost.
+		"server already holds the plan": {user("user", groups("a", "c")), user("user", groups("a", "b")), user("user", groups("a", "c")), false,
+			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("x", "c"), IsBlocked: types.BoolValue(false)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := tc.plan
@@ -396,6 +405,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 		wantState map[string]string
 		// wantDetail is part of the error's detail.
 		wantDetail string
+		// wantAlso is the summary of another error expected beside it.
+		wantAlso string
 		// current marks the user as the caller.
 		current bool
 		// nullBlock leaves the block flag null in state, as read unreported.
@@ -440,6 +451,8 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			name: "an answer that stays incomplete is not verified", issued: "api", afterWrite: "none",
 			wantBody:  `{"auto_groups":["b","a"],"is_blocked":false,"role":"admin"}`,
 			wantError: "User updated, but not verified",
+			// Groups the read reports differently are reported too.
+			wantAlso: "User updated, but its auto_groups differs",
 			// The read after the answer reports other groups: it is the
 			// latest, so the state takes it.
 			wantState: map[string]string{"role": "admin", "auto_groups": `["c"]`},
@@ -745,10 +758,12 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, state)},
 			}, &resp)
 			if c.wantError != "" {
-				found := false
+				found, also := false, c.wantAlso == ""
 				for _, d := range resp.Diagnostics.Errors() {
 					found = found || (d.Summary() == c.wantError && strings.Contains(d.Detail(), c.wantDetail))
+					also = also || d.Summary() == c.wantAlso
 				}
+				found = found && also
 				want := []string{}
 				if c.wantBody != "" {
 					want = []string{"PUT /api/users/u1 " + c.wantBody}

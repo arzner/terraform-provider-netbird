@@ -955,17 +955,18 @@ resource "netbird_user" "ci" {
 	})
 }
 
-// A user NetBird holds with the role "unknown" (from an invitation with a
-// role it does not know): an update that leaves role out is refused before
-// anything is written, and configuring a supported role fixes the user.
+// A regular user NetBird holds with the role "unknown" (from an accepted
+// invitation with a role it does not know): an update that leaves role out
+// is refused before anything is written, and configuring a supported role
+// fixes the user.
 func Test_User_UnknownRoleFixedByConfiguring(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
 	}
 	role, blocked := "unknown", false
 	user := func() string {
-		return fmt.Sprintf(`{"id":"u1","email":"","name":"ci","role":%q,"status":"active","auto_groups":[],`+
-			`"is_blocked":%t,"is_current":false,"is_service_user":true,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`, role, blocked)
+		return fmt.Sprintf(`{"id":"u1","email":"alice@example.com","name":"Alice","role":%q,"status":"active","auto_groups":[],`+
+			`"is_blocked":%t,"is_current":false,"is_service_user":false,"issued":"api","last_login":"0001-01-01T00:00:00Z"}`, role, blocked)
 	}
 	srv, writes, _ := userStandIn(t, user, func(body api.UserRequest) string {
 		role, blocked = body.Role, body.IsBlocked
@@ -979,7 +980,6 @@ provider "netbird" {
 }
 
 resource "netbird_user" "ci" {
-  is_service_user = true
   %s
 }
 `, srv.URL, attrs)

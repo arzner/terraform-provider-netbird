@@ -381,23 +381,19 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// The answer comes from a new listing, which can leave the user out
 	// even though the read before the write had it; read once more. A
 	// configured flag was sent and NetBird stores it, so it is known.
+	unverified := ""
 	if !blockReported(user) {
 		again, err := findUser(ctx, r.client, data.Id.ValueString())
 		if err == nil {
 			user = again // the latest the server reported
 		}
 		if !blockReported(user) && !sentPlanned {
-			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
-			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			detail := "NetBird took the update, but its answer did not report the user's block flag (#112), and "
+			unverified = "NetBird took the update, but its answer did not report the user's block flag (#112), and "
 			if err != nil {
-				detail += "reading the user again failed: " + err.Error() + "."
+				unverified += "reading the user again failed: " + err.Error() + "."
 			} else {
-				detail += "neither did a new read."
+				unverified += "neither did a new read."
 			}
-			resp.Diagnostics.AddError("User updated, but not verified",
-				detail+" The state holds what NetBird reported; check the user in NetBird.")
-			return
 		}
 	}
 	// The answer comes from a fresh listing: another writer or the identity
@@ -409,8 +405,12 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !blockReported(user) {
+	if !blockReported(user) && sentPlanned {
 		data.IsBlocked = types.BoolValue(userReq.IsBlocked)
+	}
+	if unverified != "" {
+		resp.Diagnostics.AddError("User updated, but not verified",
+			unverified+" The state holds what NetBird reported; check the user in NetBird.")
 	}
 	for _, f := range []struct {
 		name         string
@@ -419,7 +419,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		{"name", planned.Name, data.Name}, {"email", planned.Email, data.Email}, {"role", planned.Role, data.Role},
 		{"auto_groups", planned.AutoGroups, data.AutoGroups}, {"is_blocked", planned.IsBlocked, data.IsBlocked},
 	} {
-		if !f.planned.IsNull() && !f.planned.IsUnknown() && !f.planned.Equal(f.got) {
+		if !f.planned.IsNull() && !f.planned.IsUnknown() && !f.got.IsNull() && !f.planned.Equal(f.got) {
 			resp.Diagnostics.AddAttributeError(path.Root(f.name), "User updated, but its "+f.name+" differs",
 				"NetBird took the update, but its answer reports another "+f.name+" than planned: it changed meanwhile (another writer, or the identity provider), or NetBird reported it incompletely before (#112). The state holds the answer; review a fresh plan.")
 		}
@@ -695,8 +695,11 @@ func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) 
 	} {
 		// A value the server did not report (a block flag, #112) is not
 		// known to have changed.
-		planned := !same(f.plan, f.state) && same(f.plan, f.config)
-		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || planned || same(f.state, f.current) {
+		// The configured value is compared in order: ignore_changes keeps
+		// list elements by index. A server that already holds the planned
+		// value loses nothing to the write.
+		planned := !same(f.plan, f.state) && f.plan.Equal(f.config)
+		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || planned || same(f.state, f.current) || same(f.plan, f.current) {
 			continue
 		}
 		d.AddAttributeError(path.Root(f.name), "User changed after the plan",
