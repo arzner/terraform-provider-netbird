@@ -744,6 +744,115 @@ resource "netbird_user" "ci" {
 	})
 }
 
+// A saved plan keeps a block flag ignore_changes took from the last read,
+// against a configured other one. When NetBird stops reporting the flag
+// before the apply (#112), the user may have been blocked since: the
+// update is refused and nothing is written.
+func Test_User_IgnoredBlockFlagUnreportedAtApply(t *testing.T) {
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
+	}
+	var mu sync.Mutex
+	var writes []string
+	unreported, deleted := false, false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
+			switch {
+			case deleted:
+				_, _ = io.WriteString(w, `[]`)
+			case unreported:
+				// Blocked meanwhile, and listed with the fallback.
+				_, _ = io.WriteString(w, `[{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":[],`+
+					`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"","last_login":"0001-01-01T00:00:00Z"}]`)
+			default:
+				_, _ = io.WriteString(w, `[{"id":"u1","email":"","name":"ci","role":"user","status":"active","auto_groups":[],`+
+					`"is_blocked":false,"is_current":false,"is_service_user":true,"issued":"api","last_login":"0001-01-01T00:00:00Z"}]`)
+			}
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/users/u1":
+			deleted = true
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			writes = append(writes, r.Method+" "+r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"unexpected","code":400}`)
+		}
+	}))
+	defer srv.Close()
+	config := func(role string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+  token          = "t"
+}
+
+resource "netbird_user" "ci" {
+  is_service_user = true
+  role            = %q
+  is_blocked      = true
+  lifecycle {
+    ignore_changes = [is_blocked]
+  }
+}
+`, srv.URL, role)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !deleted {
+				return fmt.Errorf("the destroy did not delete the user")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:             config("user"),
+				ResourceName:       "netbird_user.ci",
+				ImportState:        true,
+				ImportStateId:      "u1",
+				ImportStatePersist: true,
+			},
+			{
+				Config: config("admin"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("netbird_user.ci", plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue("netbird_user.ci", tfjsonpath.New("is_blocked"), knownvalue.Bool(false)),
+					stopReportingBlock{func() {
+						mu.Lock()
+						defer mu.Unlock()
+						unreported = true
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`User not fully reported`),
+			},
+			{
+				PreConfig: func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if len(writes) != 0 {
+						t.Fatalf("expected no write, found %v", writes)
+					}
+				},
+				Config:             config("admin"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// stopReportingBlock switches the server stand-in between plan and apply.
+type stopReportingBlock struct{ switchOver func() }
+
+func (c stopReportingBlock) CheckPlan(context.Context, plancheck.CheckPlanRequest, *plancheck.CheckPlanResponse) {
+	c.switchOver()
+}
+
 // The caller can change its groups while NetBird does not report its
 // profile (#112): the name, email and issue method it read empty are known
 // only after the update, whose answer can report them again.

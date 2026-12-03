@@ -117,10 +117,10 @@ it is based on.
   (#112). When the answer to an update reports another name, email, role, groups or block flag
   than planned (changed meanwhile by another writer or the identity provider), the state takes
   the answer and the apply reports it. An update of a user holding a role NetBird refuses in a
-  write, such as `unknown` from an invitation, is refused at plan time unless a supported `role` is configured. Blocking an
+  write, such as `unknown` from an invitation, is refused unless a supported `role` is configured. Blocking an
   unblocked account owner is refused at plan time. With an unreported flag, a configured `is_blocked` is sent only when the
   plan holds it, not one `ignore_changes` kept from an older read that differs from it (an equal one cannot be told apart and is
-  sent). Removing the owner role directly is refused at plan time, since NetBird moves it only by transfer. `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
+  sent). `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
   knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
   can change between plan and apply.
 - `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
