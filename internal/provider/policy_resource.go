@@ -35,6 +35,7 @@ import (
 var _ resource.Resource = &Policy{}
 var _ resource.ResourceWithImportState = &Policy{}
 var _ resource.ResourceWithValidateConfig = &Policy{}
+var _ resource.ResourceWithModifyPlan = &Policy{}
 
 // sourcesWithoutAuthorizedUsers lists the source groups a non-empty
 // authorized_groups has no entry for: the server requires one for each
@@ -104,31 +105,71 @@ func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfig
 		}
 		// With the protocol not known yet, only netbird-ssh can take the
 		// map, so the source entries are checked already.
-		sources, _ := attrs["sources"].(types.List)
-		if sources.IsNull() || sources.IsUnknown() {
-			continue
-		}
-		var known []string
-		for _, s := range sources.Elements() {
-			if str, ok := s.(types.String); ok && !str.IsNull() && !str.IsUnknown() {
-				known = append(known, str.ValueString())
-			}
-		}
-		if missing := sourcesWithoutAuthorizedUsers(&known, groups); len(missing) > 0 {
-			resp.Diagnostics.AddAttributeError(at, "authorized_groups incomplete",
-				fmt.Sprintf("The server needs an entry for every group in sources when authorized_groups is set; missing: %s.", strings.Join(missing, ", ")))
-		}
+		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
 	}
 }
 
-// keepEmptyList keeps a planned or stored empty group list that the server
-// returns as null (policies_handler.go, v0.83.2 and v0.84.1), unless the rule
-// now names a resource on that side instead.
-func keepEmptyList(prior, current types.List, resource *api.Resource) types.List {
-	if resource == nil && current.IsNull() && !prior.IsNull() && !prior.IsUnknown() && len(prior.Elements()) == 0 {
-		return prior
+// checkAuthorizedSources reports the known sources a non-empty
+// authorized_groups has no entry for.
+func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path) diag.Diagnostics {
+	var diags diag.Diagnostics
+	groups, _ := attrs["authorized_groups"].(types.Map)
+	sources, _ := attrs["sources"].(types.List)
+	if sources.IsNull() || sources.IsUnknown() {
+		return nil
 	}
-	return current
+	var known []string
+	for _, s := range sources.Elements() {
+		if str, ok := s.(types.String); ok && !str.IsNull() && !str.IsUnknown() {
+			known = append(known, str.ValueString())
+		}
+	}
+	if missing := sourcesWithoutAuthorizedUsers(&known, groups); len(missing) > 0 {
+		diags.AddAttributeError(at, "authorized_groups incomplete",
+			fmt.Sprintf("The server needs an entry for every group in sources when authorized_groups is set; missing: %s.", strings.Join(missing, ", ")))
+	}
+	return diags
+}
+
+// ModifyPlan checks the source entries again on the plan, which differs from
+// the configuration where ignore_changes keeps a source from the state.
+func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var rules types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("rule"), &rules)...)
+	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+	for i, e := range rules.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		if protocol, _ := attrs["protocol"].(types.String); protocol.ValueString() != "netbird-ssh" {
+			continue
+		}
+		resp.Diagnostics.Append(checkAuthorizedSources(attrs, path.Root("rule").AtListIndex(i).AtName("authorized_groups"))...)
+	}
+}
+
+// groupSelector maps one side's group list. The server writes an empty list
+// as null (policies_handler.go, v0.83.2 and v0.84.1), but a rule always has
+// either groups or a resource on each side, so without a resource the list is
+// empty rather than absent.
+func groupSelector(ctx context.Context, prior types.List, groups *[]api.GroupMinimum, resource *api.Resource) (types.List, diag.Diagnostics) {
+	ids := []string{}
+	if groups != nil {
+		for _, g := range *groups {
+			ids = append(ids, g.Id)
+		}
+	}
+	if resource != nil && len(ids) == 0 {
+		return types.ListNull(types.StringType), nil
+	}
+	return sortedStringList(ctx, prior, ids)
 }
 
 const portStringRegex = "^([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
@@ -340,7 +381,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH; an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
@@ -435,28 +476,10 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 		if r.Description == nil || *r.Description == "" {
 			ruleModel.Description = types.StringNull()
 		}
-		if r.Sources != nil {
-			var sources []string
-			for _, v := range *r.Sources {
-				sources = append(sources, v.Id)
-			}
-			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
-			ruleModel.Sources = keepEmptyList(objectListAttr(prior, "sources"), ruleModel.Sources, r.SourceResource)
-			ret.Append(diag...)
-		} else {
-			ruleModel.Sources = keepEmptyList(objectListAttr(prior, "sources"), types.ListNull(types.StringType), r.SourceResource)
-		}
-		if r.Destinations != nil {
-			var destinations []string
-			for _, v := range *r.Destinations {
-				destinations = append(destinations, v.Id)
-			}
-			ruleModel.Destinations, diag = sortedStringList(ctx, objectListAttr(prior, "destinations"), destinations)
-			ruleModel.Destinations = keepEmptyList(objectListAttr(prior, "destinations"), ruleModel.Destinations, r.DestinationResource)
-			ret.Append(diag...)
-		} else {
-			ruleModel.Destinations = keepEmptyList(objectListAttr(prior, "destinations"), types.ListNull(types.StringType), r.DestinationResource)
-		}
+		ruleModel.Sources, diag = groupSelector(ctx, objectListAttr(prior, "sources"), r.Sources, r.SourceResource)
+		ret.Append(diag...)
+		ruleModel.Destinations, diag = groupSelector(ctx, objectListAttr(prior, "destinations"), r.Destinations, r.DestinationResource)
+		ret.Append(diag...)
 		if r.Ports != nil {
 			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
 			ret.Append(diag...)

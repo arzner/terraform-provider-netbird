@@ -527,6 +527,22 @@ func Test_policyValidateConfigAuthorizedGroups(t *testing.T) {
 			t.Errorf("%s: expected error %v, found %v", name, tc.wantError, resp.Diagnostics)
 		}
 	}
+	// The plan can keep a source the configuration changed (ignore_changes),
+	// so the source entries are checked on it as well.
+	for name, tc := range map[string]struct {
+		plan      tftypes.Value
+		wantError bool
+	}{
+		"every source":      {config("netbird-ssh", "g1", "g2"), false},
+		"a source left out": {config("netbird-ssh", "g1"), true},
+		"not netbird-ssh":   {config("tcp", "g1"), false},
+	} {
+		resp := resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: tc.plan}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: tc.plan}}, &resp)
+		if resp.Diagnostics.HasError() != tc.wantError {
+			t.Errorf("plan, %s: expected error %v, found %v", name, tc.wantError, resp.Diagnostics)
+		}
+	}
 }
 
 func Test_portRegex(t *testing.T) {
@@ -653,7 +669,7 @@ func Test_policyAPIToTerraform_emptyLists(t *testing.T) {
 		wantDestinations types.List
 	}{
 		"planned empty":          {rule(emptyList, emptyList), groups, emptyList, emptyList},
-		"import":                 {types.ListNull(PolicyRuleModel{}.TFType()), groups, nullList, nullList},
+		"import":                 {types.ListNull(PolicyRuleModel{}.TFType()), groups, emptyList, emptyList},
 		"destination now a host": {rule(emptyList, emptyList), destResource, emptyList, nullList},
 	} {
 		var policy api.Policy

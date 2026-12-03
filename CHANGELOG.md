@@ -79,8 +79,7 @@ it is based on.
   extra key and accepted without an entry for a source, which the API then refused. An empty map
   is kept (the server leaves it out of the response). A null entry such as `g1 = null` is refused,
   since the server stores it as `[]`, which allows every local user: write `[]` for that. An empty
-  key is refused as well: it names no group, and a peer reads a map with only that key as no
-  restriction. A null
+  key is refused as well, as it names no group. A null
   element in `sources` or `destinations` is refused too: it used to send the whole list as null,
   which the server refused. An empty `sources` or `destinations` (`[]`), which the server returns
   as null, no longer fails the apply with an inconsistent result (#97).

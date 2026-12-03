@@ -513,6 +513,56 @@ func Test_Policy_AuthorizedGroups(t *testing.T) {
 					},
 				),
 			},
+			// Imported, the empty list comes back as one.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_Policy_AuthorizedGroupsIgnoredSource: with ignore_changes on sources,
+// the plan keeps the source from the state while the configuration names
+// another, so the entry for it is checked on the plan.
+func Test_Policy_AuthorizedGroupsIgnoredSource(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	var createdID string
+	config := func(group string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name              = %q
+    action            = "accept"
+    bidirectional     = false
+    enabled           = true
+    protocol          = "netbird-ssh"
+    sources           = [%[4]q]
+    destinations      = [%[5]q]
+    authorized_groups = { %[4]q = ["root"] }
+  }
+
+  lifecycle {
+    ignore_changes = [rule[0].sources]
+  }
+}`, rName, rName, rName, group, e2eGroupAllID())
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(e2eGroupNotAllID()),
+				Check:  testRecordID("netbird_policy."+rName, &createdID),
+			},
+			{
+				// The plan keeps the first group as the source, which the
+				// map no longer has an entry for.
+				Config:      config(e2eGroupAllID()),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`authorized_groups incomplete`),
+			},
 		},
 	})
 }
