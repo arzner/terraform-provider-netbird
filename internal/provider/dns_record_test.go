@@ -8,7 +8,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"math"
 	"reflect"
-	"strconv"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -96,14 +95,8 @@ func Test_dnsRecordTTLValidator(t *testing.T) {
 	if !ok {
 		t.Fatal("ttl is not an Int64Attribute")
 	}
-	// DNS takes up to 2^32-1; a 32-bit build's int holds 2^31-1.
-	cases := map[int64]bool{-1: true, 0: false, 30: false, 300: false, 172800: false, math.MaxInt32: false, math.MaxUint32 + 1: true}
-	if strconv.IntSize == 64 {
-		cases[math.MaxInt32+1] = false
-		cases[math.MaxUint32] = false
-	} else {
-		cases[math.MaxInt32+1] = true
-	}
+	// DNS limits the TTL to 2^31-1 (RFC 2181, section 8).
+	cases := map[int64]bool{-1: true, 0: false, 30: false, 300: false, 172800: false, math.MaxInt32: false, math.MaxInt32 + 1: true, math.MaxUint32: true}
 	for ttl, wantError := range cases {
 		var resp validator.Int64Response
 		for _, v := range attr.Validators {
