@@ -83,6 +83,11 @@ it is based on.
 
 ### Fixed
 
+- Docs: the import examples of `netbird_dns_record` (`zone_id:record_id`) and `netbird_dns_zone`
+  imported the wrong resource; the resources that support import without an example
+  (`netbird_peer`, `netbird_identity_provider`, `netbird_scim`, `netbird_reverse_proxy_domain`,
+  `netbird_reverse_proxy_service` and the agent network guardrail, policy and provider) have one
+  now (#98).
 - `netbird_user`: a change the API cannot make is no longer planned as an update that is silently
   lost or as a replacement that deletes the user and its tokens. NetBird does not change a user's
   name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
