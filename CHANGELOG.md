@@ -83,6 +83,54 @@ it is based on.
 
 ### Fixed
 
+- `netbird_user`: a change the API cannot make is no longer planned as an update that is silently
+  lost or as a replacement that deletes the user and its tokens. NetBird does not change a user's
+  name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
+  for a value known only at apply, by the update before it writes (#56). This holds for in-place updates: applying a replacement plan, such
+  as one from `-replace`, deletes the old user and all its personal access tokens. For a service user under
+  another name or a user of the other kind, declare a new `netbird_user` (removing a regular
+  user deletes the peers it registered); a regular user's name
+  comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
+  out, a new user is a regular user and an existing one, such as an imported identity provider
+  user, keeps what it is (#64; upstream [#140](https://github.com/netbirdio/terraform-provider-netbird/issues/140)).
+  A new user that cannot be created as configured is refused at plan time, or, for a value known
+  only at apply, by the create before it sends anything: `is_blocked = true` (the create request
+  has no block flag), the `owner` role, a service user with an email, or a regular user without a
+  name and email. `role` and `auto_groups` no longer default to `user` and `[]` for an existing
+  user: left out, an imported or existing user keeps its role and groups, where an apply used to
+  demote it and clear them; a new user still gets `user` and no groups. An update reads the user
+  just before writing, and stops when an attribute the plan shows unchanged changed by then (a
+  change between that read and the write is not seen); what the configuration leaves out is sent as the server has it then.
+  With `ignore_changes` on part of `auto_groups`, a planned list equal to the configured one
+  cannot be told from a configured change: a group the server changed after the plan is then
+  written back.
+  With an external identity provider, when the provider returns profiles but not this user's (as
+  for service users), NetBird does not report its block flag and lists it as unblocked and active
+  (#112): the flag (and `status`) then reads as null, in the resource and the
+  `netbird_user` data source, except for the user the provider
+  authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
+  an update of such a user is refused instead of unblocking it unseen, unless `is_blocked` is
+  planned (configured and not kept by `ignore_changes`): the planned flag is sent and kept as sent, and planned again on the next read,
+  which leaves it out again. When the answer to an
+  update leaves an unconfigured flag out and a new read cannot establish it either, the apply reports the
+  update as not verified. The issue method is known only after an update, since its
+  answer can report it again or leave it out; a regular user's name and email, left out, are known only after
+  any update, since they come from the identity provider. For the caller not fully reported, a
+  planned regular user's name or email (configured, or kept by `ignore_changes`) is refused, since
+  NetBird's fallback cannot confirm it; for another regular user it must match what NetBird lists. While the profile is not reported, the plan compares a
+  configured email with the locally stored one NetBird lists instead, when that is not empty
+  (#112). When the answer to an update reports another name, email, role, groups or block flag
+  than planned (changed meanwhile by another writer or the identity provider), the state takes
+  the answer and the apply reports it. An update of a user holding a role NetBird refuses in a
+  write, such as `unknown` from an invitation, is refused unless a supported `role` is configured and planned (not kept by `ignore_changes`). Blocking an
+  unblocked account owner is refused at plan time. With an unreported flag, a configured `is_blocked` is sent only when the
+  plan holds it, not one `ignore_changes` kept from an older read that differs from it (an equal one cannot be told apart and is
+  sent). `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
+  knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
+  can change between plan and apply.
+- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
+  reports instead of cutting them off. The resource plans it as known after apply on an update,
+  so a login between plan and apply no longer fails the apply with an inconsistent result.
 - `netbird_network_resource`: `groups` is optional. A resource can exist without groups, for
   access through policies that name it as `destination_resource`, and with `groups` left out an
   update keeps the groups the resource has when it reads them just before writing, including ones
@@ -97,9 +145,6 @@ it is based on.
   [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
   [#156](https://github.com/netbirdio/terraform-provider-netbird/issues/156),
   [#230](https://github.com/netbirdio/terraform-provider-netbird/issues/230)).
-- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
-  reports instead of cutting them off. The resource plans it as known after apply on an update,
-  so a login between plan and apply no longer fails the apply with an inconsistent result.
 - A destroy no longer fails when the object disappeared between the refresh and the delete: a
   delete the Management API answers with a 404 error counts as done in every resource, and so does
   a group delete answered with 400 when the group's lookup answers 404, since NetBird answers 400
