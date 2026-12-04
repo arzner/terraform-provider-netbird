@@ -196,6 +196,9 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		// The answer is the integration as it is now. A known planned value
 		// it contradicts fails the apply, naming the attribute, while the
 		// state takes the answer and keeps the new integration and its token.
+		// The filters are mapped against the plan, not the create's answer,
+		// so an answer with the planned elements keeps the configured order.
+		data.GroupPrefixes, data.UserGroupPrefixes = planned.GroupPrefixes, planned.UserGroupPrefixes
 		resp.Diagnostics.Append(scimAPIToTerraform(ctx, updated, &data)...)
 		if resp.Diagnostics.HasError() {
 			return

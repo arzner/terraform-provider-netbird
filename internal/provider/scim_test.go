@@ -721,8 +721,7 @@ func Test_scim_disableReportsEnabled(t *testing.T) {
 }
 
 // A prefix change is planned in place: no plan modifier on prefix, so none
-// can require a replacement, and the filters refuse null elements, which
-// the request could not carry.
+// can require a replacement.
 func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	var sch resource.SchemaResponse
 	(&Scim{}).Schema(context.Background(), resource.SchemaRequest{}, &sch)
@@ -733,10 +732,44 @@ func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	if len(prefix.PlanModifiers) != 0 {
 		t.Errorf("expected no plan modifiers on prefix, found %v", prefix.PlanModifiers)
 	}
-	for _, name := range []string{"group_prefixes", "user_group_prefixes"} {
-		list, ok := sch.Schema.Attributes[name].(rschema.ListAttribute)
-		if !ok || len(list.Validators) == 0 {
-			t.Errorf("expected a validator on %s", name)
+}
+
+// Test_scim_disableKeepsFilterOrder: the create's answer lacks a planned
+// filter that the update's answer has; the state keeps the configured order
+// instead of failing the create over a sorted list.
+func Test_scim_disableKeepsFilterOrder(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		groups, enabled, token := `["z"]`, true, "full-token"
+		if r.Method == http.MethodPut {
+			groups, enabled, token = `["z","a"]`, false, "nbs_****"
 		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":7,"provider":"okta","prefix":"p","enabled":%t,"group_prefixes":%s,"user_group_prefixes":[],"auth_token":%q,"last_synced_at":"2026-01-01T00:00:00Z"}`, enabled, groups, token)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "p"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, false),
+		"group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+			tftypes.NewValue(tftypes.String, "z"), tftypes.NewValue(tftypes.String, "a"),
+		}),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if create.Diagnostics.HasError() {
+		t.Fatal(create.Diagnostics)
+	}
+	var got ScimModel
+	if d := create.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	want, _ := types.ListValueFrom(ctx, types.StringType, []string{"z", "a"})
+	if !got.GroupPrefixes.Equal(want) {
+		t.Errorf("expected the configured order [z a], found %v", got.GroupPrefixes)
 	}
 }

@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -168,4 +169,29 @@ func testScimResource(rName, provider, prefix, enabled, groupPrefixes, userGroup
   user_group_prefixes   = %s
 }
 `, rName, provider, prefix, enabled, groupPrefixes, userGroupPrefixes)
+}
+
+// Test_Scim_NullFilterElement: a null element in either filter is refused at
+// plan time, before any request; the request could not carry it and would
+// drop the whole list. It needs no SCIM support on the server.
+func Test_Scim_NullFilterElement(t *testing.T) {
+	testE2E(t)
+	rName := "scim" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	nullList := regexp.MustCompile(`Null List Value`)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      testScimResource(rName, "okta", `"okta-scim"`, `true`, `["eng", null]`, `["users"]`),
+				PlanOnly:    true,
+				ExpectError: nullList,
+			},
+			{
+				Config:      testScimResource(rName, "okta", `"okta-scim"`, `true`, `["eng"]`, `["users", null]`),
+				PlanOnly:    true,
+				ExpectError: nullList,
+			},
+		},
+	})
 }
