@@ -1481,3 +1481,65 @@ func Test_httpTargetProtocolProblems(t *testing.T) {
 		}
 	}
 }
+
+// A plan against an existing enabled HTTP service warns about a tcp target at
+// targets[0].protocol, as it may be a -replace; a create plan refuses it.
+func Test_reverseProxyService_httpTargetProtocolPlan(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("10.0.0.5", types.BoolNull()).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["protocol"] = types.StringValue("tcp")
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = tftypes.NewValue(tftypes.String, "http")
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	at := path.Root("targets").AtListIndex(0).AtName("protocol")
+	for name, tc := range map[string]struct {
+		state tftypes.Value
+		want  diag.Severity
+	}{
+		"existing": {build("old"), diag.SeverityWarning},
+		"create":   {tftypes.NewValue(typ, nil), diag.SeverityError},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build("new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build("new")},
+			State:  tfsdk.State{Schema: sch.Schema, Raw: tc.state},
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		found := false
+		for _, d := range resp.Diagnostics {
+			if wp, ok := d.(diag.DiagnosticWithPath); ok && d.Summary() == "HTTP targets need http or https" && wp.Path().Equal(at) {
+				found = d.Severity() == tc.want
+			}
+		}
+		if !found || (tc.want == diag.SeverityWarning && resp.Diagnostics.HasError()) {
+			t.Errorf("%s: expected the protocol problem as %v at %s, found %v", name, tc.want, at, resp.Diagnostics)
+		}
+	}
+}
