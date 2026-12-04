@@ -421,11 +421,14 @@ func Test_scim_updatePrefix(t *testing.T) {
 			"id":            tftypes.NewValue(tftypes.String, "7"),
 			"provider_name": tftypes.NewValue(tftypes.String, "okta"),
 			"prefix":        tftypes.NewValue(tftypes.String, "old"),
-			"enabled":       tftypes.NewValue(tftypes.Bool, true),
+			"enabled":       tftypes.NewValue(tftypes.Bool, false),
 			"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
 		}
 		state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
+		// enabled changes too, so the update has a PUT to send, as Terraform
+		// calls Update only for a plan that differs from the state.
 		set["prefix"] = tc.planned
+		set["enabled"] = tftypes.NewValue(tftypes.Bool, true)
 		plan := scimValue(t, sch, set)
 		resp := resource.UpdateResponse{State: state}
 		r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}, State: state}, &resp)
@@ -435,6 +438,9 @@ func Test_scim_updatePrefix(t *testing.T) {
 		}
 		if tc.wantErr && !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "prefix") {
 			t.Errorf("%s: expected the error to name the prefix, found %v", name, resp.Diagnostics)
+		}
+		if put["enabled"] != true {
+			t.Errorf("%s: expected enabled sent, found %v", name, put)
 		}
 		if _, sent := put["prefix"]; sent != tc.wantSent {
 			t.Errorf("%s: expected the prefix sent %v, found %v", name, tc.wantSent, put)
@@ -1093,5 +1099,36 @@ func Test_scim_readGone(t *testing.T) {
 	}
 	if !resp.State.Raw.IsNull() {
 		t.Errorf("expected the integration removed from the state, found %v", resp.State.Raw)
+	}
+}
+
+// A gateway error whose message says "not found" is not a deleted integration:
+// the read fails and keeps the state, with its stored token.
+func Test_scim_readGatewayErrorKeepsState(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"message":"upstream not found","code":502}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	state := scimValue(t, sch, map[string]tftypes.Value{
+		"id":         tftypes.NewValue(tftypes.String, "7"),
+		"auth_token": tftypes.NewValue(tftypes.String, "full-token"),
+	})
+	resp := resource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
+	r.Read(ctx, resource.ReadRequest{State: tfsdk.State{Schema: sch.Schema, Raw: state}}, &resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an error for a gateway failure")
+	}
+	var got ScimModel
+	if d := resp.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" {
+		t.Errorf("expected the state kept, found id %v, token %v", got.Id, got.AuthToken)
 	}
 }

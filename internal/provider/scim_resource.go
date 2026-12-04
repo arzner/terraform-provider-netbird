@@ -265,8 +265,9 @@ func (r *Scim) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 	scim, err := r.client.SCIM.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		// By status: the server's message is "Not found".
-		if netbird.IsNotFound(err) || strings.Contains(err.Error(), "not found") {
+		// By status only: the server's message is "Not found", and a gateway
+		// error whose text says "not found" must not drop the integration.
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		}
