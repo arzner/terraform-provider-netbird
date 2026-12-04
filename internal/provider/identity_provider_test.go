@@ -173,6 +173,12 @@ func Test_identityProviderTypes(t *testing.T) {
 	if sw == nil {
 		t.Fatalf("IsValid in %s is no longer a switch followed by return false", file)
 	}
+	// The switch must be on the receiver itself, so a case is the type as
+	// sent, not a transformed one.
+	recv := isValid.Recv.List[0].Names
+	if tag, ok := sw.Tag.(*ast.Ident); sw.Init != nil || !ok || len(recv) != 1 || tag.Name != recv[0].Name {
+		t.Fatalf("IsValid in %s no longer switches on its receiver", file)
+	}
 	var server []string
 	for _, st := range sw.Body.List {
 		clause, ok := st.(*ast.CaseClause)
