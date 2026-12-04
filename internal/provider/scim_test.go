@@ -491,9 +491,9 @@ func Test_scim_enableOnCreate(t *testing.T) {
 }
 
 // Test_scim_updateKeepsNullPrefix: state from before the prefix was read
-// holds null, and an update changes enabled. Left out of the configuration,
-// the plan has the prefix unknown and the state takes the server's; kept
-// null by ignore_changes, the state keeps the planned null.
+// holds null, and an update changes enabled. The prefix is null in the
+// configuration (also under ignore_changes, which Terraform applies to it),
+// so the plan has it unknown and the state takes the server's.
 func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 	ctx := context.Background()
 	r, stop := scimStub(t, "server-prefix", false)
@@ -504,8 +504,7 @@ func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 		planned tftypes.Value
 		want    types.String
 	}{
-		"left out":       {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), types.StringValue("server-prefix")},
-		"ignore_changes": {tftypes.NewValue(tftypes.String, nil), types.StringNull()},
+		"left out": {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), types.StringValue("server-prefix")},
 	} {
 		set := map[string]tftypes.Value{
 			"id":            tftypes.NewValue(tftypes.String, "7"),
@@ -1021,5 +1020,40 @@ func Test_scim_disableMapsAgainstPlan(t *testing.T) {
 	want, _ := types.ListValueFrom(ctx, types.StringType, []string{"z", "a"})
 	if !got.GroupPrefixes.Equal(want) {
 		t.Errorf("expected the configured order [z a], found %v", got.GroupPrefixes)
+	}
+}
+
+// Test_scim_disableFailureNamesDifferences: the create's answer is enabled
+// with other filters than planned and the disable is refused; the error
+// names the filters too.
+func Test_scim_disableFailureNamesDifferences(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"message":"refused","code":400}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"p","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"full-token","last_synced_at":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name":  tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":         tftypes.NewValue(tftypes.String, "p"),
+		"enabled":        tftypes.NewValue(tftypes.Bool, false),
+		"group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "eng")}),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if !create.Diagnostics.HasError() {
+		t.Fatal("expected the refused disable to be reported")
+	}
+	detail := create.Diagnostics.Errors()[0].Detail()
+	if !strings.Contains(detail, "refused") || !strings.Contains(detail, "planned for enabled, group_prefixes") {
+		t.Errorf("expected the refusal and the differences, found %q", detail)
 	}
 }

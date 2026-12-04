@@ -188,7 +188,8 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 	// otherwise, so the integration is not turned on with other settings
 	// than planned; disabling always goes out. The check below then
 	// reports the difference.
-	differs := slices.ContainsFunc(scimChangedSince(planned, data), func(a string) bool { return a != "enabled" })
+	created := scimChangedSince(planned, data)
+	differs := slices.ContainsFunc(created, func(a string) bool { return a != "enabled" })
 	if !planned.Enabled.IsNull() && !planned.Enabled.IsUnknown() && planned.Enabled.ValueBool() != scim.Enabled &&
 		(!planned.Enabled.ValueBool() || !differs) {
 		enabled := planned.Enabled.ValueBool()
@@ -199,7 +200,12 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 			// Keep the created integration in state so it is not orphaned.
 			data.AuthToken = authToken
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.AddError("Error setting enabled on the new SCIM integration", err.Error()+scimKeepNote)
+			detail := err.Error()
+			if differs {
+				// The create's answer already differed; name it too.
+				detail += fmt.Sprintf(" The new integration also has other values than planned for %s.", strings.Join(created, ", "))
+			}
+			resp.Diagnostics.AddError("Error setting enabled on the new SCIM integration", detail+scimKeepNote)
 			return
 		}
 		// The answer is the integration as it is now. A known planned value
@@ -327,11 +333,6 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 
 	data.AuthToken = state.AuthToken
-	// State from before the prefix was read holds null, which ignore_changes
-	// keeps in the plan.
-	if planned.Prefix.IsNull() {
-		data.Prefix = planned.Prefix
-	}
 	// The answer is the integration as it is now. A known planned value it
 	// contradicts fails the apply, naming the attribute, and the state takes
 	// the answer, so nothing depending on the integration uses a stale value.
