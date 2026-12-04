@@ -8,10 +8,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
+
+// startupCheckTimeout bounds the startup check, which has no other deadline
+// than Terraform's own cancellation.
+var startupCheckTimeout = time.Minute
 
 // checkToken asks the Management API for the token's account before any
 // resource runs. NetBird answers every request of a revoked PAT with 404, and
@@ -22,6 +28,8 @@ import (
 func checkToken(ctx context.Context, client *netbird.Client, managementURL, accountID string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	endpoint := endpointForDiagnostics(managementURL)
+	ctx, cancel := context.WithTimeout(ctx, startupCheckTimeout)
+	defer cancel()
 	accounts, err := client.Accounts.List(ctx)
 	// The server's message is never repeated: for a revoked PAT it names the
 	// token's hash, and a proxy in front of the server may echo anything.
@@ -36,7 +44,7 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 				"objects removed outside Terraform.",
 			endpoint, apiErr.StatusCode))
 		return diags
-	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden:
+	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && isNetBirdDenial(apiErr.Message):
 		// The server accepted the token and denied the read; the role may not
 		// read the account, or the user is blocked. The objects the token can
 		// manage still answer as they are.
@@ -79,11 +87,23 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 	return diags
 }
 
+// isNetBirdDenial tells the Management API's own refusal to read the account
+// from a 403 of something in front of it, which says nothing about the token.
+// The messages are those of status.NewPermissionDeniedError and its siblings,
+// the same in v0.84 and v0.83.
+func isNetBirdDenial(message string) bool {
+	switch message {
+	case "permission denied", "user is blocked", "user is pending approval":
+		return true
+	}
+	return strings.HasPrefix(message, "failed to validate user permissions: ")
+}
+
 // failureKind describes a failed request without the error's text.
 func failureKind(err error) string {
 	var urlErr *url.Error
 	switch {
-	case errors.As(err, &urlErr) && urlErr.Timeout():
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &urlErr) && urlErr.Timeout():
 		return "the request timed out"
 	case errors.As(err, &urlErr):
 		return "the request did not reach the server or was redirected where it could not follow"

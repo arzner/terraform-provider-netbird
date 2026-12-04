@@ -49,22 +49,26 @@ resource "netbird_group" %[1]q {
 			},
 			{
 				PreConfig: func() {
+					t.Setenv("NB_PAT", revoked)
 					// The premise: a revoked PAT reads an existing object as missing.
 					_, err := netbird.New(env.ManagementURL, revoked).Groups.Get(context.Background(), groupID)
 					if !netbird.IsNotFound(err) {
 						t.Fatalf("reading the group with a revoked token: got %v, want 404", err)
 					}
 				},
-				// The plan stops, so nothing reaches a refresh or an apply.
-				Config:      fmt.Sprintf(`provider "netbird" { token = %q }`, revoked) + group,
+				// The plan stops, so nothing reaches a refresh or an apply. The
+				// token comes from NB_PAT; in the configuration the CLI would
+				// print it with the diagnostic.
+				Config:      group,
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Invalid NetBird token.*rejected the token \(HTTP 404\)`),
 			},
 			{
 				// An empty plan with the valid token: the refresh finds the group
 				// in state and on the server, unchanged.
-				Config:   group,
-				PlanOnly: true,
+				PreConfig: func() { t.Setenv("NB_PAT", env.Token) },
+				Config:    group,
+				PlanOnly:  true,
 			},
 		},
 	})

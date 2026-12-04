@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -174,6 +175,21 @@ func TestConfigure_startupCheck(t *testing.T) {
 			wantErr: "rejected the token (HTTP 401)", wantCalls: 1,
 		},
 		{
+			name: "user is blocked", status: 403, body: `{"message":"user is blocked","code":403}`,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "403 from something in front of the server", status: 403, body: `{"error":"access denied by gateway"}`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "Cannot check the NetBird token: The Management API at http://127.0.0.1", wantCalls: 1,
+		},
+		{
+			name: "403 with an empty body", status: 403, body: `null`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "answered HTTP 403", wantCalls: 1,
+		},
+		{
 			name: "role may not read the account", status: 403, body: `{"message":"permission denied","code":403}`,
 			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
 			wantCalls: 1, wantClient: true,
@@ -333,5 +349,22 @@ func TestConfigure_startupCheckQuotesNothing(t *testing.T) {
 				t.Errorf("the diagnostics quote the error: %s", got)
 			}
 		})
+	}
+}
+
+// TestConfigure_startupCheckTimesOut checks that a server that accepts the
+// request and never answers does not hold the plan.
+func TestConfigure_startupCheckTimesOut(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	previous := startupCheckTimeout
+	startupCheckTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { startupCheckTimeout = previous })
+	t.Setenv("NB_ACCOUNT_ID", "")
+	resp := configureProvider(t, map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")})
+	if got := diagText(resp.Diagnostics); !strings.Contains(got, "failed: the request timed out") {
+		t.Fatalf("Configure diagnostics %q do not report the timeout", got)
 	}
 }
