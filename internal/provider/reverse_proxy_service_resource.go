@@ -1887,7 +1887,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			for _, e := range d {
 				if wp, ok := e.(diag.DiagnosticWithPath); ok {
 					resp.Diagnostics.AddAttributeWarning(wp.Path(), e.Summary(), e.Detail()+
-						" An in-place update stops before changing anything, and a replacement with an L4 mode refuses it too: enable the target or remove it. Disabling the service instead does not keep a replacement off the proxy, which NetBird serves on create whatever enabled says.")
+						" An in-place update stops before changing anything, and a replacement with an L4 mode refuses it too. Disabling the service instead does not keep a replacement off the proxy, which NetBird serves on create whatever enabled says.")
 				}
 			}
 		} else {
@@ -2404,7 +2404,7 @@ func l4DisabledTargetProblems(targets types.List) diag.Diagnostics {
 		}
 		if enabled, ok := obj.Attributes()["enabled"].(types.Bool); ok && enabled.Equal(types.BoolValue(false)) {
 			d.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("enabled"), "L4 targets are always enabled",
-				"NetBird keeps the target of a TCP, UDP or TLS service enabled; set enabled on the service instead.")
+				"NetBird keeps the target of a TCP, UDP or TLS service enabled; leave enabled out of the target or remove the target.")
 		}
 	}
 	return d
@@ -2564,7 +2564,7 @@ func httpTargetProtocolProblems(configured types.List, mode string) diag.Diagnos
 		if p := protocol.ValueString(); p != "http" && p != "https" {
 			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("protocol"), "HTTP targets need http or https",
 				fmt.Sprintf("An HTTP service forwards to http or https targets; NetBird stores protocol %q but the proxy refuses the "+
-					"service. Use http or https, or set mode to an L4 mode.", p))
+					"service. Use http or https; an L4 mode needs a new service, as NetBird does not change the mode of an existing one.", p))
 		}
 	}
 	return diags
