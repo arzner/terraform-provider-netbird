@@ -275,6 +275,10 @@ func Test_scim_disabledOnCreate(t *testing.T) {
 	if !slices.Equal(methods, []string{"POST", "PUT"}) || bodies[1]["enabled"] != false || len(bodies[1]) != 1 {
 		t.Fatalf("expected a create then an update with only enabled false, found %v %v", methods, bodies)
 	}
+	// The API requires prefix on create: a left-out one is sent empty.
+	if prefix, sent := bodies[0]["prefix"]; !sent || prefix != "" {
+		t.Errorf("expected an empty prefix in the create request, found %v", bodies[0])
+	}
 	if paths[1] != "/api/integrations/scim-idp/7" {
 		t.Errorf("expected the disable to target the created integration, found %s", paths[1])
 	}
@@ -725,8 +729,8 @@ func Test_scim_disableWithOptions(t *testing.T) {
 	if create.Diagnostics.HasError() {
 		t.Fatal(create.Diagnostics)
 	}
-	if len(bodies) != 2 || bodies[0]["connector_id"] != "dex-okta" || fmt.Sprint(bodies[0]["group_prefixes"]) != "[eng-]" {
-		t.Fatalf("expected the create to carry the connector and filters, found %v", bodies)
+	if len(bodies) != 2 || bodies[0]["prefix"] != "p" || bodies[0]["connector_id"] != "dex-okta" || fmt.Sprint(bodies[0]["group_prefixes"]) != "[eng-]" {
+		t.Fatalf("expected the create to carry the prefix, connector and filters, found %v", bodies)
 	}
 	if len(bodies[1]) != 1 || bodies[1]["enabled"] != false {
 		t.Fatalf("expected the disable to carry only enabled false, found %v", bodies[1])
@@ -794,14 +798,16 @@ func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	if !ok {
 		t.Fatal("prefix is not a string attribute")
 	}
-	if len(prefix.PlanModifiers) != 0 {
-		t.Errorf("expected no plan modifiers on prefix, found %v", prefix.PlanModifiers)
+	// Optional and Computed: a left-out value is unknown in an update's
+	// plan and takes the answer.
+	if len(prefix.PlanModifiers) != 0 || !prefix.Optional || !prefix.Computed {
+		t.Errorf("expected prefix optional, computed and without plan modifiers, found %+v", prefix)
 	}
 	// A left-out connector is unknown in an update's plan and takes the
 	// answer; one planned from state would fail an update when NetBird
 	// changed it since.
-	if connector, ok := sch.Schema.Attributes["connector_id"].(rschema.StringAttribute); !ok || len(connector.PlanModifiers) != 0 {
-		t.Errorf("expected no plan modifiers on connector_id")
+	if connector, ok := sch.Schema.Attributes["connector_id"].(rschema.StringAttribute); !ok || len(connector.PlanModifiers) != 0 || !connector.Optional || !connector.Computed {
+		t.Errorf("expected connector_id optional, computed and without plan modifiers")
 	}
 	// The token stays as it is through an update, so the plan must not
 	// show it unknown (which would replace anything depending on it).
