@@ -162,23 +162,22 @@ func Test_identityProviderTypes(t *testing.T) {
 	if isValid == nil {
 		t.Fatalf("no IdentityProviderType.IsValid in %s", file)
 	}
-	// The types are the cases of the clauses that return true.
+	// IsValid must be `switch t { case ...: return true }; return false`, so
+	// the types are exactly the cases; any other shape fails here to be read
+	// again.
+	body := isValid.Body.List
+	sw, ok := ast.Stmt(nil), false
+	if len(body) == 2 {
+		sw, ok = body[0].(*ast.SwitchStmt)
+	}
+	if !ok || !testReturns(body[1], "false") {
+		t.Fatalf("IsValid in %s is no longer a switch followed by return false", file)
+	}
 	var server []string
-	ast.Inspect(isValid.Body, func(n ast.Node) bool {
-		clause, ok := n.(*ast.CaseClause)
-		if !ok {
-			return true
-		}
-		returnsTrue := false
-		for _, st := range clause.Body {
-			if ret, ok := st.(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
-				if id, ok := ret.Results[0].(*ast.Ident); ok && id.Name == "true" {
-					returnsTrue = true
-				}
-			}
-		}
-		if !returnsTrue {
-			return false
+	for _, st := range sw.(*ast.SwitchStmt).Body.List {
+		clause, ok := st.(*ast.CaseClause)
+		if !ok || len(clause.List) == 0 || len(clause.Body) != 1 || !testReturns(clause.Body[0], "true") {
+			t.Fatalf("IsValid in %s has a clause other than case ...: return true", file)
 		}
 		for _, e := range clause.List {
 			id, ok := e.(*ast.Ident)
@@ -191,8 +190,7 @@ func Test_identityProviderTypes(t *testing.T) {
 			}
 			server = append(server, v)
 		}
-		return false
-	})
+	}
 	slices.Sort(server)
 	if len(server) == 0 {
 		t.Fatalf("no accepted types found in IsValid of %s", file)
@@ -200,4 +198,14 @@ func Test_identityProviderTypes(t *testing.T) {
 	if !slices.Equal(server, identityProviderTypes) {
 		t.Errorf("the server accepts the types %v, the provider accepts %v", server, identityProviderTypes)
 	}
+}
+
+// testReturns reports whether st is `return <ident>`.
+func testReturns(st ast.Stmt, ident string) bool {
+	ret, ok := st.(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		return false
+	}
+	id, ok := ret.Results[0].(*ast.Ident)
+	return ok && id.Name == ident
 }

@@ -31,7 +31,7 @@ resource "netbird_identity_provider" "example" {
 - `client_secret` (String, Sensitive) OAuth2 client secret
 - `issuer` (String) OIDC issuer URL
 - `name` (String) Human-readable name for the identity provider
-- `type` (String) Type of identity provider (adfs, authentik, entra, google, keycloak, microsoft, oidc, okta, pocketid, zitadel). A change is sent in place, and NetBird refuses to change the type of an existing provider: to change it, replace the resource (`terraform apply -replace`), which deletes the provider and creates one with a new ID.
+- `type` (String) Type of identity provider (adfs, authentik, entra, google, keycloak, microsoft, oidc, okta, pocketid, zitadel). A change is sent in place, and NetBird refuses to change the type of an existing provider: to change it, replace the resource (`terraform apply -replace`), which deletes the provider and creates one with a new ID. The user IDs NetBird gets through a provider include its ID, so users who signed in through the old one come back as new users.
 
 ### Read-Only
 
