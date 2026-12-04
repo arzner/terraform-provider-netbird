@@ -72,7 +72,7 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"prefix": schema.StringAttribute{
-				MarkdownDescription: "The connection prefix used for the SCIM provider. A change is made in place, so the integration keeps its ID and token. Left out, the server's value is kept.",
+				MarkdownDescription: "The connection prefix used for the SCIM provider. A change is made in place, so the integration keeps its ID and token. Left out, a new integration is created with an empty prefix and an existing one keeps the server's value.",
 				Optional:            true,
 				Computed:            true,
 			},

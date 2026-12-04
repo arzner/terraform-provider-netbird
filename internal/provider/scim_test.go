@@ -138,10 +138,17 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	if !ok {
 		t.Fatal("schema type is not an object")
 	}
-	value := func(connector tftypes.Value, id any) tftypes.Value {
+	value := func(connector tftypes.Value, id any, groups ...string) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range typ.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
+		}
+		if groups != nil {
+			list := []tftypes.Value{}
+			for _, g := range groups {
+				list = append(list, tftypes.NewValue(tftypes.String, g))
+			}
+			values["group_prefixes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, list)
 		}
 		values["provider_name"] = tftypes.NewValue(tftypes.String, "okta")
 		values["prefix"] = tftypes.NewValue(tftypes.String, "p")
@@ -161,11 +168,13 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	}
 
 	// Update with a configured connector the plan does not change (as
-	// ignore_changes plans it): it is not sent, so it does not revert a
-	// change made in NetBird since.
+	// ignore_changes plans it) while it clears group_prefixes: the filter
+	// is sent, the connector is not, so it does not revert a change made in
+	// NetBird since.
 	state := tfsdk.State{Schema: sch.Schema, Raw: value(set, "7")}
-	update := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(set, "7")}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(set, "7")}, State: state}, &update)
+	withGroups := tfsdk.State{Schema: sch.Schema, Raw: value(set, "7", "eng")}
+	update := resource.UpdateResponse{State: withGroups}
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(set, "7", []string{}...)}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(set, "7", []string{}...)}, State: withGroups}, &update)
 	if update.Diagnostics.HasError() {
 		t.Fatal(update.Diagnostics)
 	}
@@ -213,6 +222,9 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	}
 	if _, sent := bodies[1]["connector_id"]; sent {
 		t.Errorf("update: a connector the plan does not change must not be sent, found %v", bodies[1]["connector_id"])
+	}
+	if groups, ok := bodies[1]["group_prefixes"].([]any); !ok || len(groups) != 0 {
+		t.Errorf("update: expected the cleared group_prefixes sent, found %v", bodies[1])
 	}
 }
 
@@ -1081,11 +1093,19 @@ func Test_scim_disableFailureNamesDifferences(t *testing.T) {
 // "Not found"; the read drops it from the state, as after a failed create
 // whose integration was deleted since.
 func Test_scim_readGone(t *testing.T) {
+	// By status: the message is free text.
+	for _, message := range []string{"Not found", "integration missing"} {
+		scimReadGone(t, message)
+	}
+}
+
+func scimReadGone(t *testing.T, message string) {
+	t.Helper()
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, `{"message":"Not found","code":404}`)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": message, "code": 404})
 	}))
 	defer srv.Close()
 	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
@@ -1098,18 +1118,18 @@ func Test_scim_readGone(t *testing.T) {
 		t.Fatal(resp.Diagnostics)
 	}
 	if !resp.State.Raw.IsNull() {
-		t.Errorf("expected the integration removed from the state, found %v", resp.State.Raw)
+		t.Errorf("%q: expected the integration removed from the state, found %v", message, resp.State.Raw)
 	}
 }
 
-// A gateway error whose message says "not found" is not a deleted integration:
+// A gateway error with the message of a 404 is not a deleted integration:
 // the read fails and keeps the state, with its stored token.
 func Test_scim_readGatewayErrorKeepsState(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = io.WriteString(w, `{"message":"upstream not found","code":502}`)
+		_, _ = io.WriteString(w, `{"message":"Not found","code":502}`)
 	}))
 	defer srv.Close()
 	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
