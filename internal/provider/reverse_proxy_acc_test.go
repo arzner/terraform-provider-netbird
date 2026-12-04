@@ -874,11 +874,23 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	peerID := testPeerID(t, "peer1")
+	var createdID string
+	options := `
+    options = {
+      session_idle_timeout = "2m0s"
+    }`
+	// The rename step's configuration leaves mode out.
+	withMode := testReverseProxyServiceL4(rName, domain, peerID, "udp", 19053, options)
+	renamed := strings.Replace(strings.Replace(withMode, "  mode        = \"udp\"\n", "", 1),
+		fmt.Sprintf("name        = %q", rName), fmt.Sprintf("name        = %q", rName+"-renamed"), 1)
+	if regexp.MustCompile(`(?m)^\s*mode\s*=`).MatchString(renamed) || !strings.Contains(renamed, rName+"-renamed") {
+		t.Fatal("the rename configuration still sets mode or keeps the old name")
+	}
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
 		Steps: []resource.TestStep{
 			{
 				Config: testReverseProxyServiceL4(rName, domain, peerID, "udp", 19053, `
@@ -886,7 +898,7 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
       session_idle_timeout = "2m0s"
     }`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "mode", "udp"),
 					resource.TestCheckResourceAttr(rNameFull, "listen_port", "19053"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.#", "1"),
@@ -920,14 +932,10 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
 			{
 				// A rename with mode left out keeps the stored udp and sends
 				// it, on the same service.
-				Config: strings.Replace(strings.Replace(testReverseProxyServiceL4(rName, domain, peerID, "udp", 19053, `
-    options = {
-      session_idle_timeout = "2m0s"
-    }`), `mode        = "udp"`, "", 1), fmt.Sprintf("name        = %q", rName), fmt.Sprintf("name        = %q", rName+"-renamed"), 1),
+				Config:           renamed,
 				ConfigPlanChecks: updatesInPlace(rNameFull),
-				Check: func(s *terraform.State) error {
-					id := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
-					svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
 					if err != nil {
 						return fmt.Errorf("get service: %w", err)
 					}
