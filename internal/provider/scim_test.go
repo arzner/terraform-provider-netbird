@@ -344,8 +344,9 @@ func Test_scim_disableFailureKeepsState(t *testing.T) {
 	})
 	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
 	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
-	if !create.Diagnostics.HasError() {
-		t.Fatal("expected the failed disable to be reported")
+	// The stub's refusal in the error shows the update was sent and failed.
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "refused") {
+		t.Fatalf("expected the failed disable to be reported, found %v", create.Diagnostics)
 	}
 	var got ScimModel
 	if d := create.State.Get(ctx, &got); d.HasError() {
@@ -772,15 +773,15 @@ func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	}
 }
 
-// Test_scim_disableKeepsFilterOrder: the create's answer lacks a planned
-// filter that the update's answer has; the state keeps the configured order
-// instead of failing the create over a sorted list.
+// Test_scim_disableKeepsFilterOrder: both answers list the planned filters
+// in another order; the state keeps the configured order and the create
+// succeeds.
 func Test_scim_disableKeepsFilterOrder(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		groups, enabled, token := `["z"]`, true, "full-token"
+		groups, enabled, token := `["a","z"]`, true, "full-token"
 		if r.Method == http.MethodPut {
-			groups, enabled, token = `["z","a"]`, false, "nbs_****"
+			enabled, token = false, "nbs_****"
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"id":7,"provider":"okta","prefix":"p","enabled":%t,"group_prefixes":%s,"user_group_prefixes":[],"auth_token":%q,"last_synced_at":"2026-01-01T00:00:00Z"}`, enabled, groups, token)
@@ -847,5 +848,44 @@ func Test_scim_createReportsMissingFilter(t *testing.T) {
 	}
 	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" {
 		t.Errorf("expected the integration and its token in the state, found %+v", got)
+	}
+}
+
+// Test_scim_noEnableOnDifferentPrefix: the create's answer already has
+// another prefix than planned; the new integration is not enabled, and the
+// apply fails naming the prefix, keeping the integration and its token.
+func Test_scim_noEnableOnDifferentPrefix(t *testing.T) {
+	ctx := context.Background()
+	puts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts++
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"other","enabled":false,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"full-token","last_synced_at":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "corp"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, true),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if puts != 0 {
+		t.Errorf("expected no update enabling the integration, found %d", puts)
+	}
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "prefix") {
+		t.Fatalf("expected an error naming the prefix, found %v", create.Diagnostics)
+	}
+	var got ScimModel
+	if d := create.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" || got.Enabled.ValueBool() {
+		t.Errorf("expected the disabled integration and its token in the state, found %+v", got)
 	}
 }

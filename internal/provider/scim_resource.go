@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -183,7 +184,11 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// The create request has no enabled field, so a planned value the new
 	// integration does not have is set by an update right after the create.
-	if !planned.Enabled.IsNull() && !planned.Enabled.IsUnknown() && planned.Enabled.ValueBool() != scim.Enabled {
+	// Not when the create's answer already differs from the plan otherwise:
+	// enabling it would turn on an integration with other settings than
+	// planned. The check below then reports the difference.
+	if !planned.Enabled.IsNull() && !planned.Enabled.IsUnknown() && planned.Enabled.ValueBool() != scim.Enabled &&
+		!slices.ContainsFunc(scimChangedSince(planned, data), func(a string) bool { return a != "enabled" }) {
 		enabled := planned.Enabled.ValueBool()
 		// Only enabled: the create already set the rest, and sending it
 		// again could overwrite a change made in between.
@@ -198,9 +203,6 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		// The answer is the integration as it is now. A known planned value
 		// it contradicts fails the apply, naming the attribute, while the
 		// state takes the answer and keeps the new integration and its token.
-		// The filters are mapped against the plan, not the create's answer,
-		// so an answer with the planned elements keeps the configured order.
-		data.GroupPrefixes, data.UserGroupPrefixes = planned.GroupPrefixes, planned.UserGroupPrefixes
 		resp.Diagnostics.Append(scimAPIToTerraform(ctx, updated, &data)...)
 		if resp.Diagnostics.HasError() {
 			return

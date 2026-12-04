@@ -124,7 +124,8 @@ func Test_Scim_Update(t *testing.T) {
 				ResourceName: rName,
 				Config:       testScimResource(rName, "okta", `"okta-renamed"`, `false`, `["eng", "product"]`, `[]`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					// Updated in place: still the integration created first.
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "provider_name", "okta"),
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "group_prefixes.#", "2"),

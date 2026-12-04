@@ -89,7 +89,9 @@ it is based on.
   import has it (the data source has it too). A change of `prefix` is made in place instead of
   replacing the integration, so it keeps its ID and the token the identity provider uses.
   A configured `enabled` the new integration does not have is applied (the create request has no
-  `enabled`, so an update follows the create); when the new integration has another prefix,
+  `enabled`, so an update follows the create, unless the create's answer already differs from
+  the plan otherwise, so the integration is not turned on with other settings); when the new
+  integration has another prefix,
   `enabled`, filters or connector than planned, the apply fails naming them and keeps the
   integration and its token in the state, marked tainted: run `terraform untaint` to keep it, as
   the next apply would otherwise replace it with a new token. A prefix change no longer plans the
