@@ -294,5 +294,5 @@ func Test_Scim_DataSource(t *testing.T) {
 	rName := "scim" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	cfg := testScimResource(rName, "azure", `"azure-scim"`, `null`, `["eng"]`, `["users"]`)
 	dsCase(t, cfg+dataSourceByID("scim", rName),
-		samePair("scim", rName, "provider_name", "enabled"))
+		samePair("scim", rName, "provider_name", "enabled", "prefix", "group_prefixes.#", "group_prefixes.0"))
 }

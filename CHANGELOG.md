@@ -104,6 +104,27 @@ it is based on.
   (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's
   assignment. A stored `""` mode that `ignore_changes` keeps no longer
   fails an update (#77).
+- `netbird_scim`: `prefix` is read from the server, so a change outside Terraform shows and an
+  import has it (the data source has it too). A change of `prefix` is made in place instead of
+  replacing the integration, so it keeps its ID and the token the identity provider uses.
+  A configured `enabled` the new integration does not have is applied (the create request has no
+  `enabled`, so an update follows the create; it does not turn the integration on when the
+  create's answer already differs from the plan otherwise); when the new integration has another
+  provider, prefix, `enabled`, filters or connector than planned, the apply fails naming them
+  and keeps the integration and its token in the state, marked tainted, as the next apply would
+  otherwise replace it with a new token: run `terraform untaint` (`tofu untaint`) to keep it and check the next
+  plan, since another provider still replaces it until the configuration matches (create-time
+  provisioners did not run for it). A refresh now tells a deleted integration by the 404 status,
+  whatever the message says, and keeps the integration on another error whose message contains
+  "not found". A prefix change no longer plans the token as unknown. An update sends only the attributes the plan
+  changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
+  since, and an answer that differs from the plan fails the apply with the answer in the state;
+  a left-out `connector_id` takes the answer. A left-out `prefix` or `connector_id` is therefore
+  known only after apply on an update, which a resource depending on it (for example through
+  `replace_triggered_by`) may plan as a change; configure the value when Terraform owns it. A null element in `group_prefixes` or
+  `user_group_prefixes` is refused at plan time instead of dropping the whole list
+  (#63; found by the upstream audit
+  [#256](https://github.com/netbirdio/terraform-provider-netbird/issues/256)).
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
   that leaves them out; also in the data source. A service whose state still holds the `""` an
