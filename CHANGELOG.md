@@ -100,6 +100,11 @@ it is based on.
   `user_group_prefixes` is refused at plan time instead of dropping the whole list
   (#63; found by the upstream audit
   [#256](https://github.com/netbirdio/terraform-provider-netbird/issues/256)).
+- `netbird_identity_provider`: the types `authentik`, `keycloak` and `adfs`, which the server
+  accepts, are no longer refused at plan time; the accepted list is checked against the server
+  source at the pinned version (#54; upstream
+  [#163](https://github.com/netbirdio/terraform-provider-netbird/issues/163),
+  [#255](https://github.com/netbirdio/terraform-provider-netbird/issues/255)).
 - `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty
   map needs an entry for every group in `sources` and may have other keys. It was refused for an
   extra key and accepted without an entry for a source, which the API then refused. An empty map
