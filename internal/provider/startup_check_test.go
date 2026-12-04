@@ -185,6 +185,18 @@ func TestConfigure_startupCheck(t *testing.T) {
 			wantErr: "Cannot check the NetBird token: The Management API at http://127.0.0.1", wantCalls: 1,
 		},
 		{
+			name: "403 with a message of its own from something in front of the server", status: 403,
+			body:    `{"message":"access denied by gateway","code":403}`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "answered HTTP 403", wantCalls: 1,
+		},
+		{
+			name: "permission validation failed", status: 403,
+			body:      `{"message":"failed to validate user permissions: user is blocked","code":403}`,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantCalls: 1, wantClient: true,
+		},
+		{
 			name: "403 with an empty body", status: 403, body: `null`,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
 			wantErr: "answered HTTP 403", wantCalls: 1,

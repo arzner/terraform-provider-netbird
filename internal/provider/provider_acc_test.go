@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"testing"
@@ -53,7 +54,12 @@ resource "netbird_group" %[1]q {
 					// The premise: a revoked PAT reads an existing object as missing.
 					_, err := netbird.New(env.ManagementURL, revoked).Groups.Get(context.Background(), groupID)
 					if !netbird.IsNotFound(err) {
-						t.Fatalf("reading the group with a revoked token: got %v, want 404", err)
+						// The error's message may carry the token's hash.
+						var apiErr *netbird.APIError
+						if errors.As(err, &apiErr) {
+							t.Fatalf("reading the group with a revoked token: got HTTP %d, want 404", apiErr.StatusCode)
+						}
+						t.Fatalf("reading the group with a revoked token: got %T (nil: %t), want HTTP 404", err, err == nil)
 					}
 				},
 				// The plan stops, so nothing reaches a refresh or an apply. The
