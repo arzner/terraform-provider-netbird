@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -55,11 +56,11 @@ func (d *UserDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 				Computed:            true,
 			},
 			"role": schema.StringAttribute{
-				MarkdownDescription: "User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin).",
+				MarkdownDescription: "User's NetBird account role (" + strings.Join(userRoles, "|") + "), or `unknown`, which NetBird stores for an invitation with a role it does not know.",
 				Computed:            true,
 			},
 			"status": schema.StringAttribute{
-				MarkdownDescription: "User status (active or invited)",
+				MarkdownDescription: "User status (active, invited or blocked). With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the block flag (#112), and this is null, as is `is_blocked`; except for the user the provider's token belongs to (`is_current`), whom NetBird refuses while blocked, so it is known unblocked.",
 				Computed:            true,
 			},
 			"issued": schema.StringAttribute{
@@ -80,7 +81,7 @@ func (d *UserDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 				Computed:            true,
 			},
 			"is_blocked": schema.BoolAttribute{
-				MarkdownDescription: "If set to true then user is blocked and can't use the system",
+				MarkdownDescription: "If set to true then user is blocked and can't use the system; null when NetBird does not report it (#112, see `status`).",
 				Computed:            true,
 			},
 		},
@@ -152,6 +153,11 @@ func (d *UserDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// As in the resource: a block flag NetBird did not report is not known.
+	if !blockReported(user) {
+		data.IsBlocked = types.BoolNull()
+		data.Status = types.StringNull()
 	}
 
 	// Save data into Terraform state

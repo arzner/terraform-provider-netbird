@@ -3,12 +3,12 @@
 page_title: "netbird_peer Resource - netbird"
 subcategory: ""
 description: |-
-  NetBird peer is a machine that runs the NetBird agent and is connected to the network. This resource doesn't create the Peer itself but manages it.
+  NetBird peer is a machine that runs the NetBird agent and is connected to the network. This resource doesn't create the Peer itself but manages it: creating the resource adopts the existing peer with the given id and applies the configured settings. A new id adopts another peer in place (the previous one stays registered, with the settings it has); attributes left out keep the previous peer's values in the plan, so when the peers differ in any of them (name, ipv6, ssh_enabled, approval_required, login_expiration_enabled, inactivity_expiration_enabled), set each differing one (except an ipv6 the new peer does not have, which only adopting from scratch clears) or adopt the new peer from scratch (remove the resource from the state, then apply). Destroying the resource deletes the peer from NetBird, which removes the device from the network until it registers again (and, where peer approval is enabled and enforced, as on NetBird Cloud and self-hosted Enterprise, until the new peer is approved; the Community server does not enforce it), takes it out of every group, and deletes every policy with a rule that names the peer itself as a source or destination resource. The device can register again only with a setup key that is still usable (a one-off key is spent by its first use) or through its user's login, and then joins as a new peer with a new ID: the groups of that key or user take it back in (a temporary browser-access peer gets none of its user's groups), but groups it was added to by hand and the deleted policies are not restored, and a netbird_route whose peer named it keeps the old ID. NetBird refuses the delete while a network router or a reverse proxy service names the peer directly; detach it from those first. To stop managing a peer without deleting it, replace the resource block with a removed block (from = netbird_peer.example and lifecycle { destroy = false }), or remove the block and run terraform state rm with the resource address (for example terraform state rm netbird_peer.example), then check that the plan deletes nothing. Both release every instance of the resource. To release one for_each instance, remove its key from the configuration and run terraform state rm with its instance address (for example terraform state rm 'netbird_peer.example["east"]') before applying; with count, removing a middle element shifts the later ones to lower indices, so release it in the state first: for index 1 of 4, run terraform state rm 'netbird_peer.example[1]', then terraform state mv 'netbird_peer.example[2]' 'netbird_peer.example[1]' and terraform state mv 'netbird_peer.example[3]' 'netbird_peer.example[2]' (a moved block cannot do this, as the old address is still in the configuration), and only then remove the element from the configuration. Check that the plan destroys no peer before applying.
 ---
 
 # netbird_peer (Resource)
 
-NetBird peer is a machine that runs the NetBird agent and is connected to the network. This resource doesn't create the Peer itself but manages it.
+NetBird peer is a machine that runs the NetBird agent and is connected to the network. This resource doesn't create the Peer itself but manages it: creating the resource adopts the existing peer with the given `id` and applies the configured settings. A new `id` adopts another peer in place (the previous one stays registered, with the settings it has); attributes left out keep the previous peer's values in the plan, so when the peers differ in any of them (`name`, `ipv6`, `ssh_enabled`, `approval_required`, `login_expiration_enabled`, `inactivity_expiration_enabled`), set each differing one (except an `ipv6` the new peer does not have, which only adopting from scratch clears) or adopt the new peer from scratch (remove the resource from the state, then apply). Destroying the resource deletes the peer from NetBird, which removes the device from the network until it registers again (and, where peer approval is enabled and enforced, as on NetBird Cloud and self-hosted Enterprise, until the new peer is approved; the Community server does not enforce it), takes it out of every group, and deletes every policy with a rule that names the peer itself as a source or destination resource. The device can register again only with a setup key that is still usable (a one-off key is spent by its first use) or through its user's login, and then joins as a new peer with a new ID: the groups of that key or user take it back in (a temporary browser-access peer gets none of its user's groups), but groups it was added to by hand and the deleted policies are not restored, and a `netbird_route` whose `peer` named it keeps the old ID. NetBird refuses the delete while a network router or a reverse proxy service names the peer directly; detach it from those first. To stop managing a peer without deleting it, replace the resource block with a `removed` block (`from = netbird_peer.example` and `lifecycle { destroy = false }`), or remove the block and run `terraform state rm` with the resource address (for example `terraform state rm netbird_peer.example`), then check that the plan deletes nothing. Both release every instance of the resource. To release one `for_each` instance, remove its key from the configuration and run `terraform state rm` with its instance address (for example `terraform state rm 'netbird_peer.example["east"]'`) before applying; with `count`, removing a middle element shifts the later ones to lower indices, so release it in the state first: for index 1 of 4, run `terraform state rm 'netbird_peer.example[1]'`, then `terraform state mv 'netbird_peer.example[2]' 'netbird_peer.example[1]'` and `terraform state mv 'netbird_peer.example[3]' 'netbird_peer.example[2]'` (a `moved` block cannot do this, as the old address is still in the configuration), and only then remove the element from the configuration. Check that the plan destroys no peer before applying.
 
 ## Example Usage
 
@@ -49,7 +49,9 @@ resource "netbird_peer" "example" {
 - `connected` (Boolean) Peer Connection Status
 - `connection_ip` (String) Peer Public IP
 - `country_code` (String) Peer country code
+- `created_at` (String) When the peer was created (RFC 3339 in UTC, with fractional seconds when the server has them)
 - `dns_label` (String) Peer DNS Label
+- `ephemeral` (Boolean) Whether the peer is ephemeral: NetBird removes it after it has been offline for a while
 - `extra_dns_labels` (List of String) Peer extra DNS Labels
 - `geoname_id` (Number) Peer Location ID
 - `groups` (List of String) Peer groups
@@ -64,3 +66,16 @@ resource "netbird_peer" "example" {
 - `ui_version` (String) Peer  UI Version
 - `user_id` (String) User ID of peer
 - `version` (String) Peer  Version
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+# The ID must be the one in the configuration: `id` selects the peer the resource manages.
+terraform import netbird_peer.example peer_id
+
+# For example
+
+terraform import netbird_peer.example d057h0jl0ubs73cftnp0
+```
