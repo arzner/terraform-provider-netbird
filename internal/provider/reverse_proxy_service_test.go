@@ -2920,6 +2920,12 @@ func Test_reverseProxyService_updateKeepsAutoPort(t *testing.T) {
 	if !got.Equal(types.Int64Value(0)) {
 		t.Errorf("expected the planned 0 in state, found %v", got)
 	}
+	// The flag is the server's: a pinned port stays pinned.
+	var auto types.Bool
+	resp.State.GetAttribute(context.Background(), path.Root("port_auto_assigned"), &auto)
+	if !auto.Equal(types.BoolValue(false)) {
+		t.Errorf("expected port_auto_assigned false from the answer, found %v", auto)
+	}
 }
 
 // A stored "" mode (an older read) that ignore_changes keeps in the plan is
