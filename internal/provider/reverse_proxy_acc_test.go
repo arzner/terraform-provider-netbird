@@ -2303,6 +2303,7 @@ resource "netbird_reverse_proxy_service" %q {
 					},
 				),
 			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }

@@ -1652,6 +1652,20 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			resp.Diagnostics.Append(directUpstreamWarnings(data.Targets, string(*live.Mode))...)
 		}
 	}
+	var configPort types.Int64
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("listen_port"), &configPort)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if configPort.IsNull() && serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
+		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" {
+		// The current auto-assigned port, carried by the plan while the
+		// configuration leaves the port out (an import, ignore_changes):
+		// the server keeps the assignment flag only for 0, which keeps
+		// the port. A configured port is sent as it is and pins it.
+		zero := 0
+		serviceReq.ListenPort = &zero
+	}
 	if serviceReq.ListenPort == nil && liveMode.ValueString() == "tls" && live.ListenPort != nil {
 		// The server requires listen_port on every TLS request; a left-out
 		// one is the current port.
@@ -1792,10 +1806,17 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		plan.Private = types.BoolValue(false)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("private"), plan.Private)...)
 	}
+	// A left-out mode on an existing service is the current one, but a
+	// -replace plans against this service first and creates an HTTP one.
+	storedMode := !create && config.Mode.IsNull()
 	if !plan.Mode.IsNull() && !plan.Mode.IsUnknown() && normalMode(plan.Mode) != "http" {
 		// Also on a plan without changes, which is where an imported value
 		// would otherwise pass for one that works.
-		resp.Diagnostics.Append(directUpstreamWarnings(config.Targets, plan.Mode.ValueString())...)
+		d := directUpstreamWarnings(config.Targets, plan.Mode.ValueString())
+		if storedMode {
+			d = currentModeOnly(d)
+		}
+		resp.Diagnostics.Append(d...)
 	}
 	// writes is false when the plan differs from state only by values not
 	// known yet: the service may not be written at all, and what it holds
@@ -1906,7 +1927,14 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		var updateOnly diag.Diagnostics
 		targetPrivacy, targetProblems, updateOnly = actions.problems(private, modeKnown)
 		resp.Diagnostics.Append(inPlaceOnly(updateOnly)...)
-		resp.Diagnostics.Append(targetHostProblems(config.Targets, modeKnown)...)
+		hostProblems := targetHostProblems(config.Targets, modeKnown)
+		if storedMode && modeKnown != "" && modeKnown != "http" {
+			// Checked against the current L4 mode, which a replacement
+			// with mode left out does not have.
+			targetProblems = currentModeOnly(targetProblems)
+			hostProblems = currentModeOnly(hostProblems)
+		}
+		resp.Diagnostics.Append(hostProblems...)
 	}
 	if !private {
 		resp.Diagnostics.Append(targetProblems...)
@@ -2365,6 +2393,27 @@ func inPlaceOnly(errs diag.Diagnostics) diag.Diagnostics {
 	var out diag.Diagnostics
 	for _, d := range errs {
 		detail := d.Detail() + " An in-place update stops before changing anything; a replacement is not affected."
+		if wp, ok := d.(diag.DiagnosticWithPath); ok {
+			out.AddAttributeWarning(wp.Path(), d.Summary(), detail)
+		} else {
+			out.AddWarning(d.Summary(), detail)
+		}
+	}
+	return out
+}
+
+// currentModeOnly turns diagnostics found against the current service's mode
+// into warnings: the configuration leaves the mode out, so an in-place update
+// keeps that mode, but a -replace creates an HTTP service and checks its
+// targets at its own create plan.
+func currentModeOnly(diags diag.Diagnostics) diag.Diagnostics {
+	var out diag.Diagnostics
+	for _, d := range diags {
+		detail := d.Detail() + " This applies to an in-place update, which keeps the current service's mode"
+		if d.Severity() == diag.SeverityError {
+			detail += " and is refused before changing anything"
+		}
+		detail += "; a replacement with mode left out is an HTTP service and checks its targets at its create plan."
 		if wp, ok := d.(diag.DiagnosticWithPath); ok {
 			out.AddAttributeWarning(wp.Path(), d.Summary(), detail)
 		} else {

@@ -95,11 +95,14 @@ it is based on.
   plan time is checked against the mode when a service is created: a TLS service needs a
   nonzero one and an HTTP service none, so a replacement with such a port does not delete the
   current service before the create fails; on an existing service it is a warning, and the
-  update is refused before writing. Other settings the server refuses only for the new mode
-  (such as `proxy_protocol` on UDP) are not checked before a replacement. `listen_port = 0`
-  (auto-assignment) stays 0 in the state, where the assigned port made every apply fail as
-  inconsistent; an import and the data source show the assigned port. A stored `""` mode that
-  `ignore_changes` keeps no longer fails an update (#77).
+  update is refused before writing. With `mode` left out, target checks against the current L4
+  mode (such as an `access_action` on a target) are warnings too, as a replacement is an HTTP
+  service. Other settings the server refuses only for the new mode (such as `proxy_protocol` on
+  UDP) are not checked before a replacement. `listen_port = 0` (auto-assignment) stays 0 in the
+  state, where the assigned port made every apply fail as inconsistent; an import and the data
+  source show the assigned port, and an update of an imported service that leaves `listen_port`
+  out keeps the server's assignment. A stored `""` mode that `ignore_changes` keeps no longer
+  fails an update (#77).
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
   that leaves them out; also in the data source. A service whose state still holds the `""` an

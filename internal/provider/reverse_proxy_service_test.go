@@ -2717,6 +2717,13 @@ func rpUpdate(t *testing.T, svc string, set func(values map[string]tftypes.Value
 // configuration) only, after set built the state.
 func rpUpdateFrom(t *testing.T, svc string, set, planChange func(values map[string]tftypes.Value)) (map[string]any, resource.UpdateResponse) {
 	t.Helper()
+	return rpUpdateConfig(t, svc, set, planChange, nil)
+}
+
+// rpUpdateConfig is rpUpdateFrom with configChange applied to the
+// configuration only, after the plan was built.
+func rpUpdateConfig(t *testing.T, svc string, set, planChange, configChange func(values map[string]tftypes.Value)) (map[string]any, resource.UpdateResponse) {
+	t.Helper()
 	ctx := context.Background()
 	var sent map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2744,20 +2751,62 @@ func rpUpdateFrom(t *testing.T, svc string, set, planChange func(values map[stri
 	values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
 	set(values)
 	v := tftypes.NewValue(typ, values)
-	pv := v
+	pv, cv := v, v
+	planned := values
 	if planChange != nil {
 		// A copy: the state value keeps its own map.
-		planned := maps.Clone(values)
+		planned = maps.Clone(values)
 		planChange(planned)
 		pv = tftypes.NewValue(typ, planned)
+		cv = pv
+	}
+	if configChange != nil {
+		configured := maps.Clone(planned)
+		configChange(configured)
+		cv = tftypes.NewValue(typ, configured)
 	}
 	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: v}}
 	r.Update(ctx, resource.UpdateRequest{
 		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: pv},
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: pv},
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: cv},
 		State:  tfsdk.State{Schema: sch.Schema, Raw: v},
 	}, &resp)
 	return sent, resp
+}
+
+// The current auto-assigned port that the plan carries while the
+// configuration leaves listen_port out (an imported service, or one under
+// ignore_changes) is sent as 0, which keeps the port and the server's
+// assignment flag. A configured port is sent as it is, which pins it.
+func Test_reverseProxyService_updateKeepsAutoAssignedFlag(t *testing.T) {
+	svc := `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15432,"port_auto_assigned":true,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`
+	set := func(v map[string]tftypes.Value) {
+		v["mode"] = tftypes.NewValue(tftypes.String, "tcp")
+		v["listen_port"] = tftypes.NewValue(tftypes.Number, 15432)
+	}
+	rename := func(v map[string]tftypes.Value) { v["name"] = tftypes.NewValue(tftypes.String, "renamed") }
+	for name, tc := range map[string]struct {
+		configChange func(v map[string]tftypes.Value)
+		want         float64
+	}{
+		"left out":   {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, nil) }, 0},
+		"configured": {nil, 15432},
+	} {
+		sent, resp := rpUpdateConfig(t, svc, set, rename, tc.configChange)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: %v", name, resp.Diagnostics)
+		}
+		if sent["listen_port"] != tc.want {
+			t.Errorf("%s: expected listen_port %v in the PUT, found %v", name, tc.want, sent["listen_port"])
+		}
+		var got ReverseProxyServiceModel
+		if d := resp.State.Get(context.Background(), &got); d.HasError() {
+			t.Fatal(d)
+		}
+		if got.ListenPort.ValueInt64() != 15432 {
+			t.Errorf("%s: expected the planned port 15432 in the state, found %v", name, got.ListenPort)
+		}
+	}
 }
 
 // A TLS service updated with listen_port left out sends its current port,

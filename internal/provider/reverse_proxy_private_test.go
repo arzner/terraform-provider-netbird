@@ -669,11 +669,14 @@ func Test_reverseProxyService_targetAccessActionPlan(t *testing.T) {
 			plan:      vals{"mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "block"))},
 			wantError: "targets[0].access_action",
 		},
+		// The mode is the current one only: a -replace creates an HTTP
+		// service, so a warning, and the update is refused in place.
 		"tcp from state with block": {
 			state:     vals{"private": off, "mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},
 			config:    vals{"targets": targets(target("", "block"))},
 			plan:      vals{"private": off, "mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "block"))},
 			wantError: "targets[0].access_action",
+			inPlace:   true,
 		},
 		"tcp with inherit": {
 			config: vals{"mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},
@@ -1229,6 +1232,75 @@ func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
 		}
 		if !found || resp.Diagnostics.HasError() != tc.wantError {
 			t.Errorf("%s: expected the target problem (error %v), found %v", name, tc.wantError, resp.Diagnostics)
+		}
+	}
+}
+
+// Target checks against the current L4 mode are warnings when the
+// configuration leaves the mode out: a -replace plans against the current
+// service first, and its new service is HTTP, where block on "/" and
+// direct_upstream work. A configured L4 mode keeps them errors.
+func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("10.0.0.5", types.BoolValue(true)).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["path"] = types.StringValue("/")
+	attrs["access_action"] = types.StringValue("block")
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	tcp := tftypes.NewValue(tftypes.String, "tcp")
+	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	for name, tc := range map[string]struct {
+		config    tftypes.Value
+		wantError bool
+	}{
+		"mode left out":   {tftypes.NewValue(tftypes.String, nil), false},
+		"mode configured": {tcp, true},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+			State:  state,
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		if resp.Diagnostics.HasError() != tc.wantError {
+			t.Errorf("%s: expected an error %v, found %v", name, tc.wantError, resp.Diagnostics)
+		}
+		found := map[string]bool{}
+		for _, d := range resp.Diagnostics {
+			found[d.Summary()] = true
+			if !tc.wantError && !strings.Contains(d.Detail(), "a replacement with mode left out is an HTTP service") {
+				t.Errorf("%s: expected the warning to qualify the replacement, found %q", name, d.Detail())
+			}
+		}
+		if !found["Access action needs HTTP"] || !found["direct_upstream has no effect in this mode"] {
+			t.Errorf("%s: expected the access action and direct_upstream problems, found %v", name, resp.Diagnostics)
 		}
 	}
 }
