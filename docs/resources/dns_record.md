@@ -62,7 +62,7 @@ resource "netbird_dns_record" "wildcard" {
 
 ### Optional
 
-- `ttl` (Number) Time to live in seconds
+- `ttl` (Number) Time to live in seconds, 0 to 2147483647. Resolvers cap a larger TTL at 2147483647 (RFC 8767), and a 32-bit NetBird server or peer cannot take one; NetBird's own check refuses only a negative TTL.
 
 ### Read-Only
 
@@ -73,9 +73,9 @@ resource "netbird_dns_record" "wildcard" {
 Import is supported using the following syntax:
 
 ```shell
-terraform import netbird_dns_zone.example dns_zone_id
+terraform import netbird_dns_record.www dns_zone_id:dns_record_id
 
 # For example
 
-terraform import netbird_dns_zone.example d50lthitvgfc7398k370
+terraform import netbird_dns_record.www d50lthitvgfc7398k370:d50ltu2tvgfc7398k37g
 ```

@@ -2,11 +2,20 @@ package provider
 
 import (
 	"context"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -65,6 +74,71 @@ func Test_dnsZoneAPIToTerraform(t *testing.T) {
 
 		if !reflect.DeepEqual(out, c.expected) {
 			t.Fatalf("Expected:\n%#v\nFound:\n%#v", c.expected, out)
+		}
+	}
+}
+
+func Test_zoneDomain(t *testing.T) {
+	for d, ok := range map[string]bool{
+		"example.com":   true,
+		"lan":           true,
+		"test.local":    true,
+		"example.com.":  false,
+		"*.example.com": false,
+		"-bad.example":  false,
+		"a..b":          false,
+	} {
+		var resp validator.StringResponse
+		zoneDomain{}.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("domain"), ConfigValue: types.StringValue(d)}, &resp)
+		if resp.Diagnostics.HasError() == ok {
+			t.Errorf("%q: expected valid %v, found %v", d, ok, resp.Diagnostics)
+		}
+	}
+}
+
+// Test_dnsZone_groupLookupStaysOnEndpoint: a group ID with path segments is
+
+// Test_dnsZone_planSendsNoRequest: neither a create nor a replacement for a
+// new domain sends a request at plan time; whether the groups exist is the
+// server's to say.
+func Test_dnsZone_planSendsNoRequest(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	r := &DNSZone{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["name"] = tftypes.NewValue(tftypes.String, "z")
+	values["domain"] = tftypes.NewValue(tftypes.String, "new.local")
+	values["distribution_groups"] = tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "g1")})
+	config := tftypes.NewValue(typ, values)
+	// tftypes keeps the map it is given: the prior zone gets its own.
+	old := maps.Clone(values)
+	old["id"] = tftypes.NewValue(tftypes.String, "z1")
+	old["domain"] = tftypes.NewValue(tftypes.String, "old.local")
+	existing := tftypes.NewValue(typ, old)
+	for name, prior := range map[string]tftypes.Value{"create": tftypes.NewValue(typ, nil), "replacement": existing} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: config},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: config},
+			State:  tfsdk.State{Schema: sch.Schema, Raw: prior},
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		if resp.Diagnostics.HasError() || requests != 0 {
+			t.Errorf("%s: expected a plan without requests, found %v after %d requests", name, resp.Diagnostics, requests)
 		}
 	}
 }

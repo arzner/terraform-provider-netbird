@@ -45,7 +45,7 @@ data "netbird_policy" "example" {
 Read-Only:
 
 - `action` (String) Policy Rule Action (accept|drop)
-- `authorized_groups` (Map of List of String) Map of source group IDs to a list of local users authorized for SSH access. Keys must be group IDs present in `sources`. If not set, all local users are permitted. Only applicable when protocol is `netbird-ssh`.
+- `authorized_groups` (Map of List of String) Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set, it has an entry for every group in `sources`, and any other key authorizes its group's users too. Not set, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server is the exception, as it names its user itself. Only applicable when protocol is `netbird-ssh`.
 - `bidirectional` (Boolean) Policy Rule Bidirectional
 - `description` (String) Policy description
 - `destination_resource` (Object) Policy Rule Destination Resource (mutually exclusive with destinations) (see [below for nested schema](#nestedatt--rule--destination_resource))
