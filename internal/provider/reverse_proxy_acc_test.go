@@ -2509,7 +2509,13 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError: regexp.MustCompile(`(?s)Error running apply.*HTTP targets need http or https`),
 			},
 			{
-				// Nothing was written: the same service still has http.
+				// Nothing was written: read before this step's apply could
+				// reconcile the service.
+				PreConfig: func() {
+					if err := onServer("http", true)(nil); err != nil {
+						t.Fatalf("after the refused update: %v", err)
+					}
+				},
 				Config: config("http", true),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
@@ -2521,6 +2527,7 @@ resource "netbird_reverse_proxy_service" %q {
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				Check:            onServer("tcp", false),
 			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }

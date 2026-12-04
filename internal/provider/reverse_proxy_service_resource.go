@@ -1682,8 +1682,10 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if liveMode.ValueString() == "http" && data.Enabled.ValueBool() {
 		// The proxy drops an HTTP service with a tcp or udp target: refuse
 		// it before the write, also when the plan could not check it. A
-		// disabled service is removed from the proxy, which does not read
-		// its targets.
+		// service disabled by this update is removed from the proxy, which
+		// does not read its targets; an already disabled one that changes
+		// is sent to the proxy, which reports the target as an error but
+		// serves nothing, so it is not refused either.
 		if d := httpTargetProtocolProblems(data.Targets, "http"); d.HasError() {
 			resp.Diagnostics.Append(d...)
 			return
@@ -1952,8 +1954,9 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		resp.Diagnostics.Append(hostProblems...)
 		// On a plan against the current service a warning: a -replace
 		// plans against it first with targets ignore_changes may keep, and
-		// the update refuses the write. A disabled service is not served.
-		if plan.Enabled.IsUnknown() || plan.Enabled.ValueBool() {
+		// the update refuses the write. A disabled service is not served,
+		// and one known only at apply is checked by the update.
+		if !plan.Enabled.IsUnknown() && plan.Enabled.ValueBool() {
 			d := httpTargetProtocolProblems(config.Targets, modeKnown)
 			if create {
 				resp.Diagnostics.Append(d...)
