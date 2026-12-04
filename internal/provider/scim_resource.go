@@ -205,6 +205,9 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		// The answer is the integration as it is now. A known planned value
 		// it contradicts fails the apply, naming the attribute, while the
 		// state takes the answer and keeps the new integration and its token.
+		// The filters are mapped against the plan, not the create's answer,
+		// so an answer with the planned elements keeps the configured order.
+		data.GroupPrefixes, data.UserGroupPrefixes = planned.GroupPrefixes, planned.UserGroupPrefixes
 		resp.Diagnostics.Append(scimAPIToTerraform(ctx, updated, &data)...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -222,7 +225,7 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 // scimKeepNote explains the state a failed create leaves: Terraform marks the
 // new integration tainted, and the next apply would replace it.
-const scimKeepNote = " The new integration and its token are kept in the state, marked tainted, so the next apply would replace it with a new token. To keep it, check it in NetBird, run terraform untaint with the resource address, and apply again."
+const scimKeepNote = " The new integration and its token are kept in the state, marked tainted, so the next apply would replace it with a new token. To keep it, check it in NetBird, run terraform untaint with the resource address, and check the next plan before applying it: a provider_name other than configured still replaces the integration, so align the configuration first."
 
 // scimChangedSince lists the attributes with a known planned value that the
 // read differs from.

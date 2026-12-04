@@ -393,7 +393,8 @@ func Test_scim_readPrefix(t *testing.T) {
 
 // The prefix is sent only when the plan changes it. Left out of the
 // configuration, the plan has it unknown and the result takes the answer; a
-// known one not sent (as under ignore_changes) stays as planned.
+// known one not sent (as under ignore_changes) that the answer contradicts
+// fails the apply, with the answer in the state.
 func Test_scim_updatePrefix(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
@@ -518,11 +519,10 @@ func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 	}
 }
 
-// Test_scim_disableKeepsCreatedPrefix: the prefix changes between the create
-// and the disable; a known planned prefix stays as the create returned it.
-// The disable's answer is the integration as it is now: a planned prefix it
-// contradicts fails the apply, while the state keeps the new integration, its
-// token and the answer.
+// Test_scim_disableReportsChangedPrefix: the prefix changes between the
+// create and the disable. The disable's answer is the integration as it is
+// now: a planned prefix it contradicts fails the apply, while the state
+// keeps the new integration, its token and the answer.
 func Test_scim_disableReportsChangedPrefix(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -965,5 +965,46 @@ func Test_scim_noEnableOnDifferentProvider(t *testing.T) {
 	}
 	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "provider_name") {
 		t.Fatalf("expected an error naming provider_name, found %v", create.Diagnostics)
+	}
+}
+
+// Test_scim_disableMapsAgainstPlan: the create's answer lacks a planned
+// filter that the disable's answer has; the disable's answer is mapped
+// against the plan, so it keeps the configured order and the create
+// succeeds.
+func Test_scim_disableMapsAgainstPlan(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		groups, enabled, token := `["z"]`, true, "full-token"
+		if r.Method == http.MethodPut {
+			groups, enabled, token = `["z","a"]`, false, "nbs_****"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":7,"provider":"okta","prefix":"p","enabled":%t,"group_prefixes":%s,"user_group_prefixes":[],"auth_token":%q,"last_synced_at":"2026-01-01T00:00:00Z"}`, enabled, groups, token)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "p"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, false),
+		"group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+			tftypes.NewValue(tftypes.String, "z"), tftypes.NewValue(tftypes.String, "a"),
+		}),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if create.Diagnostics.HasError() {
+		t.Fatal(create.Diagnostics)
+	}
+	var got ScimModel
+	if d := create.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	want, _ := types.ListValueFrom(ctx, types.StringType, []string{"z", "a"})
+	if !got.GroupPrefixes.Equal(want) {
+		t.Errorf("expected the configured order [z a], found %v", got.GroupPrefixes)
 	}
 }

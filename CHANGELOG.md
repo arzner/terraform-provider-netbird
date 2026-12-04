@@ -91,10 +91,11 @@ it is based on.
   A configured `enabled` the new integration does not have is applied (the create request has no
   `enabled`, so an update follows the create; it does not turn the integration on when the
   create's answer already differs from the plan otherwise); when the new integration has another
-  provider, prefix, `enabled`, filters or connector than planned, the apply fails naming them and keeps the
-  integration and its token in the state, marked tainted: run `terraform untaint` to keep it, as
-  the next apply would otherwise replace it with a new token. A prefix change no longer plans the
-  token as unknown. An update sends only the attributes the plan
+  provider, prefix, `enabled`, filters or connector than planned, the apply fails naming them
+  and keeps the integration and its token in the state, marked tainted, as the next apply would
+  otherwise replace it with a new token: run `terraform untaint` to keep it and check the next
+  plan, since another provider still replaces it until the configuration matches. A prefix
+  change no longer plans the token as unknown. An update sends only the attributes the plan
   changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
   since, and an answer that differs from the plan fails the apply with the answer in the state;
   a left-out `connector_id` takes the answer. A null element in `group_prefixes` or
