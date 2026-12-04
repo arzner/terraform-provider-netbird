@@ -491,31 +491,44 @@ func Test_scim_enableOnCreate(t *testing.T) {
 }
 
 // Test_scim_updateKeepsNullPrefix: state from before the prefix was read
-// holds null, and an update must return the planned null.
+// holds null, and an update changes enabled. Left out of the configuration,
+// the plan has the prefix unknown and the state takes the server's; kept
+// null by ignore_changes, the state keeps the planned null.
 func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 	ctx := context.Background()
 	r, stop := scimStub(t, "server-prefix", false)
 	defer stop()
 	var sch resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &sch)
-	v := scimValue(t, sch, map[string]tftypes.Value{
-		"id":            tftypes.NewValue(tftypes.String, "7"),
-		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
-		"enabled":       tftypes.NewValue(tftypes.Bool, true),
-		"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
-	})
-	state := tfsdk.State{Schema: sch.Schema, Raw: v}
-	resp := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: v}, Config: tfsdk.Config{Schema: sch.Schema, Raw: v}, State: state}, &resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatal(resp.Diagnostics)
-	}
-	var got ScimModel
-	if d := resp.State.Get(ctx, &got); d.HasError() {
-		t.Fatal(d)
-	}
-	if !got.Prefix.IsNull() {
-		t.Errorf("expected the planned null prefix, found %v", got.Prefix)
+	for name, tc := range map[string]struct {
+		planned tftypes.Value
+		want    types.String
+	}{
+		"left out":       {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), types.StringValue("server-prefix")},
+		"ignore_changes": {tftypes.NewValue(tftypes.String, nil), types.StringNull()},
+	} {
+		set := map[string]tftypes.Value{
+			"id":            tftypes.NewValue(tftypes.String, "7"),
+			"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+			"enabled":       tftypes.NewValue(tftypes.Bool, false),
+			"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
+		}
+		state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
+		set["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		set["prefix"] = tc.planned
+		plan := scimValue(t, sch, set)
+		resp := resource.UpdateResponse{State: state}
+		r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}, State: state}, &resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: %v", name, resp.Diagnostics)
+		}
+		var got ScimModel
+		if d := resp.State.Get(ctx, &got); d.HasError() {
+			t.Fatal(d)
+		}
+		if !got.Prefix.Equal(tc.want) {
+			t.Errorf("%s: expected prefix %v, found %v", name, tc.want, got.Prefix)
+		}
 	}
 }
 
@@ -963,7 +976,9 @@ func Test_scim_noEnableOnDifferentProvider(t *testing.T) {
 	if puts != 0 {
 		t.Errorf("expected no update enabling the integration, found %d", puts)
 	}
-	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "provider_name") {
+	// The list of differences, not the recovery note, which names
+	// provider_name too.
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "planned for provider_name") {
 		t.Fatalf("expected an error naming provider_name, found %v", create.Diagnostics)
 	}
 }
