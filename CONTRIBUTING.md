@@ -15,8 +15,9 @@ Coding conventions, the test rules and the review checklist are in
 3. **Pull request.** One pull request per purpose, with the PR template filled
    in, against `main`. When a change cannot be small, agree the split in the
    issue first and open the parts one after another: each part is opened
-   against `main` once the part before it is merged, so no pull request is
-   based on another one's branch. Reference the issue with `Refs #N`, and use
+   against `main` once the part before it is merged, from a new branch cut
+   from the updated `main`, so no pull request is based on another one's
+   branch. Reference the issue with `Refs #N`, and use
    `Closes #N` only in the pull request that finishes it. Push fixes as new
    commits rather than rewriting a branch under review.
 4. **CI.** The pull request must pass the checks the `main` ruleset requires:
@@ -71,7 +72,7 @@ Coding conventions, the test rules and the review checklist are in
 | `upstream` | Tracks or ports an upstream issue or pull request. |
 | `needs-decision` | Waits for the owner to choose between options stated in the issue. |
 | `blocked-by-server` | Waits for a NetBird server fix. The issue names the server versions and source it was checked against, what the provider does meanwhile and what to change once the fix ships; it is re-checked on every NetBird version bump and kept open until then. |
-| `netbird-latest` | Opened by the daily run when the acceptance suite fails against the newest NetBird release; the run closes it once the suite passes or `go.mod` pins that release. |
+| `netbird-latest` | Opened by the daily run when the acceptance suite fails against the newest NetBird release. The run closes every open issue with this label once the suite passes against the newest release or `go.mod` pins it. |
 
 Labels go on issues; a pull request links its issue instead. GitHub's default
 labels (`duplicate`, `invalid`, `wontfix`, `question`, `help wanted`,
