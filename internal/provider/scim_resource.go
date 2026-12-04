@@ -231,7 +231,7 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 // scimKeepNote explains the state a failed create leaves: Terraform marks the
 // new integration tainted, and the next apply would replace it.
-const scimKeepNote = " The new integration and its token are kept in the state, marked tainted, so the next apply would replace it with a new token. To keep it, check it in NetBird, run terraform untaint with the resource address, and check the next plan before applying it: a provider_name other than configured still replaces the integration, so align the configuration first."
+const scimKeepNote = " The new integration and its token are kept in the state, marked tainted, so the next apply would replace it with a new token. To keep it, check it in NetBird, run terraform untaint with the resource address, and check the next plan before applying it: a provider_name other than configured still replaces the integration, so align the configuration first. Create-time provisioners did not run for it; do their work separately."
 
 // scimChangedSince lists the attributes with a known planned value that the
 // read differs from.
@@ -265,7 +265,8 @@ func (r *Scim) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 	scim, err := r.client.SCIM.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		// By status: the server's message is "Not found".
+		if netbird.IsNotFound(err) || strings.Contains(err.Error(), "not found") {
 			resp.State.RemoveResource(ctx)
 			return
 		}

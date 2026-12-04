@@ -94,8 +94,9 @@ it is based on.
   provider, prefix, `enabled`, filters or connector than planned, the apply fails naming them
   and keeps the integration and its token in the state, marked tainted, as the next apply would
   otherwise replace it with a new token: run `terraform untaint` to keep it and check the next
-  plan, since another provider still replaces it until the configuration matches. A prefix
-  change no longer plans the token as unknown. An update sends only the attributes the plan
+  plan, since another provider still replaces it until the configuration matches (create-time
+  provisioners did not run for it). A refresh now drops an integration NetBird answers with 404
+  "Not found", which it kept before. A prefix change no longer plans the token as unknown. An update sends only the attributes the plan
   changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
   since, and an answer that differs from the plan fails the apply with the answer in the state;
   a left-out `connector_id` takes the answer. A null element in `group_prefixes` or

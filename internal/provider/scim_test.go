@@ -496,8 +496,16 @@ func Test_scim_enableOnCreate(t *testing.T) {
 // so the plan has it unknown and the state takes the server's.
 func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 	ctx := context.Background()
-	r, stop := scimStub(t, "server-prefix", false)
-	defer stop()
+	var put map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_ = json.NewDecoder(r.Body).Decode(&put)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"server-prefix","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
 	var sch resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &sch)
 	for name, tc := range map[string]struct {
@@ -527,6 +535,10 @@ func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 		}
 		if !got.Prefix.Equal(tc.want) {
 			t.Errorf("%s: expected prefix %v, found %v", name, tc.want, got.Prefix)
+		}
+		// Only enabled is sent, not a prefix that would clear the server's.
+		if !reflect.DeepEqual(put, map[string]any{"enabled": true}) {
+			t.Errorf("%s: expected the update to send only enabled, found %v", name, put)
 		}
 	}
 }
@@ -1055,5 +1067,30 @@ func Test_scim_disableFailureNamesDifferences(t *testing.T) {
 	detail := create.Diagnostics.Errors()[0].Detail()
 	if !strings.Contains(detail, "refused") || !strings.Contains(detail, "planned for enabled, group_prefixes") {
 		t.Errorf("expected the refusal and the differences, found %q", detail)
+	}
+}
+
+// Test_scim_readGone: the server answers a deleted integration with 404 and
+// "Not found"; the read drops it from the state, as after a failed create
+// whose integration was deleted since.
+func Test_scim_readGone(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"Not found","code":404}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	state := scimValue(t, sch, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, "7")})
+	resp := resource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
+	r.Read(ctx, resource.ReadRequest{State: tfsdk.State{Schema: sch.Schema, Raw: state}}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Errorf("expected the integration removed from the state, found %v", resp.State.Raw)
 	}
 }
