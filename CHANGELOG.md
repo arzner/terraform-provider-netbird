@@ -103,7 +103,8 @@ it is based on.
   source show the assigned port, and an update that does not configure the assigned port itself
   (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's
   assignment. A stored `""` mode that `ignore_changes` keeps no longer
-  fails an update (#77).
+  fails an update (#77). On NetBird v0.84.1 and v0.83.2 an update through the API makes a service
+  created by `netbird expose` permanent, also with this fix (#123).
 - `netbird_scim`: `prefix` is read from the server, so a change outside Terraform shows and an
   import has it (the data source has it too). A change of `prefix` is made in place instead of
   replacing the integration, so it keeps its ID and the token the identity provider uses.

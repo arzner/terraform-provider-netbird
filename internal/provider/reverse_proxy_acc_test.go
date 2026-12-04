@@ -2287,6 +2287,14 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError: regexp.MustCompile(`TLS needs a listen port`),
 			},
 			{
+				// The server turns every L4 target on: a disabled one on a new
+				// TCP service is refused at plan time.
+				Config: strings.Replace(config(`mode = "tcp"`, "listen_port = 0", "tcp"),
+					"port        = 8080", "port        = 8080\n    enabled     = false", 1),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`L4 targets are always enabled`),
+			},
+			{
 				// A TLS service with its port is created as configured.
 				Config: config(`mode = "tls"`, "listen_port = 15444", "tcp"),
 				Check: resource.ComposeAggregateTestCheckFunc(
