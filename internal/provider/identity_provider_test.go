@@ -166,15 +166,15 @@ func Test_identityProviderTypes(t *testing.T) {
 	// the types are exactly the cases; any other shape fails here to be read
 	// again.
 	body := isValid.Body.List
-	sw, ok := ast.Stmt(nil), false
-	if len(body) == 2 {
-		sw, ok = body[0].(*ast.SwitchStmt)
+	var sw *ast.SwitchStmt
+	if len(body) == 2 && testReturns(body[1], "false") {
+		sw, _ = body[0].(*ast.SwitchStmt)
 	}
-	if !ok || !testReturns(body[1], "false") {
+	if sw == nil {
 		t.Fatalf("IsValid in %s is no longer a switch followed by return false", file)
 	}
 	var server []string
-	for _, st := range sw.(*ast.SwitchStmt).Body.List {
+	for _, st := range sw.Body.List {
 		clause, ok := st.(*ast.CaseClause)
 		if !ok || len(clause.List) == 0 || len(clause.Body) != 1 || !testReturns(clause.Body[0], "true") {
 			t.Fatalf("IsValid in %s has a clause other than case ...: return true", file)
