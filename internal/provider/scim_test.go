@@ -7,6 +7,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -377,6 +378,15 @@ func Test_scim_readPrefix(t *testing.T) {
 		if got.Prefix.ValueString() != "server-prefix" {
 			t.Errorf("%s: expected the server's prefix, found %v", name, got.Prefix)
 		}
+		// The API returns the token masked: a refresh keeps the full one from
+		// state, and an import, which has none, leaves it null.
+		wantToken := types.StringValue("full-token")
+		if name == "import" {
+			wantToken = types.StringNull()
+		}
+		if !got.AuthToken.Equal(wantToken) {
+			t.Errorf("%s: expected auth_token %v, found %v", name, wantToken, got.AuthToken)
+		}
 	}
 }
 
@@ -740,8 +750,25 @@ func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	}
 	// The token stays as it is through an update, so the plan must not
 	// show it unknown (which would replace anything depending on it).
-	if token, ok := sch.Schema.Attributes["auth_token"].(rschema.StringAttribute); !ok || len(token.PlanModifiers) != 1 {
-		t.Errorf("expected UseStateForUnknown on auth_token")
+	token, ok := sch.Schema.Attributes["auth_token"].(rschema.StringAttribute)
+	if !ok || len(token.PlanModifiers) != 1 {
+		t.Fatalf("expected one plan modifier on auth_token")
+	}
+	// An update: there is prior state.
+	prior := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, map[string]tftypes.Value{
+		"id":         tftypes.NewValue(tftypes.String, "7"),
+		"auth_token": tftypes.NewValue(tftypes.String, "full-token"),
+	})}
+	req := planmodifier.StringRequest{
+		State:       prior,
+		StateValue:  types.StringValue("full-token"),
+		PlanValue:   types.StringUnknown(),
+		ConfigValue: types.StringNull(),
+	}
+	resp := planmodifier.StringResponse{PlanValue: req.PlanValue}
+	token.PlanModifiers[0].PlanModifyString(context.Background(), req, &resp)
+	if !resp.PlanValue.Equal(types.StringValue("full-token")) || resp.RequiresReplace {
+		t.Errorf("expected the token planned from state without a replacement, found %v (replace %v)", resp.PlanValue, resp.RequiresReplace)
 	}
 }
 
