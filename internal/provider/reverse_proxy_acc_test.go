@@ -2105,7 +2105,7 @@ resource "netbird_reverse_proxy_service" %q {
 				// from state the plan warns (a -replace would create an HTTP
 				// service), and the update refuses it before writing.
 				Config:      config("", 5002, "enabled = false"),
-				ExpectError: regexp.MustCompile(`L4 targets are always enabled`),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*L4 targets are always enabled`),
 			},
 			{
 				Config: config("", 5002, ""),
@@ -2203,11 +2203,32 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{
+				// The import reads the assigned port; everything else matches.
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"listen_port"},
+			},
+			{
 				ResourceName: rNameFull,
 				ImportState:  true,
 				ImportStateCheck: func(states []*terraform.InstanceState) error {
-					if len(states) != 1 || states[0].Attributes["listen_port"] != fmt.Sprint(assigned) {
+					if len(states) != 1 || states[0].Attributes["listen_port"] != fmt.Sprint(assigned) || states[0].Attributes["port_auto_assigned"] != "true" {
 						return fmt.Errorf("expected the import to read the assigned port %d, found %+v", assigned, states)
+					}
+					return nil
+				},
+			},
+			{
+				// The data source shows the assigned port too.
+				Config: config(rName+"-renamed") + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "read" {
+  id = %s.id
+}`, rNameFull),
+				Check: func(s *terraform.State) error {
+					got := s.RootModule().Resources["data.netbird_reverse_proxy_service.read"].Primary.Attributes["listen_port"]
+					if got != fmt.Sprint(assigned) {
+						return fmt.Errorf("expected the data source to show port %d, found %s", assigned, got)
 					}
 					return nil
 				},

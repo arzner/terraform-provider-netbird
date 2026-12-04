@@ -90,10 +90,12 @@ it is based on.
   and sent, where a request without one was validated as a change to HTTP and refused; a TLS
   service left without `listen_port` sends its current port, which the server requires on every
   TLS request. A mode change is a plan warning and the update stops before writing, since the
-  server does not change the mode of a service. A disabled target on a service whose L4 mode
-  comes only from state is a plan warning, so `-replace` can plan, and the update refuses it.
-  `listen_port = 0` (auto-assignment) stays 0 in the state, where the assigned port made every
-  apply fail as inconsistent; an import and the data source show the assigned port. A stored
+  server does not change the mode of a service. A disabled target on an existing L4 service is
+  a plan warning, so `-replace` can plan, and the update refuses it; a TLS service is created
+  only with a nonzero `listen_port`, so a replacement does not delete the current service
+  first. `listen_port = 0` (auto-assignment) stays 0 in the state, where the assigned port made
+  every apply fail as inconsistent; an import and the data source show the assigned port, and an
+  update keeps the server's assignment. A stored
   `""` mode that `ignore_changes` keeps no longer fails an update (#77).
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration

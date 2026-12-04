@@ -283,7 +283,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"listen_port": schema.Int64Attribute{
-				MarkdownDescription: "Port the proxy listens on (L4/TLS only). Set to 0 for auto-assignment: the state keeps 0, `port_auto_assigned` is true, and the data source shows the assigned port; on an existing service, 0 keeps its current port. Left out, an existing service keeps its port.",
+				MarkdownDescription: "Port the proxy listens on (L4/TLS only). Set to 0 on a new TCP or UDP service for auto-assignment: the state keeps 0, `port_auto_assigned` is true, and the data source shows the assigned port. On an existing service, 0 keeps its current port and assignment. A TLS service needs a nonzero port. Left out, an existing service keeps its port.",
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.Int64{int64validator.Between(0, 65535)},
@@ -1655,6 +1655,13 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			resp.Diagnostics.Append(directUpstreamWarnings(config.Targets, string(*live.Mode))...)
 		}
 	}
+	if serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
+		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" {
+		// The current auto-assigned port (as ignore_changes plans it): the
+		// server keeps the assignment flag only for 0, which keeps the port.
+		zero := 0
+		serviceReq.ListenPort = &zero
+	}
 	if serviceReq.ListenPort == nil && liveMode.ValueString() == "tls" && live.ListenPort != nil {
 		// The server requires listen_port on every TLS request; a left-out
 		// one is the current port.
@@ -1842,13 +1849,21 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		// and v0.82.1), so a disabled one would be written enabled. With
 		// the mode changing, the update stops anyway and a replacement's
 		// create plan checks its own targets.
-		// A mode only from state may be a -replace, whose new service
-		// defaults to HTTP: a warning then, and the update refuses it.
-		if d := l4DisabledTargetProblems(config.Targets); !create && config.Mode.IsNull() {
+		// A plan against the current service may be a -replace, whose new
+		// service has the configured mode (ignore_changes shows the stored
+		// one here): a warning then, and the update refuses it.
+		if d := l4DisabledTargetProblems(config.Targets); !create {
 			resp.Diagnostics.Append(inPlaceOnly(d)...)
 		} else {
 			resp.Diagnostics.Append(d...)
 		}
+	}
+	if create && modeKnown == "tls" && !config.ListenPort.IsUnknown() && (config.ListenPort.IsNull() || config.ListenPort.ValueInt64() == 0) {
+		// The server requires a TLS port and assigns none (validateTLSMode, v0.84.1
+		// and v0.83.2); refusing it here keeps a -replace from deleting the
+		// current service first.
+		resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
+			"A TLS service needs a nonzero listen_port; NetBird does not assign one.")
 	}
 	private := !plan.Private.IsUnknown() && plan.Private.ValueBool()
 	var existing []ReverseProxyServiceTargetModel

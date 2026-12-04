@@ -1165,9 +1165,10 @@ func Test_reconcileOptions_legacyDirectUpstream(t *testing.T) {
 	}
 }
 
-// A disabled target on a service whose L4 mode comes only from state is a
-// warning at plan time, since -replace plans against the current service
-// first and the new one defaults to HTTP; a configured L4 mode refuses it.
+// A disabled target on an L4 service is a warning on a plan against the
+// current service, since -replace plans that first and the new service may
+// be HTTP (ignore_changes shows the stored mode as configured); the update
+// refuses it. A create plan refuses it.
 func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
 	ctx := context.Background()
 	r := &ReverseProxyService{}
@@ -1203,17 +1204,20 @@ func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
 	tcp := tftypes.NewValue(tftypes.String, "tcp")
 	// A rename: the plan writes.
 	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	none := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
 	for name, tc := range map[string]struct {
 		config    tftypes.Value
+		state     tfsdk.State
 		wantError bool
 	}{
-		"mode from state": {tftypes.NewValue(tftypes.String, nil), false},
-		"mode configured": {tcp, true},
+		"mode from state": {tftypes.NewValue(tftypes.String, nil), state, false},
+		"mode configured": {tcp, state, false},
+		"create":          {tcp, none, true},
 	} {
 		req := resource.ModifyPlanRequest{
 			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
 			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
-			State:  state,
+			State:  tc.state,
 		}
 		resp := resource.ModifyPlanResponse{Plan: req.Plan}
 		r.ModifyPlan(ctx, req, &resp)
@@ -1225,6 +1229,53 @@ func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
 		}
 		if !found || resp.Diagnostics.HasError() != tc.wantError {
 			t.Errorf("%s: expected the target problem (error %v), found %v", name, tc.wantError, resp.Diagnostics)
+		}
+	}
+}
+
+// A TLS service is created only with a nonzero listen port: NetBird assigns
+// none, and refusing it at plan time keeps a -replace from deleting the
+// current service first.
+func Test_reverseProxyService_tlsCreateNeedsPort(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	for name, tc := range map[string]struct {
+		port      tftypes.Value
+		wantError bool
+	}{
+		"omitted": {tftypes.NewValue(tftypes.Number, nil), true},
+		"zero":    {tftypes.NewValue(tftypes.Number, 0), true},
+		"set":     {tftypes.NewValue(tftypes.Number, 15443), false},
+	} {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["mode"] = tftypes.NewValue(tftypes.String, "tls")
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["listen_port"] = tc.port
+		v := tftypes.NewValue(typ, values)
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: v},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: v},
+			State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		found := false
+		for _, d := range resp.Diagnostics.Errors() {
+			if d.Summary() == "TLS needs a listen port" {
+				found = true
+			}
+		}
+		if found != tc.wantError {
+			t.Errorf("%s: expected the TLS port error %v, found %v", name, tc.wantError, resp.Diagnostics)
 		}
 	}
 }
