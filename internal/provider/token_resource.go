@@ -255,7 +255,7 @@ func (r *Token) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 	}
 
 	err := r.client.Tokens.Delete(ctx, data.UserID.ValueString(), data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting Token", err.Error())
 	}
 }

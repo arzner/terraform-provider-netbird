@@ -64,9 +64,9 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 				Required:            true,
 			},
 			"type": schema.StringAttribute{
-				MarkdownDescription: "Type of identity provider (entra, google, microsoft, oidc, okta, pocketid, zitadel)",
+				MarkdownDescription: "Type of identity provider (adfs, authentik, entra, google, keycloak, microsoft, oidc, okta, pocketid, zitadel). A change is sent in place, and NetBird refuses to change the type of an existing provider: to change it, replace the resource (`terraform apply -replace=netbird_identity_provider.example`, with its address), which deletes the provider and creates one with a new ID. The user IDs NetBird gets through a provider include its ID, so users who signed in through the old one come back as new users.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.OneOf("entra", "google", "microsoft", "oidc", "okta", "pocketid", "zitadel")},
+				Validators:          []validator.String{stringvalidator.OneOf(identityProviderTypes...)},
 			},
 			"client_id": schema.StringAttribute{
 				MarkdownDescription: "OAuth2 client ID",
@@ -199,7 +199,7 @@ func (r *IdentityProvider) Delete(ctx context.Context, req resource.DeleteReques
 	}
 
 	err := r.client.IdentityProviders.Delete(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting Identity Provider", err.Error())
 	}
 }
@@ -207,3 +207,8 @@ func (r *IdentityProvider) Delete(ctx context.Context, req resource.DeleteReques
 func (r *IdentityProvider) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }
+
+// identityProviderTypes are the types the management server accepts
+// (IdentityProviderType.IsValid, v0.84.1 and v0.83.2). Test_identityProviderTypes checks
+// them against the server source at the pinned version.
+var identityProviderTypes = []string{"adfs", "authentik", "entra", "google", "keycloak", "microsoft", "oidc", "okta", "pocketid", "zitadel"}

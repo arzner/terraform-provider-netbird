@@ -20,10 +20,13 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
@@ -57,6 +60,17 @@ func dsCase(t *testing.T, config string, check resource.TestCheckFunc) {
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps:                    []resource.TestStep{{Config: config, Check: check}},
+	})
+}
+
+// dsCaseState is dsCase with typed state checks, which tell an empty list
+// from a null one.
+func dsCaseState(t *testing.T, config string, checks ...statecheck.StateCheck) {
+	t.Helper()
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps:                    []resource.TestStep{{Config: config, ConfigStateChecks: checks}},
 	})
 }
 
@@ -196,7 +210,11 @@ data "netbird_peer" "p" {
 			if p.Ipv6 == nil {
 				return fmt.Errorf("peer1 has no IPv6 address")
 			}
-			return resource.TestCheckResourceAttr("data.netbird_peer.p", "ipv6", *p.Ipv6)(s)
+			return resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr("data.netbird_peer.p", "ipv6", *p.Ipv6),
+				resource.TestCheckResourceAttr("data.netbird_peer.p", "created_at", p.CreatedAt.UTC().Format(time.RFC3339Nano)),
+				resource.TestCheckResourceAttr("data.netbird_peer.p", "ephemeral", strconv.FormatBool(p.Ephemeral)),
+			)(s)
 		},
 	))
 }
@@ -276,5 +294,5 @@ func Test_Scim_DataSource(t *testing.T) {
 	rName := "scim" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	cfg := testScimResource(rName, "azure", `"azure-scim"`, `null`, `["eng"]`, `["users"]`)
 	dsCase(t, cfg+dataSourceByID("scim", rName),
-		samePair("scim", rName, "provider_name", "enabled"))
+		samePair("scim", rName, "provider_name", "enabled", "prefix", "group_prefixes.#", "group_prefixes.0"))
 }

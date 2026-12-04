@@ -109,7 +109,7 @@ Read-Only:
 Read-Only:
 
 - `enabled` (Boolean)
-- `password` (String, Sensitive)
+- `password` (String, Sensitive) Always null: the API does not return it. Whether the method is on is in `enabled`.
 
 
 <a id="nestedatt--auth--pin_auth"></a>
@@ -118,7 +118,7 @@ Read-Only:
 Read-Only:
 
 - `enabled` (Boolean)
-- `pin` (String, Sensitive)
+- `pin` (String, Sensitive) Always null: the API does not return it. Whether the method is on is in `enabled`.
 
 
 

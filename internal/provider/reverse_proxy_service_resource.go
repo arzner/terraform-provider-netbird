@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -428,8 +429,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"password": schema.StringAttribute{
-								Optional:  true,
-								Sensitive: true,
+								MarkdownDescription: "The API does not return it, so an import and the data source read null; after an import, leave it out, as `\"\"` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.",
+								Optional:            true,
+								Sensitive:           true,
 							},
 						},
 					},
@@ -441,8 +443,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"pin": schema.StringAttribute{
-								Optional:  true,
-								Sensitive: true,
+								MarkdownDescription: "The API does not return it, so an import and the data source read null; after an import, leave it out, as `\"\"` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.",
+								Optional:            true,
+								Sensitive:           true,
 							},
 						},
 					},
@@ -732,7 +735,7 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	if svc.Auth.PasswordAuth != nil {
 		authModel.PasswordAuth, d = types.ObjectValueFrom(ctx, ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, ReverseProxyPasswordAuthModel{
 			Enabled:  types.BoolValue(svc.Auth.PasswordAuth.Enabled),
-			Password: types.StringValue(svc.Auth.PasswordAuth.Password),
+			Password: redactedSecretAPIToTerraform(svc.Auth.PasswordAuth.Password),
 		})
 		ret.Append(d...)
 	} else {
@@ -742,7 +745,7 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	if svc.Auth.PinAuth != nil {
 		authModel.PinAuth, d = types.ObjectValueFrom(ctx, ReverseProxyPinAuthModel{}.TFType().AttrTypes, ReverseProxyPinAuthModel{
 			Enabled: types.BoolValue(svc.Auth.PinAuth.Enabled),
-			Pin:     types.StringValue(svc.Auth.PinAuth.Pin),
+			Pin:     redactedSecretAPIToTerraform(svc.Auth.PinAuth.Pin),
 		})
 		ret.Append(d...)
 	} else {
@@ -834,8 +837,24 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	return ret
 }
 
-// preserveAuthSecrets copies sensitive auth fields (password, pin) from prior state/plan
-// into the current model since the API redacts these values on read.
+// redactedSecretAPIToTerraform maps the blank the API returns for a secret to
+// null, so an import matches a configuration that omits the secret; read as
+// "", the import planned an update to null. A prior value, including a
+// configured "", is put back by preserveAuthSecrets; so a "" stored by an
+// earlier version of the provider plans one update to null. That update
+// sends a blank, which keeps the server's secret only when the method is
+// enabled both on the server and in the request.
+func redactedSecretAPIToTerraform(secret string) types.String {
+	if secret == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(secret)
+}
+
+// preserveAuthSecrets copies sensitive auth fields (password, pin, header auth
+// values) from prior state/plan into the current model, since the API never
+// returns them. A header value is required in the configuration and stays a
+// blank string when there is no prior value.
 // It also preserves the structure of optional auth blocks (like link_auth) that the API
 // may not return when disabled, ensuring state matches plan.
 func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, diag.Diagnostics) {
@@ -910,7 +929,8 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 
 // preserveTargetPlanValues keeps the user's planned host/path/options values in targets
 // since the API may override them (e.g. resolving host from the peer's IP).
-// Targets are matched by target_id to handle potential reordering by the API.
+// Targets are matched as matchPlanTargets does, and keep the planned or
+// stored order when all of them pair.
 func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types.List) (types.List, diag.Diagnostics) {
 	var ret diag.Diagnostics
 
@@ -925,19 +945,30 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 		return apiTargets, ret
 	}
 
-	matches := matchPlanTargets(planModels, apiModels)
+	// The server loads targets without an order. When its targets are the
+	// planned or stored ones, each meaning the same as its counterpart, they
+	// pair exactly, and keep the planned order unless that order changes
+	// which target serves a path, a change in routing. Otherwise a target was
+	// added, removed or changed, and the API order stands with the change.
+	matches := matchPlanTargetIndexes(planModels, apiModels)
+	reorder := false
+	if perm, ok := sameTargets(planModels, apiModels); ok {
+		matches, reorder = perm, !swapsRouting(apiModels, perm)
+	}
 	for i, apiModel := range apiModels {
-		planModel, ok := matches[i]
+		j, ok := matches[i]
 		if !ok {
 			continue
 		}
+		planModel := planModels[j]
 		// For peer, host and domain targets the server reports the address it
 		// looked up, not the configured one; subnet and cluster targets keep
 		// theirs, so the server's value stands and a change shows.
 		if !planModel.Host.IsNull() && !planModel.Host.IsUnknown() && serverResolvesHost(apiModel.TargetType.ValueString()) {
 			apiModels[i].Host = planModel.Host
 		}
-		if !planModel.Path.IsNull() && !planModel.Path.IsUnknown() {
+		// The planned spelling of the path, where it routes the same.
+		if !planModel.Path.IsNull() && !planModel.Path.IsUnknown() && routePath(planModel.Path) == routePath(apiModel.Path) {
 			apiModels[i].Path = planModel.Path
 		}
 		if !planModel.Options.IsNull() && !planModel.Options.IsUnknown() {
@@ -947,9 +978,125 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 		}
 	}
 
+	if reorder {
+		ordered := make([]ReverseProxyServiceTargetModel, len(apiModels))
+		for i, j := range matches {
+			ordered[j] = apiModels[i]
+		}
+		apiModels = ordered
+	}
+
 	result, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), apiModels)
 	ret.Append(d...)
 	return result, ret
+}
+
+// routePath is the path a target routes as: the server's "/" for a target
+// without one. An explicit "" is a path of its own to the proxy.
+func routePath(p types.String) string {
+	if p.IsNull() {
+		return "/"
+	}
+	return p.ValueString()
+}
+
+// sameTargets pairs each API target with a planned one that means the same
+// (API index to planned index), taking planned targets in order and, among
+// equal API targets, the first one left. It reports false unless every
+// target on both sides pairs.
+func sameTargets(planned, live []ReverseProxyServiceTargetModel) (map[int]int, bool) {
+	if len(planned) != len(live) {
+		return nil, false
+	}
+	out := map[int]int{}
+	taken := make([]bool, len(live))
+	for j, p := range planned {
+		found := false
+		for i, l := range live {
+			if !taken[i] && sameTarget(p, l) {
+				out[i], taken[i], found = j, true, true
+				break
+			}
+		}
+		if !found {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// sameTarget reports whether an API target is the planned one: every field
+// the plan knows means what the server has. A host the server looks up and
+// a value the plan does not know yet are not compared.
+func sameTarget(p, l ReverseProxyServiceTargetModel) bool {
+	known := func(v attr.Value) bool { return !v.IsNull() && !v.IsUnknown() }
+	if !p.TargetId.Equal(l.TargetId) || !p.TargetType.Equal(l.TargetType) || !p.Port.Equal(l.Port) || !p.Protocol.Equal(l.Protocol) {
+		return false
+	}
+	if !p.Path.IsUnknown() && routePath(p.Path) != routePath(l.Path) {
+		return false
+	}
+	if known(p.Enabled) && !p.Enabled.Equal(l.Enabled) {
+		return false
+	}
+	if known(p.AccessAction) && !p.AccessAction.Equal(l.AccessAction) {
+		return false
+	}
+	if known(p.Host) && !serverResolvesHost(l.TargetType.ValueString()) && !p.Host.Equal(l.Host) {
+		return false
+	}
+	switch {
+	case p.Options.IsUnknown():
+		return true
+	case p.Options.IsNull():
+		return l.Options.IsNull()
+	}
+	return sameOptions(p.Options, l.Options)
+}
+
+// served is a target as the proxy uses it: port 0 is the protocol's
+// default port.
+func served(t ReverseProxyServiceTargetModel) ReverseProxyServiceTargetModel {
+	if t.Port.ValueInt64() == 0 {
+		switch t.Protocol.ValueString() {
+		case "http":
+			t.Port = types.Int64Value(80)
+		case "https":
+			t.Port = types.Int64Value(443)
+		}
+	}
+	return t
+}
+
+// swapsRouting reports whether putting API targets in their planned order
+// (perm: API index to planned index) changes which target serves a path.
+// NetBird routes a path to the last enabled target listed for it; equal
+// targets serve alike.
+func swapsRouting(live []ReverseProxyServiceTargetModel, perm map[int]int) bool {
+	serving := func(position func(i int) int) map[string]int {
+		last, at := map[string]int{}, map[string]int{}
+		for i, l := range live {
+			if !l.Enabled.ValueBool() {
+				continue
+			}
+			k := routePath(l.Path)
+			if p, ok := at[k]; !ok || position(i) > p {
+				at[k], last[k] = position(i), i
+			}
+		}
+		return last
+	}
+	before, after := serving(func(i int) int { return i }), serving(func(i int) int { return perm[i] })
+	if len(before) != len(after) {
+		return true
+	}
+	for k, i := range before {
+		j, ok := after[k]
+		if !ok || !reflect.DeepEqual(served(live[i]), served(live[j])) {
+			return true
+		}
+	}
+	return false
 }
 
 // serverResolvesHost reports whether NetBird replaces a target's host with
@@ -974,6 +1121,16 @@ func serverResolvesHost(targetType string) bool {
 // so a change made outside Terraform (a moved path, a removed target) shows
 // in the next plan.
 func matchPlanTargets(planned, live []ReverseProxyServiceTargetModel) map[int]ReverseProxyServiceTargetModel {
+	out := map[int]ReverseProxyServiceTargetModel{}
+	for i, j := range matchPlanTargetIndexes(planned, live) {
+		out[i] = planned[j]
+	}
+	return out
+}
+
+// matchPlanTargetIndexes is matchPlanTargets by index: API target index to
+// planned target index.
+func matchPlanTargetIndexes(planned, live []ReverseProxyServiceTargetModel) map[int]int {
 	samePath := func(p, l ReverseProxyServiceTargetModel) bool {
 		return !p.Path.IsUnknown() && targetLocation(p.Path) == targetLocation(l.Path)
 	}
@@ -987,7 +1144,7 @@ func matchPlanTargets(planned, live []ReverseProxyServiceTargetModel) map[int]Re
 	sameHost := func(p, l ReverseProxyServiceTargetModel) bool {
 		return !p.Host.IsNull() && !p.Host.IsUnknown() && p.Host.Equal(l.Host)
 	}
-	out := map[int]ReverseProxyServiceTargetModel{}
+	out := map[int]int{}
 	used := make([]bool, len(planned))
 	// Only targets of one ID are compared, in the API's order.
 	byID := map[string][]int{}
@@ -1041,7 +1198,7 @@ func matchPlanTargets(planned, live []ReverseProxyServiceTargetModel) map[int]Re
 						pick = i
 					}
 				}
-				out[pick], used[j] = p, true
+				out[pick], used[j] = j, true
 			}
 		}
 	}
@@ -1058,6 +1215,27 @@ func matchPlanTargets(planned, live []ReverseProxyServiceTargetModel) map[int]Re
 		pair(known, true, byPath)
 	}
 	return out
+}
+
+// sameOptions reports whether the server's options mean what the planned
+// ones say, as the read would keep them.
+func sameOptions(planned, live types.Object) bool {
+	if planned.IsNull() || planned.IsUnknown() {
+		return true
+	}
+	kept, d := reconcileOptions(planned, live)
+	if d.HasError() || kept.IsNull() {
+		return false
+	}
+	// Compared by meaning rather than spelling: the read writes the server's
+	// false over the null that state from before direct_upstream holds.
+	keptAttrs := kept.Attributes()
+	for name, v := range planned.Attributes() {
+		if !sameOption(name, v, keptAttrs[name]) {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileOptions keeps the planned spelling of each target option where it
@@ -1495,7 +1673,7 @@ func (r *ReverseProxyService) Delete(ctx context.Context, req resource.DeleteReq
 		return
 	}
 
-	if err := r.client.ReverseProxyServices.Delete(ctx, data.Id.ValueString()); err != nil {
+	if err := deleteError(r.client.ReverseProxyServices.Delete(ctx, data.Id.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Error deleting reverse proxy service", err.Error())
 	}
 }

@@ -27,12 +27,12 @@ resource "netbird_dns_zone" "internal" {
 
 ### Required
 
-- `domain` (String) Zone domain (FQDN)
+- `domain` (String) Zone domain (FQDN, no wildcard, no trailing dot; a known value is checked at plan time the way the server does). The server does not change the domain of a zone, so a new domain replaces the zone. The server deletes the old zone with all its records. A `netbird_dns_record` in the same configuration whose `zone_id` refers to this zone is normally replaced in the new zone by the same apply (its name has to lie within the new domain, as the domain itself or a name under it, spelled with the same case: the server compares names exactly); check that the plan shows it replaced, as a targeted apply (`-target`) without it or `ignore_changes = [zone_id]` (or `all`) on it leaves it out. Any other record, added outside Terraform, with a literal zone ID or in another state, is lost. The plan does not check that the new domain is free or that the distribution groups exist: a domain used by another zone or by the peer DNS domain, or a group that does not exist, fails the create after the old zone is deleted, unless `lifecycle { create_before_destroy = true }` is set, which creates the new zone first. That keeps the old zone; to keep its records from this configuration too, set it on each `netbird_dns_record` as well, since Terraform does not carry it over to them.
 - `name` (String) DNS Zone name identifier
 
 ### Optional
 
-- `distribution_groups` (Set of String) Group IDs that define groups of peers that will resolve this zone
+- `distribution_groups` (Set of String) Group IDs that define groups of peers that will resolve this zone. Needed to create the zone, also when a new domain replaces it. Left out on an existing zone, the update sends the groups from the state, so a change made on the server since the last refresh is overwritten.
 - `enable_search_domain` (Boolean) Enable this zone as a search domain
 - `enabled` (Boolean) DNS Zone status
 
@@ -45,9 +45,9 @@ resource "netbird_dns_zone" "internal" {
 Import is supported using the following syntax:
 
 ```shell
-terraform import netbird_group.example group_id
+terraform import netbird_dns_zone.internal dns_zone_id
 
 # For example
 
-terraform import netbird_group.example cvi609bl0ubs73ask10g
+terraform import netbird_dns_zone.internal d50lthitvgfc7398k370
 ```
