@@ -4,6 +4,8 @@ package provider
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -16,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	_ "github.com/mattn/go-sqlite3"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -237,6 +240,32 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"auth.password_auth.password"},
 			},
+			{
+				// The password left out of the configuration: the server keeps
+				// it (an enabled block with a blank password keeps the stored
+				// one). The resource and the data source read no password.
+				Config: testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID) + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "lookup" {
+  id = netbird_reverse_proxy_service.%s.id
+}`, rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(rNameFull, "auth.password_auth.password"),
+					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.enabled", "true"),
+					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.password"),
+				),
+			},
+			{
+				// An import with the password left out plans no change.
+				Config:          testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID),
+				ResourceName:    rNameFull,
+				ImportState:     true,
+				ImportStateKind: resource.ImportBlockWithID,
+				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
+				}},
+			},
+			// With no password in the state, the import matches it in full.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
@@ -246,8 +275,9 @@ func Test_ReverseProxyService_PinAuth(t *testing.T) {
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
-	var createdID string
+	var createdID, pinHash string
 	peerID := testPeerID(t, "peer1")
+	env := testE2E(t)
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -272,6 +302,12 @@ func Test_ReverseProxyService_PinAuth(t *testing.T) {
 						}
 						return nil
 					},
+					// The API never returns the pin; its hash is in the store.
+					func(*terraform.State) error {
+						var err error
+						pinHash, err = testStoredServicePinHash(t, env, createdID)
+						return err
+					},
 				),
 			},
 			{
@@ -286,6 +322,17 @@ data "netbird_reverse_proxy_service" "lookup" {
 					resource.TestCheckNoResourceAttr(rNameFull, "auth.pin_auth.pin"),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.enabled", "true"),
 					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.pin"),
+					// The server kept the pin: the stored hash is unchanged.
+					func(*terraform.State) error {
+						got, err := testStoredServicePinHash(t, env, createdID)
+						if err != nil {
+							return err
+						}
+						if got != pinHash {
+							return fmt.Errorf("the stored pin changed with the pin left out")
+						}
+						return nil
+					},
 				),
 			},
 			{
@@ -299,6 +346,8 @@ data "netbird_reverse_proxy_service" "lookup" {
 					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
 				}},
 			},
+			// With no pin in the state, the import matches it in full.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
@@ -1755,6 +1804,40 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 		},
 	})
+}
+
+// testStoredServicePinHash reads the pin hash of a reverse proxy service from
+// a copy of the management store; the API does not return it.
+func testStoredServicePinHash(t *testing.T, env *e2eStack, id string) (string, error) {
+	path, err := env.srv.SnapshotStoreDB(t.TempDir())
+	if err != nil {
+		return "", err
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	var raw string
+	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
+		return "", fmt.Errorf("read the stored auth of %s: %w", id, err)
+	}
+	var auth struct {
+		PinAuth *struct {
+			Pin string `json:"pin"`
+		} `json:"pin_auth"`
+	}
+	if err := json.Unmarshal([]byte(raw), &auth); err != nil {
+		return "", fmt.Errorf("decode the stored auth of %s: %w", id, err)
+	}
+	if auth.PinAuth == nil || auth.PinAuth.Pin == "" {
+		return "", fmt.Errorf("no stored pin for %s", id)
+	}
+	return auth.PinAuth.Pin, nil
+}
+
+func testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID string) string {
+	return strings.Replace(testReverseProxyServicePasswordAuthUpdated(rName, domain, peerID, ""), "\n      password = \"\"", "", 1)
 }
 
 func testReverseProxyServicePinAuthNoPin(rName, domain, peerID string) string {

@@ -2367,3 +2367,45 @@ func Test_preserveTargetPlanValues_legacyDirectUpstream(t *testing.T) {
 		t.Errorf("expected direct_upstream false after the refresh, found %v", v)
 	}
 }
+
+// A prior secret, a configured "" included, is put back over the null the
+// read maps the redacted secret to.
+func Test_preserveAuthSecrets_priorBlank(t *testing.T) {
+	ctx := context.Background()
+	svc := &api.Service{
+		Id: "svc", Name: "s", Domain: "s.example.com", Enabled: true,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: api.ServiceTargetTargetTypePeer, Port: 80, Protocol: api.ServiceTargetProtocolHttp, Enabled: true}},
+		Auth: api.ServiceAuthConfig{
+			PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+			PinAuth:      &api.PINAuthConfig{Enabled: true},
+		},
+	}
+	var model ReverseProxyServiceModel
+	if d := reverseProxyServiceAPIToTerraform(ctx, svc, &model); d.HasError() {
+		t.Fatal(d)
+	}
+	withSecrets := func(auth types.Object, password, pin types.String) types.Object {
+		attrs := auth.Attributes()
+		pwObj, ok1 := attrs["password_auth"].(types.Object)
+		pinObj, ok2 := attrs["pin_auth"].(types.Object)
+		if !ok1 || !ok2 {
+			t.Fatalf("unexpected auth attributes %v", attrs)
+		}
+		pw := pwObj.Attributes()
+		pw["password"] = password
+		attrs["password_auth"] = types.ObjectValueMust(ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, pw)
+		pn := pinObj.Attributes()
+		pn["pin"] = pin
+		attrs["pin_auth"] = types.ObjectValueMust(ReverseProxyPinAuthModel{}.TFType().AttrTypes, pn)
+		return types.ObjectValueMust(ReverseProxyServiceAuthModel{}.TFType().AttrTypes, attrs)
+	}
+	for name, prior := range map[string]types.String{"blank": types.StringValue(""), "set": types.StringValue("1234"), "null": types.StringNull()} {
+		got, d := preserveAuthSecrets(withSecrets(model.Auth, prior, prior), model.Auth)
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if want := withSecrets(model.Auth, prior, prior); !got.Equal(want) {
+			t.Errorf("%s: expected %v, found %v", name, want, got)
+		}
+	}
+}
