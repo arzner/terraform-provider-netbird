@@ -13,10 +13,10 @@ Coding conventions, the test rules and the review checklist are in
 2. **Milestone.** Issues the next release will carry go into its milestone
    (`v0.2.0`, ...). Issues without a milestone are backlog.
 3. **Pull request.** One pull request per purpose, with the PR template filled
-   in. A standalone pull request targets `main`; when a change cannot be small,
-   agree the split in the issue first and open each dependent pull request
-   against the branch below it, as a plain chain of pull requests (not
-   GitHub's stack feature, whose rebases force-push). Reference the issue with `Refs #N`, and use
+   in, against `main`. When a change cannot be small, agree the split in the
+   issue first and open the parts one after another: each part is opened
+   against `main` once the part before it is merged, so no pull request is
+   based on another one's branch. Reference the issue with `Refs #N`, and use
    `Closes #N` only in the pull request that finishes it. Push fixes as new
    commits rather than rewriting a branch under review.
 4. **CI.** The pull request must pass the checks the `main` ruleset requires:
@@ -44,9 +44,9 @@ Coding conventions, the test rules and the review checklist are in
    the messages of the branch's non-merge commits; the owner can edit both
    when merging. `main` history is never rewritten, and every commit on it is
    signed. After a merge, the other open pull requests are brought up to date
-   by merging `main` into them (`git merge -S origin/main`), never by a rebase
-   or force-push. In a chain, once the pull request below is merged, the next
-   one's base is changed to `main` and `main` is merged into it.
+   by merging `main` into them, never by a rebase or force-push: fetch the
+   remote that points at `arzner/terraform-provider-netbird` (for a fork,
+   usually not `origin`) and run `git merge -S <remote>/main`.
 7. **Release.** When a milestone is done, its changelog section
    `## [X.Y.Z] - date` is merged and the owner tags `vX.Y.Z` on `main`. The
    release workflow builds and signs the release and uses that section as the

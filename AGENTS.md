@@ -255,8 +255,8 @@ Follow NetBird's Go conventions:
   whatever tooling produced the diff.
 - **One PR, one purpose**, and keep it small — split refactors out of fixes and
   fixes out of features. For a change that genuinely cannot be small, agree the
-  split in the issue first and prefer a chain of PRs (each opened against the
-  branch below it) over hand-managed base branches.
+  split in the issue first and open the parts one after another against `main`,
+  as [CONTRIBUTING.md](CONTRIBUTING.md#from-issue-to-release) describes.
 - **Push review fixes as separate commits**; the PR squashes on merge, so there
   is no reason to rewrite history mid-review. Do not force-push a branch that is
   already under review (it detaches existing review comments); add commits instead.
