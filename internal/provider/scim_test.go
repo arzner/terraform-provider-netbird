@@ -182,9 +182,10 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	// Update with the connector left out: unknown in the plan, not sent, and
 	// the answer is taken even when NetBird changed it since the state.
 	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
-	other := tfsdk.State{Schema: sch.Schema, Raw: value(tftypes.NewValue(tftypes.String, "dex-other"), "7")}
+	// group_prefixes is cleared too, so the plan has a change to send.
+	other := tfsdk.State{Schema: sch.Schema, Raw: value(tftypes.NewValue(tftypes.String, "dex-other"), "7", "eng")}
 	update3 := resource.UpdateResponse{State: other}
-	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(unknown, "7")}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(unset, "7")}, State: other}, &update3)
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(unknown, "7", []string{}...)}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(unset, "7", []string{}...)}, State: other}, &update3)
 	if update3.Diagnostics.HasError() {
 		t.Fatal(update3.Diagnostics)
 	}
@@ -211,8 +212,8 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	if len(bodies) != 4 {
 		t.Fatalf("expected four requests, found %d", len(bodies))
 	}
-	if _, sent := bodies[2]["connector_id"]; sent {
-		t.Errorf("update: a left-out connector must not be sent, found %v", bodies[2]["connector_id"])
+	if !reflect.DeepEqual(bodies[2], map[string]any{"group_prefixes": []any{}}) {
+		t.Errorf("update: expected only the cleared group_prefixes sent, found %v", bodies[2])
 	}
 	if bodies[3]["connector_id"] != "dex-planned" {
 		t.Errorf("update: expected the planned connector dex-planned, found %v", bodies[3]["connector_id"])
@@ -1125,11 +1126,18 @@ func scimReadGone(t *testing.T, message string) {
 // A gateway error with the message of a 404 is not a deleted integration:
 // the read fails and keeps the state, with its stored token.
 func Test_scim_readGatewayErrorKeepsState(t *testing.T) {
+	for _, message := range []string{"Not found", "upstream not found"} {
+		scimReadGatewayError(t, message)
+	}
+}
+
+func scimReadGatewayError(t *testing.T, message string) {
+	t.Helper()
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = io.WriteString(w, `{"message":"Not found","code":502}`)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": message, "code": 502})
 	}))
 	defer srv.Close()
 	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
@@ -1142,13 +1150,13 @@ func Test_scim_readGatewayErrorKeepsState(t *testing.T) {
 	resp := resource.ReadResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
 	r.Read(ctx, resource.ReadRequest{State: tfsdk.State{Schema: sch.Schema, Raw: state}}, &resp)
 	if !resp.Diagnostics.HasError() {
-		t.Fatal("expected an error for a gateway failure")
+		t.Fatalf("%q: expected an error for a gateway failure", message)
 	}
 	var got ScimModel
 	if d := resp.State.Get(ctx, &got); d.HasError() {
 		t.Fatal(d)
 	}
 	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" {
-		t.Errorf("expected the state kept, found id %v, token %v", got.Id, got.AuthToken)
+		t.Errorf("%q: expected the state kept, found id %v, token %v", message, got.Id, got.AuthToken)
 	}
 }

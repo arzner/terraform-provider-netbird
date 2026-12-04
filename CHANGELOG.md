@@ -99,7 +99,9 @@ it is based on.
   "Not found", which it kept before. A prefix change no longer plans the token as unknown. An update sends only the attributes the plan
   changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
   since, and an answer that differs from the plan fails the apply with the answer in the state;
-  a left-out `connector_id` takes the answer. A null element in `group_prefixes` or
+  a left-out `connector_id` takes the answer. A left-out `prefix` or `connector_id` is therefore
+  known only after apply on an update, which a resource depending on it (for example through
+  `replace_triggered_by`) may plan as a change; configure the value when Terraform owns it. A null element in `group_prefixes` or
   `user_group_prefixes` is refused at plan time instead of dropping the whole list
   (#63; found by the upstream audit
   [#256](https://github.com/netbirdio/terraform-provider-netbird/issues/256)).
