@@ -41,9 +41,12 @@ Coding conventions, the test rules and the review checklist are in
    subject is the pull request title (the commit subject for a single-commit
    pull request) followed by `(#N)`, and whose body lists the branch's commit
    messages. `main` history is never rewritten, and every commit on it is
-   signed. After a merge, the other open pull requests are brought up to date
-   by merging `main` into them; a stacked pull request is retargeted to `main`
-   once the one below it is merged.
+   signed. After a merge, the other standalone pull requests are brought up to
+   date by merging `main` into them. A stack of
+   [stacked pull requests](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/merging-stacked-pull-requests)
+   needs a linear history instead: when it falls behind `main`, use
+   **Rebase stack**; once the bottom pull request is merged, GitHub rebases the
+   next one onto `main` and retargets it.
 7. **Release.** When a milestone is done, its changelog section
    `## [X.Y.Z] - date` is merged and the owner tags `vX.Y.Z` on `main`. The
    release workflow builds and signs the release and uses that section as the
@@ -80,18 +83,17 @@ The fork started from
 [netbirdio/terraform-provider-netbird](https://github.com/netbirdio/terraform-provider-netbird)
 and stays open to it.
 
-- **Merging upstream.** Upstream `main` is merged in through a pull request
-  (`git merge -S upstream/main`), never rebased. A squash would drop upstream's
-  commits from the history of `main`, and with them the upstream commit
-  [CHANGELOG.md](CHANGELOG.md) says a release is based on, so this is the one
-  kind of pull request the owner merges with a merge commit, allowing that
-  method in the ruleset for that merge only.
+- **Merging upstream.** The `main` rules allow only squash merges and require
+  every commit to be signed, so upstream's history cannot be merged into `main`
+  as it stands. How to do that is open in #124; until it is decided, upstream
+  changes come in by porting.
 - **Porting an upstream pull request.** Check the fix against the NetBird source
   at the pinned version first; port only what holds. Cherry-pick with
   `git cherry-pick -S -x <commit>` so the commits keep their author, name their
-  origin and are signed. The squashed commit on `main` keeps the
-  `(cherry picked from commit ...)` lines in its body, and GitHub credits the
-  upstream author with a `Co-authored-by` trailer. Link the upstream pull
+  origin and are signed. `-x` adds the `(cherry picked from commit ...)` line
+  only to a cherry-pick without conflicts, so check it after resolving one,
+  and again in the squash message before merging. GitHub credits the upstream
+  author of a squashed port with a `Co-authored-by` trailer. Link the upstream pull
   request in the issue and the pull request, and credit the author in the
   changelog entry. Changes on top of the port go in separate commits.
 - **Offering fixes back.** A fix that applies upstream as well is offered there
@@ -100,8 +102,8 @@ and stays open to it.
 ## Commits
 
 - Subjects and pull request titles use `[scope] Subject` (for example
-  `[provider] ...`, `[tests] ...`, `[ci] ...`), short and imperative. The pull
-  request title becomes the subject of the squashed commit on `main`.
+  `[provider] ...`, `[tests] ...`, `[ci] ...`), short and imperative; either
+  can become the subject of the squashed commit on `main`.
 - The body gives the problem and the reason for the approach; the diff shows
   the rest. The squashed commit carries every commit message of the branch, so
   review fixes get real messages too.

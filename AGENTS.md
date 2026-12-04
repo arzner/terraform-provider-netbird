@@ -249,7 +249,8 @@ Follow NetBird's Go conventions:
   approach; the reviewer reads the diff for the rest. No file-by-file walkthrough,
   no trailing summary, no restating the diff in prose.
 - **No `Co-Authored-By` or tool-attribution trailers** in commits or PR
-  descriptions. The person opening the PR is its author and is accountable for
+  descriptions. The one exception is the `Co-authored-by` trailer GitHub adds
+  for the human author of a ported commit when it squashes the port. The person opening the PR is its author and is accountable for
   every line, whatever tooling produced the diff.
 - **One PR, one purpose**, and keep it small — split refactors out of fixes and
   fixes out of features. For a change that genuinely cannot be small, agree the
