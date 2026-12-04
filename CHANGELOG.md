@@ -10,6 +10,8 @@ it is based on.
 
 ### Added
 
+- `netbird_peer`: `created_at` and `ephemeral`, as the server reports them; also in the data
+  source (#101).
 - `netbird_account_settings` can be imported with the ID `current`: the account of the token,
   when the token sees exactly one account (#19).
 - `netbird_account_settings`: `metrics_push_enabled`, `auto_update_always`,
@@ -48,6 +50,15 @@ it is based on.
   target sets an action, a left-out action while two current targets share a path), is a plan
   warning, since the plan cannot tell an update from a replacement, and the update stops before
   writing.
+- Data sources `netbird_groups` and `netbird_users`, listing the groups and users that match
+  every configured filter (at least one is required), sorted by ID (#7; upstream
+  [#225](https://github.com/netbirdio/terraform-provider-netbird/pull/225) by Benjamin Dupuis).
+  `netbird_users` lets the server filter on `is_service_user` (unless an `auto_groups` ID is
+  non-ASCII or holds `;`, `` ` `` or `K`, which other characters normalize to: then every user is
+  listed to check the ID is not ambiguous), matches `name = ""`,
+  `email = ""` and `issued = ""` against users without one, and refuses a `role` NetBird does not
+  report at plan time; `netbird_groups` matches `name = ""` against a group without a
+  name, which JWT group sync can create.
 - `netbird_account_settings`: `user_email_mapping_enabled` (NetBird Cloud only), resolving user
   IDs to email addresses in streamed activity and network traffic events; left out, the
   account's value is kept. Also in the data source. A self-hosted server does not store it and
@@ -78,6 +89,139 @@ it is based on.
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
   that leaves them out; also in the data source (#60; upstream
   [#213](https://github.com/netbirdio/terraform-provider-netbird/pull/213)).
+- `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty
+  map needs an entry for every group in `sources` and may have other keys. It was refused for an
+  extra key and accepted without an entry for a source, which the API then refused. An empty map
+  is kept (the server leaves it out of the response). A null entry such as `g1 = null` is refused,
+  since the server stores it as `[]`, which allows every local user: write `[]` for that. An empty
+  key is refused as well, as it names no group. A null element in `sources` or `destinations` is
+  refused too: it used to send the whole list as null, which the server refused (#97).
+- Docs: `netbird_dns_settings` and `netbird_account_settings` say that a destroy leaves the
+  settings on the server; `netbird_peer` describes adopting a peer, a new `id` (and its limits),
+  what a destroy deletes and what makes NetBird refuse it, and how to stop managing one, or one
+  instance of several, without deleting it (#99).
+- `netbird_dns_record`: `ttl` takes 0 to 2147483647, the largest TTL resolvers honour and a
+  32-bit NetBird server or peer can take; it was limited to 60 to 86400, while the server's own
+  check refuses only a negative TTL (#96).
+- Docs: the import examples of `netbird_dns_record` (`zone_id:record_id`) and `netbird_dns_zone`
+  imported the wrong resource; the resources that support import without an example
+  (`netbird_peer`, `netbird_identity_provider`, `netbird_scim`, `netbird_reverse_proxy_domain`,
+  `netbird_reverse_proxy_service` and the agent network guardrail, policy and provider) have one
+  now (#98).
+- `netbird_user`: a change the API cannot make is no longer planned as an update that is silently
+  lost or as a replacement that deletes the user and its tokens. NetBird does not change a user's
+  name, email or kind (`is_service_user`), so a change of any of them is refused at plan time, or,
+  for a value known only at apply, by the update before it writes (#56). This holds for in-place updates: applying a replacement plan, such
+  as one from `-replace`, deletes the old user and all its personal access tokens. For a service user under
+  another name or a user of the other kind, declare a new `netbird_user` (removing a regular
+  user deletes the peers it registered); a regular user's name
+  comes from the identity provider, so change it there and leave `name` out or match it. `is_service_user` is optional: left
+  out, a new user is a regular user and an existing one, such as an imported identity provider
+  user, keeps what it is (#64; upstream [#140](https://github.com/netbirdio/terraform-provider-netbird/issues/140)).
+  A new user that cannot be created as configured is refused at plan time, or, for a value known
+  only at apply, by the create before it sends anything: `is_blocked = true` (the create request
+  has no block flag), the `owner` role, a service user with an email, or a regular user without a
+  name and email. `role` and `auto_groups` no longer default to `user` and `[]` for an existing
+  user: left out, an imported or existing user keeps its role and groups, where an apply used to
+  demote it and clear them; a new user still gets `user` and no groups. An update reads the user
+  just before writing, and stops when an attribute the plan shows unchanged changed by then (a
+  change between that read and the write is not seen); what the configuration leaves out is sent as the server has it then.
+  With `ignore_changes` on part of `auto_groups`, a planned list equal to the configured one
+  cannot be told from a configured change: a group the server changed after the plan is then
+  written back.
+  With an external identity provider, when the provider returns profiles but not this user's (as
+  for service users), NetBird does not report its block flag and lists it as unblocked and active
+  (#112): the flag (and `status`) then reads as null, in the resource and the
+  `netbird_user` data source, except for the user the provider
+  authenticates as, which NetBird would refuse if blocked; since the update request always carries the flag,
+  an update of such a user is refused instead of unblocking it unseen, unless `is_blocked` is
+  planned (configured and not kept by `ignore_changes`): the planned flag is sent and kept as sent, and planned again on the next read,
+  which leaves it out again. When the answer to an
+  update leaves an unconfigured flag out and a new read cannot establish it either, the apply reports the
+  update as not verified. The issue method is known only after an update, since its
+  answer can report it again or leave it out; a regular user's name and email, left out, are known only after
+  any update, since they come from the identity provider. For the caller not fully reported, a
+  planned regular user's name or email (configured, or kept by `ignore_changes`) is refused, since
+  NetBird's fallback cannot confirm it; for another regular user it must match what NetBird lists. While the profile is not reported, the plan compares a
+  configured email with the locally stored one NetBird lists instead, when that is not empty
+  (#112). When the answer to an update reports another name, email, role, groups or block flag
+  than planned (changed meanwhile by another writer or the identity provider), the state takes
+  the answer and the apply reports it. An update of a user holding a role NetBird refuses in a
+  write, such as `unknown` from an invitation, is refused unless a supported `role` is configured and planned (not kept by `ignore_changes`). Blocking an
+  unblocked account owner is refused at plan time. With an unreported flag, a configured `is_blocked` is sent only when the
+  plan holds it, not one `ignore_changes` kept from an older read that differs from it (an equal one cannot be told apart and is
+  sent). `role` accepts `agent_network_admin` and `usage_viewer`, which NetBird
+  knows too, and `last_login`, `issued` and `is_current` are known only after an update, since they
+  can change between plan and apply.
+- `netbird_user` (resource and data source): `last_login` keeps the fractional seconds NetBird
+  reports instead of cutting them off. The resource plans it as known after apply on an update,
+  so a login between plan and apply no longer fails the apply with an inconsistent result.
+- `netbird_network_resource`: `groups` is optional. A resource can exist without groups, for
+  access through policies that name it as `destination_resource`, and with `groups` left out an
+  update keeps the groups the resource has when it reads them just before writing, including ones
+  a `netbird_group` adds, instead of removing them; `[]` removes all. Every update reads the resource
+  first and stops when an attribute the plan keeps as it was (as under `ignore_changes`) changed in
+  NetBird since, so a resource disabled there is not enabled again. Removing the resource
+  from a group that lists it more than once removes one entry per apply, which reports the group
+  still listing it (#113); an update that keeps that group keeps every entry without a notice;
+  and a destroy is refused while the read just before the delete shows a group listing it
+  twice, or fails for another reason than the resource being gone. Both see the groups at one moment, so a change in NetBird between that read and
+  the write is not caught. A null element in `groups` is refused at plan time (#55; upstream
+  [#166](https://github.com/netbirdio/terraform-provider-netbird/issues/166),
+  [#156](https://github.com/netbirdio/terraform-provider-netbird/issues/156),
+  [#230](https://github.com/netbirdio/terraform-provider-netbird/issues/230)).
+- A destroy no longer fails when the object disappeared between the refresh and the delete: a
+  delete the Management API answers with a 404 error counts as done in every resource, and so does
+  a group delete answered with 400 when the group's lookup answers 404, since NetBird answers 400
+  for a group that is gone (#100; upstream [#196](https://github.com/netbirdio/terraform-provider-netbird/pull/196)).
+  A 404 from a proxy in front of NetBird fails when its body is empty, text or HTML, but a proxy
+  that answers 404 with a JSON body (for example `{"error":"route not found"}`) is read as
+  NetBird's and the object leaves the state while it stays. Other known limits, all rare: a
+  revoked token makes NetBird answer 404 for every request, so a destroy with it drops the objects
+  from the state while they stay, and so does a refresh of the resources whose read counts a 404 as
+  gone (a check of the token when the provider starts is planned in #111); a peer whose delete
+  races a concurrent policy delete can get the policy's 404 and stay, and so can a regular user
+  whose peer is deleted while the user's delete runs. `netbird_network_resource` is stricter: it
+  counts only NetBird's not-found answer for that resource, so a revoked token, or a resource
+  moved to another network after the plan with the old network deleted, fails the destroy and
+  keeps the state.
+- `netbird_reverse_proxy_service`: a refresh keeps the stored target order when the server
+  returns exactly the stored targets in another order; the server loads them without an order, so
+  an unchanged service could plan a reordering (#50). When a target was added, removed or changed
+  outside Terraform, or the stored order would change which target serves a path (the last
+  enabled one listed for it), the server's order stands with the change.
+- `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
+  variable) no longer fails the apply with an inconsistent result. The server reports no groups as
+  null; a side without groups or a resource reads as `[]`, also on import and in the
+  `netbird_policy` data source, since NetBird needs one of the two on each side (#59; upstream
+  [#103](https://github.com/netbirdio/terraform-provider-netbird/issues/103)).
+- Docs: the examples of the `netbird_dns_settings`, `netbird_network` and `netbird_network_router`
+  data sources declared resources instead of data sources; a unit test now checks every data
+  source example (#65; upstream
+  [#113](https://github.com/netbirdio/terraform-provider-netbird/issues/113),
+  [#114](https://github.com/netbirdio/terraform-provider-netbird/pull/114)).
+- `netbird_posture_check` and `netbird_policy`: an empty description no longer fails the apply.
+  The server reports `""` for a description that is not set, so a posture check created without
+  one, and a policy or rule with `description = ""`, read back differently from the plan. An empty
+  value from the server now keeps the planned or stored spelling (`""` or none) (#58, #59; upstream
+  [#153](https://github.com/netbirdio/terraform-provider-netbird/pull/153),
+  [#154](https://github.com/netbirdio/terraform-provider-netbird/pull/154)).
+- `netbird_dns_zone`: changing `domain` replaces the zone instead of planning an update the
+  server refuses. The server deletes the old zone's records; a `netbird_dns_record` whose
+  `zone_id` refers to the zone is created again in the new zone when the same apply replaces it
+  (check the plan: `-target` or `ignore_changes` can leave it out) and its name lies within the new
+  domain, spelled with the same case; other records are lost. For values known at plan time, these create rules are
+  checked before the old zone is deleted: the domain format (no wildcard or trailing dot), a name
+  of at most 255 bytes, and at least one distribution group. Whether the new domain is free and
+  the groups exist is checked only by the server; `lifecycle { create_before_destroy = true }`
+  creates the new zone first, so a refused create leaves the old one in place (#57; upstream
+  [#188](https://github.com/netbirdio/terraform-provider-netbird/issues/188)).
+- `netbird_nameserver_group`: `domains` accepts single-label match domains such as `lan` or
+  `consul`, and mixed-case names such as EKS endpoints; the plan checks them the way the server
+  does (no wildcards, an optional trailing dot, labels of at most 63 characters), and a null element
+  is refused (#53; upstream
+  [#145](https://github.com/netbirdio/terraform-provider-netbird/issues/145),
+  [#146](https://github.com/netbirdio/terraform-provider-netbird/issues/146)).
 - `netbird_reverse_proxy_service`: an `access_restrictions` block that sets nothing (for example
   `crowdsec_mode = null`), or an empty list in it such as `allowed_cidrs = []`, no longer fails
   the apply with an inconsistent result. A subnet target without a host, or with a host the

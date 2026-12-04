@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -352,6 +353,7 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 	var createdID string
 	peerID1 := testPeerID(t, "peer1")
 	peerID2 := testPeerID(t, "peer2")
+	var stored map[string]map[string]string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -376,6 +378,48 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 						return nil
 					},
 				),
+			},
+			// The server loads targets without an order; each refresh keeps
+			// the configured one, so the plan stays empty.
+			{Config: testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2), PlanOnly: true},
+			{Config: testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2), PlanOnly: true},
+			{
+				// The configured order swapped: the update takes the new
+				// order, and the targets keep their ports.
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID2),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.port", "9090"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.target_id", peerID1),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.port", "8080"),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						ports := map[string]int{}
+						for _, tg := range svc.Targets {
+							ports[tg.TargetId] = tg.Port
+						}
+						if ports[peerID1] != 8080 || ports[peerID2] != 9090 || len(ports) != 2 {
+							return fmt.Errorf("targets on the server: expected %s:8080 and %s:9090, found %v", peerID1, peerID2, ports)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080), PlanOnly: true,
+			},
+			{
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
+				Check:  testStoreTargets(rNameFull, &stored),
+			},
+			{
+				// An import has no order to keep: the targets are those in state.
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"targets", "auth.password_auth.password"},
+				ImportStateCheck:        testImportedTargets(&stored),
 			},
 		},
 	})
@@ -520,23 +564,32 @@ resource "netbird_reverse_proxy_service" "%s" {
 }
 
 func testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2 string) string {
+	return testReverseProxyServiceTargetsInOrder(rName, domain, peerID1, 8080, peerID2, 9090)
+}
+
+// testReverseProxyServiceTargetsInOrder is the two-target service with the
+// targets in the given order. Each target has a path of its own: on one path
+// the later enabled target serves it, so the order would be routing.
+func testReverseProxyServiceTargetsInOrder(rName, domain, firstID string, firstPort int, secondID string, secondPort int) string {
 	return fmt.Sprintf(`
-resource "netbird_reverse_proxy_service" "%s" {
-  name   = %q
-  domain = %q
+resource "netbird_reverse_proxy_service" "%[1]s" {
+  name   = %[1]q
+  domain = %[2]q
 
   targets = [
     {
-      target_id   = %q
+      target_id   = %[3]q
       target_type = "peer"
-      port        = 8080
+      port        = %[4]d
       protocol    = "http"
+      path        = "/p%[4]d"
     },
     {
-      target_id   = %q
+      target_id   = %[5]q
       target_type = "peer"
-      port        = 9090
+      port        = %[6]d
       protocol    = "http"
+      path        = "/p%[6]d"
     },
   ]
 
@@ -546,7 +599,7 @@ resource "netbird_reverse_proxy_service" "%s" {
       password = "multitest"
     }
   }
-}`, rName, rName, domain, peerID1, peerID2)
+}`, rName, domain, firstID, firstPort, secondID, secondPort)
 }
 
 func testReverseProxyServiceWithDataSource(rName, domain, peerID string) string {
@@ -1216,6 +1269,7 @@ func Test_ReverseProxyService_AccessActionCrowdsecDirectUpstream(t *testing.T) {
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	var createdID string
+	var stored map[string]map[string]string
 	peerID1 := testPeerID(t, "peer1")
 	groupID := e2eGroupAllID()
 	// The server stores every CrowdSec mode whatever the cluster supports,
@@ -1375,9 +1429,11 @@ resource "netbird_reverse_proxy_service" "l4" {
 					resource.TestCheckResourceAttr(rNameFull, "targets.1.access_action", "block"),
 					resource.TestCheckResourceAttr(rNameFull, "access_restrictions.crowdsec_mode", crowdsec),
 					onServer("block", false, crowdsec),
+					testStoreTargets(rNameFull, &stored),
 				),
 			},
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			// An import has no order to keep, so targets compare by ID and path.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"targets"}, ImportStateCheck: testImportedTargets(&stored)},
 			{
 				// Values outside the enums are refused at plan time.
 				Config:      config(svc{adminAction: `access_action = "deny"`, adminPort: 8081, crowdsec: crowdsec}),
@@ -1474,15 +1530,17 @@ data "netbird_reverse_proxy_service" "test" {
   id = netbird_reverse_proxy_service.%s.id
 }`, rName)}),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "targets.0.options.direct_upstream", "true"),
-					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "targets.1.access_action", "block"),
+					// The data source keeps the server's order, which is not fixed.
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"port": "8080", "options.direct_upstream": "true"}),
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"path": "/admin", "access_action": "block"}),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "access_restrictions.crowdsec_mode", crowdsec),
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.options.direct_upstream", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.1.access_action", "block"),
 					onServer("block", true, crowdsec),
+					testStoreTargets(rNameFull, &stored),
 				),
 			},
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"targets"}, ImportStateCheck: testImportedTargets(&stored)},
 			{
 				// direct_upstream cleared outside Terraform: the refresh shows
 				// it, and the apply sets it again.
@@ -1701,4 +1759,89 @@ resource "netbird_reverse_proxy_service" %q {
 
 func testReverseProxyServicePinAuthNoPin(rName, domain, peerID string) string {
 	return strings.Replace(testReverseProxyServicePinAuth(rName, domain, peerID, ""), "\n      pin     = \"\"", "", 1)
+}
+
+// targetsByKey groups the flattened targets of a state by target ID and
+// path; a key held by two targets is an error.
+func targetsByKey(attrs map[string]string) (map[string]map[string]string, error) {
+	byIndex := map[string]map[string]string{}
+	for k, v := range attrs {
+		rest, ok := strings.CutPrefix(k, "targets.")
+		if !ok || rest == "#" {
+			continue
+		}
+		idx, field, ok := strings.Cut(rest, ".")
+		if !ok {
+			continue
+		}
+		if byIndex[idx] == nil {
+			byIndex[idx] = map[string]string{}
+		}
+		byIndex[idx][field] = v
+	}
+	out := map[string]map[string]string{}
+	for _, t := range byIndex {
+		k := t["target_id"] + " " + t["path"]
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("two targets with ID and path %q", k)
+		}
+		out[k] = t
+	}
+	return out, nil
+}
+
+// testStoreTargets keeps the resource's targets, keyed by ID and path.
+func testStoreTargets(name string, into *map[string]map[string]string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("not found: %s", name)
+		}
+		var err error
+		*into, err = targetsByKey(rs.Primary.Attributes)
+		return err
+	}
+}
+
+// testImportedTargets compares imported targets with the stored ones by ID
+// and path, whatever their order.
+func testImportedTargets(stored *map[string]map[string]string) resource.ImportStateCheckFunc {
+	return func(states []*terraform.InstanceState) error {
+		if len(states) != 1 {
+			return fmt.Errorf("expected one imported instance, found %d", len(states))
+		}
+		got, err := targetsByKey(states[0].Attributes)
+		if err != nil {
+			return err
+		}
+		// Names only: a value can be a secret (a custom header).
+		var diffs []string
+		for k, want := range *stored {
+			have, ok := got[k]
+			if !ok {
+				diffs = append(diffs, k+": not imported")
+				continue
+			}
+			for field, v := range want {
+				if hv, ok := have[field]; !ok || hv != v {
+					diffs = append(diffs, k+": "+field)
+				}
+			}
+			for field := range have {
+				if _, ok := want[field]; !ok {
+					diffs = append(diffs, k+": "+field)
+				}
+			}
+		}
+		for k := range got {
+			if _, ok := (*stored)[k]; !ok {
+				diffs = append(diffs, k+": not in state")
+			}
+		}
+		if len(diffs) > 0 {
+			sort.Strings(diffs)
+			return fmt.Errorf("imported targets differ in: %s", strings.Join(diffs, ", "))
+		}
+		return nil
+	}
 }

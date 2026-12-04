@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/objectvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -33,6 +34,133 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &Policy{}
 var _ resource.ResourceWithImportState = &Policy{}
+var _ resource.ResourceWithValidateConfig = &Policy{}
+var _ resource.ResourceWithModifyPlan = &Policy{}
+
+// sourcesWithoutAuthorizedUsers lists the source groups a non-empty
+// authorized_groups has no entry for: the server requires one for each
+// source of a netbird-ssh rule and accepts extra keys
+// (policies_handler.go, v0.83.2 and v0.82.1). An empty map is not checked.
+func sourcesWithoutAuthorizedUsers(sources *[]string, groups types.Map) []string {
+	if sources == nil || groups.IsNull() || groups.IsUnknown() {
+		return nil
+	}
+	entries := groups.Elements() // a copy on every call
+	if len(entries) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, s := range *sources {
+		if _, ok := entries[s]; !ok {
+			missing = append(missing, s)
+		}
+	}
+	return missing
+}
+
+// ValidateConfig refuses null local users in authorized_groups. The checks
+// across attributes are made on the plan (ModifyPlan), where ignore_changes
+// has already put back the values from the state.
+func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var rules types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rule"), &rules)...)
+	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+	for i, e := range rules.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		groups, _ := attrs["authorized_groups"].(types.Map)
+		if groups.IsNull() || groups.IsUnknown() {
+			continue
+		}
+		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
+		for k, v := range groups.Elements() {
+			if v.IsNull() {
+				resp.Diagnostics.AddAttributeError(at.AtMapKey(k), "Local users required",
+					"A null list would be stored as an empty one, which allows every local user; set the users, or [] to allow every local user.")
+				continue
+			}
+			list, ok := v.(types.List)
+			if !ok || list.IsUnknown() {
+				continue
+			}
+			for j, u := range list.Elements() {
+				if u.IsNull() {
+					resp.Diagnostics.AddAttributeError(at.AtMapKey(k).AtListIndex(j), "Local user required",
+						"A local user name cannot be null.")
+				}
+			}
+		}
+	}
+}
+
+// checkAuthorizedSources reports the known sources a non-empty
+// authorized_groups has no entry for.
+func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path) diag.Diagnostics {
+	var diags diag.Diagnostics
+	groups, _ := attrs["authorized_groups"].(types.Map)
+	sources, _ := attrs["sources"].(types.List)
+	if sources.IsNull() || sources.IsUnknown() {
+		return nil
+	}
+	var known []string
+	for _, s := range sources.Elements() {
+		if str, ok := s.(types.String); ok && !str.IsNull() && !str.IsUnknown() {
+			known = append(known, str.ValueString())
+		}
+	}
+	if missing := sourcesWithoutAuthorizedUsers(&known, groups); len(missing) > 0 {
+		diags.AddAttributeError(at, "authorized_groups incomplete",
+			fmt.Sprintf("The server needs an entry for every group in sources when authorized_groups is set; missing: %s.", strings.Join(missing, ", ")))
+	}
+	return diags
+}
+
+// ModifyPlan checks authorized_groups against the planned rule: only for
+// netbird-ssh, and with an entry for every source. The plan, not the
+// configuration, holds what is sent: ignore_changes can keep a protocol or a
+// source from the state.
+func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var rules types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("rule"), &rules)...)
+	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+	for i, e := range rules.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		groups, _ := attrs["authorized_groups"].(types.Map)
+		if groups.IsNull() || groups.IsUnknown() {
+			continue
+		}
+		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
+		// The schema refuses an empty key in the configuration; ignore_changes
+		// can still keep one from the state.
+		if _, ok := groups.Elements()[""]; ok {
+			resp.Diagnostics.AddAttributeError(at, "authorized_groups has an empty key",
+				"A group ID cannot be empty: it names no group, so the server stores an entry no peer applies.")
+		}
+		protocol, _ := attrs["protocol"].(types.String)
+		if !protocol.IsNull() && !protocol.IsUnknown() && protocol.ValueString() != "netbird-ssh" {
+			resp.Diagnostics.AddAttributeError(at, "authorized_groups needs netbird-ssh",
+				fmt.Sprintf("authorized_groups applies only to protocol netbird-ssh, and the server ignores it for %q.", protocol.ValueString()))
+			continue
+		}
+		// With the protocol not known yet, only netbird-ssh can take the
+		// map, so the source entries are checked already.
+		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
+	}
+}
 
 const portStringRegex = "^([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
 
@@ -213,7 +341,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
-							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 						},
 						"source_resource": schema.ObjectAttribute{
 							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources)",
@@ -230,7 +358,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
-							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destination_resource")), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destination_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 						},
 						"destination_resource": schema.ObjectAttribute{
 							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations)",
@@ -243,10 +371,13 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of source group IDs to a list of local users authorized for SSH access. Keys must be group IDs present in `sources`. If not set, all local users are permitted. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
+							// An empty key matches no group, and a peer reads a map
+							// without groups as no restriction at all.
+							Validators: []validator.Map{mapvalidator.KeysAre(stringvalidator.LengthAtLeast(1))},
 						},
 					},
 				},
@@ -312,11 +443,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 	var diag diag.Diagnostics
 	data.Id = types.StringValue(*policy.Id)
 	data.Name = types.StringValue(policy.Name)
-	if policy.Description == nil || *policy.Description == "" {
-		data.Description = types.StringNull()
-	} else {
-		data.Description = types.StringValue(*policy.Description)
-	}
+	data.Description = emptyAsPrior(data.Description, policy.Description)
 	data.Enabled = types.BoolValue(policy.Enabled)
 	data.SourcePostureChecks, diag = sortedStringList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
 	ret.Append(diag...)
@@ -330,12 +457,9 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			Protocol:      types.StringValue(string(r.Protocol)),
 			Enabled:       types.BoolValue(r.Enabled),
 			Bidirectional: types.BoolValue(r.Bidirectional),
-			Description:   types.StringPointerValue(r.Description),
+			Description:   emptyAsPrior(objectStringAttr(prior, "description"), r.Description),
 		}
-		if r.Description == nil || *r.Description == "" {
-			ruleModel.Description = types.StringNull()
-		}
-		if r.Sources != nil {
+		if r.Sources != nil && len(*r.Sources) > 0 {
 			var sources []string
 			for _, v := range *r.Sources {
 				sources = append(sources, v.Id)
@@ -343,9 +467,15 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
 			ret.Append(diag...)
 		} else {
+			// The server reports no groups as null. Each side needs groups or a
+			// resource (policies_handler.go, v0.84.1 and v0.83.2), so without a
+			// resource the rule selects an empty group list.
 			ruleModel.Sources = types.ListNull(types.StringType)
+			if r.SourceResource == nil {
+				ruleModel.Sources = types.ListValueMust(types.StringType, []attr.Value{})
+			}
 		}
-		if r.Destinations != nil {
+		if r.Destinations != nil && len(*r.Destinations) > 0 {
 			var destinations []string
 			for _, v := range *r.Destinations {
 				destinations = append(destinations, v.Id)
@@ -354,6 +484,9 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ret.Append(diag...)
 		} else {
 			ruleModel.Destinations = types.ListNull(types.StringType)
+			if r.DestinationResource == nil {
+				ruleModel.Destinations = types.ListValueMust(types.StringType, []attr.Value{})
+			}
 		}
 		if r.Ports != nil {
 			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
@@ -398,8 +531,12 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 		if r.AuthorizedGroups != nil && len(*r.AuthorizedGroups) > 0 {
 			mapValues := map[string]attr.Value{}
 			priorGroups, _ := prior.Attributes()["authorized_groups"].(types.Map)
+			priorEntries := priorGroups.Elements()
 			for k, v := range *r.AuthorizedGroups {
-				priorList, _ := priorGroups.Elements()[k].(types.List)
+				priorList, _ := priorEntries[k].(types.List)
+				if v == nil {
+					v = []string{} // every local user, as an empty list
+				}
 				listVal, d := sortedStringList(ctx, priorList, v)
 				ret.Append(d...)
 				mapValues[k] = listVal
@@ -407,7 +544,13 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.AuthorizedGroups, diag = types.MapValue(mapElemType, mapValues)
 			ret.Append(diag...)
 		} else {
+			// The server leaves an empty map out of the response: a planned
+			// or stored empty map stays empty.
 			ruleModel.AuthorizedGroups = types.MapNull(mapElemType)
+			if priorGroups, ok := prior.Attributes()["authorized_groups"].(types.Map); ok && r.Protocol == api.PolicyRuleProtocolNetbirdSsh &&
+				!priorGroups.IsNull() && !priorGroups.IsUnknown() && len(priorGroups.Elements()) == 0 {
+				ruleModel.AuthorizedGroups = types.MapValueMust(mapElemType, map[string]attr.Value{})
+			}
 		}
 		rulesList = append(rulesList, ruleModel)
 	}
@@ -542,25 +685,28 @@ func policyRulesTerraformToAPI(ctx context.Context, data *PolicyModel) ([]api.Po
 				ret.AddError("Invalid Configuration", fmt.Sprintf(`rule[%d]: "authorized_groups" can only be set when protocol is "netbird-ssh"`, i))
 				return nil, ret
 			}
-			sourceIDs := make(map[string]bool)
-			if rule.Sources != nil {
-				for _, s := range *rule.Sources {
-					sourceIDs[s] = true
-				}
+			if missing := sourcesWithoutAuthorizedUsers(rule.Sources, v); len(missing) > 0 {
+				ret.AddError("Invalid Configuration", fmt.Sprintf(`rule[%d]: authorized_groups needs an entry for every group in "sources"; missing: %s`, i, strings.Join(missing, ", ")))
+				return nil, ret
 			}
 			ag := make(map[string][]string)
 			for k, val := range v.Elements() {
-				if !sourceIDs[k] {
-					ret.AddError("Invalid Configuration", fmt.Sprintf(`rule[%d]: authorized_groups key %q must be one of the group IDs in "sources"`, i, k))
+				listVal, ok := val.(types.List)
+				if ok && listVal.IsNull() {
+					ret.AddError("Invalid Configuration", fmt.Sprintf(`rule[%d]: authorized_groups[%q] is null, which the server would store as every local user`, i, k))
 					return nil, ret
 				}
-				listVal, ok := val.(types.List)
 				if !ok {
 					ret.AddError("Unexpected Value", fmt.Sprintf("data.Rules[%d].authorized_groups[%s] expected to be types.List, found %T", i, k, val))
 					return nil, ret
 				}
+				// A list that does not convert (a null user) must not be sent:
+				// the server reads an empty list as every local user.
 				var users []string
-				listVal.ElementsAs(ctx, &users, false)
+				if d := listVal.ElementsAs(ctx, &users, false); d.HasError() {
+					ret.Append(d...)
+					return nil, ret
+				}
 				ag[k] = users
 			}
 			rule.AuthorizedGroups = &ag
@@ -703,7 +849,7 @@ func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *r
 	}
 
 	err := r.client.Policies.Delete(ctx, data.Id.ValueString())
-	if err != nil {
+	if err = deleteError(err); err != nil {
 		resp.Diagnostics.AddError("Error deleting Policy", err.Error())
 	}
 }
