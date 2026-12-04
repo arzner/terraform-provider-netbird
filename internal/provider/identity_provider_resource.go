@@ -64,7 +64,7 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 				Required:            true,
 			},
 			"type": schema.StringAttribute{
-				MarkdownDescription: "Type of identity provider (adfs, authentik, entra, google, keycloak, microsoft, oidc, okta, pocketid, zitadel).",
+				MarkdownDescription: "Type of identity provider (adfs, authentik, entra, google, keycloak, microsoft, oidc, okta, pocketid, zitadel). A change is sent in place, and NetBird refuses to change the type of an existing provider: to change it, replace the resource (`terraform apply -replace`), which deletes the provider and creates one with a new ID.",
 				Required:            true,
 				Validators:          []validator.String{stringvalidator.OneOf(identityProviderTypes...)},
 			},

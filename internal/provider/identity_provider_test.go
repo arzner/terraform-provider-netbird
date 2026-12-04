@@ -118,9 +118,10 @@ func Test_identityProviderTerraformToAPI(t *testing.T) {
 	}
 }
 
-// Test_identityProviderTypes compares the accepted types with the constants
-// of the server's IdentityProviderType in the pinned netbird module, so a
-// type NetBird adds or drops fails here instead of at plan time for users.
+// Test_identityProviderTypes compares the accepted types with the cases of
+// IdentityProviderType.IsValid in the pinned netbird module, the check the
+// server makes, so a type NetBird adds or stops accepting fails here instead
+// of at plan time for users.
 func Test_identityProviderTypes(t *testing.T) {
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/netbirdio/netbird").Output()
 	if err != nil {
@@ -131,32 +132,72 @@ func Test_identityProviderTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse %s: %v", file, err)
 	}
-	var server []string
+	constants := map[string]string{}
+	var isValid *ast.FuncDecl
 	for _, decl := range parsed.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.CONST {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			vs, ok := spec.(*ast.ValueSpec)
-			if !ok {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.CONST {
 				continue
 			}
-			if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "IdentityProviderType" {
-				continue
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, v := range vs.Values {
+					if lit, ok := v.(*ast.BasicLit); ok && lit.Kind == token.STRING && i < len(vs.Names) {
+						constants[vs.Names[i].Name] = strings.Trim(lit.Value, `"`)
+					}
+				}
 			}
-			for _, v := range vs.Values {
-				if lit, ok := v.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-					server = append(server, strings.Trim(lit.Value, `"`))
+		case *ast.FuncDecl:
+			if d.Name.Name == "IsValid" && d.Recv != nil && len(d.Recv.List) == 1 {
+				if id, ok := d.Recv.List[0].Type.(*ast.Ident); ok && id.Name == "IdentityProviderType" {
+					isValid = d
 				}
 			}
 		}
 	}
+	if isValid == nil {
+		t.Fatalf("no IdentityProviderType.IsValid in %s", file)
+	}
+	// The types are the cases of the clauses that return true.
+	var server []string
+	ast.Inspect(isValid.Body, func(n ast.Node) bool {
+		clause, ok := n.(*ast.CaseClause)
+		if !ok {
+			return true
+		}
+		returnsTrue := false
+		for _, st := range clause.Body {
+			if ret, ok := st.(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+				if id, ok := ret.Results[0].(*ast.Ident); ok && id.Name == "true" {
+					returnsTrue = true
+				}
+			}
+		}
+		if !returnsTrue {
+			return false
+		}
+		for _, e := range clause.List {
+			id, ok := e.(*ast.Ident)
+			if !ok {
+				t.Fatalf("unexpected case expression %T in IsValid", e)
+			}
+			v, ok := constants[id.Name]
+			if !ok {
+				t.Fatalf("IsValid case %s is not a string constant of %s", id.Name, file)
+			}
+			server = append(server, v)
+		}
+		return false
+	})
 	slices.Sort(server)
 	if len(server) == 0 {
-		t.Fatalf("no IdentityProviderType constants found in %s", file)
+		t.Fatalf("no accepted types found in IsValid of %s", file)
 	}
 	if !slices.Equal(server, identityProviderTypes) {
-		t.Errorf("the server defines the types %v, the provider accepts %v", server, identityProviderTypes)
+		t.Errorf("the server accepts the types %v, the provider accepts %v", server, identityProviderTypes)
 	}
 }
