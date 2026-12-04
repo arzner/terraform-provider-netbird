@@ -1862,7 +1862,12 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		// service has the configured mode (ignore_changes shows the stored
 		// one here): a warning then, and the update refuses it.
 		if d := l4DisabledTargetProblems(config.Targets); !create {
-			resp.Diagnostics.Append(inPlaceOnly(d)...)
+			for _, e := range d {
+				if wp, ok := e.(diag.DiagnosticWithPath); ok {
+					resp.Diagnostics.AddAttributeWarning(wp.Path(), e.Summary(), e.Detail()+
+						" An in-place update stops before changing anything, and a replacement with an L4 mode refuses it too: enable the target, or set enabled = false on the service.")
+				}
+			}
 		} else {
 			resp.Diagnostics.Append(d...)
 		}
@@ -1871,16 +1876,24 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	// validateHTTPMode, v0.84.1 and v0.83.2). Refusing a known one here also
 	// keeps a -replace from deleting the current service before the create
 	// fails; one known only at apply is checked by the server.
+	// On a plan against the current service these are warnings: it may be a
+	// -replace, whose create plan checks the new service's own mode, and the
+	// server refuses such an update before writing.
 	if !config.ListenPort.IsUnknown() {
+		var d diag.Diagnostics
 		switch {
 		case modeKnown == "tls" && (config.ListenPort.IsNull() && create || config.ListenPort.Equal(types.Int64Value(0))):
 			// Left out, an existing TLS service sends its current port.
-			resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
+			d.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
 				"A TLS service needs a nonzero listen_port; NetBird does not assign one.")
 		case modeKnown == "http" && !config.ListenPort.IsNull() && config.ListenPort.ValueInt64() != 0:
-			resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "HTTP services have no listen port",
+			d.AddAttributeError(path.Root("listen_port"), "HTTP services have no listen port",
 				"NetBird refuses listen_port on an HTTP service; leave it out or set it to 0.")
 		}
+		if !create {
+			d = inPlaceOnly(d)
+		}
+		resp.Diagnostics.Append(d...)
 	}
 	private := !plan.Private.IsUnknown() && plan.Private.ValueBool()
 	var existing []ReverseProxyServiceTargetModel

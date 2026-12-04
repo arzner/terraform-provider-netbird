@@ -1272,7 +1272,7 @@ func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
 		"tls create zero":      {true, tls, zero, "TLS needs a listen port"},
 		"tls create set":       {true, tls, port, ""},
 		"tls existing omitted": {false, tls, omitted, ""},
-		"tls existing zero":    {false, tls, zero, "TLS needs a listen port"},
+		"tls existing zero":    {false, tls, zero, "warning"},
 		"http create port":     {true, none, port, "HTTP services have no listen port"},
 		"http create zero":     {true, none, zero, ""},
 	} {
@@ -1288,13 +1288,18 @@ func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
 		}
 		resp := resource.ModifyPlanResponse{Plan: req.Plan}
 		r.ModifyPlan(ctx, req, &resp)
+		// Exactly the expected problem: no other error, and on a plan
+		// against the current service a warning instead.
 		got := ""
 		for _, d := range resp.Diagnostics.Errors() {
-			if d.Summary() == "TLS needs a listen port" || d.Summary() == "HTTP services have no listen port" {
-				got = d.Summary()
+			got = d.Summary()
+		}
+		for _, d := range resp.Diagnostics.Warnings() {
+			if d.Summary() == "TLS needs a listen port" {
+				got = "warning"
 			}
 		}
-		if got != tc.want {
+		if got != tc.want || resp.Diagnostics.ErrorsCount() > 1 {
 			t.Errorf("%s: expected %q, found %v", name, tc.want, resp.Diagnostics)
 		}
 	}

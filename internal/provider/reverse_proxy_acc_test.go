@@ -766,12 +766,13 @@ func Test_ReverseProxyService_TCPMode(t *testing.T) {
 	peerID := testPeerID(t, "peer1")
 
 	// The update step's configuration leaves mode out.
-	withoutMode := strings.Replace(testReverseProxyServiceL4(rName, domain, peerID, "tcp", 15432, `
+	withMode := testReverseProxyServiceL4(rName, domain, peerID, "tcp", 15432, `
     options = {
       proxy_protocol  = true
       request_timeout = "2m0s"
-    }`), "  mode        = \"tcp\"\n", "", 1)
-	if strings.Contains(withoutMode, "mode ") {
+    }`)
+	withoutMode := strings.Replace(withMode, "  mode        = \"tcp\"\n", "", 1)
+	if withoutMode == withMode || regexp.MustCompile(`(?m)^\s*mode\s*=`).MatchString(withoutMode) {
 		t.Fatal("the configuration without mode still sets it")
 	}
 
@@ -2232,6 +2233,54 @@ data "netbird_reverse_proxy_service" "read" {
 					}
 					return nil
 				},
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_ListenPortPlanChecks: a plain plan refuses a
+// listen port the server refuses for the mode, before any request.
+func Test_ReverseProxyService_ListenPortPlanChecks(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	config := func(mode, port, protocol string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name        = %q
+  domain      = %q
+  %s
+  %s
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = %q
+  }]
+
+  auth = {}
+}`, rName, rName, domain, mode, port, peerID, protocol)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      config("", "listen_port = 15480", "http"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`HTTP services have no listen port`),
+			},
+			{
+				Config:      config(`mode = "tls"`, "", "tcp"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`TLS needs a listen port`),
+			},
+			{
+				Config:      config(`mode = "tls"`, "listen_port = 0", "tcp"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`TLS needs a listen port`),
 			},
 		},
 	})
