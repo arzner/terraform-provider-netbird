@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/function"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -35,6 +37,7 @@ type NetBirdProviderModel struct {
 	ManagementURL types.String `tfsdk:"management_url"`
 	Token         types.String `tfsdk:"token"`
 	TenantAccount types.String `tfsdk:"tenant_account"`
+	AccountID     types.String `tfsdk:"account_id"`
 }
 
 func (p *NetBirdProvider) Metadata(ctx context.Context, req provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -45,6 +48,12 @@ func (p *NetBirdProvider) Metadata(ctx context.Context, req provider.MetadataReq
 // Schema provider schema.
 func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
+		MarkdownDescription: "When it is configured, the provider asks the Management API for the token's account " +
+			"(`GET /api/accounts`) and stops with an error if the server rejects the token as invalid, expired or " +
+			"revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with " +
+			"404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token " +
+			"whose role may not read the account passes this check unless `account_id` is set. The check is " +
+			"skipped while `management_url`, `token` or `tenant_account` is unknown during planning.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
 				MarkdownDescription: "NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence",
@@ -58,6 +67,17 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"tenant_account": schema.StringAttribute{
 				MarkdownDescription: "Account ID to impersonate, can be also set through NB_ACCOUNT Environment Variable, value defined in Terraform files takes precedence",
 				Optional:            true,
+			},
+			"account_id": schema.StringAttribute{
+				MarkdownDescription: "ID of the account the provider must manage. When set, the provider stops with an " +
+					"error unless the Management API reports this account for the token (with `tenant_account`, the " +
+					"impersonated account), which catches a token of another account, server or environment. The " +
+					"token's role must be allowed to read the account. Can be also set through the NB_ACCOUNT_ID " +
+					"environment variable; the value in the provider block takes precedence.",
+				Optional: true,
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 			},
 		},
 	}
@@ -99,8 +119,28 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	} else if v, ok := os.LookupEnv("NB_ACCOUNT"); ok {
 		client = client.Impersonate(v)
 	}
+	// An unknown value is only known at apply, so a check against the fallback
+	// would send the token to the wrong server or account.
+	if !data.ManagementURL.IsUnknown() && !data.Token.IsUnknown() && !data.TenantAccount.IsUnknown() {
+		resp.Diagnostics.Append(checkToken(ctx, client, managementURL, expectedAccountID(data.AccountID))...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	}
 	resp.DataSourceData = client
 	resp.ResourceData = client
+}
+
+// expectedAccountID is the account the configuration names, or empty when the
+// value is not set or not known yet.
+func expectedAccountID(configured types.String) string {
+	if configured.IsUnknown() {
+		return ""
+	}
+	if !configured.IsNull() {
+		return configured.ValueString()
+	}
+	return os.Getenv("NB_ACCOUNT_ID")
 }
 
 func (p *NetBirdProvider) Resources(ctx context.Context) []func() resource.Resource {

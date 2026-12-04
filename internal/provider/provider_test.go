@@ -57,6 +57,7 @@ func TestProviderUserAgent(t *testing.T) {
 			"management_url": tftypes.NewValue(tftypes.String, nil),
 			"token":          tftypes.NewValue(tftypes.String, nil),
 			"tenant_account": tftypes.NewValue(tftypes.String, nil),
+			"account_id":     tftypes.NewValue(tftypes.String, nil),
 		}),
 		Schema: schemaResp.Schema,
 	}

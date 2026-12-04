@@ -1,0 +1,254 @@
+// Copyright (c) HashiCorp, Inc.
+
+package provider
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+)
+
+// accountsServer is a fake Management API that answers GET /api/accounts with
+// the given status and body and records every request it gets.
+type accountsServer struct {
+	*httptest.Server
+	mu       sync.Mutex
+	requests []string
+}
+
+func newAccountsServer(t *testing.T, status int, body string) *accountsServer {
+	t.Helper()
+	s := &accountsServer{}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.requests = append(s.requests, r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("Authorization"))
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *accountsServer) seen() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.requests...)
+}
+
+// configureProvider runs the provider's Configure with the given provider
+// block values; a missing key is null.
+func configureProvider(t *testing.T, values map[string]tftypes.Value) provider.ConfigureResponse {
+	t.Helper()
+	p := New("test")()
+	var schemaResp provider.SchemaResponse
+	p.Schema(context.Background(), provider.SchemaRequest{}, &schemaResp)
+	attrs := map[string]tftypes.Value{}
+	for name := range schemaResp.Schema.Attributes {
+		attrs[name] = tftypes.NewValue(tftypes.String, nil)
+	}
+	for name, v := range values {
+		if _, ok := attrs[name]; !ok {
+			t.Fatalf("the provider schema has no attribute %q", name)
+		}
+		attrs[name] = v
+	}
+	req := provider.ConfigureRequest{
+		TerraformVersion: "1.9.0",
+		Config: tfsdk.Config{
+			Raw:    tftypes.NewValue(schemaResp.Schema.Type().TerraformType(context.Background()), attrs),
+			Schema: schemaResp.Schema,
+		},
+	}
+	var resp provider.ConfigureResponse
+	p.Configure(context.Background(), req, &resp)
+	return resp
+}
+
+func str(v string) tftypes.Value { return tftypes.NewValue(tftypes.String, v) }
+
+var (
+	unknownString = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	serverURL     = str("http://test-server.invalid")
+)
+
+func diagText(diags diag.Diagnostics) string {
+	var b strings.Builder
+	for _, d := range diags {
+		b.WriteString(d.Summary() + ": " + d.Detail() + "\n")
+	}
+	return b.String()
+}
+
+func TestConfigure_startupCheck(t *testing.T) {
+	const account = `[{"id":"acc-1"}]`
+	const revoked = `{"message":"invalid token: pat: SECRET-HASH not found","code":404}`
+	tests := []struct {
+		name       string
+		status     int
+		body       string
+		values     map[string]tftypes.Value // serverURL stands for the test server
+		env        map[string]string
+		wantErr    string // empty: Configure succeeds
+		wantCalls  int
+		wantClient bool
+	}{
+		{
+			name: "valid token without account_id", status: 200, body: account,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "valid token with matching account_id", status: 200, body: account,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "account_id of another account", status: 200, body: account,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-2")},
+			wantErr: `Wrong NetBird account: The Management API reports account "acc-1" for the token, but account_id (or NB_ACCOUNT_ID) is "acc-2"`, wantCalls: 1,
+		},
+		{
+			name: "NB_ACCOUNT_ID of another account", status: 200, body: account,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			env:     map[string]string{"NB_ACCOUNT_ID": "acc-2"},
+			wantErr: "Wrong NetBird account", wantCalls: 1,
+		},
+		{
+			name: "account_id in the block wins over NB_ACCOUNT_ID", status: 200, body: account,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			env:       map[string]string{"NB_ACCOUNT_ID": "acc-2"},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "unknown account_id skips only the comparison", status: 200, body: account,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": unknownString},
+			env:       map[string]string{"NB_ACCOUNT_ID": "acc-2"},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "no account in the answer", status: 200, body: `[]`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			wantErr: "returned 0 accounts", wantCalls: 1,
+		},
+		{
+			name: "revoked token", status: 404, body: revoked,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "Invalid NetBird token: The Management API at http", wantCalls: 1,
+		},
+		{
+			name: "invalid token", status: 401, body: `{"message":"token invalid","code":401}`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "rejected the token (HTTP 401)", wantCalls: 1,
+		},
+		{
+			name: "role may not read the account", status: 403, body: `{"message":"permission denied","code":403}`,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "role may not read the account with account_id", status: 403, body: `{"message":"permission denied","code":403}`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			wantErr: "Cannot check account_id: The token is valid, but its role may not read the account", wantCalls: 1,
+		},
+		{
+			name: "server error", status: 500, body: `{"message":"internal","code":500}`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "Cannot check the NetBird token: Asking the Management API at http", wantCalls: 1,
+		},
+		{
+			name: "unknown token", status: 404, body: revoked,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": unknownString},
+			env:       map[string]string{"NB_PAT": "t"},
+			wantCalls: 0, wantClient: true,
+		},
+		{
+			name: "unknown management_url", status: 404, body: revoked,
+			values: map[string]tftypes.Value{"management_url": unknownString, "token": str("t")},
+			// The fallback endpoint is the test server, so a check would be seen.
+			env:       map[string]string{"NB_MANAGEMENT_URL": "SERVER"},
+			wantCalls: 0, wantClient: true,
+		},
+		{
+			name: "unknown tenant_account", status: 404, body: revoked,
+			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "tenant_account": unknownString},
+			wantCalls: 0, wantClient: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newAccountsServer(t, tt.status, tt.body)
+			for _, name := range []string{"NB_ACCOUNT_ID", "NB_ACCOUNT", "NB_PAT", "NB_MANAGEMENT_URL"} {
+				t.Setenv(name, "") // restores the variable after the test
+				if err := os.Unsetenv(name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for k, v := range tt.env {
+				if v == "SERVER" {
+					v = srv.URL
+				}
+				t.Setenv(k, v)
+			}
+			values := map[string]tftypes.Value{}
+			for k, v := range tt.values {
+				if v.Equal(serverURL) {
+					v = str(srv.URL)
+				}
+				values[k] = v
+			}
+			resp := configureProvider(t, values)
+			got := diagText(resp.Diagnostics)
+			switch {
+			case tt.wantErr == "" && resp.Diagnostics.HasError():
+				t.Fatalf("Configure failed: %s", got)
+			case tt.wantErr != "" && !strings.Contains(got, tt.wantErr):
+				t.Fatalf("Configure diagnostics %q do not contain %q", got, tt.wantErr)
+			}
+			if strings.Contains(got, "SECRET-HASH") {
+				t.Errorf("the diagnostics repeat the server's message, which names the token hash: %s", got)
+			}
+			if (resp.ResourceData != nil) != tt.wantClient || (resp.DataSourceData != nil) != tt.wantClient {
+				t.Errorf("client handed to resources and data sources: got %v/%v, want %v",
+					resp.ResourceData != nil, resp.DataSourceData != nil, tt.wantClient)
+			}
+			seen := srv.seen()
+			if len(seen) != tt.wantCalls {
+				t.Fatalf("got requests %q, want %d", seen, tt.wantCalls)
+			}
+			for _, r := range seen {
+				if r != "GET /api/accounts Token t" {
+					t.Errorf("unexpected request %q", r)
+				}
+			}
+		})
+	}
+}
+
+// TestConfigure_startupCheckImpersonates checks that with tenant_account the
+// check asks for the impersonated account, the one the resources act on.
+func TestConfigure_startupCheckImpersonates(t *testing.T) {
+	srv := newAccountsServer(t, 200, `[{"id":"tenant-1"}]`)
+	t.Setenv("NB_ACCOUNT_ID", "")
+	resp := configureProvider(t, map[string]tftypes.Value{
+		"management_url": str(srv.URL), "token": str("t"),
+		"tenant_account": str("tenant-1"), "account_id": str("tenant-1"),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Configure failed: %s", diagText(resp.Diagnostics))
+	}
+	if got := srv.seen(); len(got) != 1 || got[0] != "GET /api/accounts?account=tenant-1 Token t" {
+		t.Fatalf("got requests %q, want one impersonated GET /api/accounts", got)
+	}
+}

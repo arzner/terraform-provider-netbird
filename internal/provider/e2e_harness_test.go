@@ -39,7 +39,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"reflect"
 	"regexp"
@@ -805,4 +807,18 @@ func updatesInPlace(address string) resource.ConfigPlanChecks {
 	return resource.ConfigPlanChecks{
 		PreApply: []plancheck.PlanCheck{testExpectUpdateInPlace(address)},
 	}
+}
+
+// withStubAccount answers the provider's startup check (GET /api/accounts) with
+// one account, so a fake Management API in a test only has to serve the
+// requests the test is about.
+func withStubAccount(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/accounts" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"stub-account"}]`)
+			return
+		}
+		next(w, r)
+	})
 }
