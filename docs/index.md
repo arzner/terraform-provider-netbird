@@ -3,12 +3,12 @@
 page_title: "netbird Provider"
 subcategory: ""
 description: |-
-  
+  When it is configured, the provider asks the Management API for the token's account (GET /api/accounts) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless account_id is set. The check is skipped while management_url, token or tenant_account is unknown during planning.
 ---
 
 # netbird Provider
 
-
+When it is configured, the provider asks the Management API for the token's account (`GET /api/accounts`) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless `account_id` is set. The check is skipped while `management_url`, `token` or `tenant_account` is unknown during planning.
 
 ## Example Usage
 
@@ -39,6 +39,7 @@ provider "netbird" {
 
 ### Optional
 
+- `account_id` (String) ID of the account the provider must manage. When set, the provider stops with an error unless the Management API reports this account for the token, which catches a token of another account, server or environment. The request carries `tenant_account` like every other; a server that does not honour impersonation reports the token's own account. The token must be allowed to read the account. Can be also set through the NB_ACCOUNT_ID environment variable; the value in the provider block takes precedence.
 - `management_url` (String) NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence
 - `tenant_account` (String) Account ID to impersonate, can be also set through NB_ACCOUNT Environment Variable, value defined in Terraform files takes precedence
 - `token` (String, Sensitive) Admin PAT for NetBird Management Server, can be also set through NB_PAT Environment Variable, value defined in Terraform files takes precedence

@@ -631,7 +631,7 @@ func Test_User_UnreportedBlockFlag(t *testing.T) {
 	var mu sync.Mutex
 	var writes []string
 	deleted := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -755,7 +755,7 @@ func Test_User_IgnoredBlockFlagUnreportedAtApply(t *testing.T) {
 	var mu sync.Mutex
 	var writes []string
 	unreported, deleted := false, false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -854,7 +854,7 @@ func userStandIn(t *testing.T, userJSON func() string, put func(api.UserRequest)
 	var mu sync.Mutex
 	var writes []string
 	deleted := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -1058,7 +1058,7 @@ func Test_User_CallerProfileReappears(t *testing.T) {
 func testCallerProfileChanges(t *testing.T, before string) {
 	var mu sync.Mutex
 	groups, reported, deleteSent := `[]`, false, false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		user := func() string {
@@ -1169,7 +1169,7 @@ func Test_User_UnknownKindUpdatesInPlace(t *testing.T) {
 	}
 	var mu sync.Mutex
 	role, exists, creates := "user", false, 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		user := func() string {

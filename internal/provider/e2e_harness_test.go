@@ -39,7 +39,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"reflect"
 	"regexp"
@@ -161,6 +163,8 @@ func testE2E(t *testing.T) *e2eStack {
 	})
 	t.Setenv("NB_PAT", e2eEnv.Token)
 	t.Setenv("NB_MANAGEMENT_URL", e2eEnv.ManagementURL)
+	// An account ID from the developer's environment would fail every test.
+	t.Setenv("NB_ACCOUNT_ID", "")
 	return e2eEnv
 }
 
@@ -169,10 +173,16 @@ func testE2E(t *testing.T) *e2eStack {
 // the log can be cut off in the middle of a URL.
 var inviteToken = regexp.MustCompile(`(/api/users/invites/)[^/\s"?]+`)
 
+// patHash matches the hash the server logs for a PAT it does not know, as a
+// request with a revoked token makes it do, also when the log is cut off
+// right after it.
+var patHash = regexp.MustCompile(`(PAT: )\S+`)
+
 // logTail is the last n lines of a container log, which is as much as a failure
-// report can carry usefully, with invitation tokens left out.
+// report can carry usefully, with invitation tokens and PAT hashes left out.
 func logTail(log string, n int) string {
 	log = inviteToken.ReplaceAllString(log, "${1}<redacted>")
+	log = patHash.ReplaceAllString(log, "${1}<redacted>")
 	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
@@ -805,4 +815,21 @@ func updatesInPlace(address string) resource.ConfigPlanChecks {
 	return resource.ConfigPlanChecks{
 		PreApply: []plancheck.PlanCheck{testExpectUpdateInPlace(address)},
 	}
+}
+
+// withStubAccount answers the provider's startup check (GET /api/accounts) with
+// one account, so a fake Management API in a test only has to serve the
+// requests the test is about. It clears NB_ACCOUNT_ID, which no stub account
+// would match.
+func withStubAccount(t *testing.T, next http.HandlerFunc) http.Handler {
+	t.Helper()
+	t.Setenv("NB_ACCOUNT_ID", "")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/accounts" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"id":"stub-account"}]`)
+			return
+		}
+		next(w, r)
+	})
 }

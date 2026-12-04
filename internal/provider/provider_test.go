@@ -31,12 +31,13 @@ func TestProviderUserAgent(t *testing.T) {
 		capturedUserAgent = r.Header.Get("User-Agent")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("[]"))
+		_, _ = w.Write([]byte(`[{"id":"acc-1"}]`))
 	}))
 	defer server.Close()
 
 	t.Setenv("NB_MANAGEMENT_URL", server.URL)
 	t.Setenv("NB_PAT", "test-token")
+	t.Setenv("NB_ACCOUNT_ID", "") // the server knows only its stand-in account
 
 	p, ok := New(expectedVersion)().(*NetBirdProvider)
 	if !ok {
@@ -57,6 +58,7 @@ func TestProviderUserAgent(t *testing.T) {
 			"management_url": tftypes.NewValue(tftypes.String, nil),
 			"token":          tftypes.NewValue(tftypes.String, nil),
 			"tenant_account": tftypes.NewValue(tftypes.String, nil),
+			"account_id":     tftypes.NewValue(tftypes.String, nil),
 		}),
 		Schema: schemaResp.Schema,
 	}

@@ -458,6 +458,17 @@ func Test_logTailRedactsInviteTokens(t *testing.T) {
 	}
 }
 
+// The log tail leaves out the hash the server logs for an unknown PAT, also
+// from a log the harness cut off right after it.
+func Test_logTailRedactsPATHashes(t *testing.T) {
+	log := `level=debug msg="Error when validating PAT: invalid Token: PAT: Secret+hash/1= not found"` +
+		"\nlevel=debug msg=\"Error when validating PAT: invalid Token: PAT: Secret+hash/2="
+	got := logTail(log, 10)
+	if strings.Contains(got, "Secret") || !strings.Contains(got, "PAT: <redacted> not found") {
+		t.Fatalf("expected the hashes redacted and the rest kept, found %q", got)
+	}
+}
+
 // last_login keeps its fractional seconds through a create, an update and
 // the refreshes after them. The deployment's service users never log in, so
 // a server stand-in supplies the timestamps.
@@ -468,7 +479,7 @@ func Test_User_LastLoginFractional(t *testing.T) {
 	const created, updated = "2026-01-02T03:04:05.123456789Z", "2026-01-02T03:04:06.5Z"
 	var mu sync.Mutex
 	exists, blocked, lastLogin := false, false, created
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		user := func() string {
@@ -553,7 +564,7 @@ func Test_Users_InvitedStatus(t *testing.T) {
 	if os.Getenv("TF_ACC") == "" {
 		t.Skip("acceptance test skipped; set TF_ACC=1 to run it")
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(withStubAccount(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method != http.MethodGet || r.URL.Path != "/api/users" {
 			w.WriteHeader(http.StatusBadRequest)
