@@ -765,6 +765,17 @@ func Test_ReverseProxyService_TCPMode(t *testing.T) {
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	peerID := testPeerID(t, "peer1")
 
+	// The update step's configuration leaves mode out.
+	withMode := testReverseProxyServiceL4(rName, domain, peerID, "tcp", 15432, `
+    options = {
+      proxy_protocol  = true
+      request_timeout = "2m0s"
+    }`)
+	withoutMode := strings.Replace(withMode, "  mode        = \"tcp\"\n", "", 1)
+	if withoutMode == withMode || regexp.MustCompile(`(?m)^\s*mode\s*=`).MatchString(withoutMode) {
+		t.Fatal("the configuration without mode still sets it")
+	}
+
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -815,6 +826,44 @@ func Test_ReverseProxyService_TCPMode(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 			},
+			{
+				// The server does not change a service's mode: the plan
+				// passes with a warning (a replacement would be fine), and the
+				// update stops before writing.
+				Config: testReverseProxyServiceL4(rName, domain, peerID, "udp", 15432, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Mode cannot be changed`),
+			},
+			{
+				// With mode left out, an update keeps (and sends) the TCP
+				// mode; a request without one would be refused as a change
+				// to HTTP.
+				Config: withoutMode,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("mode"), knownvalue.StringExact("tcp")),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "mode", "tcp"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.options.request_timeout", "2m0s"),
+					func(s *terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), s.RootModule().Resources[rNameFull].Primary.Attributes["id"])
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "tcp" {
+							return fmt.Errorf("expected mode tcp on the server, found %v", svc.Mode)
+						}
+						if len(svc.Targets) != 1 || svc.Targets[0].Options == nil || svc.Targets[0].Options.RequestTimeout == nil ||
+							*svc.Targets[0].Options.RequestTimeout != "2m0s" {
+							return fmt.Errorf("expected request_timeout 2m0s on the server, found %+v", svc.Targets)
+						}
+						return nil
+					},
+				),
+			},
 		},
 	})
 }
@@ -825,11 +874,23 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	peerID := testPeerID(t, "peer1")
+	var createdID string
+	options := `
+    options = {
+      session_idle_timeout = "2m0s"
+    }`
+	// The rename step's configuration leaves mode out.
+	withMode := testReverseProxyServiceL4(rName, domain, peerID, "udp", 19053, options)
+	renamed := strings.Replace(strings.Replace(withMode, "  mode        = \"udp\"\n", "", 1),
+		fmt.Sprintf("name        = %q", rName), fmt.Sprintf("name        = %q", rName+"-renamed"), 1)
+	if regexp.MustCompile(`(?m)^\s*mode\s*=`).MatchString(renamed) || !strings.Contains(renamed, rName+"-renamed") {
+		t.Fatal("the rename configuration still sets mode or keeps the old name")
+	}
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
 		Steps: []resource.TestStep{
 			{
 				Config: testReverseProxyServiceL4(rName, domain, peerID, "udp", 19053, `
@@ -837,7 +898,7 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
       session_idle_timeout = "2m0s"
     }`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "mode", "udp"),
 					resource.TestCheckResourceAttr(rNameFull, "listen_port", "19053"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.#", "1"),
@@ -867,6 +928,22 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
 				ResourceName:      rNameFull,
 				ImportState:       true,
 				ImportStateVerify: true,
+			},
+			{
+				// A rename with mode left out keeps the stored udp and sends
+				// it, on the same service.
+				Config:           renamed,
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+					if err != nil {
+						return fmt.Errorf("get service: %w", err)
+					}
+					if svc.Name != rName+"-renamed" || svc.Mode == nil || *svc.Mode != "udp" {
+						return fmt.Errorf("expected the service renamed with mode udp, got %q and %v", svc.Name, svc.Mode)
+					}
+					return nil
+				},
 			},
 		},
 	})
@@ -1979,4 +2056,537 @@ func testImportedTargets(stored *map[string]map[string]string) resource.ImportSt
 		}
 		return nil
 	}
+}
+
+// Test_ReverseProxyService_TLSModeOmitted: a TLS service updated with mode
+// and listen_port left out keeps (and sends) tls and its current port, which
+// the server requires on every TLS request.
+func Test_ReverseProxyService_TLSModeOmitted(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	var createdID string
+	config := func(mode string, port int, targetExtra string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name        = %q
+  domain      = %q
+  %s
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = %d
+    protocol    = "tcp"
+    %s
+  }]
+
+  auth = {}
+}`, rName, rName, domain, mode, peerID, port, targetExtra)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// A service created outside Terraform, imported into empty
+				// state: the read recovers tls with no prior mode, and the
+				// next plan keeps it.
+				PreConfig: func() {
+					mode := api.ServiceRequestModeTls
+					port := 15443
+					svc, err := testClient().ReverseProxyServices.Create(context.Background(), api.ServiceRequest{
+						Name: rName, Domain: domain, Enabled: true, Mode: &mode, ListenPort: &port,
+						Targets: &[]api.ServiceTarget{{
+							TargetId: peerID, TargetType: api.ServiceTargetTargetTypePeer,
+							Port: 5001, Protocol: api.ServiceTargetProtocolTcp, Enabled: true,
+						}},
+						Auth: &api.ServiceAuthConfig{},
+					})
+					if err != nil {
+						t.Fatalf("create the TLS service: %v", err)
+					}
+					createdID = svc.Id
+				},
+				Config:             config("", 5001, ""),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStateKind:    resource.ImportCommandWithID,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+				ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 || states[0].ID != createdID || states[0].Attributes["mode"] != "tls" {
+						return fmt.Errorf("expected the service imported with mode tls, found %+v", states)
+					}
+					return nil
+				},
+			},
+			{
+				// The imported state matches the configuration.
+				Config:   config("", 5001, ""),
+				PlanOnly: true,
+			},
+			{
+				// The server keeps an L4 target enabled. With the mode only
+				// from state the plan warns (a -replace would create an HTTP
+				// service), and the update refuses it before writing.
+				Config:      config("", 5002, "enabled = false"),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*L4 targets are always enabled`),
+			},
+			{
+				Config: config("", 5002, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("mode"), knownvalue.StringExact("tls")),
+				}},
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if svc.Mode == nil || *svc.Mode != "tls" || len(svc.Targets) != 1 || svc.Targets[0].Port != 5002 {
+						return fmt.Errorf("expected a tls service with target port 5002 on the server, found mode %v and %+v", svc.Mode, svc.Targets)
+					}
+					// listen_port is left out: the update sent the current one.
+					if svc.ListenPort == nil || *svc.ListenPort != 15443 {
+						return fmt.Errorf("expected listen port 15443 kept, found %v", svc.ListenPort)
+					}
+					return nil
+				},
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_AutoListenPort: listen_port = 0 asks for
+// auto-assignment. The state keeps 0 while the server holds the assigned
+// port, an update keeps that port, and an import reads it.
+func Test_ReverseProxyService_AutoListenPort(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	var createdID string
+	var assigned int
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name        = %q
+  domain      = %q
+  mode        = "tcp"
+  listen_port = 0
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 5432
+    protocol    = "tcp"
+  }]
+
+  auth = {}
+}`, rName, name, domain, peerID)
+	}
+	serverPort := func(want *int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if svc.ListenPort == nil || *svc.ListenPort == 0 {
+				return fmt.Errorf("expected an assigned listen port on the server, found %v", svc.ListenPort)
+			}
+			if *want == 0 {
+				*want = *svc.ListenPort
+			} else if *svc.ListenPort != *want {
+				return fmt.Errorf("expected the listen port %d kept, found %d", *want, *svc.ListenPort)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "listen_port", "0"),
+					resource.TestCheckResourceAttr(rNameFull, "port_auto_assigned", "true"),
+					serverPort(&assigned),
+				),
+			},
+			{
+				// A rename sends 0, which keeps the assigned port.
+				Config: config(rName + "-renamed"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "listen_port", "0"),
+					serverPort(&assigned),
+				),
+			},
+			{
+				// The import reads the assigned port; everything else matches.
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"listen_port"},
+			},
+			{
+				ResourceName: rNameFull,
+				ImportState:  true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 || states[0].Attributes["listen_port"] != fmt.Sprint(assigned) || states[0].Attributes["port_auto_assigned"] != "true" {
+						return fmt.Errorf("expected the import to read the assigned port %d, found %+v", assigned, states)
+					}
+					return nil
+				},
+			},
+			{
+				// The data source shows the assigned port too.
+				Config: config(rName+"-renamed") + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "read" {
+  id = %s.id
+}`, rNameFull),
+				Check: func(s *terraform.State) error {
+					got := s.RootModule().Resources["data.netbird_reverse_proxy_service.read"].Primary.Attributes["listen_port"]
+					if got != fmt.Sprint(assigned) {
+						return fmt.Errorf("expected the data source to show port %d, found %s", assigned, got)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_ListenPortPlanChecks: a plain plan refuses a
+// listen port the server refuses for the mode, before any request, and a
+// TLS service with its port is created.
+func Test_ReverseProxyService_ListenPortPlanChecks(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(mode, port, protocol string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name        = %q
+  domain      = %q
+  %s
+  %s
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = %q
+  }]
+
+  auth = {}
+}`, rName, rName, domain, mode, port, peerID, protocol)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config:      config("", "listen_port = 15480", "http"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`HTTP services have no listen port`),
+			},
+			{
+				Config:      config(`mode = "tls"`, "", "tcp"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`TLS needs a listen port`),
+			},
+			{
+				Config:      config(`mode = "tls"`, "listen_port = 0", "tcp"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`TLS needs a listen port`),
+			},
+			{
+				// An HTTP service with a tcp target is stored, but the proxy
+				// refuses it: refused at plan time.
+				Config:      config("", "", "tcp"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`HTTP targets need http or https`),
+			},
+			{
+				// The server turns every L4 target on: a disabled one on a new
+				// TCP service is refused at plan time.
+				Config: strings.Replace(config(`mode = "tcp"`, "listen_port = 0", "tcp"),
+					"port        = 8080", "port        = 8080\n    enabled     = false", 1),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`L4 targets are always enabled`),
+			},
+			{
+				// A TLS service with its port is created as configured.
+				Config: config(`mode = "tls"`, "listen_port = 15444", "tcp"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "tls" || svc.ListenPort == nil || *svc.ListenPort != 15444 {
+							return fmt.Errorf("expected a tls service on port 15444, found mode %v port %v", svc.Mode, svc.ListenPort)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_ImportedAutoPortRename: an imported service holds
+// its auto-assigned port number in the state. A rename that leaves
+// listen_port out, or sets 0 or another port under ignore_changes, keeps both
+// the port and the server's assignment flag; configuring the assigned port
+// itself pins it.
+func Test_ReverseProxyService_ImportedAutoPortRename(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	var createdID string
+	var assigned int
+	config := func(name, port string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name   = %q
+  domain = %q
+  %s
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 5432
+    protocol    = "tcp"
+  }]
+
+  auth = {}
+}`, rName, name, domain, port, peerID)
+	}
+	kept := func(s *terraform.State) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if svc.ListenPort == nil || *svc.ListenPort != assigned || svc.PortAutoAssigned == nil || !*svc.PortAutoAssigned {
+			return fmt.Errorf("expected port %d kept as auto-assigned, found port %v, auto-assigned %v", assigned, svc.ListenPort, svc.PortAutoAssigned)
+		}
+		if got := s.RootModule().Resources[rNameFull].Primary.Attributes["listen_port"]; got != fmt.Sprint(assigned) {
+			return fmt.Errorf("expected listen_port %d in the state, found %s", assigned, got)
+		}
+		return nil
+	}
+	ignored := `listen_port = 0
+  lifecycle {
+    ignore_changes = [listen_port]
+  }`
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					mode := api.ServiceRequestModeTcp
+					port := 0
+					svc, err := testClient().ReverseProxyServices.Create(context.Background(), api.ServiceRequest{
+						Name: rName, Domain: domain, Enabled: true, Mode: &mode, ListenPort: &port,
+						Targets: &[]api.ServiceTarget{{
+							TargetId: peerID, TargetType: api.ServiceTargetTargetTypePeer,
+							Port: 5432, Protocol: api.ServiceTargetProtocolTcp, Enabled: true,
+						}},
+						Auth: &api.ServiceAuthConfig{},
+					})
+					if err != nil {
+						t.Fatalf("create the TCP service: %v", err)
+					}
+					createdID = svc.Id
+					if svc.ListenPort == nil || *svc.ListenPort == 0 {
+						t.Fatalf("expected an assigned port, found %v", svc.ListenPort)
+					}
+					assigned = *svc.ListenPort
+				},
+				Config:             config(rName, ""),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+			},
+			{
+				Config:           config(rName+"-renamed", ""),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            kept,
+			},
+			{
+				Config:           config(rName+"-again", ignored),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            kept,
+			},
+			{
+				// Another port under ignore_changes is not asked for either;
+				// 9999 is below the range NetBird assigns from.
+				Config:           config(rName+"-third", strings.Replace(ignored, "listen_port = 0", "listen_port = 9999", 1)),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					kept,
+					resource.TestCheckResourceAttr(rNameFull, "port_auto_assigned", "true"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// The assigned port configured itself pins it: the server
+				// keeps the number and clears the assignment flag. The data
+				// source, looked up by domain, gives the number at plan time.
+				Config: config(rName+"-pinned", "listen_port = data.netbird_reverse_proxy_service.port.listen_port") + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "port" {
+  domain = %q
+}`, domain),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "port_auto_assigned", "false"),
+					func(s *terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.ListenPort == nil || *svc.ListenPort != assigned || svc.PortAutoAssigned == nil || *svc.PortAutoAssigned {
+							return fmt.Errorf("expected port %d pinned, found port %v, auto-assigned %v", assigned, svc.ListenPort, svc.PortAutoAssigned)
+						}
+						if got := s.RootModule().Resources[rNameFull].Primary.Attributes["listen_port"]; got != fmt.Sprint(assigned) {
+							return fmt.Errorf("expected listen_port %d in the state, found %s", assigned, got)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_HTTPTargetProtocolUpdate: an existing HTTP service
+// whose target changes to tcp gets a plan warning, and the update refuses it
+// before writing, so the server keeps the working http target. Disabling the
+// service with the same change goes through, as the proxy does not serve it.
+func Test_ReverseProxyService_HTTPTargetProtocolUpdate(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(protocol string, enabled bool) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = %t
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = %q
+  }]
+
+  auth = {}
+}`, rName, rName, domain, enabled, peerID, protocol)
+	}
+	onServer := func(protocol string, enabled bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if svc.Enabled != enabled || len(svc.Targets) != 1 || string(svc.Targets[0].Protocol) != protocol {
+				return fmt.Errorf("expected enabled %t and one %s target on the server, found %t and %+v", enabled, protocol, svc.Enabled, svc.Targets)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("http", true),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), onServer("http", true)),
+			},
+			{
+				// A warning at plan time, refused at apply.
+				Config:      config("tcp", true),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*HTTP targets need http or https`),
+			},
+			{
+				// Nothing was written: read before this step's apply could
+				// reconcile the service.
+				PreConfig: func() {
+					if err := onServer("http", true)(nil); err != nil {
+						t.Fatalf("after the refused update: %v", err)
+					}
+				},
+				Config: config("http", true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					onServer("http", true),
+				),
+			},
+			{
+				// A disabled tcp target next to the working http one is
+				// accepted: the server leaves disabled targets out of the
+				// proxy's routes.
+				Config: strings.Replace(config("http", true), "  }]", `  }, {
+    target_id   = "`+peerID+`"
+    target_type = "peer"
+    port        = 9090
+    protocol    = "tcp"
+    path        = "/tcp"
+    enabled     = false
+  }]`, 1),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if len(svc.Targets) != 2 {
+						return fmt.Errorf("expected two targets on the server, found %+v", svc.Targets)
+					}
+					got := map[string]bool{}
+					for _, tg := range svc.Targets {
+						got[fmt.Sprintf("%d/%s/%t", tg.Port, tg.Protocol, tg.Enabled)] = true
+					}
+					if !got["8080/http/true"] || !got["9090/tcp/false"] {
+						return fmt.Errorf("expected an enabled http target on 8080 and a disabled tcp one on 9090, found %+v", svc.Targets)
+					}
+					return nil
+				},
+			},
+			{
+				Config:           config("tcp", false),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            onServer("tcp", false),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
 }

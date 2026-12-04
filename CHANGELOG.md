@@ -95,6 +95,31 @@ it is based on.
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: a TCP, UDP or TLS service whose configuration leaves `mode` out
+  (for example after an import) can be updated in place again; the stored mode is kept in the plan
+  and sent, where a request without one was validated as a change to HTTP and refused; a TLS
+  service left without `listen_port` sends its current port, which the server requires on every
+  TLS request. A mode change is a plan warning and the update stops before writing, since the
+  server does not change the mode of a service. A disabled target on an existing L4 service is
+  a plan warning, so `-replace` can plan, and the update refuses it. A `listen_port` and mode
+  known at plan time are checked against each other when a service is created: a TLS service needs a
+  nonzero one and an HTTP service none, so a replacement with such a port does not delete the
+  current service before the create fails; on an existing service it is a warning, and the
+  update is refused before writing. With `mode` left out, target checks that only the current L4
+  mode fails (such as an `access_action` on a target) are warnings too, as a replacement is an
+  HTTP service. Other settings the server refuses only for the new mode (such as `proxy_protocol` on
+  UDP) are not checked before a replacement. `listen_port = 0` (auto-assignment) stays 0 in the
+  state, where the assigned port made every apply fail as inconsistent; an import and the data
+  source show the assigned port, and an update that does not configure the assigned port itself
+  (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's
+  assignment. A stored `""` mode that `ignore_changes` keeps no longer
+  fails an update (#77). An enabled target of an enabled HTTP service with protocol `tcp` or `udp`,
+  which the server stores but the proxy refuses, is refused at a create plan when both are known
+  then, so a replacement of an L4 service by an HTTP one does not delete it first; an update of an
+  enabled HTTP service refuses it before writing. On NetBird v0.84.1 and v0.83.2 an update through the API makes a service
+  created by `netbird expose` permanent, also with this fix (#123), and an update of a disabled
+  service, such as a rename or a domain change, can serve it on the proxy again (#126), and the
+  proxy keeps listening on a TCP service's old port after a `listen_port` change (#127).
 - `netbird_scim`: `prefix` is read from the server, so a change outside Terraform shows and an
   import has it (the data source has it too). A change of `prefix` is made in place instead of
   replacing the integration, so it keeps its ID and the token the identity provider uses.

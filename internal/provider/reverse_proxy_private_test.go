@@ -233,6 +233,7 @@ func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 		state, config, plan vals
 		wantError           bool
 		wantPublic          bool
+		wantModeWarning     bool
 	}{
 		"new without groups":     {create: true, config: vals{"private": on}, plan: vals{"private": on, "access_groups": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue)}, wantError: true},
 		"new with groups":        {create: true, config: vals{"private": on, "access_groups": groups}, plan: vals{"private": on, "access_groups": groups}},
@@ -269,7 +270,7 @@ func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 		},
 		"private kept, mode changed to tcp": {
 			state:  vals{"private": on, "mode": http, "access_groups": groups},
-			config: vals{"mode": tcp}, plan: vals{"private": on, "mode": tcp, "access_groups": groups},
+			config: vals{"mode": tcp}, plan: vals{"private": on, "mode": tcp, "access_groups": groups}, wantModeWarning: true,
 		},
 		"no-op with an adopted blank group": {
 			state:  vals{"private": on, "mode": http, "access_groups": blankGroup},
@@ -307,6 +308,16 @@ func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 			r.ModifyPlan(ctx, req, &resp)
 			if resp.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("expected error %v, found %v", tc.wantError, resp.Diagnostics)
+			}
+			if tc.wantModeWarning {
+				found := false
+				for _, d := range resp.Diagnostics.Warnings() {
+					wp, ok := d.(diag.DiagnosticWithPath)
+					found = found || (ok && wp.Path().Equal(path.Root("mode")) && d.Summary() == "Mode cannot be changed" && strings.Contains(d.Detail(), "-replace"))
+				}
+				if !found {
+					t.Errorf("expected a warning on mode with the replacement advice, found %v", resp.Diagnostics)
+				}
 			}
 			if tc.wantPublic {
 				var planned ReverseProxyServiceModel
@@ -658,11 +669,14 @@ func Test_reverseProxyService_targetAccessActionPlan(t *testing.T) {
 			plan:      vals{"mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "block"))},
 			wantError: "targets[0].access_action",
 		},
+		// The mode is the current one only: a -replace creates an HTTP
+		// service, so a warning, and the update is refused in place.
 		"tcp from state with block": {
 			state:     vals{"private": off, "mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},
 			config:    vals{"targets": targets(target("", "block"))},
 			plan:      vals{"private": off, "mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "block"))},
 			wantError: "targets[0].access_action",
+			inPlace:   true,
 		},
 		"tcp with inherit": {
 			config: vals{"mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},
@@ -1151,5 +1165,381 @@ func Test_reconcileOptions_legacyDirectUpstream(t *testing.T) {
 	}
 	if v := got.Attributes()["direct_upstream"]; !v.Equal(types.BoolValue(false)) {
 		t.Errorf("state without the attribute must refresh to the default false, found %v", v)
+	}
+}
+
+// A disabled target on an L4 service is a warning on a plan against the
+// current service, since -replace plans that first and the new service may
+// be HTTP (ignore_changes shows the stored mode as configured); the update
+// refuses it. A create plan refuses it.
+func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("10.0.0.5", types.BoolNull()).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["enabled"] = types.BoolValue(false)
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	tcp := tftypes.NewValue(tftypes.String, "tcp")
+	// A rename: the plan writes.
+	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	none := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	for name, tc := range map[string]struct {
+		config    tftypes.Value
+		state     tfsdk.State
+		wantError bool
+	}{
+		"mode from state": {tftypes.NewValue(tftypes.String, nil), state, false},
+		"mode configured": {tcp, state, false},
+		"create":          {tcp, none, true},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+			State:  tc.state,
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		found := false
+		for _, d := range resp.Diagnostics {
+			if d.Summary() == "L4 targets are always enabled" {
+				found = true
+			}
+		}
+		if !found || resp.Diagnostics.HasError() != tc.wantError {
+			t.Errorf("%s: expected the target problem (error %v), found %v", name, tc.wantError, resp.Diagnostics)
+		}
+	}
+}
+
+// Target checks against the current L4 mode are warnings when the
+// configuration leaves the mode out: a -replace plans against the current
+// service first, and its new service is HTTP, where block on "/" and
+// direct_upstream work. A configured L4 mode keeps them errors.
+func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("10.0.0.5", types.BoolValue(true)).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["path"] = types.StringValue("/")
+	attrs["access_action"] = types.StringValue("block")
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	tcp := tftypes.NewValue(tftypes.String, "tcp")
+	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	for name, tc := range map[string]struct {
+		config    tftypes.Value
+		wantError bool
+	}{
+		"mode left out":   {tftypes.NewValue(tftypes.String, nil), false},
+		"mode configured": {tcp, true},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+			State:  state,
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		if resp.Diagnostics.HasError() != tc.wantError {
+			t.Errorf("%s: expected an error %v, found %v", name, tc.wantError, resp.Diagnostics)
+		}
+		found := map[string]bool{}
+		for _, d := range resp.Diagnostics {
+			found[d.Summary()] = true
+			if !tc.wantError && !strings.Contains(d.Detail(), "a replacement with mode left out is an HTTP service") {
+				t.Errorf("%s: expected the warning to qualify the replacement, found %q", name, d.Detail())
+			}
+		}
+		if !found["Access action needs HTTP"] || !found["direct_upstream has no effect in this mode"] {
+			t.Errorf("%s: expected the access action and direct_upstream problems, found %v", name, resp.Diagnostics)
+		}
+	}
+}
+
+// A target problem an HTTP service has too stays an error with the mode left
+// out: a replacement would fail on it as well.
+func Test_reverseProxyService_storedModeKeepsSharedErrors(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("", types.BoolNull()).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["target_type"] = types.StringValue("subnet")
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	tcp := tftypes.NewValue(tftypes.String, "tcp")
+	req := resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tftypes.NewValue(tftypes.String, nil), "new")},
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+		State:  tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")},
+	}
+	resp := resource.ModifyPlanResponse{Plan: req.Plan}
+	r.ModifyPlan(ctx, req, &resp)
+	found := false
+	for _, d := range resp.Diagnostics.Errors() {
+		found = found || d.Summary() == "Host not usable"
+	}
+	if !found {
+		t.Errorf("expected the empty subnet host to stay an error, found %v", resp.Diagnostics)
+	}
+}
+
+// The listen port is checked against the mode at plan time: a TLS service
+// needs a nonzero one (left out, an existing one sends its current port),
+// and an HTTP service none. Refusing it there keeps a -replace from
+// deleting the current service before the create fails.
+func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	build := func(mode, port tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["listen_port"] = port
+		return tftypes.NewValue(typ, values)
+	}
+	tls := tftypes.NewValue(tftypes.String, "tls")
+	none := tftypes.NewValue(tftypes.String, nil)
+	omitted := tftypes.NewValue(tftypes.Number, nil)
+	zero := tftypes.NewValue(tftypes.Number, 0)
+	port := tftypes.NewValue(tftypes.Number, 15443)
+	for name, tc := range map[string]struct {
+		create     bool
+		mode, port tftypes.Value
+		want       string
+	}{
+		"tls create omitted":   {true, tls, omitted, "TLS needs a listen port"},
+		"tls create zero":      {true, tls, zero, "TLS needs a listen port"},
+		"tls create set":       {true, tls, port, ""},
+		"tls existing omitted": {false, tls, omitted, ""},
+		"tls existing zero":    {false, tls, zero, "warning"},
+		"http create port":     {true, none, port, "HTTP services have no listen port"},
+		"http create zero":     {true, none, zero, ""},
+	} {
+		state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+		if !tc.create {
+			state.Raw = build(tc.mode, port, "old")
+		}
+		v := build(tc.mode, tc.port, "new")
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: v},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: v},
+			State:  state,
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		// Exactly the expected problem: one error with that summary, or for
+		// "warning" (a plan against the current service) no error and the
+		// TLS warning.
+		var errs []string
+		for _, d := range resp.Diagnostics.Errors() {
+			errs = append(errs, d.Summary())
+		}
+		switch tc.want {
+		case "":
+			if len(resp.Diagnostics) != 0 {
+				t.Errorf("%s: expected no diagnostics, found %v", name, resp.Diagnostics)
+			}
+		case "warning":
+			d := resp.Diagnostics
+			var wp diag.DiagnosticWithPath
+			ok := false
+			if len(d) == 1 {
+				wp, ok = d[0].(diag.DiagnosticWithPath)
+			}
+			if !ok || wp.Severity() != diag.SeverityWarning || wp.Summary() != "TLS needs a listen port" || !wp.Path().Equal(path.Root("listen_port")) {
+				t.Errorf("%s: expected exactly the TLS warning at listen_port, found %v", name, d)
+			}
+		default:
+			if !reflect.DeepEqual(errs, []string{tc.want}) {
+				t.Errorf("%s: expected the error %q, found %v", name, tc.want, resp.Diagnostics)
+			}
+		}
+	}
+}
+
+// An enabled target of an HTTP service needs http or https: the proxy refuses
+// a tcp:// or udp:// URL and drops the whole service. A disabled target and
+// an L4 service are not checked.
+func Test_httpTargetProtocolProblems(t *testing.T) {
+	ctx := context.Background()
+	list := func(protocol string, enabled attr.Value) types.List {
+		target, ok := directTarget("10.0.0.5", types.BoolNull()).(types.Object)
+		if !ok {
+			t.Fatal("target is not an object")
+		}
+		attrs := target.Attributes()
+		attrs["protocol"] = types.StringValue(protocol)
+		attrs["enabled"] = enabled
+		return types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	}
+	for name, tc := range map[string]struct {
+		targets types.List
+		mode    string
+		want    bool
+	}{
+		"http tcp":          {list("tcp", types.BoolNull()), "http", true},
+		"http udp enabled":  {list("udp", types.BoolValue(true)), "http", true},
+		"http https":        {list("https", types.BoolNull()), "http", false},
+		"http tcp disabled": {list("tcp", types.BoolValue(false)), "http", false},
+		"enabled unknown":   {list("tcp", types.BoolUnknown()), "http", false},
+		"tcp tcp":           {list("tcp", types.BoolNull()), "tcp", false},
+		"mode unknown":      {list("tcp", types.BoolNull()), "", false},
+	} {
+		d := httpTargetProtocolProblems(tc.targets, tc.mode)
+		if d.HasError() != tc.want {
+			t.Errorf("%s: expected an error %v, found %v", name, tc.want, d)
+		}
+		if tc.want {
+			wp, ok := d[0].(diag.DiagnosticWithPath)
+			if !ok || !wp.Path().Equal(path.Root("targets").AtListIndex(0).AtName("protocol")) {
+				t.Errorf("%s: expected the error at targets[0].protocol, found %v", name, d)
+			}
+		}
+	}
+}
+
+// A plan against an existing enabled HTTP service warns about a tcp target at
+// targets[0].protocol, as it may be a -replace; a create plan refuses it.
+func Test_reverseProxyService_httpTargetProtocolPlan(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("10.0.0.5", types.BoolNull()).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["protocol"] = types.StringValue("tcp")
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = tftypes.NewValue(tftypes.String, "http")
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	at := path.Root("targets").AtListIndex(0).AtName("protocol")
+	for name, tc := range map[string]struct {
+		state tftypes.Value
+		want  diag.Severity
+	}{
+		"existing": {build("old"), diag.SeverityWarning},
+		"create":   {tftypes.NewValue(typ, nil), diag.SeverityError},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build("new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build("new")},
+			State:  tfsdk.State{Schema: sch.Schema, Raw: tc.state},
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		found := false
+		for _, d := range resp.Diagnostics {
+			if wp, ok := d.(diag.DiagnosticWithPath); ok && d.Summary() == "HTTP targets need http or https" && wp.Path().Equal(at) {
+				found = d.Severity() == tc.want
+			}
+		}
+		if !found || (tc.want == diag.SeverityWarning && resp.Diagnostics.HasError()) {
+			t.Errorf("%s: expected the protocol problem as %v at %s, found %v", name, tc.want, at, resp.Diagnostics)
+		}
 	}
 }
