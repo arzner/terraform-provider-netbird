@@ -173,8 +173,10 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	configured := tftypes.NewValue(tftypes.String, "dex-config")
 	update2 := resource.UpdateResponse{State: state}
 	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(planned, "7")}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(configured, "7")}, State: state}, &update2)
-	if update2.Diagnostics.HasError() {
-		t.Fatal(update2.Diagnostics)
+	// The stub answers dex-okta, which the update reports as differing from
+	// the plan.
+	if !update2.Diagnostics.HasError() || !strings.Contains(update2.Diagnostics.Errors()[0].Detail(), "connector_id") {
+		t.Fatalf("expected an error naming connector_id, found %v", update2.Diagnostics)
 	}
 
 	if len(bodies) != 3 {
@@ -364,11 +366,11 @@ func Test_scim_updatePrefix(t *testing.T) {
 	for name, tc := range map[string]struct {
 		planned  tftypes.Value
 		wantSent bool
-		want     string
+		wantErr  bool
 	}{
-		"unknown, left out":     {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), false, "changed-meanwhile"},
-		"unchanged, kept":       {tftypes.NewValue(tftypes.String, "old"), false, "old"},
-		"changed, set in place": {tftypes.NewValue(tftypes.String, "changed-meanwhile"), true, "changed-meanwhile"},
+		"unknown, left out":                {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), false, false},
+		"unchanged, answer differs, fails": {tftypes.NewValue(tftypes.String, "old"), false, true},
+		"changed, set in place":            {tftypes.NewValue(tftypes.String, "changed-meanwhile"), true, false},
 	} {
 		var put map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -394,8 +396,11 @@ func Test_scim_updatePrefix(t *testing.T) {
 		resp := resource.UpdateResponse{State: state}
 		r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}, State: state}, &resp)
 		srv.Close()
-		if resp.Diagnostics.HasError() {
-			t.Fatalf("%s: %v", name, resp.Diagnostics)
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Fatalf("%s: expected an error %v, found %v", name, tc.wantErr, resp.Diagnostics)
+		}
+		if tc.wantErr && !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "prefix") {
+			t.Errorf("%s: expected the error to name the prefix, found %v", name, resp.Diagnostics)
 		}
 		if _, sent := put["prefix"]; sent != tc.wantSent {
 			t.Errorf("%s: expected the prefix sent %v, found %v", name, tc.wantSent, put)
@@ -404,8 +409,9 @@ func Test_scim_updatePrefix(t *testing.T) {
 		if d := resp.State.Get(ctx, &got); d.HasError() {
 			t.Fatal(d)
 		}
-		if got.Prefix.ValueString() != tc.want || got.AuthToken.ValueString() != "full-token" {
-			t.Errorf("%s: expected prefix %q and the stored token, found %v", name, tc.want, got.Prefix)
+		// The state holds the answer, so nothing uses a stale prefix.
+		if got.Prefix.ValueString() != "changed-meanwhile" || got.AuthToken.ValueString() != "full-token" {
+			t.Errorf("%s: expected the answer's prefix and the stored token, found %v", name, got.Prefix)
 		}
 	}
 }
@@ -547,8 +553,10 @@ func Test_scim_updateSendsConfiguredPrefix(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
 	}
-	if put["prefix"] != "new" {
-		t.Errorf("expected the update to send the prefix, found %v", put)
+	// enabled is planned as in the state (as ignore_changes plans it) and is
+	// not sent, so it does not revert a change made in NetBird since.
+	if !reflect.DeepEqual(put, map[string]any{"prefix": "new"}) {
+		t.Errorf("expected the update to send only the prefix, found %v", put)
 	}
 	var got ScimModel
 	if d := resp.State.Get(ctx, &got); d.HasError() {
@@ -651,5 +659,41 @@ func Test_scim_disableWithOptions(t *testing.T) {
 	got.UserGroupPrefixes.ElementsAs(ctx, &user, false)
 	if !slices.Equal(user, []string{"changed-"}) || got.AuthToken.ValueString() != "full-token" {
 		t.Errorf("expected the disable's user group prefixes and the create's token, found %v %v", user, got.AuthToken)
+	}
+}
+
+// Test_scim_disableReportsEnabled: the update after the create returns the
+// integration still enabled; the apply fails naming enabled and keeps the
+// integration and its token.
+func Test_scim_disableReportsEnabled(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := "full-token"
+		if r.Method == http.MethodPut {
+			token = "nbs_****"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":7,"provider":"okta","prefix":"p","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":%q,"last_synced_at":"2026-01-01T00:00:00Z"}`, token)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "p"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, false),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "enabled") {
+		t.Fatalf("expected an error naming enabled, found %v", create.Diagnostics)
+	}
+	var got ScimModel
+	if d := create.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" || !got.Enabled.Equal(types.BoolValue(true)) {
+		t.Errorf("expected the integration, its token and the answer in the state, found %+v", got)
 	}
 }

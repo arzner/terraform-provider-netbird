@@ -89,10 +89,13 @@ it is based on.
   import has it (the data source has it too). A change of `prefix` is made in place instead of
   replacing the integration, so it keeps its ID and the token the identity provider uses.
   A configured `enabled` the new integration does not have is applied (the create request has no
-  `enabled`, so an update follows the create); when that update reports another prefix, filters
-  or connector than planned, changed in NetBird in between, the apply fails naming them and keeps
-  the integration and its token in the state, marked tainted: run `terraform untaint` to keep it,
-  as the next apply would otherwise replace it with a new token (#63; found by the upstream audit
+  `enabled`, so an update follows the create); when that update returns another prefix, state,
+  filters or connector than planned, the apply fails naming them and keeps the integration and
+  its token in the state, marked tainted: run `terraform untaint` to keep it, as the next apply
+  would otherwise replace it with a new token. An update sends only the attributes the plan
+  changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
+  since, and an answer that differs from the plan fails the apply with the answer in the state
+  (#63; found by the upstream audit
   [#256](https://github.com/netbirdio/terraform-provider-netbird/issues/256)).
 - `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty
   map needs an entry for every group in `sources` and may have other keys. It was refused for an

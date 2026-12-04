@@ -191,9 +191,8 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 			return
 		}
 		// The answer is the integration as it is now. A known planned value
-		// it contradicts was changed in between: the state takes the answer,
-		// keeping the new integration and its token, and the apply fails
-		// naming the attribute.
+		// it contradicts fails the apply, naming the attribute, while the
+		// state takes the answer and keeps the new integration and its token.
 		resp.Diagnostics.Append(scimAPIToTerraform(ctx, updated, &data)...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -201,8 +200,8 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		if changed := scimChangedSince(planned, data); len(changed) > 0 {
 			data.AuthToken = authToken
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.AddError("SCIM integration changed while it was created",
-				fmt.Sprintf("Setting enabled on the new integration returned other values than planned for %s, changed in NetBird in between.%s", strings.Join(changed, ", "), scimKeepNote))
+			resp.Diagnostics.AddError("SCIM integration differs from the plan",
+				fmt.Sprintf("Setting enabled on the new integration returned other values than planned for %s.%s", strings.Join(changed, ", "), scimKeepNote))
 			return
 		}
 	}
@@ -224,6 +223,7 @@ func scimChangedSince(planned, read ScimModel) []string {
 		planned, read attr.Value
 	}{
 		{"prefix", planned.Prefix, read.Prefix},
+		{"enabled", planned.Enabled, read.Enabled},
 		{"group_prefixes", planned.GroupPrefixes, read.GroupPrefixes},
 		{"user_group_prefixes", planned.UserGroupPrefixes, read.UserGroupPrefixes},
 		{"connector_id", planned.ConnectorId, read.ConnectorId},
@@ -280,25 +280,31 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	scimReq := api.UpdateScimIntegrationRequest{
-		Enabled:           boolDefaultPointer(data.Enabled, nil),
-		GroupPrefixes:     stringListDefaultPointer(ctx, data.GroupPrefixes, nil),
-		UserGroupPrefixes: stringListDefaultPointer(ctx, data.UserGroupPrefixes, nil),
-		// Only a configured connector is sent, with its planned value (which
-		// honours ignore_changes); a left-out one is prior state, and sending it
-		// would revert a change made since.
-		ConnectorId: stringDefaultPointer(configuredOnly(data.ConnectorId, config.ConnectorId), nil),
-	}
-	// A prefix is sent only when the plan changes it, so an update for
-	// another attribute does not write back one ignore_changes keeps.
 	var state ScimModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	prefixSent := !data.Prefix.IsNull() && !data.Prefix.IsUnknown() && !data.Prefix.Equal(state.Prefix)
-	if prefixSent {
+	// Only what the plan changes is sent, so an update for one attribute does
+	// not write back another that ignore_changes keeps at its prior value,
+	// reverting a change made in NetBird since.
+	scimReq := api.UpdateScimIntegrationRequest{
+		// Only a configured connector is sent, with its planned value (which
+		// honours ignore_changes); a left-out one is prior state, and sending it
+		// would revert a change made since.
+		ConnectorId: stringDefaultPointer(configuredOnly(data.ConnectorId, config.ConnectorId), nil),
+	}
+	if scimPlanChanges(data.Prefix, state.Prefix) {
 		scimReq.Prefix = data.Prefix.ValueStringPointer()
+	}
+	if scimPlanChanges(data.Enabled, state.Enabled) {
+		scimReq.Enabled = data.Enabled.ValueBoolPointer()
+	}
+	if scimPlanChanges(data.GroupPrefixes, state.GroupPrefixes) {
+		scimReq.GroupPrefixes = stringListDefaultPointer(ctx, data.GroupPrefixes, nil)
+	}
+	if scimPlanChanges(data.UserGroupPrefixes, state.UserGroupPrefixes) {
+		scimReq.UserGroupPrefixes = stringListDefaultPointer(ctx, data.UserGroupPrefixes, nil)
 	}
 
 	planned := data
@@ -314,14 +320,25 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 
 	data.AuthToken = state.AuthToken
-	// A known prefix not sent stays as planned (a change made on the server
-	// since shows at the next refresh); one the plan left unknown takes the
-	// answer.
-	if !prefixSent && !planned.Prefix.IsUnknown() {
+	// State from before the prefix was read holds null, which ignore_changes
+	// keeps in the plan.
+	if planned.Prefix.IsNull() {
 		data.Prefix = planned.Prefix
 	}
-
+	// The answer is the integration as it is now. A known planned value it
+	// contradicts fails the apply, naming the attribute, and the state takes
+	// the answer, so nothing depending on the integration uses a stale value.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	if changed := scimChangedSince(planned, data); len(changed) > 0 {
+		resp.Diagnostics.AddError("SCIM integration differs from the plan",
+			fmt.Sprintf("The update returned other values than planned for %s. The state holds the returned values; check them in NetBird and apply again.", strings.Join(changed, ", ")))
+	}
+}
+
+// scimPlanChanges reports whether a planned value is known, set and differs
+// from the prior state.
+func scimPlanChanges(planned, prior attr.Value) bool {
+	return !planned.IsUnknown() && !planned.IsNull() && !planned.Equal(prior)
 }
 
 func (r *Scim) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

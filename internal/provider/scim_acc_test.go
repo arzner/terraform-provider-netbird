@@ -147,6 +147,14 @@ func Test_Scim_Update(t *testing.T) {
 					},
 				),
 			},
+			{
+				// The updated integration imports as Terraform holds it; the
+				// API returns only a masked token.
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"auth_token"},
+			},
 		},
 	})
 }
