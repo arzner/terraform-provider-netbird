@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -2709,6 +2710,13 @@ func Test_reverseProxyService_updateWarnsDirectUpstreamForLiveMode(t *testing.T)
 // and returns the PUT body and the resulting state.
 func rpUpdate(t *testing.T, svc string, set func(values map[string]tftypes.Value)) (map[string]any, resource.UpdateResponse) {
 	t.Helper()
+	return rpUpdateFrom(t, svc, set, nil)
+}
+
+// rpUpdateFrom is rpUpdate with planChange applied to the plan (and the
+// configuration) only, after set built the state.
+func rpUpdateFrom(t *testing.T, svc string, set, planChange func(values map[string]tftypes.Value)) (map[string]any, resource.UpdateResponse) {
+	t.Helper()
 	ctx := context.Background()
 	var sent map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2736,10 +2744,17 @@ func rpUpdate(t *testing.T, svc string, set func(values map[string]tftypes.Value
 	values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
 	set(values)
 	v := tftypes.NewValue(typ, values)
+	pv := v
+	if planChange != nil {
+		// A copy: the state value keeps its own map.
+		planned := maps.Clone(values)
+		planChange(planned)
+		pv = tftypes.NewValue(typ, planned)
+	}
 	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: v}}
 	r.Update(ctx, resource.UpdateRequest{
-		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: v},
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: v},
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: pv},
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: pv},
 		State:  tfsdk.State{Schema: sch.Schema, Raw: v},
 	}, &resp)
 	return sent, resp
@@ -2785,12 +2800,16 @@ func Test_reverseProxyService_updateKeepsAutoPort(t *testing.T) {
 // A stored "" mode (an older read) that ignore_changes keeps in the plan is
 // stored as HTTP by the server; the state keeps the planned "".
 func Test_reverseProxyService_updateKeepsLegacyEmptyMode(t *testing.T) {
-	_, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
+	sent, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
 		func(v map[string]tftypes.Value) {
 			v["mode"] = tftypes.NewValue(tftypes.String, "")
 		})
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
+	}
+	// The request names HTTP, which its enum knows.
+	if sent["mode"] != "http" {
+		t.Errorf("expected mode http in the PUT, found %v", sent["mode"])
 	}
 	var got types.String
 	resp.State.GetAttribute(context.Background(), path.Root("mode"), &got)
@@ -2833,5 +2852,37 @@ func Test_reverseProxyService_updateKeepsAutoAssignedFlag(t *testing.T) {
 	}
 	if sent["listen_port"] != float64(0) {
 		t.Errorf("expected listen_port 0 in the PUT, found %v", sent["listen_port"])
+	}
+}
+
+// Pinning the auto-assigned port (0 in state, the number in the plan) sends
+// the number, so the server records it as chosen.
+func Test_reverseProxyService_updatePinsAutoPort(t *testing.T) {
+	sent, resp := rpUpdateFrom(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15432,"port_auto_assigned":true,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
+		func(v map[string]tftypes.Value) {
+			v["mode"] = tftypes.NewValue(tftypes.String, "tcp")
+			v["listen_port"] = tftypes.NewValue(tftypes.Number, 0)
+		},
+		func(v map[string]tftypes.Value) {
+			v["listen_port"] = tftypes.NewValue(tftypes.Number, 15432)
+		})
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if sent["listen_port"] != float64(15432) {
+		t.Errorf("expected the pinned port 15432 in the PUT, found %v", sent["listen_port"])
+	}
+}
+
+// A TLS service updated to listen_port = 0 is refused before the PUT; the
+// server validates the request before it would keep the current port.
+func Test_reverseProxyService_updateRefusesZeroTLSPort(t *testing.T) {
+	sent, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tls","listen_port":15443,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
+		func(v map[string]tftypes.Value) {
+			v["mode"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+			v["listen_port"] = tftypes.NewValue(tftypes.Number, 0)
+		})
+	if !resp.Diagnostics.HasError() || sent != nil {
+		t.Errorf("expected a refusal before the PUT, found %v (sent %v)", resp.Diagnostics, sent)
 	}
 }

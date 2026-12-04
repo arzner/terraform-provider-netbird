@@ -1335,7 +1335,8 @@ func reverseProxyServiceTerraformToAPI(ctx context.Context, data *ReverseProxySe
 	}
 
 	if !data.Mode.IsNull() && !data.Mode.IsUnknown() {
-		v := api.ServiceRequestMode(data.Mode.ValueString())
+		// A stored "" (an older read) is HTTP, which the request enum names.
+		v := api.ServiceRequestMode(normalMode(data.Mode))
 		req.Mode = &v
 	}
 
@@ -1656,9 +1657,12 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		}
 	}
 	if serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
-		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" {
-		// The current auto-assigned port (as ignore_changes plans it): the
-		// server keeps the assignment flag only for 0, which keeps the port.
+		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" &&
+		prior.ListenPort.Equal(data.ListenPort) {
+		// The current auto-assigned port the plan does not change (as
+		// ignore_changes plans it): the server keeps the assignment flag
+		// only for 0, which keeps the port. A port pinned by the plan is
+		// sent as it is.
 		zero := 0
 		serviceReq.ListenPort = &zero
 	}
@@ -1667,6 +1671,11 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		// one is the current port.
 		port := *live.ListenPort
 		serviceReq.ListenPort = &port
+	}
+	if liveMode.ValueString() == "tls" && serviceReq.ListenPort != nil && *serviceReq.ListenPort == 0 {
+		resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
+			"A TLS service needs a nonzero listen_port, which the server validates before keeping the current one. Nothing was changed.")
+		return
 	}
 	if liveMode.ValueString() != "http" {
 		// The server turns every L4 target on: refuse a disabled one before
@@ -1858,12 +1867,20 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			resp.Diagnostics.Append(d...)
 		}
 	}
-	if create && modeKnown == "tls" && !config.ListenPort.IsUnknown() && (config.ListenPort.IsNull() || config.ListenPort.ValueInt64() == 0) {
-		// The server requires a TLS port and assigns none (validateTLSMode, v0.84.1
-		// and v0.83.2); refusing it here keeps a -replace from deleting the
-		// current service first.
-		resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
-			"A TLS service needs a nonzero listen_port; NetBird does not assign one.")
+	// Ports the server refuses for the mode (validateTLSMode and
+	// validateHTTPMode, v0.84.1 and v0.83.2). Refusing a known one here also
+	// keeps a -replace from deleting the current service before the create
+	// fails; one known only at apply is checked by the server.
+	if !config.ListenPort.IsUnknown() {
+		switch {
+		case modeKnown == "tls" && (config.ListenPort.IsNull() && create || config.ListenPort.Equal(types.Int64Value(0))):
+			// Left out, an existing TLS service sends its current port.
+			resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
+				"A TLS service needs a nonzero listen_port; NetBird does not assign one.")
+		case modeKnown == "http" && !config.ListenPort.IsNull() && config.ListenPort.ValueInt64() != 0:
+			resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "HTTP services have no listen port",
+				"NetBird refuses listen_port on an HTTP service; leave it out or set it to 0.")
+		}
 	}
 	private := !plan.Private.IsUnknown() && plan.Private.ValueBool()
 	var existing []ReverseProxyServiceTargetModel

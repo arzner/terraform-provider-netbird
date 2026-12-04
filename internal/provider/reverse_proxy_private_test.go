@@ -1233,10 +1233,11 @@ func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
 	}
 }
 
-// A TLS service is created only with a nonzero listen port: NetBird assigns
-// none, and refusing it at plan time keeps a -replace from deleting the
-// current service first.
-func Test_reverseProxyService_tlsCreateNeedsPort(t *testing.T) {
+// The listen port is checked against the mode at plan time: a TLS service
+// needs a nonzero one (left out, an existing one sends its current port),
+// and an HTTP service none. Refusing it there keeps a -replace from
+// deleting the current service before the create fails.
+func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
 	ctx := context.Background()
 	r := &ReverseProxyService{}
 	var sch resource.SchemaResponse
@@ -1245,37 +1246,56 @@ func Test_reverseProxyService_tlsCreateNeedsPort(t *testing.T) {
 	if !ok {
 		t.Fatal("schema type is not an object")
 	}
-	for name, tc := range map[string]struct {
-		port      tftypes.Value
-		wantError bool
-	}{
-		"omitted": {tftypes.NewValue(tftypes.Number, nil), true},
-		"zero":    {tftypes.NewValue(tftypes.Number, 0), true},
-		"set":     {tftypes.NewValue(tftypes.Number, 15443), false},
-	} {
+	build := func(mode, port tftypes.Value, name string) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range typ.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
 		}
-		values["mode"] = tftypes.NewValue(tftypes.String, "tls")
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
 		values["private"] = tftypes.NewValue(tftypes.Bool, false)
-		values["listen_port"] = tc.port
-		v := tftypes.NewValue(typ, values)
+		values["listen_port"] = port
+		return tftypes.NewValue(typ, values)
+	}
+	tls := tftypes.NewValue(tftypes.String, "tls")
+	none := tftypes.NewValue(tftypes.String, nil)
+	omitted := tftypes.NewValue(tftypes.Number, nil)
+	zero := tftypes.NewValue(tftypes.Number, 0)
+	port := tftypes.NewValue(tftypes.Number, 15443)
+	for name, tc := range map[string]struct {
+		create     bool
+		mode, port tftypes.Value
+		want       string
+	}{
+		"tls create omitted":   {true, tls, omitted, "TLS needs a listen port"},
+		"tls create zero":      {true, tls, zero, "TLS needs a listen port"},
+		"tls create set":       {true, tls, port, ""},
+		"tls existing omitted": {false, tls, omitted, ""},
+		"tls existing zero":    {false, tls, zero, "TLS needs a listen port"},
+		"http create port":     {true, none, port, "HTTP services have no listen port"},
+		"http create zero":     {true, none, zero, ""},
+	} {
+		state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+		if !tc.create {
+			state.Raw = build(tc.mode, port, "old")
+		}
+		v := build(tc.mode, tc.port, "new")
 		req := resource.ModifyPlanRequest{
 			Config: tfsdk.Config{Schema: sch.Schema, Raw: v},
 			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: v},
-			State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+			State:  state,
 		}
 		resp := resource.ModifyPlanResponse{Plan: req.Plan}
 		r.ModifyPlan(ctx, req, &resp)
-		found := false
+		got := ""
 		for _, d := range resp.Diagnostics.Errors() {
-			if d.Summary() == "TLS needs a listen port" {
-				found = true
+			if d.Summary() == "TLS needs a listen port" || d.Summary() == "HTTP services have no listen port" {
+				got = d.Summary()
 			}
 		}
-		if found != tc.wantError {
-			t.Errorf("%s: expected the TLS port error %v, found %v", name, tc.wantError, resp.Diagnostics)
+		if got != tc.want {
+			t.Errorf("%s: expected %q, found %v", name, tc.want, resp.Diagnostics)
 		}
 	}
 }

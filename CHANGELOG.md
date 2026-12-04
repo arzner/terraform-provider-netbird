@@ -91,9 +91,10 @@ it is based on.
   service left without `listen_port` sends its current port, which the server requires on every
   TLS request. A mode change is a plan warning and the update stops before writing, since the
   server does not change the mode of a service. A disabled target on an existing L4 service is
-  a plan warning, so `-replace` can plan, and the update refuses it; a TLS service is created
-  only with a nonzero `listen_port`, so a replacement does not delete the current service
-  first. `listen_port = 0` (auto-assignment) stays 0 in the state, where the assigned port made
+  a plan warning, so `-replace` can plan, and the update refuses it. A `listen_port` known at
+  plan time is checked against the mode: a TLS service needs a nonzero one (left out, an
+  existing one sends its current port) and an HTTP service none, so a replacement with such a
+  port does not delete the current service before the create fails. `listen_port = 0` (auto-assignment) stays 0 in the state, where the assigned port made
   every apply fail as inconsistent; an import and the data source show the assigned port, and an
   update keeps the server's assignment. A stored
   `""` mode that `ignore_changes` keeps no longer fails an update (#77).
