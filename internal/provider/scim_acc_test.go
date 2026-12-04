@@ -19,15 +19,20 @@ func Test_Scim_Create(t *testing.T) {
 	t.Skip("skipping cloud test")
 	rName := "scim" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_scim." + rName
+	var createdID string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().SCIM.Get, &createdID),
 		Steps: []resource.TestStep{
 			{
+				// Created disabled: the create request has no enabled field, so
+				// an update disables it, which must keep the prefix and filters.
 				ResourceName: rName,
-				Config:       testScimResource(rName, "okta", `"okta-scim"`, `null`, `["eng"]`, `["users"]`),
+				Config:       testScimResource(rName, "okta", `"okta-scim"`, `false`, `["eng"]`, `["users"]`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "enabled", "false"),
 					resource.TestCheckResourceAttrSet(rNameFull, "auth_token"),
 					resource.TestCheckResourceAttrSet(rNameFull, "last_synced_at"),
 					resource.TestCheckResourceAttr(rNameFull, "provider_name", "okta"),
@@ -45,6 +50,8 @@ func Test_Scim_Create(t *testing.T) {
 
 						return matchPairs(map[string][]any{
 							"provider":              {"okta", scim.Provider},
+							"prefix":                {"okta-scim", scim.Prefix},
+							"enabled":               {false, scim.Enabled},
 							"group_prefixes.#":      {1, len(scim.GroupPrefixes)},
 							"group_prefixes.0":      {"eng", scim.GroupPrefixes[0]},
 							"user_group_prefixes.#": {1, len(scim.UserGroupPrefixes)},
@@ -70,20 +77,41 @@ func Test_Scim_Update(t *testing.T) {
 	t.Skip("skipping cloud test")
 	rName := "scim" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_scim." + rName
+	var createdID, token string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().SCIM.Get, &createdID),
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
 				Config:       testScimResource(rName, "okta", `"okta-scim"`, `null`, `["eng"]`, `["users"]`),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					testRecordID(rNameFull, &createdID),
+					testRecordAttr(rNameFull, "auth_token", &token),
+				),
+			},
+			{
+				// A new prefix is set in place: the integration keeps its ID and
+				// the token the identity provider uses.
+				ResourceName: rName,
+				Config:       testScimResource(rName, "okta", `"okta-renamed"`, `null`, `["eng"]`, `["users"]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttrPtr(rNameFull, "auth_token", &token),
+					resource.TestCheckResourceAttr(rNameFull, "prefix", "okta-renamed"),
+					func(*terraform.State) error {
+						scim, err := testClient().SCIM.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						return matchPairs(map[string][]any{"prefix": {"okta-renamed", scim.Prefix}})
+					},
 				),
 			},
 			{
 				ResourceName: rName,
-				Config:       testScimResource(rName, "okta", `"okta-scim"`, `false`, `["eng", "product"]`, `[]`),
+				Config:       testScimResource(rName, "okta", `"okta-renamed"`, `false`, `["eng", "product"]`, `[]`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "provider_name", "okta"),

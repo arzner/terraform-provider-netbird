@@ -369,9 +369,15 @@ func Test_scim_updateKeepsPlannedPrefix(t *testing.T) {
 		"enabled":       tftypes.NewValue(tftypes.Bool, true),
 		"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
 	})
+	// The prefix is left out of the configuration: the plan keeps the stored
+	// one, which is not sent.
+	config := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, true),
+	})
 	state := tfsdk.State{Schema: sch.Schema, Raw: v}
 	resp := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: v}, Config: tfsdk.Config{Schema: sch.Schema, Raw: v}, State: state}, &resp)
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: v}, Config: tfsdk.Config{Schema: sch.Schema, Raw: config}, State: state}, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
 	}
@@ -415,7 +421,10 @@ func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 
 // Test_scim_disableKeepsCreatedPrefix: the prefix changes between the create
 // and the disable; a known planned prefix stays as the create returned it.
-func Test_scim_disableKeepsCreatedPrefix(t *testing.T) {
+// The disable's answer is the integration as it is now: a planned prefix it
+// contradicts fails the apply, while the state keeps the new integration, its
+// token and the answer.
+func Test_scim_disableReportsChangedPrefix(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		prefix, token, enabled := "p", "full-token", true
@@ -436,15 +445,57 @@ func Test_scim_disableKeepsCreatedPrefix(t *testing.T) {
 	})
 	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
 	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
-	if create.Diagnostics.HasError() {
-		t.Fatal(create.Diagnostics)
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "prefix") {
+		t.Fatalf("expected an error naming the prefix, found %v", create.Diagnostics)
 	}
 	var got ScimModel
 	if d := create.State.Get(ctx, &got); d.HasError() {
 		t.Fatal(d)
 	}
-	if got.Prefix.ValueString() != "p" || !got.Enabled.Equal(types.BoolValue(false)) {
-		t.Errorf("expected the created prefix p and enabled false, found %v %v", got.Prefix, got.Enabled)
+	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" || got.Prefix.ValueString() != "changed" || !got.Enabled.Equal(types.BoolValue(false)) {
+		t.Errorf("expected the integration, its token and the answer in the state, found %+v", got)
+	}
+}
+
+// A configured prefix is set in place by the update.
+func Test_scim_updateSendsConfiguredPrefix(t *testing.T) {
+	ctx := context.Background()
+	var put map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_ = json.NewDecoder(r.Body).Decode(&put)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"new","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	set := map[string]tftypes.Value{
+		"id":            tftypes.NewValue(tftypes.String, "7"),
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "old"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, true),
+		"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
+	}
+	state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
+	set["prefix"] = tftypes.NewValue(tftypes.String, "new")
+	plan := scimValue(t, sch, set)
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}, State: state}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if put["prefix"] != "new" {
+		t.Errorf("expected the update to send the prefix, found %v", put)
+	}
+	var got ScimModel
+	if d := resp.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Id.ValueString() != "7" || got.Prefix.ValueString() != "new" || got.AuthToken.ValueString() != "full-token" {
+		t.Errorf("expected the same integration with the new prefix and its token, found %+v", got)
 	}
 }
 
@@ -526,7 +577,7 @@ func Test_scim_disableWithOptions(t *testing.T) {
 	if create.Diagnostics.HasError() {
 		t.Fatal(create.Diagnostics)
 	}
-	if len(bodies) != 2 || bodies[0]["connector_id"] != "dex-okta" || bodies[0]["group_prefixes"] == nil {
+	if len(bodies) != 2 || bodies[0]["connector_id"] != "dex-okta" || fmt.Sprint(bodies[0]["group_prefixes"]) != "[eng-]" {
 		t.Fatalf("expected the create to carry the connector and filters, found %v", bodies)
 	}
 	if len(bodies[1]) != 1 || bodies[1]["enabled"] != false {

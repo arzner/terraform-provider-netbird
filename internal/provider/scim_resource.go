@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -68,13 +69,10 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"prefix": schema.StringAttribute{
-				MarkdownDescription: "The connection prefix used for the SCIM provider.",
+				MarkdownDescription: "The connection prefix used for the SCIM provider. A change is made in place, so the integration keeps its ID and token. Left out, the server's value is kept.",
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-					stringplanmodifier.RequiresReplace(),
-				},
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"connector_id": schema.StringAttribute{
 				MarkdownDescription: "Dex connector ID, for setups with the embedded identity provider. Left out, the server's value is kept.",
@@ -193,30 +191,45 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 			resp.Diagnostics.AddError("Error disabling the new SCIM integration", err.Error())
 			return
 		}
-		// Known planned values stand as the create set them; values the plan
-		// did not know take the latest answer, and enabled comes from it.
-		latest := planned
-		resp.Diagnostics.Append(scimAPIToTerraform(ctx, updated, &latest)...)
+		// The answer is the integration as it is now. A known planned value
+		// it contradicts was changed in between: the state takes the answer,
+		// keeping the new integration and its token, and the apply fails
+		// naming the attribute.
+		resp.Diagnostics.Append(scimAPIToTerraform(ctx, updated, &data)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		data.Enabled, data.LastSyncedAt = latest.Enabled, latest.LastSyncedAt
-		if planned.Prefix.IsUnknown() {
-			data.Prefix = latest.Prefix
-		}
-		if planned.GroupPrefixes.IsUnknown() {
-			data.GroupPrefixes = latest.GroupPrefixes
-		}
-		if planned.UserGroupPrefixes.IsUnknown() {
-			data.UserGroupPrefixes = latest.UserGroupPrefixes
-		}
-		if planned.ConnectorId.IsUnknown() {
-			data.ConnectorId = latest.ConnectorId
+		if changed := scimChangedSince(planned, data); len(changed) > 0 {
+			data.AuthToken = authToken
+			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			resp.Diagnostics.AddError("SCIM integration changed while it was created",
+				fmt.Sprintf("Disabling the new integration returned other values than planned for %s, changed in NetBird in between. The integration and its token are kept in the state; apply again to set the configured values.", strings.Join(changed, ", ")))
+			return
 		}
 	}
 	data.AuthToken = authToken
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// scimChangedSince lists the attributes with a known planned value that the
+// read differs from.
+func scimChangedSince(planned, read ScimModel) []string {
+	var changed []string
+	for _, a := range []struct {
+		name          string
+		planned, read attr.Value
+	}{
+		{"prefix", planned.Prefix, read.Prefix},
+		{"group_prefixes", planned.GroupPrefixes, read.GroupPrefixes},
+		{"user_group_prefixes", planned.UserGroupPrefixes, read.UserGroupPrefixes},
+		{"connector_id", planned.ConnectorId, read.ConnectorId},
+	} {
+		if !a.planned.IsUnknown() && !a.planned.IsNull() && !a.planned.Equal(a.read) {
+			changed = append(changed, a.name)
+		}
+	}
+	return changed
 }
 
 func (r *Scim) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -272,6 +285,8 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		// honours ignore_changes); a left-out one is prior state, and sending it
 		// would revert a change made since.
 		ConnectorId: stringDefaultPointer(configuredOnly(data.ConnectorId, config.ConnectorId), nil),
+		// The same for the prefix: a configured one is set in place.
+		Prefix: stringDefaultPointer(configuredOnly(data.Prefix, config.Prefix), nil),
 	}
 
 	planned := data
@@ -294,9 +309,9 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 
 	data.AuthToken = state.AuthToken
-	// The update does not send the prefix, so the result keeps the planned
-	// one; a change made on the server since shows at the next refresh.
-	if !planned.Prefix.IsUnknown() {
+	// A prefix left out is not sent, so the result keeps the planned one; a
+	// change made on the server since shows at the next refresh.
+	if config.Prefix.IsNull() && !planned.Prefix.IsUnknown() {
 		data.Prefix = planned.Prefix
 	}
 
