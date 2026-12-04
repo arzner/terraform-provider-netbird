@@ -91,7 +91,8 @@ it is based on.
   earlier version read, and whose configuration leaves the secret out, plans one update; it keeps
   a secret on the server only for a method enabled on the server and in the configuration, and
   clears the secret of a disabled one. After an import, an explicit `""` no longer matches and
-  plans an update; leave the secret out (#60; upstream
+  plans an update; leave the secret out, and set it again if the service has to be created anew
+  (#60; upstream
   [#213](https://github.com/netbirdio/terraform-provider-netbird/pull/213)).
 - `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty
   map needs an entry for every group in `sources` and may have other keys. It was refused for an
