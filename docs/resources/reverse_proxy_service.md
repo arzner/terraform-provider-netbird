@@ -219,7 +219,7 @@ Required:
 
 Optional:
 
-- `password` (String, Sensitive)
+- `password` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
 
 
 <a id="nestedatt--auth--pin_auth"></a>
@@ -231,7 +231,7 @@ Required:
 
 Optional:
 
-- `pin` (String, Sensitive)
+- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
 
 
 

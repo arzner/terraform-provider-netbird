@@ -189,8 +189,9 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 								Computed: true,
 							},
 							"password": schema.StringAttribute{
-								Computed:  true,
-								Sensitive: true,
+								MarkdownDescription: "Always null: the API does not return it. Whether the method is on is in `enabled`.",
+								Computed:            true,
+								Sensitive:           true,
 							},
 						},
 					},
@@ -202,8 +203,9 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 								Computed: true,
 							},
 							"pin": schema.StringAttribute{
-								Computed:  true,
-								Sensitive: true,
+								MarkdownDescription: "Always null: the API does not return it. Whether the method is on is in `enabled`.",
+								Computed:            true,
+								Sensitive:           true,
 							},
 						},
 					},

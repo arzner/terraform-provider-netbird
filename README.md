@@ -187,7 +187,9 @@ no Docker and no Terraform CLI, because the acceptance tests and the harness tha
 starts a deployment for them are not compiled into that build at all.
 
 `make testacc` runs the acceptance suite as well, against a live NetBird
-deployment that the harness brings up. It needs Docker and a Terraform CLI.
+deployment that the harness brings up. It needs Docker, a Terraform CLI and
+cgo (a C compiler; `CGO_ENABLED` not set to 0), because some tests read the
+management store through the cgo SQLite driver.
 
 ```shell
 make test      # fast: no deployment
