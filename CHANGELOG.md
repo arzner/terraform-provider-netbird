@@ -10,6 +10,16 @@ it is based on.
 
 ### Added
 
+- Provider: when it is configured, the provider asks the Management API for the token's account
+  and stops if the token is invalid, expired or revoked. NetBird answers every request of a
+  revoked token with 404, so a refresh or `terraform destroy` with such a token used to drop
+  every object from state while the objects stayed on the server. A token the server accepts
+  but denies reading the account passes. The check is skipped while `management_url`, `token`
+  or `tenant_account` is unknown during planning, and such a plan's reads go unchecked as before (#90) (#111).
+- Provider: `account_id` (or `NB_ACCOUNT_ID`): the provider stops unless the Management API
+  reports this account for the token, which catches a token of another account, server or
+  environment. The request carries `tenant_account` like every other; a server that does not
+  honour impersonation reports the token's own account (#111).
 - `netbird_peer`: `created_at` and `ephemeral`, as the server reports them; also in the data
   source (#101).
 - `netbird_account_settings` can be imported with the ID `current`: the account of the token,

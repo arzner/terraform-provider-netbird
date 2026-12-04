@@ -19,14 +19,19 @@ NetBird as code.
   GPG-signed checksums, signed commits.
 - **Open to upstream.** This project started as a fork of
   [netbirdio/terraform-provider-netbird](https://github.com/netbirdio/terraform-provider-netbird);
-  upstream changes are merged in regularly and fixes that apply there are offered
+  upstream changes are brought in regularly and fixes that apply there are offered
   back. [CHANGELOG.md](CHANGELOG.md) names the upstream commit each release is
   based on.
 
 ## Maintenance
 
-- Upstream is merged in through a pull request (`git merge upstream/main`); history
-  on `main` is never rewritten.
+How to contribute, the review and release process, roles and labels are in
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+- Upstream changes are ported through pull requests (how upstream history is
+  merged is open in
+  [#124](https://github.com/arzner/terraform-provider-netbird/issues/124));
+  history on `main` is never rewritten.
 - A ported upstream pull request keeps its author and links the original.
 - Issues and pull requests here track what the fork changes; upstream issues are
   linked from them.
