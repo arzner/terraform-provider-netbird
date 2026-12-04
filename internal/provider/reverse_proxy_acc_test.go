@@ -2310,8 +2310,9 @@ resource "netbird_reverse_proxy_service" %q {
 
 // Test_ReverseProxyService_ImportedAutoPortRename: an imported service holds
 // its auto-assigned port number in the state. A rename that leaves
-// listen_port out, or sets 0 under ignore_changes, keeps both the port and
-// the server's assignment flag.
+// listen_port out, or sets 0 or another port under ignore_changes, keeps both
+// the port and the server's assignment flag; configuring the assigned port
+// itself pins it.
 func Test_ReverseProxyService_ImportedAutoPortRename(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -2397,8 +2398,9 @@ resource "netbird_reverse_proxy_service" %q {
 				Check:            kept,
 			},
 			{
-				// Another port under ignore_changes is not asked for either.
-				Config:           config(rName+"-third", strings.Replace(ignored, "listen_port = 0", "listen_port = 15999", 1)),
+				// Another port under ignore_changes is not asked for either;
+				// 9999 is below the range NetBird assigns from.
+				Config:           config(rName+"-third", strings.Replace(ignored, "listen_port = 0", "listen_port = 9999", 1)),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					kept,
@@ -2406,6 +2408,33 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// The assigned port configured itself pins it: the server
+				// keeps the number and clears the assignment flag. The data
+				// source, looked up by domain, gives the number at plan time.
+				Config: config(rName+"-pinned", "listen_port = data.netbird_reverse_proxy_service.port.listen_port") + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "port" {
+  domain = %q
+}`, domain),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "port_auto_assigned", "false"),
+					func(s *terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.ListenPort == nil || *svc.ListenPort != assigned || svc.PortAutoAssigned == nil || *svc.PortAutoAssigned {
+							return fmt.Errorf("expected port %d pinned, found port %v, auto-assigned %v", assigned, svc.ListenPort, svc.PortAutoAssigned)
+						}
+						if got := s.RootModule().Resources[rNameFull].Primary.Attributes["listen_port"]; got != fmt.Sprint(assigned) {
+							return fmt.Errorf("expected listen_port %d in the state, found %s", assigned, got)
+						}
+						return nil
+					},
+				),
+			},
 		},
 	})
 }

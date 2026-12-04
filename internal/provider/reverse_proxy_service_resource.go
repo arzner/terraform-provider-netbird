@@ -2409,18 +2409,11 @@ func inPlaceOnly(errs diag.Diagnostics) diag.Diagnostics {
 // into warnings: the configuration leaves the mode out, so an in-place update
 // keeps that mode, but a -replace creates an HTTP service and checks its
 // targets at its own create plan. asHTTP is the same check against an HTTP
-// service: a diagnostic in both is kept as it is, and when both fail, the
-// HTTP errors are reported too.
+// service: a diagnostic in both is kept as it is. Problems only the HTTP
+// check finds are left to the replacement's create plan, whose targets
+// can differ from this plan's (ignore_changes), and to the server.
 func currentModeOnly(diags, asHTTP diag.Diagnostics) diag.Diagnostics {
 	var out diag.Diagnostics
-	if diags.HasError() {
-		// Failing in both modes: the HTTP errors are reported as well.
-		for _, d := range asHTTP.Errors() {
-			if !diags.Contains(d) {
-				out.Append(d)
-			}
-		}
-	}
 	for _, d := range diags {
 		if asHTTP.Contains(d) {
 			// The HTTP service a replacement creates fails too.
