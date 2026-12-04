@@ -2453,3 +2453,74 @@ data "netbird_reverse_proxy_service" "port" {
 		},
 	})
 }
+
+// Test_ReverseProxyService_HTTPTargetProtocolUpdate: an existing HTTP service
+// whose target changes to tcp gets a plan warning, and the update refuses it
+// before writing, so the server keeps the working http target. Disabling the
+// service with the same change goes through, as the proxy does not serve it.
+func Test_ReverseProxyService_HTTPTargetProtocolUpdate(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(protocol string, enabled bool) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = %t
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = %q
+  }]
+
+  auth = {}
+}`, rName, rName, domain, enabled, peerID, protocol)
+	}
+	onServer := func(protocol string, enabled bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if svc.Enabled != enabled || len(svc.Targets) != 1 || string(svc.Targets[0].Protocol) != protocol {
+				return fmt.Errorf("expected enabled %t and one %s target on the server, found %t and %+v", enabled, protocol, svc.Enabled, svc.Targets)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("http", true),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), onServer("http", true)),
+			},
+			{
+				// A warning at plan time, refused at apply.
+				Config:      config("tcp", true),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*HTTP targets need http or https`),
+			},
+			{
+				// Nothing was written: the same service still has http.
+				Config: config("http", true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					onServer("http", true),
+				),
+			},
+			{
+				Config:           config("tcp", false),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            onServer("tcp", false),
+			},
+		},
+	})
+}

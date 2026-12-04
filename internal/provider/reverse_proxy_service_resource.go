@@ -1679,9 +1679,11 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			"A TLS service needs a nonzero listen_port, which the server validates before keeping the current one. Nothing was changed.")
 		return
 	}
-	if liveMode.ValueString() == "http" {
+	if liveMode.ValueString() == "http" && data.Enabled.ValueBool() {
 		// The proxy drops an HTTP service with a tcp or udp target: refuse
-		// it before the write, also when the plan could not check it.
+		// it before the write, also when the plan could not check it. A
+		// disabled service is removed from the proxy, which does not read
+		// its targets.
 		if d := httpTargetProtocolProblems(data.Targets, "http"); d.HasError() {
 			resp.Diagnostics.Append(d...)
 			return
@@ -1950,11 +1952,18 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		resp.Diagnostics.Append(hostProblems...)
 		// On a plan against the current service a warning: a -replace
 		// plans against it first with targets ignore_changes may keep, and
-		// the update refuses the write.
-		if d := httpTargetProtocolProblems(config.Targets, modeKnown); create {
-			resp.Diagnostics.Append(d...)
-		} else {
-			resp.Diagnostics.Append(inPlaceOnly(d)...)
+		// the update refuses the write. A disabled service is not served.
+		if plan.Enabled.IsUnknown() || plan.Enabled.ValueBool() {
+			d := httpTargetProtocolProblems(config.Targets, modeKnown)
+			if create {
+				resp.Diagnostics.Append(d...)
+			}
+			for _, e := range d {
+				if wp, ok := e.(diag.DiagnosticWithPath); ok && !create {
+					resp.Diagnostics.AddAttributeWarning(wp.Path(), e.Summary(), e.Detail()+
+						" An in-place update stops before changing anything; a replacement checks the new service's mode and targets at its create plan.")
+				}
+			}
 		}
 	}
 	if !private {
