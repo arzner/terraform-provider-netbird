@@ -917,6 +917,26 @@ func Test_ReverseProxyService_UDPMode(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 			},
+			{
+				// A rename with mode left out keeps the stored udp and sends
+				// it, on the same service.
+				Config: strings.Replace(strings.Replace(testReverseProxyServiceL4(rName, domain, peerID, "udp", 19053, `
+    options = {
+      session_idle_timeout = "2m0s"
+    }`), `mode        = "udp"`, "", 1), fmt.Sprintf("name        = %q", rName), fmt.Sprintf("name        = %q", rName+"-renamed"), 1),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: func(s *terraform.State) error {
+					id := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
+					if err != nil {
+						return fmt.Errorf("get service: %w", err)
+					}
+					if svc.Name != rName+"-renamed" || svc.Mode == nil || *svc.Mode != "udp" {
+						return fmt.Errorf("expected the service renamed with mode udp, got %q and %v", svc.Name, svc.Mode)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }

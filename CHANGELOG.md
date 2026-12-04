@@ -101,8 +101,8 @@ it is based on.
   service left without `listen_port` sends its current port, which the server requires on every
   TLS request. A mode change is a plan warning and the update stops before writing, since the
   server does not change the mode of a service. A disabled target on an existing L4 service is
-  a plan warning, so `-replace` can plan, and the update refuses it. A `listen_port` known at
-  plan time is checked against the mode when a service is created: a TLS service needs a
+  a plan warning, so `-replace` can plan, and the update refuses it. A `listen_port` and mode
+  known at plan time are checked against each other when a service is created: a TLS service needs a
   nonzero one and an HTTP service none, so a replacement with such a port does not delete the
   current service before the create fails; on an existing service it is a warning, and the
   update is refused before writing. With `mode` left out, target checks that only the current L4

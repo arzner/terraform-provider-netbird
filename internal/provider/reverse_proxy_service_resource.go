@@ -2404,7 +2404,7 @@ func l4DisabledTargetProblems(targets types.List) diag.Diagnostics {
 		}
 		if enabled, ok := obj.Attributes()["enabled"].(types.Bool); ok && enabled.Equal(types.BoolValue(false)) {
 			d.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("enabled"), "L4 targets are always enabled",
-				"NetBird keeps the target of a TCP, UDP or TLS service enabled; leave enabled out of the target or remove the target.")
+				"NetBird keeps the target of a TCP, UDP or TLS service enabled, and the service needs exactly one target: keep it and leave enabled out or set it to true.")
 		}
 	}
 	return d
