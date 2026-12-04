@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -20,34 +21,47 @@ import (
 // skips the account comparison.
 func checkToken(ctx context.Context, client *netbird.Client, managementURL, accountID string) diag.Diagnostics {
 	var diags diag.Diagnostics
+	endpoint := endpointForDiagnostics(managementURL)
 	accounts, err := client.Accounts.List(ctx)
+	// The server's message is never repeated: for a revoked PAT it names the
+	// token's hash, and a proxy in front of the server may echo anything.
 	var apiErr *netbird.APIError
 	switch {
 	case err == nil:
 	case errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusNotFound):
-		// The server's message is left out: for a revoked PAT it names the
-		// token's hash.
 		diags.AddError("Invalid NetBird token", fmt.Sprintf(
 			"The Management API at %s rejected the token (HTTP %d) when the provider asked for its account. "+
 				"The token is invalid, expired or revoked, or management_url does not point at the NetBird "+
-				"Management API. The provider stops here because NetBird answers every request of such a "+
-				"token with an error that reads and deletes would take as objects removed outside Terraform.",
-			managementURL, apiErr.StatusCode))
+				"Management API. The provider stops here, before a refresh or destroy takes such answers as "+
+				"objects removed outside Terraform.",
+			endpoint, apiErr.StatusCode))
 		return diags
 	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden:
-		// The server authenticated the token; its role only may not read the
-		// account, which the resources it can manage do not need.
+		// The server accepted the token and denied the read; the role may not
+		// read the account, or the user is blocked. The objects the token can
+		// manage still answer as they are.
 		if accountID == "" {
 			return diags
 		}
 		diags.AddError("Cannot check account_id", fmt.Sprintf(
-			"The token is valid, but its role may not read the account (GET /api/accounts answered HTTP 403), "+
-				"so the provider cannot confirm that it belongs to account %q. Use a token whose role can read "+
-				"the account, or remove account_id.", accountID))
+			"The Management API at %s accepted the token but denied reading its account (HTTP 403), so the "+
+				"provider cannot confirm that the token belongs to account %q. The token's role may not read "+
+				"the account, or its user is blocked.", endpoint, accountID))
+		return diags
+	case errors.As(err, &apiErr):
+		diags.AddError("Cannot check the NetBird token", fmt.Sprintf(
+			"The Management API at %s answered HTTP %d when the provider asked for the token's account.",
+			endpoint, apiErr.StatusCode))
 		return diags
 	default:
-		diags.AddError("Cannot check the NetBird token",
-			fmt.Sprintf("Asking the Management API at %s for the token's account failed: %s", managementURL, err))
+		// A transport error repeats the request URL, which endpoint shows
+		// without its secrets.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		diags.AddError("Cannot check the NetBird token", fmt.Sprintf(
+			"Asking the Management API at %s for the token's account failed: %s", endpoint, err))
 		return diags
 	}
 	if accountID == "" {
@@ -65,4 +79,14 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 			accounts[0].Id, accountID))
 	}
 	return diags
+}
+
+// endpointForDiagnostics is the scheme and host of the management URL, without
+// credentials, path or query a URL may carry.
+func endpointForDiagnostics(managementURL string) string {
+	u, err := url.Parse(managementURL)
+	if err != nil || u.Host == "" {
+		return "the configured management_url"
+	}
+	return u.Scheme + "://" + u.Host
 }

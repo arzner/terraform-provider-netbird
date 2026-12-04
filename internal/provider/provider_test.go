@@ -37,6 +37,7 @@ func TestProviderUserAgent(t *testing.T) {
 
 	t.Setenv("NB_MANAGEMENT_URL", server.URL)
 	t.Setenv("NB_PAT", "test-token")
+	t.Setenv("NB_ACCOUNT_ID", "") // the server knows no account to match
 
 	p, ok := New(expectedVersion)().(*NetBirdProvider)
 	if !ok {

@@ -145,7 +145,7 @@ func TestConfigure_startupCheck(t *testing.T) {
 		{
 			name: "revoked token", status: 404, body: revoked,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
-			wantErr: "Invalid NetBird token: The Management API at http", wantCalls: 1,
+			wantErr: "Invalid NetBird token: The Management API at http://127.0.0.1", wantCalls: 1,
 		},
 		{
 			name: "invalid token", status: 401, body: `{"message":"token invalid","code":401}`,
@@ -160,12 +160,12 @@ func TestConfigure_startupCheck(t *testing.T) {
 		{
 			name: "role may not read the account with account_id", status: 403, body: `{"message":"permission denied","code":403}`,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
-			wantErr: "Cannot check account_id: The token is valid, but its role may not read the account", wantCalls: 1,
+			wantErr: "Cannot check account_id: The Management API at http://127.0.0.1", wantCalls: 1,
 		},
 		{
-			name: "server error", status: 500, body: `{"message":"internal","code":500}`,
+			name: "server error", status: 500, body: `{"message":"echoed SECRET-TOKEN","code":500}`,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
-			wantErr: "Cannot check the NetBird token: Asking the Management API at http", wantCalls: 1,
+			wantErr: "Cannot check the NetBird token: The Management API at http://127.0.0.1", wantCalls: 1,
 		},
 		{
 			name: "unknown token", status: 404, body: revoked,
@@ -204,7 +204,8 @@ func TestConfigure_startupCheck(t *testing.T) {
 			values := map[string]tftypes.Value{}
 			for k, v := range tt.values {
 				if v.Equal(serverURL) {
-					v = str(srv.URL)
+					// Credentials in the URL must not reach a diagnostic.
+					v = str(strings.Replace(srv.URL, "http://", "http://user:SECRET-PW@", 1))
 				}
 				values[k] = v
 			}
@@ -216,8 +217,8 @@ func TestConfigure_startupCheck(t *testing.T) {
 			case tt.wantErr != "" && !strings.Contains(got, tt.wantErr):
 				t.Fatalf("Configure diagnostics %q do not contain %q", got, tt.wantErr)
 			}
-			if strings.Contains(got, "SECRET-HASH") {
-				t.Errorf("the diagnostics repeat the server's message, which names the token hash: %s", got)
+			if strings.Contains(got, "SECRET") {
+				t.Errorf("the diagnostics repeat a secret from the server's message or the URL: %s", got)
 			}
 			if (resp.ResourceData != nil) != tt.wantClient || (resp.DataSourceData != nil) != tt.wantClient {
 				t.Errorf("client handed to resources and data sources: got %v/%v, want %v",
@@ -237,7 +238,8 @@ func TestConfigure_startupCheck(t *testing.T) {
 }
 
 // TestConfigure_startupCheckImpersonates checks that with tenant_account the
-// check asks for the impersonated account, the one the resources act on.
+// check sends the impersonation parameter, as every other request does; the
+// stub stands in for a server that honours it.
 func TestConfigure_startupCheckImpersonates(t *testing.T) {
 	srv := newAccountsServer(t, 200, `[{"id":"tenant-1"}]`)
 	t.Setenv("NB_ACCOUNT_ID", "")
@@ -250,5 +252,24 @@ func TestConfigure_startupCheckImpersonates(t *testing.T) {
 	}
 	if got := srv.seen(); len(got) != 1 || got[0] != "GET /api/accounts?account=tenant-1 Token t" {
 		t.Fatalf("got requests %q, want one impersonated GET /api/accounts", got)
+	}
+}
+
+// TestConfigure_startupCheckUnreachable checks that a transport error names the
+// endpoint without the credentials and path of the management URL.
+func TestConfigure_startupCheckUnreachable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	host := strings.TrimPrefix(srv.URL, "http://")
+	srv.Close()
+	t.Setenv("NB_ACCOUNT_ID", "")
+	resp := configureProvider(t, map[string]tftypes.Value{
+		"management_url": str("http://user:SECRET-PW@" + host + "/SECRET-PATH"), "token": str("t"),
+	})
+	got := diagText(resp.Diagnostics)
+	if !strings.Contains(got, "Cannot check the NetBird token: Asking the Management API at http://"+host+" for") {
+		t.Fatalf("Configure diagnostics %q do not report the unreachable endpoint", got)
+	}
+	if strings.Contains(got, "SECRET") {
+		t.Errorf("the diagnostics repeat the URL's credentials or path: %s", got)
 	}
 }

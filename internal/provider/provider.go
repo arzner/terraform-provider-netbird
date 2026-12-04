@@ -52,7 +52,8 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"(`GET /api/accounts`) and stops with an error if the server rejects the token as invalid, expired or " +
 			"revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with " +
 			"404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token " +
-			"whose role may not read the account passes this check unless `account_id` is set. The check is " +
+			"the server accepts but denies reading the account (HTTP 403) passes unless `account_id` is set. " +
+			"The check is " +
 			"skipped while `management_url`, `token` or `tenant_account` is unknown during planning.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
@@ -70,9 +71,10 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			},
 			"account_id": schema.StringAttribute{
 				MarkdownDescription: "ID of the account the provider must manage. When set, the provider stops with an " +
-					"error unless the Management API reports this account for the token (with `tenant_account`, the " +
-					"impersonated account), which catches a token of another account, server or environment. The " +
-					"token's role must be allowed to read the account. Can be also set through the NB_ACCOUNT_ID " +
+					"error unless the Management API reports this account for the token, which catches a token of " +
+					"another account, server or environment. The request carries `tenant_account` like every other; " +
+					"a server that does not honour impersonation reports the token's own account. The token must be " +
+					"allowed to read the account. Can be also set through the NB_ACCOUNT_ID " +
 					"environment variable; the value in the provider block takes precedence.",
 				Optional: true,
 				Validators: []validator.String{

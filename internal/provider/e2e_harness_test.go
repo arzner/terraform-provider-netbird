@@ -163,6 +163,8 @@ func testE2E(t *testing.T) *e2eStack {
 	})
 	t.Setenv("NB_PAT", e2eEnv.Token)
 	t.Setenv("NB_MANAGEMENT_URL", e2eEnv.ManagementURL)
+	// An account ID from the developer's environment would fail every test.
+	t.Setenv("NB_ACCOUNT_ID", "")
 	return e2eEnv
 }
 
@@ -811,8 +813,11 @@ func updatesInPlace(address string) resource.ConfigPlanChecks {
 
 // withStubAccount answers the provider's startup check (GET /api/accounts) with
 // one account, so a fake Management API in a test only has to serve the
-// requests the test is about.
-func withStubAccount(next http.HandlerFunc) http.Handler {
+// requests the test is about. It clears NB_ACCOUNT_ID, which no stub account
+// would match.
+func withStubAccount(t *testing.T, next http.HandlerFunc) http.Handler {
+	t.Helper()
+	t.Setenv("NB_ACCOUNT_ID", "")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/accounts" {
 			w.Header().Set("Content-Type", "application/json")

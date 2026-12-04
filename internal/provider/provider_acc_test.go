@@ -30,7 +30,7 @@ resource "netbird_group" %[1]q {
   name = %[1]q
 }
 `, rName)
-	testEnsureManagementRunning(t)
+	env := testE2E(t)
 	revoked := testRevokedToken(t)
 	var groupID string
 	resource.Test(t, resource.TestCase{
@@ -50,7 +50,7 @@ resource "netbird_group" %[1]q {
 			{
 				PreConfig: func() {
 					// The premise: a revoked PAT reads an existing object as missing.
-					_, err := netbird.New(mustE2E().ManagementURL, revoked).Groups.Get(context.Background(), groupID)
+					_, err := netbird.New(env.ManagementURL, revoked).Groups.Get(context.Background(), groupID)
 					if !netbird.IsNotFound(err) {
 						t.Fatalf("reading the group with a revoked token: got %v, want 404", err)
 					}
@@ -87,6 +87,7 @@ func testRevokedToken(t *testing.T) string {
 // account_id, in the provider block or NB_ACCOUNT_ID, must name the account
 // the server reports for the token.
 func Test_Provider_AccountID(t *testing.T) {
+	accountID := testE2E(t).AccountID
 	dataSource := `
 data "netbird_groups" "all" {
   name = "All"
@@ -100,17 +101,17 @@ data "netbird_groups" "all" {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config:      withAccount("not-" + mustE2E().AccountID),
+				Config:      withAccount("not-" + accountID),
 				ExpectError: regexp.MustCompile(`Wrong NetBird account`),
 			},
 			{
-				PreConfig:   func() { t.Setenv("NB_ACCOUNT_ID", "not-"+mustE2E().AccountID) },
+				PreConfig:   func() { t.Setenv("NB_ACCOUNT_ID", "not-"+accountID) },
 				Config:      dataSource,
 				ExpectError: regexp.MustCompile(`Wrong NetBird account`),
 			},
 			{
 				// The block wins over the variable the previous step left set.
-				Config: withAccount(mustE2E().AccountID),
+				Config: withAccount(accountID),
 				Check:  resource.TestCheckResourceAttr("data.netbird_groups.all", "ids.0", e2eGroupAllID()),
 			},
 		},
