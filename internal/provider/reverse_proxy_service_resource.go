@@ -836,11 +836,12 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 }
 
 // redactedSecretAPIToTerraform maps the blank the API returns for a secret to
-// null. An empty string never matches a configuration that omits the secret,
-// so it would diff on every plan. A prior value, including a configured "",
-// is put back by preserveAuthSecrets; so a "" stored by an earlier version
-// of the provider plans one update to null, which sends the blank that keeps
-// the server's secret.
+// null, so an import matches a configuration that omits the secret; read as
+// "", the import planned an update to null. A prior value, including a
+// configured "", is put back by preserveAuthSecrets; so a "" stored by an
+// earlier version of the provider plans one update to null. That update
+// sends a blank, which keeps the server's secret only when the method is
+// enabled both on the server and in the request.
 func redactedSecretAPIToTerraform(secret string) types.String {
 	if secret == "" {
 		return types.StringNull()

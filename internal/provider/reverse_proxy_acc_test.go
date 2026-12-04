@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 	_ "github.com/mattn/go-sqlite3"
+	"github.com/netbirdio/netbird/shared/hash/argon2id"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -168,6 +169,8 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	peerID := testPeerID(t, "peer1")
+	env := testE2E(t)
+	var createdID, passwordHash string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -188,7 +191,7 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 			{
 				Config: testReverseProxyServicePasswordAuth(rName, domain, peerID, "secret123"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
 					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "true"),
@@ -230,6 +233,8 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "auth.password_auth.password", "newsecret456"),
+					// The API never returns the password; its hash is in the store.
+					testStoredSecretIs(t, env, &createdID, "password_auth", "newsecret456", &passwordHash),
 					resource.TestCheckResourceAttr(rNameFull, "pass_host_header", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "rewrite_redirects", "true"),
 				),
@@ -252,6 +257,8 @@ data "netbird_reverse_proxy_service" "lookup" {
 					resource.TestCheckNoResourceAttr(rNameFull, "auth.password_auth.password"),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.enabled", "true"),
 					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.password"),
+					// The server kept the password: the stored hash is unchanged.
+					testStoredSecretKept(t, env, &createdID, "password_auth", &passwordHash),
 				),
 			},
 			{
@@ -303,11 +310,7 @@ func Test_ReverseProxyService_PinAuth(t *testing.T) {
 						return nil
 					},
 					// The API never returns the pin; its hash is in the store.
-					func(*terraform.State) error {
-						var err error
-						pinHash, err = testStoredServicePinHash(t, env, createdID)
-						return err
-					},
+					testStoredSecretIs(t, env, &createdID, "pin_auth", "9876", &pinHash),
 				),
 			},
 			{
@@ -323,16 +326,7 @@ data "netbird_reverse_proxy_service" "lookup" {
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.enabled", "true"),
 					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.pin"),
 					// The server kept the pin: the stored hash is unchanged.
-					func(*terraform.State) error {
-						got, err := testStoredServicePinHash(t, env, createdID)
-						if err != nil {
-							return err
-						}
-						if got != pinHash {
-							return fmt.Errorf("the stored pin changed with the pin left out")
-						}
-						return nil
-					},
+					testStoredSecretKept(t, env, &createdID, "pin_auth", &pinHash),
 				),
 			},
 			{
@@ -1806,9 +1800,10 @@ resource "netbird_reverse_proxy_service" %q {
 	})
 }
 
-// testStoredServicePinHash reads the pin hash of a reverse proxy service from
-// a copy of the management store; the API does not return it.
-func testStoredServicePinHash(t *testing.T, env *e2eStack, id string) (string, error) {
+// testStoredServiceSecret reads the hash of a reverse proxy service's pin or
+// password (block pin_auth or password_auth) from a copy of the management
+// store; the API does not return it.
+func testStoredServiceSecret(t *testing.T, env *e2eStack, id, block string) (string, error) {
 	path, err := env.srv.SnapshotStoreDB(t.TempDir())
 	if err != nil {
 		return "", err
@@ -1822,18 +1817,47 @@ func testStoredServicePinHash(t *testing.T, env *e2eStack, id string) (string, e
 	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
 		return "", fmt.Errorf("read the stored auth of %s: %w", id, err)
 	}
-	var auth struct {
-		PinAuth *struct {
-			Pin string `json:"pin"`
-		} `json:"pin_auth"`
-	}
+	var auth map[string]map[string]any
 	if err := json.Unmarshal([]byte(raw), &auth); err != nil {
 		return "", fmt.Errorf("decode the stored auth of %s: %w", id, err)
 	}
-	if auth.PinAuth == nil || auth.PinAuth.Pin == "" {
-		return "", fmt.Errorf("no stored pin for %s", id)
+	field := map[string]string{"pin_auth": "pin", "password_auth": "password"}[block]
+	hash, _ := auth[block][field].(string)
+	if hash == "" {
+		return "", fmt.Errorf("no stored %s for %s", field, id)
 	}
-	return auth.PinAuth.Pin, nil
+	return hash, nil
+}
+
+// testStoredSecretIs checks that the stored pin or password is plain, the
+// way the server checks it at login, and keeps its hash.
+func testStoredSecretIs(t *testing.T, env *e2eStack, id *string, block, plain string, hash *string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		got, err := testStoredServiceSecret(t, env, *id, block)
+		if err != nil {
+			return err
+		}
+		if err := argon2id.Verify(plain, got); err != nil {
+			return fmt.Errorf("the stored %s does not match the configured one: %w", block, err)
+		}
+		*hash = got
+		return nil
+	}
+}
+
+// testStoredSecretKept checks that the stored pin or password hash is the one
+// recorded before.
+func testStoredSecretKept(t *testing.T, env *e2eStack, id *string, block string, hash *string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		got, err := testStoredServiceSecret(t, env, *id, block)
+		if err != nil {
+			return err
+		}
+		if got != *hash {
+			return fmt.Errorf("the stored %s changed with the secret left out", block)
+		}
+		return nil
+	}
 }
 
 func testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID string) string {

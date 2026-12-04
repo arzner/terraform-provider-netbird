@@ -88,7 +88,8 @@ it is based on.
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
   that leaves them out; also in the data source. A service whose state still holds the `""` an
-  earlier version read plans one update, which keeps the secrets on the server (#60; upstream
+  earlier version read plans one update; it keeps a secret on the server only for a method
+  enabled on the server and in the configuration, and clears the secret of a disabled one (#60; upstream
   [#213](https://github.com/netbirdio/terraform-provider-netbird/pull/213)).
 - `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty
   map needs an entry for every group in `sources` and may have other keys. It was refused for an
