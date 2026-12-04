@@ -356,37 +356,97 @@ func Test_scim_readPrefix(t *testing.T) {
 	}
 }
 
-func Test_scim_updateKeepsPlannedPrefix(t *testing.T) {
+// The prefix is sent only when the plan changes it. Left out of the
+// configuration, the plan has it unknown and the result takes the answer; a
+// known one not sent (as under ignore_changes) stays as planned.
+func Test_scim_updatePrefix(t *testing.T) {
 	ctx := context.Background()
-	r, stop := scimStub(t, "changed-meanwhile", false)
-	defer stop()
+	for name, tc := range map[string]struct {
+		planned  tftypes.Value
+		wantSent bool
+		want     string
+	}{
+		"unknown, left out":     {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), false, "changed-meanwhile"},
+		"unchanged, kept":       {tftypes.NewValue(tftypes.String, "old"), false, "old"},
+		"changed, set in place": {tftypes.NewValue(tftypes.String, "changed-meanwhile"), true, "changed-meanwhile"},
+	} {
+		var put map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut {
+				_ = json.NewDecoder(r.Body).Decode(&put)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"changed-meanwhile","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
+		}))
+		r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+		var sch resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &sch)
+		set := map[string]tftypes.Value{
+			"id":            tftypes.NewValue(tftypes.String, "7"),
+			"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+			"prefix":        tftypes.NewValue(tftypes.String, "old"),
+			"enabled":       tftypes.NewValue(tftypes.Bool, true),
+			"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
+		}
+		state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
+		set["prefix"] = tc.planned
+		plan := scimValue(t, sch, set)
+		resp := resource.UpdateResponse{State: state}
+		r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}, State: state}, &resp)
+		srv.Close()
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: %v", name, resp.Diagnostics)
+		}
+		if _, sent := put["prefix"]; sent != tc.wantSent {
+			t.Errorf("%s: expected the prefix sent %v, found %v", name, tc.wantSent, put)
+		}
+		var got ScimModel
+		if d := resp.State.Get(ctx, &got); d.HasError() {
+			t.Fatal(d)
+		}
+		if got.Prefix.ValueString() != tc.want || got.AuthToken.ValueString() != "full-token" {
+			t.Errorf("%s: expected prefix %q and the stored token, found %v", name, tc.want, got.Prefix)
+		}
+	}
+}
+
+// A planned enabled = true that the new integration does not have is set by
+// an update too.
+func Test_scim_enableOnCreate(t *testing.T) {
+	ctx := context.Background()
+	var put map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enabled, token := false, "full-token"
+		if r.Method == http.MethodPut {
+			_ = json.NewDecoder(r.Body).Decode(&put)
+			enabled, token = true, "nbs_****"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":7,"provider":"okta","prefix":"p","enabled":%t,"group_prefixes":[],"user_group_prefixes":[],"auth_token":%q,"last_synced_at":"2026-01-01T00:00:00Z"}`, enabled, token)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
 	var sch resource.SchemaResponse
 	r.Schema(ctx, resource.SchemaRequest{}, &sch)
-	v := scimValue(t, sch, map[string]tftypes.Value{
-		"id":            tftypes.NewValue(tftypes.String, "7"),
+	plan := scimValue(t, sch, map[string]tftypes.Value{
 		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
-		"prefix":        tftypes.NewValue(tftypes.String, "old"),
-		"enabled":       tftypes.NewValue(tftypes.Bool, true),
-		"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
-	})
-	// The prefix is left out of the configuration: the plan keeps the stored
-	// one, which is not sent.
-	config := scimValue(t, sch, map[string]tftypes.Value{
-		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "p"),
 		"enabled":       tftypes.NewValue(tftypes.Bool, true),
 	})
-	state := tfsdk.State{Schema: sch.Schema, Raw: v}
-	resp := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: v}, Config: tfsdk.Config{Schema: sch.Schema, Raw: config}, State: state}, &resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatal(resp.Diagnostics)
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if create.Diagnostics.HasError() {
+		t.Fatal(create.Diagnostics)
+	}
+	if put["enabled"] != true {
+		t.Errorf("expected an update enabling the integration, found %v", put)
 	}
 	var got ScimModel
-	if d := resp.State.Get(ctx, &got); d.HasError() {
+	if d := create.State.Get(ctx, &got); d.HasError() {
 		t.Fatal(d)
 	}
-	if got.Prefix.ValueString() != "old" || got.AuthToken.ValueString() != "full-token" {
-		t.Errorf("expected the planned prefix and the stored token, found %v %v", got.Prefix, got.AuthToken)
+	if !got.Enabled.Equal(types.BoolValue(true)) || got.AuthToken.ValueString() != "full-token" {
+		t.Errorf("expected enabled true and the create's token, found %v", got)
 	}
 }
 

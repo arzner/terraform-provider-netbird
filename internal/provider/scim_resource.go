@@ -72,7 +72,6 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				MarkdownDescription: "The connection prefix used for the SCIM provider. A change is made in place, so the integration keeps its ID and token. Left out, the server's value is kept.",
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"connector_id": schema.StringAttribute{
 				MarkdownDescription: "Dex connector ID, for setups with the embedded identity provider. Left out, the server's value is kept.",
@@ -177,18 +176,18 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 	// Capture the full auth_token from the create response
 	authToken := types.StringValue(scim.AuthToken)
 
-	// The create request has no enabled field, so a planned false is set by
-	// an update right after the create.
-	if !planned.Enabled.IsNull() && !planned.Enabled.IsUnknown() && !planned.Enabled.ValueBool() && scim.Enabled {
-		disabled := false
+	// The create request has no enabled field, so a planned value the new
+	// integration does not have is set by an update right after the create.
+	if !planned.Enabled.IsNull() && !planned.Enabled.IsUnknown() && planned.Enabled.ValueBool() != scim.Enabled {
+		enabled := planned.Enabled.ValueBool()
 		// Only enabled: the create already set the rest, and sending it
 		// again could overwrite a change made in between.
-		updated, err := r.client.SCIM.Update(ctx, data.Id.ValueString(), api.UpdateScimIntegrationRequest{Enabled: &disabled})
+		updated, err := r.client.SCIM.Update(ctx, data.Id.ValueString(), api.UpdateScimIntegrationRequest{Enabled: &enabled})
 		if err != nil {
 			// Keep the created integration in state so it is not orphaned.
 			data.AuthToken = authToken
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.AddError("Error disabling the new SCIM integration", err.Error())
+			resp.Diagnostics.AddError("Error setting enabled on the new SCIM integration", err.Error()+scimKeepNote)
 			return
 		}
 		// The answer is the integration as it is now. A known planned value
@@ -203,7 +202,7 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 			data.AuthToken = authToken
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 			resp.Diagnostics.AddError("SCIM integration changed while it was created",
-				fmt.Sprintf("Disabling the new integration returned other values than planned for %s, changed in NetBird in between. The integration and its token are kept in the state; apply again to set the configured values.", strings.Join(changed, ", ")))
+				fmt.Sprintf("Setting enabled on the new integration returned other values than planned for %s, changed in NetBird in between.%s", strings.Join(changed, ", "), scimKeepNote))
 			return
 		}
 	}
@@ -211,6 +210,10 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
+
+// scimKeepNote explains the state a failed create leaves: Terraform marks the
+// new integration tainted, and the next apply would replace it.
+const scimKeepNote = " The new integration and its token are kept in the state, marked tainted, so the next apply would replace it with a new token. To keep it, check it in NetBird, run terraform untaint with the resource address, and apply again."
 
 // scimChangedSince lists the attributes with a known planned value that the
 // read differs from.
@@ -285,8 +288,17 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		// honours ignore_changes); a left-out one is prior state, and sending it
 		// would revert a change made since.
 		ConnectorId: stringDefaultPointer(configuredOnly(data.ConnectorId, config.ConnectorId), nil),
-		// The same for the prefix: a configured one is set in place.
-		Prefix: stringDefaultPointer(configuredOnly(data.Prefix, config.Prefix), nil),
+	}
+	// A prefix is sent only when the plan changes it, so an update for
+	// another attribute does not write back one ignore_changes keeps.
+	var state ScimModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	prefixSent := !data.Prefix.IsNull() && !data.Prefix.IsUnknown() && !data.Prefix.Equal(state.Prefix)
+	if prefixSent {
+		scimReq.Prefix = data.Prefix.ValueStringPointer()
 	}
 
 	planned := data
@@ -296,22 +308,16 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	// Preserve auth_token and prefix from state
-	var state ScimModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	resp.Diagnostics.Append(scimAPIToTerraform(ctx, scim, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	data.AuthToken = state.AuthToken
-	// A prefix left out is not sent, so the result keeps the planned one; a
-	// change made on the server since shows at the next refresh.
-	if config.Prefix.IsNull() && !planned.Prefix.IsUnknown() {
+	// A known prefix not sent stays as planned (a change made on the server
+	// since shows at the next refresh); one the plan left unknown takes the
+	// answer.
+	if !prefixSent && !planned.Prefix.IsUnknown() {
 		data.Prefix = planned.Prefix
 	}
 

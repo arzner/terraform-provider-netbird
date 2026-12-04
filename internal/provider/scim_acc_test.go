@@ -23,7 +23,9 @@ func Test_Scim_Create(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testCheckGone(testClient().SCIM.Get, &createdID),
+		CheckDestroy: func(s *terraform.State) error {
+			return testCheckGone(testClient().SCIM.Get, &createdID)(s)
+		},
 		Steps: []resource.TestStep{
 			{
 				// Created disabled: the create request has no enabled field, so
@@ -81,7 +83,9 @@ func Test_Scim_Update(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testCheckGone(testClient().SCIM.Get, &createdID),
+		CheckDestroy: func(s *terraform.State) error {
+			return testCheckGone(testClient().SCIM.Get, &createdID)(s)
+		},
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
@@ -98,7 +102,13 @@ func Test_Scim_Update(t *testing.T) {
 				Config:       testScimResource(rName, "okta", `"okta-renamed"`, `null`, `["eng"]`, `["users"]`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
-					resource.TestCheckResourceAttrPtr(rNameFull, "auth_token", &token),
+					// Compared without printing either token.
+					resource.TestCheckResourceAttrWith(rNameFull, "auth_token", func(v string) error {
+						if v != token {
+							return fmt.Errorf("the token changed")
+						}
+						return nil
+					}),
 					resource.TestCheckResourceAttr(rNameFull, "prefix", "okta-renamed"),
 					func(*terraform.State) error {
 						scim, err := testClient().SCIM.Get(context.Background(), createdID)
