@@ -161,7 +161,7 @@ produces either a perpetual diff or a failing import.
   `UseStateForUnknown()` and `RequiresReplace()`, the `UseStateForUnknown`
   modifier must come first, or an unconfigured computed value plans as unknown
   and forces a needless replacement. This provider has been bitten by exactly
-  that; look at how `setup_key` and `scim` order theirs.
+  that; look at how `setup_key` orders them.
 - **`RequiresReplace` is a promise** that changing the attribute destroys and
   recreates the object. It is the highest-risk kind of change on this provider
   because a needless replacement can invalidate a live secret (a setup key, a
