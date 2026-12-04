@@ -1440,3 +1440,43 @@ func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
 		}
 	}
 }
+
+// An enabled target of an HTTP service needs http or https: the proxy refuses
+// a tcp:// or udp:// URL and drops the whole service. A disabled target and
+// an L4 service are not checked.
+func Test_httpTargetProtocolProblems(t *testing.T) {
+	ctx := context.Background()
+	list := func(protocol string, enabled attr.Value) types.List {
+		target, ok := directTarget("10.0.0.5", types.BoolNull()).(types.Object)
+		if !ok {
+			t.Fatal("target is not an object")
+		}
+		attrs := target.Attributes()
+		attrs["protocol"] = types.StringValue(protocol)
+		attrs["enabled"] = enabled
+		return types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	}
+	for name, tc := range map[string]struct {
+		targets types.List
+		mode    string
+		want    bool
+	}{
+		"http tcp":          {list("tcp", types.BoolNull()), "http", true},
+		"http udp enabled":  {list("udp", types.BoolValue(true)), "http", true},
+		"http https":        {list("https", types.BoolNull()), "http", false},
+		"http tcp disabled": {list("tcp", types.BoolValue(false)), "http", false},
+		"tcp tcp":           {list("tcp", types.BoolNull()), "tcp", false},
+		"mode unknown":      {list("tcp", types.BoolNull()), "", false},
+	} {
+		d := httpTargetProtocolProblems(tc.targets, tc.mode)
+		if d.HasError() != tc.want {
+			t.Errorf("%s: expected an error %v, found %v", name, tc.want, d)
+		}
+		if tc.want {
+			wp, ok := d[0].(diag.DiagnosticWithPath)
+			if !ok || !wp.Path().Equal(path.Root("targets").AtListIndex(0).AtName("protocol")) {
+				t.Errorf("%s: expected the error at targets[0].protocol, found %v", name, d)
+			}
+		}
+	}
+}

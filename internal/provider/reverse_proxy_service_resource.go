@@ -1848,8 +1848,9 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	if !create {
 		resp.Diagnostics.Append(inPlaceOnly(modeChangeProblem(state.Mode, config.Mode))...)
 	}
-	// The mode the server will hold: a left-out mode is not sent, so an
-	// existing service keeps its own and a new one is HTTP.
+	// The mode the server will hold: a left-out mode on an existing service
+	// is planned from state and sent, so it keeps its own; a new one is
+	// HTTP.
 	mode := plan.Mode
 	switch {
 	case config.Mode.IsNull() && create:
@@ -1938,6 +1939,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			hostProblems = currentModeOnly(hostProblems, targetHostProblems(config.Targets, "http"))
 		}
 		resp.Diagnostics.Append(hostProblems...)
+		resp.Diagnostics.Append(httpTargetProtocolProblems(config.Targets, modeKnown)...)
 	}
 	if !private {
 		resp.Diagnostics.Append(targetProblems...)
@@ -2501,6 +2503,38 @@ func targetHostProblems(configured types.List, mode string) diag.Diagnostics {
 		if problem != "" {
 			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host not usable",
 				fmt.Sprintf("The server refuses this target's host: %s.", problem))
+		}
+	}
+	return diags
+}
+
+// httpTargetProtocolProblems refuses an enabled target of an HTTP service
+// whose protocol is not http or https. The server stores it with a tcp:// or
+// udp:// URL (v0.84.1, v0.83.2: service.go, the HTTP target URL), which the
+// proxy refuses, dropping the whole service (proxy/server.go: "invalid HTTP
+// target URL").
+func httpTargetProtocolProblems(configured types.List, mode string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if mode != "http" || configured.IsNull() || configured.IsUnknown() {
+		return diags
+	}
+	for i, e := range configured.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		if enabled, ok := attrs["enabled"].(types.Bool); ok && !enabled.IsNull() && !enabled.IsUnknown() && !enabled.ValueBool() {
+			continue
+		}
+		protocol, ok := attrs["protocol"].(types.String)
+		if !ok || protocol.IsNull() || protocol.IsUnknown() {
+			continue
+		}
+		if p := protocol.ValueString(); p != "http" && p != "https" {
+			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("protocol"), "HTTP targets need http or https",
+				fmt.Sprintf("An HTTP service forwards to http or https targets; NetBird stores protocol %q but the proxy refuses the "+
+					"service. Use http or https, or set mode to an L4 mode.", p))
 		}
 	}
 	return diags
