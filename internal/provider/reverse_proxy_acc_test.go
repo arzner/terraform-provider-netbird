@@ -2523,6 +2523,36 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{
+				// A disabled tcp target next to the working http one is
+				// accepted: the server leaves disabled targets out of the
+				// proxy's routes.
+				Config: strings.Replace(config("http", true), "  }]", `  }, {
+    target_id   = "`+peerID+`"
+    target_type = "peer"
+    port        = 9090
+    protocol    = "tcp"
+    path        = "/tcp"
+    enabled     = false
+  }]`, 1),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if len(svc.Targets) != 2 {
+						return fmt.Errorf("expected two targets on the server, found %+v", svc.Targets)
+					}
+					for _, tg := range svc.Targets {
+						want := tg.Port == 8080 // the http one is enabled
+						if tg.Enabled != want || (string(tg.Protocol) == "http") != want {
+							return fmt.Errorf("expected the http target enabled and the tcp one disabled, found %+v", svc.Targets)
+						}
+					}
+					return nil
+				},
+			},
+			{
 				Config:           config("tcp", false),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				Check:            onServer("tcp", false),
