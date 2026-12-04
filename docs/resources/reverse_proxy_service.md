@@ -219,7 +219,7 @@ Required:
 
 Optional:
 
-- `password` (String, Sensitive)
+- `password` (String, Sensitive) The API does not return it, so an import and the data source read null. Left out, the stored one is kept. After an import, leave it out or set the actual value: `""` plans an update.
 
 
 <a id="nestedatt--auth--pin_auth"></a>
@@ -231,7 +231,7 @@ Required:
 
 Optional:
 
-- `pin` (String, Sensitive)
+- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null. Left out, the stored one is kept. After an import, leave it out or set the actual value: `""` plans an update.
 
 
 

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -1837,10 +1838,29 @@ func testStoredServiceSecret(t *testing.T, env *e2eStack, id, block string) (str
 	return hash, nil
 }
 
+// testStoredRetry runs a check of the stored secret up to three times. The
+// snapshot copies the live database file by file, outside a SQLite
+// transaction, so a write during the copy can leave a copy that fails to read
+// or holds an older page; a new copy is taken.
+func testStoredRetry(check func() error) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		var err error
+		for attempt := range 3 {
+			if attempt > 0 {
+				time.Sleep(time.Second)
+			}
+			if err = check(); err == nil {
+				return nil
+			}
+		}
+		return err
+	}
+}
+
 // testStoredSecretIs checks that the stored pin or password is plain, the
 // way the server checks it at login, and keeps its hash.
 func testStoredSecretIs(t *testing.T, env *e2eStack, id *string, block, plain string, hash *string) resource.TestCheckFunc {
-	return func(*terraform.State) error {
+	return testStoredRetry(func() error {
 		got, err := testStoredServiceSecret(t, env, *id, block)
 		if err != nil {
 			return err
@@ -1850,13 +1870,13 @@ func testStoredSecretIs(t *testing.T, env *e2eStack, id *string, block, plain st
 		}
 		*hash = got
 		return nil
-	}
+	})
 }
 
 // testStoredSecretKept checks that the stored pin or password hash is the one
 // recorded before.
 func testStoredSecretKept(t *testing.T, env *e2eStack, id *string, block string, hash *string) resource.TestCheckFunc {
-	return func(*terraform.State) error {
+	return testStoredRetry(func() error {
 		got, err := testStoredServiceSecret(t, env, *id, block)
 		if err != nil {
 			return err
@@ -1865,7 +1885,7 @@ func testStoredSecretKept(t *testing.T, env *e2eStack, id *string, block string,
 			return fmt.Errorf("the stored %s changed with the secret left out", block)
 		}
 		return nil
-	}
+	})
 }
 
 func testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID string) string {

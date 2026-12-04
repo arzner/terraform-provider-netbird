@@ -429,8 +429,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"password": schema.StringAttribute{
-								Optional:  true,
-								Sensitive: true,
+								MarkdownDescription: "The API does not return it, so an import and the data source read null. Left out, the stored one is kept. After an import, leave it out or set the actual value: `\"\"` plans an update.",
+								Optional:            true,
+								Sensitive:           true,
 							},
 						},
 					},
@@ -442,8 +443,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"pin": schema.StringAttribute{
-								Optional:  true,
-								Sensitive: true,
+								MarkdownDescription: "The API does not return it, so an import and the data source read null. Left out, the stored one is kept. After an import, leave it out or set the actual value: `\"\"` plans an update.",
+								Optional:            true,
+								Sensitive:           true,
 							},
 						},
 					},
