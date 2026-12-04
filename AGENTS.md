@@ -255,9 +255,8 @@ Follow NetBird's Go conventions:
   fixes out of features. For a change that genuinely cannot be small, agree the
   split in the issue first and prefer GitHub stacked PRs (each opened against the
   branch below it) over hand-managed base branches.
-- **Push review fixes as separate commits**; the PR is merged with a merge
-  commit and `main` history is never rewritten, so there is no reason to rewrite
-  history mid-review. Do not force-push a branch that is
+- **Push review fixes as separate commits**; the PR squashes on merge, so there
+  is no reason to rewrite history mid-review. Do not force-push a branch that is
   already under review (it detaches existing review comments); add commits instead.
 - Avoid the usual LLM tells in commits, comments, and PR text: em dashes, hedging
   narration, and trailing summaries.
