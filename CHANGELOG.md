@@ -89,13 +89,13 @@ it is based on.
   import has it (the data source has it too). A change of `prefix` is made in place instead of
   replacing the integration, so it keeps its ID and the token the identity provider uses.
   A configured `enabled` the new integration does not have is applied (the create request has no
-  `enabled`, so an update follows the create); when that update returns another prefix, state,
-  filters or connector than planned, the apply fails naming them and keeps the integration and
-  its token in the state, marked tainted: run `terraform untaint` to keep it, as the next apply
-  would otherwise replace it with a new token. An update sends only the attributes the plan
+  `enabled`, so an update follows the create); when the new integration has another prefix,
+  `enabled`, filters or connector than planned, the apply fails naming them and keeps the
+  integration and its token in the state, marked tainted: run `terraform untaint` to keep it, as
+  the next apply would otherwise replace it with a new token. A prefix change no longer plans the
+  token as unknown. An update sends only the attributes the plan
   changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
-  since, and an answer that differs from the plan fails the apply with the answer in the state
-  (a prefix that state from an earlier version holds as null stays null until it is configured);
+  since, and an answer that differs from the plan fails the apply with the answer in the state;
   a left-out `connector_id` takes the answer. A null element in `group_prefixes` or
   `user_group_prefixes` is refused at plan time instead of dropping the whole list
   (#63; found by the upstream audit

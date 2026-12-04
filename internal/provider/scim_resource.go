@@ -103,6 +103,8 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				MarkdownDescription: "SCIM API token (only available in full after creation)",
 				Computed:            true,
 				Sensitive:           true,
+				// An update keeps the token, so it is not unknown in its plan.
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"last_synced_at": schema.StringAttribute{
 				MarkdownDescription: "Timestamp of when the integration was last synced",
@@ -203,17 +205,15 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if changed := scimChangedSince(planned, data); len(changed) > 0 {
-			data.AuthToken = authToken
-			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.AddError("SCIM integration differs from the plan",
-				fmt.Sprintf("Setting enabled on the new integration returned other values than planned for %s.%s", strings.Join(changed, ", "), scimKeepNote))
-			return
-		}
 	}
 	data.AuthToken = authToken
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	// The new integration as last returned, with or without the update.
+	if changed := scimChangedSince(planned, data); len(changed) > 0 {
+		resp.Diagnostics.AddError("SCIM integration differs from the plan",
+			fmt.Sprintf("The new integration has other values than planned for %s.%s", strings.Join(changed, ", "), scimKeepNote))
+	}
 }
 
 // scimKeepNote explains the state a failed create leaves: Terraform marks the

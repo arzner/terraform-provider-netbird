@@ -720,8 +720,8 @@ func Test_scim_disableReportsEnabled(t *testing.T) {
 	}
 }
 
-// A prefix change is planned in place: no plan modifier on prefix, so none
-// can require a replacement.
+// A prefix change is planned in place, keeping the token: no plan modifier
+// on prefix, so none can require a replacement.
 func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	var sch resource.SchemaResponse
 	(&Scim{}).Schema(context.Background(), resource.SchemaRequest{}, &sch)
@@ -731,6 +731,17 @@ func Test_scim_schemaPrefixInPlace(t *testing.T) {
 	}
 	if len(prefix.PlanModifiers) != 0 {
 		t.Errorf("expected no plan modifiers on prefix, found %v", prefix.PlanModifiers)
+	}
+	// A left-out connector is unknown in an update's plan and takes the
+	// answer; one planned from state would fail an update when NetBird
+	// changed it since.
+	if connector, ok := sch.Schema.Attributes["connector_id"].(rschema.StringAttribute); !ok || len(connector.PlanModifiers) != 0 {
+		t.Errorf("expected no plan modifiers on connector_id")
+	}
+	// The token stays as it is through an update, so the plan must not
+	// show it unknown (which would replace anything depending on it).
+	if token, ok := sch.Schema.Attributes["auth_token"].(rschema.StringAttribute); !ok || len(token.PlanModifiers) != 1 {
+		t.Errorf("expected UseStateForUnknown on auth_token")
 	}
 }
 
@@ -771,5 +782,43 @@ func Test_scim_disableKeepsFilterOrder(t *testing.T) {
 	want, _ := types.ListValueFrom(ctx, types.StringType, []string{"z", "a"})
 	if !got.GroupPrefixes.Equal(want) {
 		t.Errorf("expected the configured order [z a], found %v", got.GroupPrefixes)
+	}
+}
+
+// Test_scim_createReportsMissingFilter: the create's answer lacks a planned
+// filter and no update follows (enabled matches); the apply fails naming
+// the filter and keeps the integration and its token.
+func Test_scim_createReportsMissingFilter(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected %s", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"p","enabled":true,"group_prefixes":["z"],"user_group_prefixes":[],"auth_token":"full-token","last_synced_at":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "p"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, true),
+		"group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+			tftypes.NewValue(tftypes.String, "z"), tftypes.NewValue(tftypes.String, "a"),
+		}),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "group_prefixes") {
+		t.Fatalf("expected an error naming group_prefixes, found %v", create.Diagnostics)
+	}
+	var got ScimModel
+	if d := create.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" {
+		t.Errorf("expected the integration and its token in the state, found %+v", got)
 	}
 }
