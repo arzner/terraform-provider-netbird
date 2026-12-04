@@ -458,12 +458,14 @@ func Test_logTailRedactsInviteTokens(t *testing.T) {
 	}
 }
 
-// The log tail leaves out the hash the server logs for an unknown PAT.
+// The log tail leaves out the hash the server logs for an unknown PAT, also
+// from a log the harness cut off right after it.
 func Test_logTailRedactsPATHashes(t *testing.T) {
-	log := `level=debug msg="Error when validating PAT: invalid Token: PAT: Secret+hash/1= not found"`
+	log := `level=debug msg="Error when validating PAT: invalid Token: PAT: Secret+hash/1= not found"` +
+		"\nlevel=debug msg=\"Error when validating PAT: invalid Token: PAT: Secret+hash/2="
 	got := logTail(log, 10)
 	if strings.Contains(got, "Secret") || !strings.Contains(got, "PAT: <redacted> not found") {
-		t.Fatalf("expected the hash redacted and the rest kept, found %q", got)
+		t.Fatalf("expected the hashes redacted and the rest kept, found %q", got)
 	}
 }
 

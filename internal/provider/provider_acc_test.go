@@ -55,7 +55,9 @@ resource "netbird_group" %[1]q {
 						t.Fatalf("reading the group with a revoked token: got %v, want 404", err)
 					}
 				},
+				// The plan stops, so nothing reaches a refresh or an apply.
 				Config:      fmt.Sprintf(`provider "netbird" { token = %q }`, revoked) + group,
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`(?s)Invalid NetBird token.*rejected the token \(HTTP 404\)`),
 			},
 			{

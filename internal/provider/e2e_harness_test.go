@@ -174,14 +174,15 @@ func testE2E(t *testing.T) *e2eStack {
 var inviteToken = regexp.MustCompile(`(/api/users/invites/)[^/\s"?]+`)
 
 // patHash matches the hash the server logs for a PAT it does not know, as a
-// request with a revoked token makes it do.
-var patHash = regexp.MustCompile(`(PAT: )\S+( not found)`)
+// request with a revoked token makes it do, also when the log is cut off
+// right after it.
+var patHash = regexp.MustCompile(`(PAT: )\S+`)
 
 // logTail is the last n lines of a container log, which is as much as a failure
 // report can carry usefully, with invitation tokens and PAT hashes left out.
 func logTail(log string, n int) string {
 	log = inviteToken.ReplaceAllString(log, "${1}<redacted>")
-	log = patHash.ReplaceAllString(log, "${1}<redacted>${2}")
+	log = patHash.ReplaceAllString(log, "${1}<redacted>")
 	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]

@@ -60,21 +60,21 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 			"Asking the Management API at %s for the token's account failed: %s.", endpoint, failureKind(err)))
 		return diags
 	}
-	if accountID == "" {
+	// Both server lines answer with exactly the token's account; anything else
+	// is not the NetBird Management API, which would answer later requests
+	// with errors of its own.
+	if len(accounts) != 1 || accounts[0].Id == "" {
+		diags.AddError("Unexpected answer from the NetBird Management API", fmt.Sprintf(
+			"The Management API at %s returned %d accounts for the token, expected exactly one with an ID. "+
+				"Check that management_url points at the NetBird Management API.", endpoint, len(accounts)))
 		return diags
 	}
-	if len(accounts) != 1 {
-		diags.AddError("Cannot check account_id", fmt.Sprintf(
-			"The Management API returned %d accounts for the token, expected exactly one.", len(accounts)))
-		return diags
-	}
-	// The configured value is not repeated: a secret put into the wrong
-	// variable would end up in the output.
-	if accounts[0].Id != accountID {
-		diags.AddError("Wrong NetBird account", fmt.Sprintf(
-			"The Management API reports account %q for the token, which is not the account in account_id "+
-				"(or NB_ACCOUNT_ID). The provider stops before it reads or changes anything in the other "+
-				"account.", accounts[0].Id))
+	// Neither ID is repeated: a secret put into the wrong variable, or sent
+	// back by whatever answers at management_url, would end up in the output.
+	if accountID != "" && accounts[0].Id != accountID {
+		diags.AddError("Wrong NetBird account",
+			"The Management API reports another account for the token than the one in account_id (or "+
+				"NB_ACCOUNT_ID). The provider stops before it reads or changes anything in the other account.")
 	}
 	return diags
 }

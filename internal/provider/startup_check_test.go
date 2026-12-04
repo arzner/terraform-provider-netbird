@@ -93,6 +93,7 @@ func diagText(diags diag.Diagnostics) string {
 
 func TestConfigure_startupCheck(t *testing.T) {
 	const account = `[{"id":"acc-1"}]`
+	const otherAccount = `[{"id":"SECRET-acc-1"}]`
 	const revoked = `{"message":"invalid token: pat: SECRET-HASH not found","code":404}`
 	tests := []struct {
 		name       string
@@ -117,7 +118,7 @@ func TestConfigure_startupCheck(t *testing.T) {
 		{
 			name: "account_id of another account", status: 200, body: account,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("SECRET-acc-2")},
-			wantErr: `Wrong NetBird account: The Management API reports account "acc-1" for the token, which is not the account in account_id`, wantCalls: 1,
+			wantErr: `Wrong NetBird account: The Management API reports another account for the token than the one in account_id`, wantCalls: 1,
 		},
 		{
 			name: "NB_ACCOUNT_ID of another account", status: 200, body: account,
@@ -139,8 +140,28 @@ func TestConfigure_startupCheck(t *testing.T) {
 		},
 		{
 			name: "no account in the answer", status: 200, body: `[]`,
-			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "Unexpected answer from the NetBird Management API: The Management API at http://127.0.0.1", wantCalls: 1,
+		},
+		{
+			name: "null answer", status: 200, body: `null`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
 			wantErr: "returned 0 accounts", wantCalls: 1,
+		},
+		{
+			name: "account without an ID", status: 200, body: `[{"id":""}]`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
+			wantErr: "returned 1 accounts for the token, expected exactly one with an ID", wantCalls: 1,
+		},
+		{
+			name: "two accounts", status: 200, body: `[{"id":"acc-1"},{"id":"acc-2"}]`,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			wantErr: "returned 2 accounts", wantCalls: 1,
+		},
+		{
+			name: "the server's account ID is not repeated", status: 200, body: otherAccount,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-2")},
+			wantErr: "Wrong NetBird account", wantCalls: 1,
 		},
 		{
 			name: "revoked token", status: 404, body: revoked,
