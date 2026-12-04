@@ -4,10 +4,14 @@ package provider
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -15,6 +19,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	_ "github.com/mattn/go-sqlite3"
+	"github.com/netbirdio/netbird/shared/hash/argon2id"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -164,6 +170,8 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	peerID := testPeerID(t, "peer1")
+	env := testE2E(t)
+	var createdID, passwordHash string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -184,7 +192,7 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 			{
 				Config: testReverseProxyServicePasswordAuth(rName, domain, peerID, "secret123"),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
 					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "true"),
@@ -196,6 +204,7 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "auth.password_auth.enabled", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "auth.password_auth.password", "secret123"),
 					resource.TestCheckResourceAttrSet(rNameFull, "proxy_cluster"),
+					testStoredSecretIs(t, env, &createdID, "password_auth", "secret123", &passwordHash),
 					func(s *terraform.State) error {
 						id := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 						svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
@@ -226,6 +235,8 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "auth.password_auth.password", "newsecret456"),
+					// The API never returns the password; its hash is in the store.
+					testStoredSecretIs(t, env, &createdID, "password_auth", "newsecret456", &passwordHash),
 					resource.TestCheckResourceAttr(rNameFull, "pass_host_header", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "rewrite_redirects", "true"),
 				),
@@ -236,6 +247,34 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"auth.password_auth.password"},
 			},
+			{
+				// The password left out of the configuration: the server keeps
+				// it (an enabled block with a blank password keeps the stored
+				// one). The resource and the data source read no password.
+				Config: testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID) + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "lookup" {
+  id = netbird_reverse_proxy_service.%s.id
+}`, rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(rNameFull, "auth.password_auth.password"),
+					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.enabled", "true"),
+					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.password"),
+					// The server kept the password: the stored hash is unchanged.
+					testStoredSecretKept(t, env, &createdID, "password_auth", &passwordHash),
+				),
+			},
+			{
+				// An import with the password left out plans no change.
+				Config:          testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID),
+				ResourceName:    rNameFull,
+				ImportState:     true,
+				ImportStateKind: resource.ImportBlockWithID,
+				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
+				}},
+			},
+			// With no password in the state, the import matches it in full.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
@@ -245,8 +284,9 @@ func Test_ReverseProxyService_PinAuth(t *testing.T) {
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
-	var createdID string
+	var createdID, pinHash string
 	peerID := testPeerID(t, "peer1")
+	env := testE2E(t)
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -271,8 +311,39 @@ func Test_ReverseProxyService_PinAuth(t *testing.T) {
 						}
 						return nil
 					},
+					// The API never returns the pin; its hash is in the store.
+					testStoredSecretIs(t, env, &createdID, "pin_auth", "9876", &pinHash),
 				),
 			},
+			{
+				// The pin left out of the configuration: the server keeps it
+				// (an enabled block with a blank pin keeps the stored one). The
+				// data source reports pin auth enabled and no pin.
+				Config: testReverseProxyServicePinAuthNoPin(rName, domain, peerID) + fmt.Sprintf(`
+data "netbird_reverse_proxy_service" "lookup" {
+  id = netbird_reverse_proxy_service.%s.id
+}`, rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(rNameFull, "auth.pin_auth.pin"),
+					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.enabled", "true"),
+					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.pin"),
+					// The server kept the pin: the stored hash is unchanged.
+					testStoredSecretKept(t, env, &createdID, "pin_auth", &pinHash),
+				),
+			},
+			{
+				// The API never returns the pin: an import with the pin left
+				// out plans no change.
+				Config:          testReverseProxyServicePinAuthNoPin(rName, domain, peerID),
+				ResourceName:    rNameFull,
+				ImportState:     true,
+				ImportStateKind: resource.ImportBlockWithID,
+				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
+				}},
+			},
+			// With no pin in the state, the import matches it in full.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
@@ -327,6 +398,7 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 	var createdID string
 	peerID1 := testPeerID(t, "peer1")
 	peerID2 := testPeerID(t, "peer2")
+	var stored map[string]map[string]string
 
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -351,6 +423,48 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 						return nil
 					},
 				),
+			},
+			// The server loads targets without an order; each refresh keeps
+			// the configured one, so the plan stays empty.
+			{Config: testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2), PlanOnly: true},
+			{Config: testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2), PlanOnly: true},
+			{
+				// The configured order swapped: the update takes the new
+				// order, and the targets keep their ports.
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID2),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.port", "9090"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.target_id", peerID1),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.port", "8080"),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						ports := map[string]int{}
+						for _, tg := range svc.Targets {
+							ports[tg.TargetId] = tg.Port
+						}
+						if ports[peerID1] != 8080 || ports[peerID2] != 9090 || len(ports) != 2 {
+							return fmt.Errorf("targets on the server: expected %s:8080 and %s:9090, found %v", peerID1, peerID2, ports)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080), PlanOnly: true,
+			},
+			{
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
+				Check:  testStoreTargets(rNameFull, &stored),
+			},
+			{
+				// An import has no order to keep: the targets are those in state.
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"targets", "auth.password_auth.password"},
+				ImportStateCheck:        testImportedTargets(&stored),
 			},
 		},
 	})
@@ -495,23 +609,32 @@ resource "netbird_reverse_proxy_service" "%s" {
 }
 
 func testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2 string) string {
+	return testReverseProxyServiceTargetsInOrder(rName, domain, peerID1, 8080, peerID2, 9090)
+}
+
+// testReverseProxyServiceTargetsInOrder is the two-target service with the
+// targets in the given order. Each target has a path of its own: on one path
+// the later enabled target serves it, so the order would be routing.
+func testReverseProxyServiceTargetsInOrder(rName, domain, firstID string, firstPort int, secondID string, secondPort int) string {
 	return fmt.Sprintf(`
-resource "netbird_reverse_proxy_service" "%s" {
-  name   = %q
-  domain = %q
+resource "netbird_reverse_proxy_service" "%[1]s" {
+  name   = %[1]q
+  domain = %[2]q
 
   targets = [
     {
-      target_id   = %q
+      target_id   = %[3]q
       target_type = "peer"
-      port        = 8080
+      port        = %[4]d
       protocol    = "http"
+      path        = "/p%[4]d"
     },
     {
-      target_id   = %q
+      target_id   = %[5]q
       target_type = "peer"
-      port        = 9090
+      port        = %[6]d
       protocol    = "http"
+      path        = "/p%[6]d"
     },
   ]
 
@@ -521,7 +644,7 @@ resource "netbird_reverse_proxy_service" "%s" {
       password = "multitest"
     }
   }
-}`, rName, rName, domain, peerID1, peerID2)
+}`, rName, domain, firstID, firstPort, secondID, secondPort)
 }
 
 func testReverseProxyServiceWithDataSource(rName, domain, peerID string) string {
@@ -1239,6 +1362,7 @@ func Test_ReverseProxyService_AccessActionCrowdsecDirectUpstream(t *testing.T) {
 	domain := rName + "." + cluster.Address
 	rNameFull := "netbird_reverse_proxy_service." + rName
 	var createdID string
+	var stored map[string]map[string]string
 	peerID1 := testPeerID(t, "peer1")
 	groupID := e2eGroupAllID()
 	// The server stores every CrowdSec mode whatever the cluster supports,
@@ -1398,9 +1522,11 @@ resource "netbird_reverse_proxy_service" "l4" {
 					resource.TestCheckResourceAttr(rNameFull, "targets.1.access_action", "block"),
 					resource.TestCheckResourceAttr(rNameFull, "access_restrictions.crowdsec_mode", crowdsec),
 					onServer("block", false, crowdsec),
+					testStoreTargets(rNameFull, &stored),
 				),
 			},
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			// An import has no order to keep, so targets compare by ID and path.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"targets"}, ImportStateCheck: testImportedTargets(&stored)},
 			{
 				// Values outside the enums are refused at plan time.
 				Config:      config(svc{adminAction: `access_action = "deny"`, adminPort: 8081, crowdsec: crowdsec}),
@@ -1497,15 +1623,17 @@ data "netbird_reverse_proxy_service" "test" {
   id = netbird_reverse_proxy_service.%s.id
 }`, rName)}),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "targets.0.options.direct_upstream", "true"),
-					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "targets.1.access_action", "block"),
+					// The data source keeps the server's order, which is not fixed.
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"port": "8080", "options.direct_upstream": "true"}),
+					resource.TestCheckTypeSetElemNestedAttrs("data.netbird_reverse_proxy_service.test", "targets.*", map[string]string{"path": "/admin", "access_action": "block"}),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.test", "access_restrictions.crowdsec_mode", crowdsec),
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.options.direct_upstream", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.1.access_action", "block"),
 					onServer("block", true, crowdsec),
+					testStoreTargets(rNameFull, &stored),
 				),
 			},
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"targets"}, ImportStateCheck: testImportedTargets(&stored)},
 			{
 				// direct_upstream cleared outside Terraform: the refresh shows
 				// it, and the apply sets it again.
@@ -1720,6 +1848,185 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 		},
 	})
+}
+
+// testStoredServiceSecret reads the hash of a reverse proxy service's pin or
+// password (block pin_auth or password_auth) from a copy of the management
+// store; the API does not return it.
+func testStoredServiceSecret(t *testing.T, env *e2eStack, id, block string) (string, error) {
+	path, err := env.srv.SnapshotStoreDB(t.TempDir())
+	if err != nil {
+		return "", err
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	var raw string
+	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
+		return "", fmt.Errorf("read the stored auth of %s: %w", id, err)
+	}
+	// Decode only the requested method: header_auths is stored as an array.
+	var auth map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &auth); err != nil {
+		return "", fmt.Errorf("decode the stored auth of %s: %w", id, err)
+	}
+	var method map[string]any
+	if len(auth[block]) > 0 {
+		if err := json.Unmarshal(auth[block], &method); err != nil {
+			return "", fmt.Errorf("decode the stored %s of %s: %w", block, id, err)
+		}
+	}
+	field := map[string]string{"pin_auth": "pin", "password_auth": "password"}[block]
+	hash, _ := method[field].(string)
+	if hash == "" {
+		return "", fmt.Errorf("no stored %s for %s", field, id)
+	}
+	return hash, nil
+}
+
+// testStoredRetry runs a check of the stored secret up to three times. The
+// snapshot copies the live database file by file, outside a SQLite
+// transaction, so a write during the copy can leave a copy that fails to read
+// or holds an older page; a new copy is taken.
+func testStoredRetry(check func() error) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		var err error
+		for attempt := range 3 {
+			if attempt > 0 {
+				time.Sleep(time.Second)
+			}
+			if err = check(); err == nil {
+				return nil
+			}
+		}
+		return err
+	}
+}
+
+// testStoredSecretIs checks that the stored pin or password is plain, the
+// way the server checks it at login, and keeps its hash.
+func testStoredSecretIs(t *testing.T, env *e2eStack, id *string, block, plain string, hash *string) resource.TestCheckFunc {
+	return testStoredRetry(func() error {
+		got, err := testStoredServiceSecret(t, env, *id, block)
+		if err != nil {
+			return err
+		}
+		if err := argon2id.Verify(plain, got); err != nil {
+			return fmt.Errorf("the stored %s does not match the configured one: %w", block, err)
+		}
+		*hash = got
+		return nil
+	})
+}
+
+// testStoredSecretKept checks that the stored pin or password hash is the one
+// recorded before.
+func testStoredSecretKept(t *testing.T, env *e2eStack, id *string, block string, hash *string) resource.TestCheckFunc {
+	return testStoredRetry(func() error {
+		got, err := testStoredServiceSecret(t, env, *id, block)
+		if err != nil {
+			return err
+		}
+		if got != *hash {
+			return fmt.Errorf("the stored %s changed with the secret left out", block)
+		}
+		return nil
+	})
+}
+
+func testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID string) string {
+	return strings.Replace(testReverseProxyServicePasswordAuthUpdated(rName, domain, peerID, ""), "\n      password = \"\"", "", 1)
+}
+
+func testReverseProxyServicePinAuthNoPin(rName, domain, peerID string) string {
+	return strings.Replace(testReverseProxyServicePinAuth(rName, domain, peerID, ""), "\n      pin     = \"\"", "", 1)
+}
+
+// targetsByKey groups the flattened targets of a state by target ID and
+// path; a key held by two targets is an error.
+func targetsByKey(attrs map[string]string) (map[string]map[string]string, error) {
+	byIndex := map[string]map[string]string{}
+	for k, v := range attrs {
+		rest, ok := strings.CutPrefix(k, "targets.")
+		if !ok || rest == "#" {
+			continue
+		}
+		idx, field, ok := strings.Cut(rest, ".")
+		if !ok {
+			continue
+		}
+		if byIndex[idx] == nil {
+			byIndex[idx] = map[string]string{}
+		}
+		byIndex[idx][field] = v
+	}
+	out := map[string]map[string]string{}
+	for _, t := range byIndex {
+		k := t["target_id"] + " " + t["path"]
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("two targets with ID and path %q", k)
+		}
+		out[k] = t
+	}
+	return out, nil
+}
+
+// testStoreTargets keeps the resource's targets, keyed by ID and path.
+func testStoreTargets(name string, into *map[string]map[string]string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("not found: %s", name)
+		}
+		var err error
+		*into, err = targetsByKey(rs.Primary.Attributes)
+		return err
+	}
+}
+
+// testImportedTargets compares imported targets with the stored ones by ID
+// and path, whatever their order.
+func testImportedTargets(stored *map[string]map[string]string) resource.ImportStateCheckFunc {
+	return func(states []*terraform.InstanceState) error {
+		if len(states) != 1 {
+			return fmt.Errorf("expected one imported instance, found %d", len(states))
+		}
+		got, err := targetsByKey(states[0].Attributes)
+		if err != nil {
+			return err
+		}
+		// Names only: a value can be a secret (a custom header).
+		var diffs []string
+		for k, want := range *stored {
+			have, ok := got[k]
+			if !ok {
+				diffs = append(diffs, k+": not imported")
+				continue
+			}
+			for field, v := range want {
+				if hv, ok := have[field]; !ok || hv != v {
+					diffs = append(diffs, k+": "+field)
+				}
+			}
+			for field := range have {
+				if _, ok := want[field]; !ok {
+					diffs = append(diffs, k+": "+field)
+				}
+			}
+		}
+		for k := range got {
+			if _, ok := (*stored)[k]; !ok {
+				diffs = append(diffs, k+": not in state")
+			}
+		}
+		if len(diffs) > 0 {
+			sort.Strings(diffs)
+			return fmt.Errorf("imported targets differ in: %s", strings.Join(diffs, ", "))
+		}
+		return nil
+	}
 }
 
 // Test_ReverseProxyService_TLSModeOmitted: a TLS service updated with mode

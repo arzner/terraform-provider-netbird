@@ -87,6 +87,8 @@ terraform {
 Moving from `netbirdio/netbird` needs no change to resources or state beyond
 the address: `terraform state replace-provider netbirdio/netbird arzner/netbird`.
 Check usage in [docs](./docs/index.md).
+To look up several objects at once, use the [`netbird_groups`](./docs/data-sources/groups.md)
+and [`netbird_users`](./docs/data-sources/users.md) data sources.
 
 ### Where to get it
 
@@ -185,7 +187,9 @@ no Docker and no Terraform CLI, because the acceptance tests and the harness tha
 starts a deployment for them are not compiled into that build at all.
 
 `make testacc` runs the acceptance suite as well, against a live NetBird
-deployment that the harness brings up. It needs Docker and a Terraform CLI.
+deployment that the harness brings up. It needs Docker, a Terraform CLI and
+cgo (a C compiler; `CGO_ENABLED` not set to 0), because some tests read the
+management store through the cgo SQLite driver.
 
 ```shell
 make test      # fast: no deployment

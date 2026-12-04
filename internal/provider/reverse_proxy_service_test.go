@@ -3,9 +3,11 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"io"
@@ -1527,22 +1529,27 @@ func Test_preserveTargetPlanValues_pathAndDirectUpstream(t *testing.T) {
 			}
 			var out []ReverseProxyServiceTargetModel
 			got.ElementsAs(ctx, &out, false)
-			if out[0].Path.ValueString() != "/admin" || out[0].AccessAction.ValueString() != "block" || out[1].Path.ValueString() != "/public" {
+			// The planned order stands only when nothing changed; the targets
+			// are checked by path.
+			if len(out) == 2 && out[0].Path.ValueString() == "/admin" {
+				out[0], out[1] = out[1], out[0]
+			}
+			if out[1].Path.ValueString() != "/admin" || out[1].AccessAction.ValueString() != "block" || out[0].Path.ValueString() != "/public" {
 				t.Fatalf("targets matched to the wrong path: %+v", out)
 			}
-			if !out[1].Options.IsNull() {
-				t.Errorf("/public must keep no options, found %v", out[1].Options)
+			if !out[0].Options.IsNull() {
+				t.Errorf("/public must keep no options, found %v", out[0].Options)
 			}
 			// With no options left on the server the parent is null unless the
 			// planned object sets only defaults.
 			wantNull := tc.liveDirect.IsNull() && tc.plannedDirect.Attributes()["direct_upstream"].Equal(types.BoolValue(true))
-			if out[0].Options.IsNull() != wantNull {
-				t.Fatalf("options: expected null %v, found %v", wantNull, out[0].Options)
+			if out[1].Options.IsNull() != wantNull {
+				t.Fatalf("options: expected null %v, found %v", wantNull, out[1].Options)
 			}
 			if wantNull {
 				return
 			}
-			if v := out[0].Options.Attributes()["direct_upstream"]; !v.Equal(tc.want) {
+			if v := out[1].Options.Attributes()["direct_upstream"]; !v.Equal(tc.want) {
 				t.Errorf("direct_upstream: expected %v, found %v", tc.want, v)
 			}
 		})
@@ -1791,6 +1798,617 @@ func Test_reconcileOptions(t *testing.T) {
 	got, _ = reconcileOptions(options(n, n, types.BoolValue(false)), types.ObjectNull(optsType.AttrTypes))
 	if got.IsNull() || !got.Attributes()["skip_tls_verify"].Equal(types.BoolValue(false)) {
 		t.Errorf("options that set only defaults stay as planned, found %v", got)
+	}
+}
+
+// The API never returns auth secrets: a blank password or pin reads as null,
+// so it matches a configuration that leaves the secret out, and a null maps back to a blank
+// inside an enabled block, which the server reads as "keep the current one".
+func Test_reverseProxyServiceRoundtrip_redactedSecrets(t *testing.T) {
+	ctx := context.Background()
+	original := &api.Service{
+		Id:      "svc-secrets",
+		Name:    "secrets",
+		Domain:  "secrets.example.com",
+		Enabled: true,
+		Targets: []api.ServiceTarget{{
+			TargetId: "peer1", TargetType: api.ServiceTargetTargetTypePeer,
+			Port: 8080, Protocol: api.ServiceTargetProtocolHttp, Enabled: true,
+		}},
+		Auth: api.ServiceAuthConfig{
+			PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+			PinAuth:      &api.PINAuthConfig{Enabled: true},
+			HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}},
+		},
+	}
+	var model ReverseProxyServiceModel
+	if d := reverseProxyServiceAPIToTerraform(ctx, original, &model); d.HasError() {
+		t.Fatal(d)
+	}
+	var auth ReverseProxyServiceAuthModel
+	var pw ReverseProxyPasswordAuthModel
+	var pin ReverseProxyPinAuthModel
+	var headers []ReverseProxyHeaderAuthModel
+	for _, d := range []diag.Diagnostics{
+		model.Auth.As(ctx, &auth, basetypes.ObjectAsOptions{}),
+		auth.PasswordAuth.As(ctx, &pw, basetypes.ObjectAsOptions{}),
+		auth.PinAuth.As(ctx, &pin, basetypes.ObjectAsOptions{}),
+		auth.HeaderAuths.ElementsAs(ctx, &headers, false),
+	} {
+		if d.HasError() {
+			t.Fatal(d)
+		}
+	}
+	if !pw.Password.IsNull() || !pin.Pin.IsNull() {
+		t.Fatalf("expected null password and pin, found %v %v", pw.Password, pin.Pin)
+	}
+	// A header value is required: a blank stays a blank, as before.
+	if len(headers) != 1 || !headers[0].Value.Equal(types.StringValue("")) {
+		t.Fatalf("expected a blank header value, found %v", headers)
+	}
+	req, d := reverseProxyServiceTerraformToAPI(ctx, &model)
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	if req.Auth.PasswordAuth == nil || !req.Auth.PasswordAuth.Enabled || req.Auth.PasswordAuth.Password != "" ||
+		req.Auth.PinAuth == nil || !req.Auth.PinAuth.Enabled || req.Auth.PinAuth.Pin != "" {
+		t.Errorf("expected enabled blocks with blank secrets, found %+v", req.Auth)
+	}
+}
+
+// The server loads targets without an order: a reordered response keeps the
+// planned order when every target pairs, and the API order otherwise.
+func Test_preserveTargetPlanValues_order(t *testing.T) {
+	ctx := context.Background()
+	target := func(id string) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue(id), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue("/" + id),
+			Enabled: types.BoolValue(true), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+	}
+	list := func(ids ...string) types.List {
+		var targets []ReverseProxyServiceTargetModel
+		for _, id := range ids {
+			targets = append(targets, target(id))
+		}
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	for name, tc := range map[string]struct {
+		planned, live []string
+		want          []string
+	}{
+		"reordered":       {[]string{"a", "b", "c"}, []string{"c", "a", "b"}, []string{"a", "b", "c"}},
+		"one added":       {[]string{"a", "b"}, []string{"c", "b", "a"}, []string{"c", "b", "a"}},
+		"one removed":     {[]string{"a", "b", "c"}, []string{"c", "a"}, []string{"c", "a"}},
+		"one replaced":    {[]string{"a", "b"}, []string{"x", "a"}, []string{"x", "a"}},
+		"same order kept": {[]string{"a", "b"}, []string{"a", "b"}, []string{"a", "b"}},
+	} {
+		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var out []ReverseProxyServiceTargetModel
+		got.ElementsAs(ctx, &out, false)
+		var ids []string
+		for _, o := range out {
+			ids = append(ids, o.TargetId.ValueString())
+		}
+		if !slices.Equal(ids, tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, ids)
+		}
+	}
+}
+
+// Two targets equal in all but the enabled flag pair by it, whatever the
+// order; two enabled targets on one path keep the API order, since the later
+// one serves the path and a swap changed routing.
+func Test_preserveTargetPlanValues_routing(t *testing.T) {
+	ctx := context.Background()
+	target := func(id, path string, enabled bool) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue(id), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue(path),
+			Enabled: types.BoolValue(enabled), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+	}
+	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	type out struct {
+		id      string
+		enabled bool
+	}
+	for name, tc := range map[string]struct {
+		planned, live []ReverseProxyServiceTargetModel
+		want          []out
+	}{
+		"enabled flag pairs before position": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("a", "/", false)},
+			[]ReverseProxyServiceTargetModel{target("a", "/", false), target("a", "/", true)},
+			[]out{{"a", true}, {"a", false}},
+		},
+		"enabled targets on one path swapped": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "/", true)},
+			[]out{{"b", true}, {"a", true}},
+		},
+		"a disabled target swapped on one path": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", false)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", false), target("a", "/", true)},
+			[]out{{"a", true}, {"b", false}},
+		},
+		"the serving target stays last": {
+			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", true), target("c", "/", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "/", true), target("c", "/", true)},
+			[]out{{"a", true}, {"b", true}, {"c", true}},
+		},
+		"an empty path and / are routed apart": {
+			[]ReverseProxyServiceTargetModel{target("a", "", true), target("b", "/", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "", true)},
+			[]out{{"a", true}, {"b", true}},
+		},
+		"enabled targets on other paths swapped": {
+			[]ReverseProxyServiceTargetModel{target("a", "/a", true), target("b", "/b", true)},
+			[]ReverseProxyServiceTargetModel{target("b", "/b", true), target("a", "/a", true)},
+			[]out{{"a", true}, {"b", true}},
+		},
+	} {
+		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var models []ReverseProxyServiceTargetModel
+		got.ElementsAs(ctx, &models, false)
+		var found []out
+		for _, m := range models {
+			found = append(found, out{m.TargetId.ValueString(), m.Enabled.ValueBool()})
+		}
+		if !slices.Equal(found, tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, found)
+		}
+	}
+}
+
+// Disabled targets equal in all else pair by their options, so a reversed
+// response does not read as their options swapped.
+func Test_preserveTargetPlanValues_options(t *testing.T) {
+	ctx := context.Background()
+	target := func(timeout string) ReverseProxyServiceTargetModel {
+		attrs := map[string]attr.Value{}
+		for n, at := range (ReverseProxyTargetOptionsModel{}).TFType().AttrTypes {
+			switch at := at.(type) {
+			case types.MapType:
+				attrs[n] = types.MapNull(at.ElemType)
+			default:
+				v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+				if err != nil {
+					t.Fatal(err)
+				}
+				attrs[n] = v
+			}
+		}
+		attrs["request_timeout"] = types.StringValue(timeout)
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue("a"), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue("/"),
+			Enabled: types.BoolValue(false), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs),
+		}
+	}
+	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	got, d := preserveTargetPlanValues(ctx, list(target("2s"), target("5s")), list(target("5s"), target("2s")))
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	var models []ReverseProxyServiceTargetModel
+	got.ElementsAs(ctx, &models, false)
+	var timeouts []string
+	for _, m := range models {
+		v, ok := m.Options.Attributes()["request_timeout"].(types.String)
+		if !ok {
+			t.Fatal("request_timeout is not a string")
+		}
+		timeouts = append(timeouts, v.ValueString())
+	}
+	if !slices.Equal(timeouts, []string{"2s", "5s"}) {
+		t.Errorf("expected the timeouts 2s, 5s in the planned order, found %v", timeouts)
+	}
+}
+
+// Order and pairing follow what the proxy routes: a path left out is "/",
+// an explicit "" is its own; targets that differ in options or action pair
+// by them; equal targets are interchangeable.
+func Test_preserveTargetPlanValues_pairing(t *testing.T) {
+	ctx := context.Background()
+	type spec struct {
+		id      string
+		path    *string // nil: left out
+		enabled bool
+		action  string
+		timeout string // "": no options
+	}
+	optionsOf := func(timeout string) types.Object {
+		if timeout == "" {
+			return types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes)
+		}
+		attrs := map[string]attr.Value{}
+		for n, at := range (ReverseProxyTargetOptionsModel{}).TFType().AttrTypes {
+			if mt, ok := at.(types.MapType); ok {
+				attrs[n] = types.MapNull(mt.ElemType)
+				continue
+			}
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["request_timeout"] = types.StringValue(timeout)
+		return types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs)
+	}
+	list := func(specs ...spec) types.List {
+		var targets []ReverseProxyServiceTargetModel
+		for _, sp := range specs {
+			targets = append(targets, ReverseProxyServiceTargetModel{
+				TargetId: types.StringValue(sp.id), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+				Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringPointerValue(sp.path),
+				Enabled: types.BoolValue(sp.enabled), AccessAction: types.StringValue(sp.action), Options: optionsOf(sp.timeout),
+			})
+		}
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	root, empty, x := valPtr("/"), valPtr(""), valPtr("/x")
+	describe := func(l types.List) []string {
+		var models []ReverseProxyServiceTargetModel
+		l.ElementsAs(ctx, &models, false)
+		var out []string
+		for _, m := range models {
+			timeout := ""
+			if !m.Options.IsNull() {
+				if v, ok := m.Options.Attributes()["request_timeout"].(types.String); ok {
+					timeout = v.ValueString()
+				}
+			}
+			out = append(out, fmt.Sprintf("%s %s %t %s %s", m.TargetId.ValueString(), m.Path, m.Enabled.ValueBool(), m.AccessAction.ValueString(), timeout))
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		planned, live, want []spec
+	}{
+		"a left-out path routes as /": {
+			[]spec{{"a", nil, true, "inherit", ""}, {"b", root, true, "inherit", ""}},
+			[]spec{{"b", root, true, "inherit", ""}, {"a", nil, true, "inherit", ""}},
+			[]spec{{"b", root, true, "inherit", ""}, {"a", nil, true, "inherit", ""}},
+		},
+		"options swapped between \"\" and /": {
+			[]spec{{"a", empty, true, "inherit", "2s"}, {"a", root, true, "inherit", "5s"}},
+			[]spec{{"a", root, true, "inherit", "2s"}, {"a", empty, true, "inherit", "5s"}},
+			[]spec{{"a", root, true, "inherit", "2s"}, {"a", empty, true, "inherit", "5s"}},
+		},
+		"no options pairs with no options": {
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "inherit", "5s"}},
+			[]spec{{"a", root, false, "inherit", "5s"}, {"a", root, false, "inherit", ""}},
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "inherit", "5s"}},
+		},
+		"actions pair by action": {
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "block", ""}},
+			[]spec{{"a", root, false, "block", ""}, {"a", root, false, "inherit", ""}},
+			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "block", ""}},
+		},
+		"equal targets serve alike": {
+			[]spec{{"x", x, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}},
+			[]spec{{"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"x", x, true, "inherit", ""}},
+			[]spec{{"x", x, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}},
+		},
+	} {
+		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if g, w := describe(got), describe(list(tc.want...)); !slices.Equal(g, w) {
+			t.Errorf("%s: expected %v, found %v", name, w, g)
+		}
+	}
+}
+
+// Read keeps the stored target order when the server returns the same
+// targets in another order.
+func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
+			`"targets":[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/b","enabled":true},`+
+			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}],`+
+			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	targetsType, ok := typ.AttributeTypes["targets"].(tftypes.List)
+	if !ok {
+		t.Fatal("targets is not a list")
+	}
+	targetType, ok := targetsType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a target is not an object")
+	}
+	target := func(id string, port int) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range targetType.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["target_id"] = tftypes.NewValue(tftypes.String, id)
+		values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
+		values["port"] = tftypes.NewValue(tftypes.Number, port)
+		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
+		values["path"] = tftypes.NewValue(tftypes.String, "/"+id)
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		return tftypes.NewValue(targetType, values)
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["id"] = tftypes.NewValue(tftypes.String, "s1")
+	values["targets"] = tftypes.NewValue(targetsType, []tftypes.Value{target("a", 8080), target("b", 9090)})
+	state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+	resp := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got []ReverseProxyServiceTargetModel
+	var targets types.List
+	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
+	targets.ElementsAs(ctx, &got, false)
+	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
+		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9090 {
+		t.Errorf("expected the stored order a, b, found %+v", got)
+	}
+}
+
+// Read keeps the server's order when a target changed on the server, so
+// the plan shows the change.
+func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
+			`"targets":[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/b","enabled":false},`+
+			`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}],`+
+			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	targetsType, ok := typ.AttributeTypes["targets"].(tftypes.List)
+	if !ok {
+		t.Fatal("targets is not a list")
+	}
+	targetType, ok := targetsType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a target is not an object")
+	}
+	// b was disabled on the server: it must read so at b's stored index.
+	target := func(id string, port int) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range targetType.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["target_id"] = tftypes.NewValue(tftypes.String, id)
+		values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
+		values["port"] = tftypes.NewValue(tftypes.Number, port)
+		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
+		values["path"] = tftypes.NewValue(tftypes.String, "/"+id)
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		return tftypes.NewValue(targetType, values)
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["id"] = tftypes.NewValue(tftypes.String, "s1")
+	values["targets"] = tftypes.NewValue(targetsType, []tftypes.Value{target("a", 8080), target("b", 9090)})
+	state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+	resp := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got []ReverseProxyServiceTargetModel
+	var targets types.List
+	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
+	targets.ElementsAs(ctx, &got, false)
+	// b changed on the server, so the server's order stands, with the change.
+	if len(got) != 2 || got[0].TargetId.ValueString() != "b" || got[0].Enabled.ValueBool() ||
+		got[1].TargetId.ValueString() != "a" || got[1].Port.ValueInt64() != 8080 {
+		t.Errorf("expected the server order b (disabled), a, found %+v", got)
+	}
+}
+
+// Port 0 is the protocol's default port to the proxy: two targets on one
+// path that differ only in 0 and 80 serve alike, so their order is no
+// change in routing.
+func Test_swapsRouting_defaultPort(t *testing.T) {
+	target := func(port int64) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue("a"), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(port), Protocol: types.StringValue("http"), Path: types.StringValue("/"),
+			Enabled: types.BoolValue(true), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+	}
+	live := []ReverseProxyServiceTargetModel{target(80), target(0)}
+	if swapsRouting(live, map[int]int{0: 1, 1: 0}) {
+		t.Error("ports 0 and 80 serve alike, yet the swap counts as a change in routing")
+	}
+	live = []ReverseProxyServiceTargetModel{target(8080), target(0)}
+	if !swapsRouting(live, map[int]int{0: 1, 1: 0}) {
+		t.Error("ports 0 and 8080 serve differently, yet the swap is no change in routing")
+	}
+}
+
+// Disabling one of two targets equal in all but path and host keeps each
+// configured host on its own target.
+func Test_preserveTargetPlanValues_disabledKeepsHosts(t *testing.T) {
+	ctx := context.Background()
+	target := func(path, host string, enabled bool) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue("a"), TargetType: types.StringValue("peer"), Host: types.StringValue(host),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue(path),
+			Enabled: types.BoolValue(enabled), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+	}
+	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	got, d := preserveTargetPlanValues(ctx,
+		list(target("", "one.example", true), target("/", "two.example", true)),
+		list(target("", "100.64.0.1", false), target("/", "100.64.0.1", true)))
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	var models []ReverseProxyServiceTargetModel
+	got.ElementsAs(ctx, &models, false)
+	var found []string
+	for _, m := range models {
+		found = append(found, fmt.Sprintf("%s %s %t", m.Path.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
+	}
+	if want := []string{" one.example false", "/ two.example true"}; !slices.Equal(found, want) {
+		t.Errorf("expected %q, found %q", want, found)
+	}
+}
+
+// State written before direct_upstream existed holds null for it; the
+// server's false means the same, so a reordered response keeps the stored
+// order and the refresh writes false.
+func Test_preserveTargetPlanValues_legacyDirectUpstream(t *testing.T) {
+	ctx := context.Background()
+	options := func(directUpstream types.Bool) types.Object {
+		attrs := map[string]attr.Value{}
+		for n, at := range (ReverseProxyTargetOptionsModel{}).TFType().AttrTypes {
+			if mt, ok := at.(types.MapType); ok {
+				attrs[n] = types.MapNull(mt.ElemType)
+				continue
+			}
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["request_timeout"] = types.StringValue("5s")
+		attrs["direct_upstream"] = directUpstream
+		return types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs)
+	}
+	target := func(id string, opts types.Object) ReverseProxyServiceTargetModel {
+		return ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue(id), TargetType: types.StringValue("peer"), Host: types.StringNull(),
+			Port: types.Int64Value(80), Protocol: types.StringValue("http"), Path: types.StringValue("/" + id),
+			Enabled: types.BoolValue(true), AccessAction: types.StringValue("inherit"), Options: opts,
+		}
+	}
+	noOptions := types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes)
+	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
+		l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	got, d := preserveTargetPlanValues(ctx,
+		list(target("a", options(types.BoolNull())), target("b", noOptions)),
+		list(target("b", noOptions), target("a", options(types.BoolValue(false)))))
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	var models []ReverseProxyServiceTargetModel
+	got.ElementsAs(ctx, &models, false)
+	if len(models) != 2 || models[0].TargetId.ValueString() != "a" {
+		t.Fatalf("expected the stored order a, b, found %v", models)
+	}
+	if v := models[0].Options.Attributes()["direct_upstream"]; !v.Equal(types.BoolValue(false)) {
+		t.Errorf("expected direct_upstream false after the refresh, found %v", v)
+	}
+}
+
+// A prior secret, a configured "" included, is put back over the null the
+// read maps the redacted secret to.
+func Test_preserveAuthSecrets_priorBlank(t *testing.T) {
+	ctx := context.Background()
+	svc := &api.Service{
+		Id: "svc", Name: "s", Domain: "s.example.com", Enabled: true,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: api.ServiceTargetTargetTypePeer, Port: 80, Protocol: api.ServiceTargetProtocolHttp, Enabled: true}},
+		Auth: api.ServiceAuthConfig{
+			PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+			PinAuth:      &api.PINAuthConfig{Enabled: true},
+		},
+	}
+	var model ReverseProxyServiceModel
+	if d := reverseProxyServiceAPIToTerraform(ctx, svc, &model); d.HasError() {
+		t.Fatal(d)
+	}
+	withSecrets := func(auth types.Object, password, pin types.String) types.Object {
+		attrs := auth.Attributes()
+		pwObj, ok1 := attrs["password_auth"].(types.Object)
+		pinObj, ok2 := attrs["pin_auth"].(types.Object)
+		if !ok1 || !ok2 {
+			t.Fatalf("unexpected auth attributes %v", attrs)
+		}
+		pw := pwObj.Attributes()
+		pw["password"] = password
+		attrs["password_auth"] = types.ObjectValueMust(ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, pw)
+		pn := pinObj.Attributes()
+		pn["pin"] = pin
+		attrs["pin_auth"] = types.ObjectValueMust(ReverseProxyPinAuthModel{}.TFType().AttrTypes, pn)
+		return types.ObjectValueMust(ReverseProxyServiceAuthModel{}.TFType().AttrTypes, attrs)
+	}
+	for name, prior := range map[string]types.String{"blank": types.StringValue(""), "set": types.StringValue("1234"), "null": types.StringNull()} {
+		got, d := preserveAuthSecrets(withSecrets(model.Auth, prior, prior), model.Auth)
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if want := withSecrets(model.Auth, prior, prior); !got.Equal(want) {
+			t.Errorf("%s: expected %v, found %v", name, want, got)
+		}
 	}
 }
 

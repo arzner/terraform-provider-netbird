@@ -219,7 +219,7 @@ Required:
 
 Optional:
 
-- `password` (String, Sensitive)
+- `password` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
 
 
 <a id="nestedatt--auth--pin_auth"></a>
@@ -231,7 +231,7 @@ Required:
 
 Optional:
 
-- `pin` (String, Sensitive)
+- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
 
 
 
@@ -278,3 +278,15 @@ Optional:
 - `blocked_cidrs` (List of String) CIDR blocklist
 - `blocked_countries` (List of String) ISO 3166-1 alpha-2 country codes to block
 - `crowdsec_mode` (String) CrowdSec IP reputation mode: `off`, `enforce` or `observe`. The server accepts each mode whether or not the cluster supports CrowdSec: with `enforce`, a proxy without a ready CrowdSec checker denies every request from outside the tunnel, while `observe` lets them through. Requests over the NetBird tunnel, including all access to a private service, are not checked against CrowdSec. Left out, the server treats it as `off`.
+
+## Import
+
+Import is supported using the following syntax:
+
+```shell
+terraform import netbird_reverse_proxy_service.web_app reverse_proxy_service_id
+
+# For example
+
+terraform import netbird_reverse_proxy_service.web_app d50m9a2tvgfc7398k3b0
+```

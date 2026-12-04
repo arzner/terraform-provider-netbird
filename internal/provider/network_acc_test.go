@@ -9,6 +9,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
@@ -117,4 +118,33 @@ func testNetworkResource(rName, description string) string {
 	name = "%s"
 	description = "%s"
 }`, rName, rName, description)
+}
+
+// Test_Network_DeletedAfterPlan: a network deleted outside Terraform after the
+// destroy was planned answers the delete with 404, which counts as deleted;
+// the destroy completes.
+func Test_Network_DeletedAfterPlan(t *testing.T) {
+	testE2E(t)
+	rName := "n" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_network." + rName
+	var createdID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Networks.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: testNetworkResource(rName, "Test"),
+				Check:  testRecordID(rNameFull, &createdID),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				Config: `resource "terraform_data" "keep" {}`,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroy),
+					deleteBeforeApply{del: testClient().Networks.Delete, id: &createdID},
+				}},
+			},
+		},
+	})
 }

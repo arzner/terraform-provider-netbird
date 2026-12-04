@@ -3,12 +3,16 @@
 package provider
 
 import (
+	"context"
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 func Test_DNSRecord_Create(t *testing.T) {
@@ -49,31 +53,96 @@ func Test_DNSRecord_Update(t *testing.T) {
 	zoneName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rName := "r" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_dns_record." + rName
-	var zoneID string
+	var zoneID, recordID string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testCheckGone(testClient().DNSZones.GetZone, &zoneID),
 		Steps: []resource.TestStep{
 			{
-				Config: testDNSRecordResource(zoneName, "test.local", rName, "www", "A", "192.168.1.1", 300),
+				// An explicit 0 is created as 0, not taken for unset.
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 0),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordAttr(rNameFull, "zone_id", &zoneID),
-					resource.TestCheckResourceAttr(rNameFull, "name", "www.test.local"),
-					resource.TestCheckResourceAttr(rNameFull, "content", "192.168.1.1"),
-					resource.TestCheckResourceAttr(rNameFull, "ttl", "300"),
+					testRecordID(rNameFull, &recordID),
+					resource.TestCheckResourceAttr(rNameFull, "name", "api.test.local"),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 0),
 				),
 			},
 			{
-				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 600),
+				// TTLs outside 60 to 86400, which the server accepts, up to the
+				// provider limit; a TTL change updates the record in place.
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", 172800),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(rNameFull, "name", "api.test.local"),
-					resource.TestCheckResourceAttr(rNameFull, "content", "192.168.1.2"),
-					resource.TestCheckResourceAttr(rNameFull, "ttl", "600"),
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &recordID),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 172800),
 				),
+			},
+			{
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "api", "A", "192.168.1.2", maxDNSRecordTTL),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &recordID),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, maxDNSRecordTTL),
+				),
+			},
+			{
+				ResourceName:      rNameFull,
+				ImportState:       true,
+				ImportStateVerify: true,
+				ImportStateIdFunc: testDNSRecordImportStateIdFunc(rNameFull),
+			},
+			{
+				Config: testDNSRecordResource(zoneName, "test.local", rName, "www", "A", "192.168.1.1", 600),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &recordID),
+					resource.TestCheckResourceAttr(rNameFull, "name", "www.test.local"),
+					resource.TestCheckResourceAttr(rNameFull, "content", "192.168.1.1"),
+					testDNSRecordTTLOnServer(rNameFull, &zoneID, 600),
+				),
+			},
+			{
+				ResourceName:      rNameFull,
+				ImportState:       true,
+				ImportStateVerify: true,
+				ImportStateIdFunc: testDNSRecordImportStateIdFunc(rNameFull),
+			},
+			{
+				// The record's destroy deletes it, not the zone's.
+				Config: fmt.Sprintf(`
+resource "netbird_dns_zone" "%s" {
+  name                = "%s"
+  domain              = "test.local"
+  distribution_groups = [%q]
+}
+`, zoneName, zoneName, e2eGroupAllID()),
+				Check: func(*terraform.State) error {
+					_, err := testClient().DNSZones.GetRecord(context.Background(), zoneID, recordID)
+					if !netbird.IsNotFound(err) {
+						return fmt.Errorf("expected record %s deleted, found error %v", recordID, err)
+					}
+					return nil
+				},
 			},
 		},
 	})
+}
+
+// testDNSRecordTTLOnServer checks the record's TTL in state and on the
+// server.
+func testDNSRecordTTLOnServer(name string, zoneID *string, want int) resource.TestCheckFunc {
+	return resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckResourceAttr(name, "ttl", strconv.Itoa(want)),
+		resource.TestCheckResourceAttrWith(name, "id", func(id string) error {
+			rec, err := testClient().DNSZones.GetRecord(context.Background(), *zoneID, id)
+			if err != nil {
+				return err
+			}
+			if rec.Ttl != want {
+				return fmt.Errorf("TTL on the server: expected %d, found %d", want, rec.Ttl)
+			}
+			return nil
+		}),
+	)
 }
 
 func Test_DNSRecord_CNAME(t *testing.T) {
