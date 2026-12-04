@@ -3,8 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"io"
@@ -1797,6 +1799,61 @@ func Test_reconcileOptions(t *testing.T) {
 	}
 }
 
+// The API never returns auth secrets: a blank password or pin reads as null,
+// so it matches a configuration that leaves the secret out, and a null maps back to a blank
+// inside an enabled block, which the server reads as "keep the current one".
+func Test_reverseProxyServiceRoundtrip_redactedSecrets(t *testing.T) {
+	ctx := context.Background()
+	original := &api.Service{
+		Id:      "svc-secrets",
+		Name:    "secrets",
+		Domain:  "secrets.example.com",
+		Enabled: true,
+		Targets: []api.ServiceTarget{{
+			TargetId: "peer1", TargetType: api.ServiceTargetTargetTypePeer,
+			Port: 8080, Protocol: api.ServiceTargetProtocolHttp, Enabled: true,
+		}},
+		Auth: api.ServiceAuthConfig{
+			PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+			PinAuth:      &api.PINAuthConfig{Enabled: true},
+			HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}},
+		},
+	}
+	var model ReverseProxyServiceModel
+	if d := reverseProxyServiceAPIToTerraform(ctx, original, &model); d.HasError() {
+		t.Fatal(d)
+	}
+	var auth ReverseProxyServiceAuthModel
+	var pw ReverseProxyPasswordAuthModel
+	var pin ReverseProxyPinAuthModel
+	var headers []ReverseProxyHeaderAuthModel
+	for _, d := range []diag.Diagnostics{
+		model.Auth.As(ctx, &auth, basetypes.ObjectAsOptions{}),
+		auth.PasswordAuth.As(ctx, &pw, basetypes.ObjectAsOptions{}),
+		auth.PinAuth.As(ctx, &pin, basetypes.ObjectAsOptions{}),
+		auth.HeaderAuths.ElementsAs(ctx, &headers, false),
+	} {
+		if d.HasError() {
+			t.Fatal(d)
+		}
+	}
+	if !pw.Password.IsNull() || !pin.Pin.IsNull() {
+		t.Fatalf("expected null password and pin, found %v %v", pw.Password, pin.Pin)
+	}
+	// A header value is required: a blank stays a blank, as before.
+	if len(headers) != 1 || !headers[0].Value.Equal(types.StringValue("")) {
+		t.Fatalf("expected a blank header value, found %v", headers)
+	}
+	req, d := reverseProxyServiceTerraformToAPI(ctx, &model)
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	if req.Auth.PasswordAuth == nil || !req.Auth.PasswordAuth.Enabled || req.Auth.PasswordAuth.Password != "" ||
+		req.Auth.PinAuth == nil || !req.Auth.PinAuth.Enabled || req.Auth.PinAuth.Pin != "" {
+		t.Errorf("expected enabled blocks with blank secrets, found %+v", req.Auth)
+	}
+}
+
 // The server loads targets without an order: a reordered response keeps the
 // planned order when every target pairs, and the API order otherwise.
 func Test_preserveTargetPlanValues_order(t *testing.T) {
@@ -2308,5 +2365,47 @@ func Test_preserveTargetPlanValues_legacyDirectUpstream(t *testing.T) {
 	}
 	if v := models[0].Options.Attributes()["direct_upstream"]; !v.Equal(types.BoolValue(false)) {
 		t.Errorf("expected direct_upstream false after the refresh, found %v", v)
+	}
+}
+
+// A prior secret, a configured "" included, is put back over the null the
+// read maps the redacted secret to.
+func Test_preserveAuthSecrets_priorBlank(t *testing.T) {
+	ctx := context.Background()
+	svc := &api.Service{
+		Id: "svc", Name: "s", Domain: "s.example.com", Enabled: true,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: api.ServiceTargetTargetTypePeer, Port: 80, Protocol: api.ServiceTargetProtocolHttp, Enabled: true}},
+		Auth: api.ServiceAuthConfig{
+			PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+			PinAuth:      &api.PINAuthConfig{Enabled: true},
+		},
+	}
+	var model ReverseProxyServiceModel
+	if d := reverseProxyServiceAPIToTerraform(ctx, svc, &model); d.HasError() {
+		t.Fatal(d)
+	}
+	withSecrets := func(auth types.Object, password, pin types.String) types.Object {
+		attrs := auth.Attributes()
+		pwObj, ok1 := attrs["password_auth"].(types.Object)
+		pinObj, ok2 := attrs["pin_auth"].(types.Object)
+		if !ok1 || !ok2 {
+			t.Fatalf("unexpected auth attributes %v", attrs)
+		}
+		pw := pwObj.Attributes()
+		pw["password"] = password
+		attrs["password_auth"] = types.ObjectValueMust(ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, pw)
+		pn := pinObj.Attributes()
+		pn["pin"] = pin
+		attrs["pin_auth"] = types.ObjectValueMust(ReverseProxyPinAuthModel{}.TFType().AttrTypes, pn)
+		return types.ObjectValueMust(ReverseProxyServiceAuthModel{}.TFType().AttrTypes, attrs)
+	}
+	for name, prior := range map[string]types.String{"blank": types.StringValue(""), "set": types.StringValue("1234"), "null": types.StringNull()} {
+		got, d := preserveAuthSecrets(withSecrets(model.Auth, prior, prior), model.Auth)
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if want := withSecrets(model.Auth, prior, prior); !got.Equal(want) {
+			t.Errorf("%s: expected %v, found %v", name, want, got)
+		}
 	}
 }

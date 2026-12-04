@@ -85,6 +85,15 @@ it is based on.
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
+  `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
+  that leaves them out; also in the data source. A service whose state still holds the `""` an
+  earlier version read, and whose configuration leaves the secret out, plans one update; it keeps
+  a secret on the server only for a method enabled on the server and in the configuration, and
+  clears the secret of a disabled one. After an import, an explicit `""` no longer matches and
+  plans an update; leave the secret out, and set it again if the service has to be created anew
+  (#60; upstream
+  [#213](https://github.com/netbirdio/terraform-provider-netbird/pull/213)).
 - `netbird_identity_provider`: the types `authentik`, `keycloak` and `adfs`, which the server
   accepts, are no longer refused at plan time; the accepted list is checked against the server
   source at the pinned version (#54; upstream

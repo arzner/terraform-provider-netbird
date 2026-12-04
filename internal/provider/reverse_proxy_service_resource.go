@@ -429,8 +429,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"password": schema.StringAttribute{
-								Optional:  true,
-								Sensitive: true,
+								MarkdownDescription: "The API does not return it, so an import and the data source read null; after an import, leave it out, as `\"\"` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.",
+								Optional:            true,
+								Sensitive:           true,
 							},
 						},
 					},
@@ -442,8 +443,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"pin": schema.StringAttribute{
-								Optional:  true,
-								Sensitive: true,
+								MarkdownDescription: "The API does not return it, so an import and the data source read null; after an import, leave it out, as `\"\"` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.",
+								Optional:            true,
+								Sensitive:           true,
 							},
 						},
 					},
@@ -733,7 +735,7 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	if svc.Auth.PasswordAuth != nil {
 		authModel.PasswordAuth, d = types.ObjectValueFrom(ctx, ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, ReverseProxyPasswordAuthModel{
 			Enabled:  types.BoolValue(svc.Auth.PasswordAuth.Enabled),
-			Password: types.StringValue(svc.Auth.PasswordAuth.Password),
+			Password: redactedSecretAPIToTerraform(svc.Auth.PasswordAuth.Password),
 		})
 		ret.Append(d...)
 	} else {
@@ -743,7 +745,7 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	if svc.Auth.PinAuth != nil {
 		authModel.PinAuth, d = types.ObjectValueFrom(ctx, ReverseProxyPinAuthModel{}.TFType().AttrTypes, ReverseProxyPinAuthModel{
 			Enabled: types.BoolValue(svc.Auth.PinAuth.Enabled),
-			Pin:     types.StringValue(svc.Auth.PinAuth.Pin),
+			Pin:     redactedSecretAPIToTerraform(svc.Auth.PinAuth.Pin),
 		})
 		ret.Append(d...)
 	} else {
@@ -835,8 +837,24 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	return ret
 }
 
-// preserveAuthSecrets copies sensitive auth fields (password, pin) from prior state/plan
-// into the current model since the API redacts these values on read.
+// redactedSecretAPIToTerraform maps the blank the API returns for a secret to
+// null, so an import matches a configuration that omits the secret; read as
+// "", the import planned an update to null. A prior value, including a
+// configured "", is put back by preserveAuthSecrets; so a "" stored by an
+// earlier version of the provider plans one update to null. That update
+// sends a blank, which keeps the server's secret only when the method is
+// enabled both on the server and in the request.
+func redactedSecretAPIToTerraform(secret string) types.String {
+	if secret == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(secret)
+}
+
+// preserveAuthSecrets copies sensitive auth fields (password, pin, header auth
+// values) from prior state/plan into the current model, since the API never
+// returns them. A header value is required in the configuration and stays a
+// blank string when there is no prior value.
 // It also preserves the structure of optional auth blocks (like link_auth) that the API
 // may not return when disabled, ensuring state matches plan.
 func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, diag.Diagnostics) {
