@@ -2307,3 +2307,95 @@ resource "netbird_reverse_proxy_service" %q {
 		},
 	})
 }
+
+// Test_ReverseProxyService_ImportedAutoPortRename: an imported service holds
+// its auto-assigned port number in the state. A rename that leaves
+// listen_port out, or sets 0 under ignore_changes, keeps both the port and
+// the server's assignment flag.
+func Test_ReverseProxyService_ImportedAutoPortRename(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	var createdID string
+	var assigned int
+	config := func(name, port string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name   = %q
+  domain = %q
+  %s
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 5432
+    protocol    = "tcp"
+  }]
+
+  auth = {}
+}`, rName, name, domain, port, peerID)
+	}
+	kept := func(s *terraform.State) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if svc.ListenPort == nil || *svc.ListenPort != assigned || svc.PortAutoAssigned == nil || !*svc.PortAutoAssigned {
+			return fmt.Errorf("expected port %d kept as auto-assigned, found port %v, auto-assigned %v", assigned, svc.ListenPort, svc.PortAutoAssigned)
+		}
+		if got := s.RootModule().Resources[rNameFull].Primary.Attributes["listen_port"]; got != fmt.Sprint(assigned) {
+			return fmt.Errorf("expected listen_port %d in the state, found %s", assigned, got)
+		}
+		return nil
+	}
+	ignored := `listen_port = 0
+  lifecycle {
+    ignore_changes = [listen_port]
+  }`
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					mode := api.ServiceRequestModeTcp
+					port := 0
+					svc, err := testClient().ReverseProxyServices.Create(context.Background(), api.ServiceRequest{
+						Name: rName, Domain: domain, Enabled: true, Mode: &mode, ListenPort: &port,
+						Targets: &[]api.ServiceTarget{{
+							TargetId: peerID, TargetType: api.ServiceTargetTargetTypePeer,
+							Port: 5432, Protocol: api.ServiceTargetProtocolTcp, Enabled: true,
+						}},
+						Auth: &api.ServiceAuthConfig{},
+					})
+					if err != nil {
+						t.Fatalf("create the TCP service: %v", err)
+					}
+					createdID = svc.Id
+					if svc.ListenPort == nil || *svc.ListenPort == 0 {
+						t.Fatalf("expected an assigned port, found %v", svc.ListenPort)
+					}
+					assigned = *svc.ListenPort
+				},
+				Config:             config(rName, ""),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+			},
+			{
+				Config:           config(rName+"-renamed", ""),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            kept,
+			},
+			{
+				Config:           config(rName+"-again", ignored),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            kept,
+			},
+		},
+	})
+}
