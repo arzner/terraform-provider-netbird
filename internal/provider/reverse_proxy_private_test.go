@@ -1465,6 +1465,7 @@ func Test_httpTargetProtocolProblems(t *testing.T) {
 		"http udp enabled":  {list("udp", types.BoolValue(true)), "http", true},
 		"http https":        {list("https", types.BoolNull()), "http", false},
 		"http tcp disabled": {list("tcp", types.BoolValue(false)), "http", false},
+		"enabled unknown":   {list("tcp", types.BoolUnknown()), "http", false},
 		"tcp tcp":           {list("tcp", types.BoolNull()), "tcp", false},
 		"mode unknown":      {list("tcp", types.BoolNull()), "", false},
 	} {

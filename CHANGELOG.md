@@ -104,8 +104,9 @@ it is based on.
   (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's
   assignment. A stored `""` mode that `ignore_changes` keeps no longer
   fails an update (#77). An enabled target of an HTTP service with protocol `tcp` or `udp`, which
-  the server stores but the proxy refuses, is refused at plan time, so a replacement of an L4
-  service by an HTTP one does not delete it first. On NetBird v0.84.1 and v0.83.2 an update through the API makes a service
+  the server stores but the proxy refuses, is refused at a create plan when the protocol is known
+  then, so a replacement of an L4 service by an HTTP one does not delete it first; an update of an
+  HTTP service refuses it before writing. On NetBird v0.84.1 and v0.83.2 an update through the API makes a service
   created by `netbird expose` permanent, also with this fix (#123).
 - `netbird_scim`: `prefix` is read from the server, so a change outside Terraform shows and an
   import has it (the data source has it too). A change of `prefix` is made in place instead of

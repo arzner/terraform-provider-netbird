@@ -668,7 +668,8 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	data.Domain = types.StringValue(svc.Domain)
 	data.Enabled = types.BoolValue(svc.Enabled)
 
-	// An unset mode is HTTP; the server reports it as nil or "".
+	// An unset mode is HTTP; the server reports it as "" (nil is handled
+	// the same way, defensively).
 	data.Mode = types.StringValue("http")
 	if svc.Mode != nil && *svc.Mode != "" {
 		data.Mode = types.StringValue(string(*svc.Mode))
@@ -1678,6 +1679,14 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			"A TLS service needs a nonzero listen_port, which the server validates before keeping the current one. Nothing was changed.")
 		return
 	}
+	if liveMode.ValueString() == "http" {
+		// The proxy drops an HTTP service with a tcp or udp target: refuse
+		// it before the write, also when the plan could not check it.
+		if d := httpTargetProtocolProblems(data.Targets, "http"); d.HasError() {
+			resp.Diagnostics.Append(d...)
+			return
+		}
+	}
 	if liveMode.ValueString() != "http" {
 		// The server turns every L4 target on: refuse a disabled one before
 		// the write, also when the plan could not check it (no stored mode).
@@ -1939,7 +1948,14 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			hostProblems = currentModeOnly(hostProblems, targetHostProblems(config.Targets, "http"))
 		}
 		resp.Diagnostics.Append(hostProblems...)
-		resp.Diagnostics.Append(httpTargetProtocolProblems(config.Targets, modeKnown)...)
+		// On a plan against the current service a warning: a -replace
+		// plans against it first with targets ignore_changes may keep, and
+		// the update refuses the write.
+		if d := httpTargetProtocolProblems(config.Targets, modeKnown); create {
+			resp.Diagnostics.Append(d...)
+		} else {
+			resp.Diagnostics.Append(inPlaceOnly(d)...)
+		}
 	}
 	if !private {
 		resp.Diagnostics.Append(targetProblems...)
@@ -2524,7 +2540,9 @@ func httpTargetProtocolProblems(configured types.List, mode string) diag.Diagnos
 			continue
 		}
 		attrs := obj.Attributes()
-		if enabled, ok := attrs["enabled"].(types.Bool); ok && !enabled.IsNull() && !enabled.IsUnknown() && !enabled.ValueBool() {
+		// Left out it is enabled (the default); one known only at apply
+		// is checked then, by the update or the server's answer.
+		if enabled, ok := attrs["enabled"].(types.Bool); ok && (enabled.IsUnknown() || !enabled.IsNull() && !enabled.ValueBool()) {
 			continue
 		}
 		protocol, ok := attrs["protocol"].(types.String)
