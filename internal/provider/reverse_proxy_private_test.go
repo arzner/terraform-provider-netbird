@@ -1288,19 +1288,30 @@ func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
 		}
 		resp := resource.ModifyPlanResponse{Plan: req.Plan}
 		r.ModifyPlan(ctx, req, &resp)
-		// Exactly the expected problem: no other error, and on a plan
-		// against the current service a warning instead.
-		got := ""
+		// Exactly the expected problem: one error with that summary, or for
+		// "warning" (a plan against the current service) no error and the
+		// TLS warning.
+		var errs []string
 		for _, d := range resp.Diagnostics.Errors() {
-			got = d.Summary()
+			errs = append(errs, d.Summary())
 		}
+		warned := false
 		for _, d := range resp.Diagnostics.Warnings() {
-			if d.Summary() == "TLS needs a listen port" {
-				got = "warning"
-			}
+			warned = warned || d.Summary() == "TLS needs a listen port"
 		}
-		if got != tc.want || resp.Diagnostics.ErrorsCount() > 1 {
-			t.Errorf("%s: expected %q, found %v", name, tc.want, resp.Diagnostics)
+		switch tc.want {
+		case "":
+			if len(errs) != 0 {
+				t.Errorf("%s: expected no error, found %v", name, resp.Diagnostics)
+			}
+		case "warning":
+			if len(errs) != 0 || !warned {
+				t.Errorf("%s: expected only the TLS warning, found %v", name, resp.Diagnostics)
+			}
+		default:
+			if !reflect.DeepEqual(errs, []string{tc.want}) {
+				t.Errorf("%s: expected the error %q, found %v", name, tc.want, resp.Diagnostics)
+			}
 		}
 	}
 }

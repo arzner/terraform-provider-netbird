@@ -2239,12 +2239,15 @@ data "netbird_reverse_proxy_service" "read" {
 }
 
 // Test_ReverseProxyService_ListenPortPlanChecks: a plain plan refuses a
-// listen port the server refuses for the mode, before any request.
+// listen port the server refuses for the mode, before any request, and a
+// TLS service with its port is created.
 func Test_ReverseProxyService_ListenPortPlanChecks(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
 	domain := rName + "." + cluster.Address
 	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
 	config := func(mode, port, protocol string) string {
 		return fmt.Sprintf(`
 resource "netbird_reverse_proxy_service" %q {
@@ -2266,6 +2269,7 @@ resource "netbird_reverse_proxy_service" %q {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
 		Steps: []resource.TestStep{
 			{
 				Config:      config("", "listen_port = 15480", "http"),
@@ -2281,6 +2285,23 @@ resource "netbird_reverse_proxy_service" %q {
 				Config:      config(`mode = "tls"`, "listen_port = 0", "tcp"),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`TLS needs a listen port`),
+			},
+			{
+				// A TLS service with its port is created as configured.
+				Config: config(`mode = "tls"`, "listen_port = 15444", "tcp"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "tls" || svc.ListenPort == nil || *svc.ListenPort != 15444 {
+							return fmt.Errorf("expected a tls service on port 15444, found mode %v port %v", svc.Mode, svc.ListenPort)
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})

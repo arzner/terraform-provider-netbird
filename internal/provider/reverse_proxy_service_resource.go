@@ -1648,23 +1648,9 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		mode := api.ServiceRequestMode(*live.Mode)
 		serviceReq.Mode = &mode
 		if *live.Mode != "http" {
-			var config ReverseProxyServiceModel
-			resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			resp.Diagnostics.Append(directUpstreamWarnings(config.Targets, string(*live.Mode))...)
+			// The planned targets, which the request carries.
+			resp.Diagnostics.Append(directUpstreamWarnings(data.Targets, string(*live.Mode))...)
 		}
-	}
-	if serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
-		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" &&
-		prior.ListenPort.Equal(data.ListenPort) {
-		// The current auto-assigned port the plan does not change (as
-		// ignore_changes plans it): the server keeps the assignment flag
-		// only for 0, which keeps the port. A port pinned by the plan is
-		// sent as it is.
-		zero := 0
-		serviceReq.ListenPort = &zero
 	}
 	if serviceReq.ListenPort == nil && liveMode.ValueString() == "tls" && live.ListenPort != nil {
 		// The server requires listen_port on every TLS request; a left-out
@@ -1891,9 +1877,15 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 				"NetBird refuses listen_port on an HTTP service; leave it out or set it to 0.")
 		}
 		if !create {
-			d = inPlaceOnly(d)
+			for _, e := range d {
+				if wp, ok := e.(diag.DiagnosticWithPath); ok {
+					resp.Diagnostics.AddAttributeWarning(wp.Path(), e.Summary(), e.Detail()+
+						" An in-place update stops before changing anything; a replacement checks the new service's mode and port at its create plan.")
+				}
+			}
+		} else {
+			resp.Diagnostics.Append(d...)
 		}
-		resp.Diagnostics.Append(d...)
 	}
 	private := !plan.Private.IsUnknown() && plan.Private.ValueBool()
 	var existing []ReverseProxyServiceTargetModel

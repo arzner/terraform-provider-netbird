@@ -96,10 +96,10 @@ it is based on.
   nonzero one and an HTTP service none, so a replacement with such a port does not delete the
   current service before the create fails; on an existing service it is a warning, and the
   update is refused before writing. Other settings the server refuses only for the new mode
-  (such as `proxy_protocol` on UDP) are not checked before a replacement. `listen_port = 0` (auto-assignment) stays 0 in the state, where the assigned port made
-  every apply fail as inconsistent; an import and the data source show the assigned port, and an
-  update keeps the server's assignment. A stored
-  `""` mode that `ignore_changes` keeps no longer fails an update (#77).
+  (such as `proxy_protocol` on UDP) are not checked before a replacement. `listen_port = 0`
+  (auto-assignment) stays 0 in the state, where the assigned port made every apply fail as
+  inconsistent; an import and the data source show the assigned port. A stored `""` mode that
+  `ignore_changes` keeps no longer fails an update (#77).
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
   that leaves them out; also in the data source. A service whose state still holds the `""` an

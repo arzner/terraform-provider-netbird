@@ -2839,22 +2839,6 @@ func Test_reverseProxyServiceAPIToTerraform_autoPort(t *testing.T) {
 	}
 }
 
-// The current auto-assigned port planned again (as ignore_changes plans it)
-// is sent as 0, which keeps the port and the server's assignment flag.
-func Test_reverseProxyService_updateKeepsAutoAssignedFlag(t *testing.T) {
-	sent, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15432,"port_auto_assigned":true,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
-		func(v map[string]tftypes.Value) {
-			v["mode"] = tftypes.NewValue(tftypes.String, "tcp")
-			v["listen_port"] = tftypes.NewValue(tftypes.Number, 15432)
-		})
-	if resp.Diagnostics.HasError() {
-		t.Fatal(resp.Diagnostics)
-	}
-	if sent["listen_port"] != float64(0) {
-		t.Errorf("expected listen_port 0 in the PUT, found %v", sent["listen_port"])
-	}
-}
-
 // Pinning the auto-assigned port (0 in state, the number in the plan) sends
 // the number, so the server records it as chosen.
 func Test_reverseProxyService_updatePinsAutoPort(t *testing.T) {
