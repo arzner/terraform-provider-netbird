@@ -589,7 +589,7 @@ func Test_scim_updateSendsConfiguredPrefix(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&put)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"new","enabled":true,"group_prefixes":["eng"],"user_group_prefixes":["users"],"auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"new","enabled":true,"group_prefixes":["eng"],"user_group_prefixes":["users"],"connector_id":"dex-okta","auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
 	}))
 	defer srv.Close()
 	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
@@ -601,7 +601,8 @@ func Test_scim_updateSendsConfiguredPrefix(t *testing.T) {
 		"prefix":        tftypes.NewValue(tftypes.String, "old"),
 		"enabled":       tftypes.NewValue(tftypes.Bool, true),
 		"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
-		// Unchanged filters, which the rename must not send.
+		// Unchanged filters and connector, which the rename must not send.
+		"connector_id":        tftypes.NewValue(tftypes.String, "dex-okta"),
 		"group_prefixes":      tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "eng")}),
 		"user_group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "users")}),
 	}
