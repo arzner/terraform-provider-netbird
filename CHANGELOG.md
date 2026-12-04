@@ -94,6 +94,11 @@ it is based on.
   plans an update; leave the secret out, and set it again if the service has to be created anew
   (#60; upstream
   [#213](https://github.com/netbirdio/terraform-provider-netbird/pull/213)).
+- `netbird_identity_provider`: the types `authentik`, `keycloak` and `adfs`, which the server
+  accepts, are no longer refused at plan time; the accepted list is checked against the server
+  source at the pinned version (#54; upstream
+  [#163](https://github.com/netbirdio/terraform-provider-netbird/issues/163),
+  [#255](https://github.com/netbirdio/terraform-provider-netbird/issues/255)).
 - `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty
   map needs an entry for every group in `sources` and may have other keys. It was refused for an
   extra key and accepted without an entry for a source, which the API then refused. An empty map

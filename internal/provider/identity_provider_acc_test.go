@@ -5,6 +5,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -105,6 +107,80 @@ func Test_IdentityProvider_Update(t *testing.T) {
 				),
 			},
 		},
+	})
+}
+
+// Test_IdentityProvider_TypesAddedInNetBird covers the types the provider
+// did not accept before (authentik, keycloak and adfs): each is created with a
+// type-prefixed ID, renamed in place keeping its ID and type, checked through
+// the API, and imported.
+func Test_IdentityProvider_TypesAddedInNetBird(t *testing.T) {
+	testE2E(t)
+	rName := "idp" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	added := []string{"authentik", "keycloak", "adfs"}
+	ids := map[string]*string{}
+	for _, typ := range added {
+		ids[typ] = new(string)
+	}
+	config := func(suffix string) string {
+		var b strings.Builder
+		for _, typ := range added {
+			b.WriteString(testIdentityProviderResource(rName+typ, typ+suffix, typ, "client-id", "client-secret", "https://oauth.id.jumpcloud.com/"))
+		}
+		return b.String()
+	}
+	check := func(suffix string, record bool) resource.TestCheckFunc {
+		var checks []resource.TestCheckFunc
+		for _, typ := range added {
+			full := "netbird_identity_provider." + rName + typ
+			id := ids[typ]
+			if record {
+				checks = append(checks, testRecordID(full, id))
+			} else {
+				checks = append(checks, resource.TestCheckResourceAttrPtr(full, "id", id))
+			}
+			checks = append(checks,
+				resource.TestCheckResourceAttr(full, "type", typ),
+				resource.TestCheckResourceAttr(full, "name", typ+suffix),
+				resource.TestMatchResourceAttr(full, "id", regexp.MustCompile(`^`+typ+`-`)),
+				func(*terraform.State) error {
+					idp, err := testClient().IdentityProviders.Get(context.Background(), *id)
+					if err != nil {
+						return err
+					}
+					return matchPairs(map[string][]any{
+						"name": {typ + suffix, idp.Name},
+						"type": {api.IdentityProviderType(typ), idp.Type},
+					})
+				},
+			)
+		}
+		return resource.ComposeAggregateTestCheckFunc(checks...)
+	}
+	steps := []resource.TestStep{
+		{Config: config(""), Check: check("", true)},
+		{Config: config("-renamed"), Check: check("-renamed", false)},
+	}
+	for _, typ := range added {
+		steps = append(steps, resource.TestStep{
+			ResourceName:            "netbird_identity_provider." + rName + typ,
+			ImportState:             true,
+			ImportStateVerify:       true,
+			ImportStateVerifyIgnore: []string{"client_secret"},
+		})
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(s *terraform.State) error {
+			for _, typ := range added {
+				if err := testCheckGone(testClient().IdentityProviders.Get, ids[typ])(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Steps: steps,
 	})
 }
 
