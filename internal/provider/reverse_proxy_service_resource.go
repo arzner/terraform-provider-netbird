@@ -429,7 +429,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"password": schema.StringAttribute{
-								MarkdownDescription: "The API does not return it, so an import and the data source read null. Left out, the stored one is kept. After an import, leave it out or set the actual value: `\"\"` plans an update.",
+								MarkdownDescription: "The API does not return it, so an import and the data source read null; after an import, leave it out, as `\"\"` plans an update. Left out, the stored one is kept only while the method is enabled before and after the update: disabling the method clears it.",
 								Optional:            true,
 								Sensitive:           true,
 							},
@@ -443,7 +443,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Required: true,
 							},
 							"pin": schema.StringAttribute{
-								MarkdownDescription: "The API does not return it, so an import and the data source read null. Left out, the stored one is kept. After an import, leave it out or set the actual value: `\"\"` plans an update.",
+								MarkdownDescription: "The API does not return it, so an import and the data source read null; after an import, leave it out, as `\"\"` plans an update. Left out, the stored one is kept only while the method is enabled before and after the update: disabling the method clears it.",
 								Optional:            true,
 								Sensitive:           true,
 							},
