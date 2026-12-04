@@ -1418,18 +1418,20 @@ func Test_reverseProxyService_planChecksListenPort(t *testing.T) {
 		for _, d := range resp.Diagnostics.Errors() {
 			errs = append(errs, d.Summary())
 		}
-		warned := false
-		for _, d := range resp.Diagnostics.Warnings() {
-			warned = warned || d.Summary() == "TLS needs a listen port"
-		}
 		switch tc.want {
 		case "":
-			if len(errs) != 0 {
-				t.Errorf("%s: expected no error, found %v", name, resp.Diagnostics)
+			if len(resp.Diagnostics) != 0 {
+				t.Errorf("%s: expected no diagnostics, found %v", name, resp.Diagnostics)
 			}
 		case "warning":
-			if len(errs) != 0 || !warned {
-				t.Errorf("%s: expected only the TLS warning, found %v", name, resp.Diagnostics)
+			d := resp.Diagnostics
+			var wp diag.DiagnosticWithPath
+			ok := false
+			if len(d) == 1 {
+				wp, ok = d[0].(diag.DiagnosticWithPath)
+			}
+			if !ok || wp.Severity() != diag.SeverityWarning || wp.Summary() != "TLS needs a listen port" || !wp.Path().Equal(path.Root("listen_port")) {
+				t.Errorf("%s: expected exactly the TLS warning at listen_port, found %v", name, d)
 			}
 		default:
 			if !reflect.DeepEqual(errs, []string{tc.want}) {
