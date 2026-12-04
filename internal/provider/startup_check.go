@@ -45,8 +45,8 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 		}
 		diags.AddError("Cannot check account_id", fmt.Sprintf(
 			"The Management API at %s accepted the token but denied reading its account (HTTP 403), so the "+
-				"provider cannot confirm that the token belongs to account %q. The token's role may not read "+
-				"the account, or its user is blocked.", endpoint, accountID))
+				"provider cannot confirm that the token belongs to the account in account_id (or "+
+				"NB_ACCOUNT_ID). The token's role may not read the account, or its user is blocked.", endpoint))
 		return diags
 	case errors.As(err, &apiErr):
 		diags.AddError("Cannot check the NetBird token", fmt.Sprintf(
@@ -54,14 +54,10 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 			endpoint, apiErr.StatusCode))
 		return diags
 	default:
-		// A transport error repeats the request URL, which endpoint shows
-		// without its secrets.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
+		// Transport and decoding errors can quote a redirect target or a value
+		// from the answer, so they are reported by kind only.
 		diags.AddError("Cannot check the NetBird token", fmt.Sprintf(
-			"Asking the Management API at %s for the token's account failed: %s", endpoint, err))
+			"Asking the Management API at %s for the token's account failed: %s.", endpoint, failureKind(err)))
 		return diags
 	}
 	if accountID == "" {
@@ -72,13 +68,28 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 			"The Management API returned %d accounts for the token, expected exactly one.", len(accounts)))
 		return diags
 	}
+	// The configured value is not repeated: a secret put into the wrong
+	// variable would end up in the output.
 	if accounts[0].Id != accountID {
 		diags.AddError("Wrong NetBird account", fmt.Sprintf(
-			"The Management API reports account %q for the token, but account_id (or NB_ACCOUNT_ID) is "+
-				"%q. The provider stops before it reads or changes anything in the other account.",
-			accounts[0].Id, accountID))
+			"The Management API reports account %q for the token, which is not the account in account_id "+
+				"(or NB_ACCOUNT_ID). The provider stops before it reads or changes anything in the other "+
+				"account.", accounts[0].Id))
 	}
 	return diags
+}
+
+// failureKind describes a failed request without the error's text.
+func failureKind(err error) string {
+	var urlErr *url.Error
+	switch {
+	case errors.As(err, &urlErr) && urlErr.Timeout():
+		return "the request timed out"
+	case errors.As(err, &urlErr):
+		return "the request did not reach the server or was redirected where it could not follow"
+	default:
+		return "its answer could not be read as a list of accounts"
+	}
 }
 
 // endpointForDiagnostics is the scheme and host of the management URL, without

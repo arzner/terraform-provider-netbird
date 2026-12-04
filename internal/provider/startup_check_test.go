@@ -116,25 +116,25 @@ func TestConfigure_startupCheck(t *testing.T) {
 		},
 		{
 			name: "account_id of another account", status: 200, body: account,
-			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-2")},
-			wantErr: `Wrong NetBird account: The Management API reports account "acc-1" for the token, but account_id (or NB_ACCOUNT_ID) is "acc-2"`, wantCalls: 1,
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("SECRET-acc-2")},
+			wantErr: `Wrong NetBird account: The Management API reports account "acc-1" for the token, which is not the account in account_id`, wantCalls: 1,
 		},
 		{
 			name: "NB_ACCOUNT_ID of another account", status: 200, body: account,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
-			env:     map[string]string{"NB_ACCOUNT_ID": "acc-2"},
+			env:     map[string]string{"NB_ACCOUNT_ID": "SECRET-acc-2"},
 			wantErr: "Wrong NetBird account", wantCalls: 1,
 		},
 		{
 			name: "account_id in the block wins over NB_ACCOUNT_ID", status: 200, body: account,
 			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
-			env:       map[string]string{"NB_ACCOUNT_ID": "acc-2"},
+			env:       map[string]string{"NB_ACCOUNT_ID": "SECRET-acc-2"},
 			wantCalls: 1, wantClient: true,
 		},
 		{
 			name: "unknown account_id skips only the comparison", status: 200, body: account,
 			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": unknownString},
-			env:       map[string]string{"NB_ACCOUNT_ID": "acc-2"},
+			env:       map[string]string{"NB_ACCOUNT_ID": "SECRET-acc-2"},
 			wantCalls: 1, wantClient: true,
 		},
 		{
@@ -159,7 +159,7 @@ func TestConfigure_startupCheck(t *testing.T) {
 		},
 		{
 			name: "role may not read the account with account_id", status: 403, body: `{"message":"permission denied","code":403}`,
-			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("acc-1")},
+			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t"), "account_id": str("SECRET-acc-1")},
 			wantErr: "Cannot check account_id: The Management API at http://127.0.0.1", wantCalls: 1,
 		},
 		{
@@ -266,10 +266,51 @@ func TestConfigure_startupCheckUnreachable(t *testing.T) {
 		"management_url": str("http://user:SECRET-PW@" + host + "/SECRET-PATH"), "token": str("t"),
 	})
 	got := diagText(resp.Diagnostics)
-	if !strings.Contains(got, "Cannot check the NetBird token: Asking the Management API at http://"+host+" for") {
+	if !strings.Contains(got, "Cannot check the NetBird token: Asking the Management API at http://"+host+
+		" for the token's account failed: the request did not reach the server") {
 		t.Fatalf("Configure diagnostics %q do not report the unreachable endpoint", got)
 	}
 	if strings.Contains(got, "SECRET") {
 		t.Errorf("the diagnostics repeat the URL's credentials or path: %s", got)
+	}
+}
+
+// TestConfigure_startupCheckQuotesNothing checks that a redirect the client
+// cannot follow and an answer it cannot decode are reported without the text
+// of the error, which quotes the redirect target or the value.
+func TestConfigure_startupCheckQuotesNothing(t *testing.T) {
+	tests := map[string]struct {
+		handler http.HandlerFunc
+		want    string
+	}{
+		"broken redirect": {
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "http://[SECRET-redirect")
+				w.WriteHeader(http.StatusFound)
+			},
+			want: "redirected where it could not follow",
+		},
+		"undecodable answer": {
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[{"id":"a","created_at":"SECRET-value"}]`)
+			},
+			want: "its answer could not be read as a list of accounts",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(tt.handler)
+			t.Cleanup(srv.Close)
+			t.Setenv("NB_ACCOUNT_ID", "")
+			resp := configureProvider(t, map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")})
+			got := diagText(resp.Diagnostics)
+			if !strings.Contains(got, tt.want) {
+				t.Fatalf("Configure diagnostics %q do not contain %q", got, tt.want)
+			}
+			if strings.Contains(got, "SECRET") {
+				t.Errorf("the diagnostics quote the error: %s", got)
+			}
+		})
 	}
 }
