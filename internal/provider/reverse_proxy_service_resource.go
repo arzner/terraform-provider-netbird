@@ -1657,13 +1657,13 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if (configPort.IsNull() || configPort.Equal(types.Int64Value(0))) && serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
+	if !configPort.Equal(data.ListenPort) && serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
 		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" {
 		// The current auto-assigned port, carried by the plan while the
-		// configuration leaves the port out or sets 0 (an import,
-		// ignore_changes): the server keeps the assignment flag only for
-		// 0, which keeps the port. A configured nonzero port is sent as it
-		// is and pins it.
+		// configuration does not ask for that port (left out after an
+		// import, or another value under ignore_changes): the server keeps
+		// the assignment flag only for 0, which keeps the port. The port
+		// itself configured is sent as it is and pins it.
 		zero := 0
 		serviceReq.ListenPort = &zero
 	}
@@ -2408,12 +2408,22 @@ func inPlaceOnly(errs diag.Diagnostics) diag.Diagnostics {
 // currentModeOnly turns diagnostics found against the current service's mode
 // into warnings: the configuration leaves the mode out, so an in-place update
 // keeps that mode, but a -replace creates an HTTP service and checks its
-// targets at its own create plan. A diagnostic also in asHTTP, the same
-// check against an HTTP service, applies to both and is kept as it is.
+// targets at its own create plan. asHTTP is the same check against an HTTP
+// service: a diagnostic in both is kept as it is, and when both fail, the
+// HTTP errors are reported too.
 func currentModeOnly(diags, asHTTP diag.Diagnostics) diag.Diagnostics {
 	var out diag.Diagnostics
+	if diags.HasError() {
+		// Failing in both modes: the HTTP errors are reported as well.
+		for _, d := range asHTTP.Errors() {
+			if !diags.Contains(d) {
+				out.Append(d)
+			}
+		}
+	}
 	for _, d := range diags {
 		if asHTTP.Contains(d) {
+			// The HTTP service a replacement creates fails too.
 			out.Append(d)
 			continue
 		}

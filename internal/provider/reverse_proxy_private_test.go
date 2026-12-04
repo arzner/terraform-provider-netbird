@@ -678,6 +678,13 @@ func Test_reverseProxyService_targetAccessActionPlan(t *testing.T) {
 			wantError: "targets[0].access_action",
 			inPlace:   true,
 		},
+		// block fails in TCP, the path in HTTP: an error either way.
+		"tcp from state with block on a relative path": {
+			state:     vals{"private": off, "mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},
+			config:    vals{"targets": targets(target("admin", "block"))},
+			plan:      vals{"private": off, "mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("admin", "block"))},
+			wantError: "targets[0].path",
+		},
 		"tcp with inherit": {
 			config: vals{"mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},
 			plan:   vals{"mode": tftypes.NewValue(tftypes.String, "tcp"), "targets": targets(target("", "inherit"))},

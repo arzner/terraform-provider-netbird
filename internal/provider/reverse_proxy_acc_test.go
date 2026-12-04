@@ -2396,6 +2396,16 @@ resource "netbird_reverse_proxy_service" %q {
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				Check:            kept,
 			},
+			{
+				// Another port under ignore_changes is not asked for either.
+				Config:           config(rName+"-third", strings.Replace(ignored, "listen_port = 0", "listen_port = 15999", 1)),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					kept,
+					resource.TestCheckResourceAttr(rNameFull, "port_auto_assigned", "true"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }

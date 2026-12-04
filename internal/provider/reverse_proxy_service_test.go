@@ -2791,8 +2791,10 @@ func Test_reverseProxyService_updateKeepsAutoAssignedFlag(t *testing.T) {
 	}{
 		"left out":   {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, nil) }, 0},
 		"configured": {nil, 15432},
-		// 0 under ignore_changes: the plan holds the current port.
-		"zero": {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, 0) }, 0},
+		// 0 or another port under ignore_changes: the plan holds the
+		// current port, which the configuration does not ask for.
+		"zero":    {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, 0) }, 0},
+		"ignored": {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, 15999) }, 0},
 	} {
 		sent, resp := rpUpdateConfig(t, svc, set, rename, tc.configChange)
 		if resp.Diagnostics.HasError() {
@@ -2917,7 +2919,13 @@ func Test_reverseProxyService_updateRefusesZeroTLSPort(t *testing.T) {
 			v["mode"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 			v["listen_port"] = tftypes.NewValue(tftypes.Number, 0)
 		})
-	if !resp.Diagnostics.HasError() || sent != nil {
-		t.Errorf("expected a refusal before the PUT, found %v (sent %v)", resp.Diagnostics, sent)
+	found := false
+	for _, d := range resp.Diagnostics.Errors() {
+		if wp, ok := d.(diag.DiagnosticWithPath); ok && d.Summary() == "TLS needs a listen port" && wp.Path().Equal(path.Root("listen_port")) {
+			found = true
+		}
+	}
+	if !found || sent != nil {
+		t.Errorf("expected the TLS port refusal before the PUT, found %v (sent %v)", resp.Diagnostics, sent)
 	}
 }

@@ -100,8 +100,9 @@ it is based on.
   HTTP service. Other settings the server refuses only for the new mode (such as `proxy_protocol` on
   UDP) are not checked before a replacement. `listen_port = 0` (auto-assignment) stays 0 in the
   state, where the assigned port made every apply fail as inconsistent; an import and the data
-  source show the assigned port, and an update of an imported service that leaves `listen_port`
-  out or sets it to 0 keeps the server's assignment. A stored `""` mode that `ignore_changes` keeps no longer
+  source show the assigned port, and an update that does not configure the assigned port itself
+  (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's
+  assignment. A stored `""` mode that `ignore_changes` keeps no longer
   fails an update (#77).
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
