@@ -203,6 +203,7 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "auth.password_auth.enabled", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "auth.password_auth.password", "secret123"),
 					resource.TestCheckResourceAttrSet(rNameFull, "proxy_cluster"),
+					testStoredSecretIs(t, env, &createdID, "password_auth", "secret123", &passwordHash),
 					func(s *terraform.State) error {
 						id := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 						svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
@@ -1817,12 +1818,19 @@ func testStoredServiceSecret(t *testing.T, env *e2eStack, id, block string) (str
 	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
 		return "", fmt.Errorf("read the stored auth of %s: %w", id, err)
 	}
-	var auth map[string]map[string]any
+	// Decode only the requested method: header_auths is stored as an array.
+	var auth map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &auth); err != nil {
 		return "", fmt.Errorf("decode the stored auth of %s: %w", id, err)
 	}
+	var method map[string]any
+	if len(auth[block]) > 0 {
+		if err := json.Unmarshal(auth[block], &method); err != nil {
+			return "", fmt.Errorf("decode the stored %s of %s: %w", block, id, err)
+		}
+	}
 	field := map[string]string{"pin_auth": "pin", "password_auth": "password"}[block]
-	hash, _ := auth[block][field].(string)
+	hash, _ := method[field].(string)
 	if hash == "" {
 		return "", fmt.Errorf("no stored %s for %s", field, id)
 	}
