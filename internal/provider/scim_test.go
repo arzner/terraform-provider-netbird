@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -158,13 +159,31 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 		t.Fatal(create.Diagnostics)
 	}
 
-	// Update with the connector left out of the configuration while the plan
-	// carries "dex-okta" from state.
+	// Update with a configured connector the plan does not change (as
+	// ignore_changes plans it): it is not sent, so it does not revert a
+	// change made in NetBird since.
 	state := tfsdk.State{Schema: sch.Schema, Raw: value(set, "7")}
 	update := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(set, "7")}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(unset, "7")}, State: state}, &update)
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(set, "7")}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(set, "7")}, State: state}, &update)
 	if update.Diagnostics.HasError() {
 		t.Fatal(update.Diagnostics)
+	}
+
+	// Update with the connector left out: unknown in the plan, not sent, and
+	// the answer is taken even when NetBird changed it since the state.
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	other := tfsdk.State{Schema: sch.Schema, Raw: value(tftypes.NewValue(tftypes.String, "dex-other"), "7")}
+	update3 := resource.UpdateResponse{State: other}
+	r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: value(unknown, "7")}, Config: tfsdk.Config{Schema: sch.Schema, Raw: value(unset, "7")}, State: other}, &update3)
+	if update3.Diagnostics.HasError() {
+		t.Fatal(update3.Diagnostics)
+	}
+	var got ScimModel
+	if d := update3.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.ConnectorId.ValueString() != "dex-okta" {
+		t.Errorf("left out: expected the answer's connector, found %v", got.ConnectorId)
 	}
 
 	// Update with a configured connector: the planned value is sent, not the
@@ -179,17 +198,20 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 		t.Fatalf("expected an error naming connector_id, found %v", update2.Diagnostics)
 	}
 
-	if len(bodies) != 3 {
-		t.Fatalf("expected three requests, found %d", len(bodies))
+	if len(bodies) != 4 {
+		t.Fatalf("expected four requests, found %d", len(bodies))
 	}
-	if bodies[2]["connector_id"] != "dex-planned" {
-		t.Errorf("update: expected the planned connector dex-planned, found %v", bodies[2]["connector_id"])
+	if _, sent := bodies[2]["connector_id"]; sent {
+		t.Errorf("update: a left-out connector must not be sent, found %v", bodies[2]["connector_id"])
+	}
+	if bodies[3]["connector_id"] != "dex-planned" {
+		t.Errorf("update: expected the planned connector dex-planned, found %v", bodies[3]["connector_id"])
 	}
 	if bodies[0]["connector_id"] != "dex-okta" {
 		t.Errorf("create: expected connector_id dex-okta, found %v", bodies[0]["connector_id"])
 	}
 	if _, sent := bodies[1]["connector_id"]; sent {
-		t.Errorf("update: a left-out connector must not be sent, found %v", bodies[1]["connector_id"])
+		t.Errorf("update: a connector the plan does not change must not be sent, found %v", bodies[1]["connector_id"])
 	}
 }
 
@@ -695,5 +717,26 @@ func Test_scim_disableReportsEnabled(t *testing.T) {
 	}
 	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" || !got.Enabled.Equal(types.BoolValue(true)) {
 		t.Errorf("expected the integration, its token and the answer in the state, found %+v", got)
+	}
+}
+
+// A prefix change is planned in place: no plan modifier on prefix, so none
+// can require a replacement, and the filters refuse null elements, which
+// the request could not carry.
+func Test_scim_schemaPrefixInPlace(t *testing.T) {
+	var sch resource.SchemaResponse
+	(&Scim{}).Schema(context.Background(), resource.SchemaRequest{}, &sch)
+	prefix, ok := sch.Schema.Attributes["prefix"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatal("prefix is not a string attribute")
+	}
+	if len(prefix.PlanModifiers) != 0 {
+		t.Errorf("expected no plan modifiers on prefix, found %v", prefix.PlanModifiers)
+	}
+	for _, name := range []string{"group_prefixes", "user_group_prefixes"} {
+		list, ok := sch.Schema.Attributes[name].(rschema.ListAttribute)
+		if !ok || len(list.Validators) == 0 {
+			t.Errorf("expected a validator on %s", name)
+		}
 	}
 }

@@ -94,7 +94,9 @@ it is based on.
   its token in the state, marked tainted: run `terraform untaint` to keep it, as the next apply
   would otherwise replace it with a new token. An update sends only the attributes the plan
   changes, so one that `ignore_changes` keeps is not written back over a change made in NetBird
-  since, and an answer that differs from the plan fails the apply with the answer in the state
+  since, and an answer that differs from the plan fails the apply with the answer in the state;
+  a left-out `connector_id` takes the answer. A null element in `group_prefixes` or
+  `user_group_prefixes` is refused at plan time instead of dropping the whole list
   (#63; found by the upstream audit
   [#256](https://github.com/netbirdio/terraform-provider-netbird/issues/256)).
 - `netbird_policy`: `authorized_groups` is checked as the server does, at plan time: a non-empty

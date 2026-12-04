@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -77,7 +79,6 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				MarkdownDescription: "Dex connector ID, for setups with the embedded identity provider. Left out, the server's value is kept.",
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Indicates whether the integration is enabled",
@@ -89,12 +90,14 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"user_group_prefixes": schema.ListAttribute{
 				MarkdownDescription: "List of start_with string patterns for groups which users to sync",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"auth_token": schema.StringAttribute{
 				MarkdownDescription: "SCIM API token (only available in full after creation)",
@@ -274,12 +277,6 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	var config ScimModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	var state ScimModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
@@ -287,12 +284,11 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	// Only what the plan changes is sent, so an update for one attribute does
 	// not write back another that ignore_changes keeps at its prior value,
-	// reverting a change made in NetBird since.
-	scimReq := api.UpdateScimIntegrationRequest{
-		// Only a configured connector is sent, with its planned value (which
-		// honours ignore_changes); a left-out one is prior state, and sending it
-		// would revert a change made since.
-		ConnectorId: stringDefaultPointer(configuredOnly(data.ConnectorId, config.ConnectorId), nil),
+	// reverting a change made in NetBird since. A left-out attribute is
+	// unknown in the plan and takes the answer.
+	var scimReq api.UpdateScimIntegrationRequest
+	if scimPlanChanges(data.ConnectorId, state.ConnectorId) {
+		scimReq.ConnectorId = data.ConnectorId.ValueStringPointer()
 	}
 	if scimPlanChanges(data.Prefix, state.Prefix) {
 		scimReq.Prefix = data.Prefix.ValueStringPointer()
