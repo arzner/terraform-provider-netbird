@@ -184,11 +184,13 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// The create request has no enabled field, so a planned value the new
 	// integration does not have is set by an update right after the create.
-	// Not when the create's answer already differs from the plan otherwise:
-	// enabling it would turn on an integration with other settings than
-	// planned. The check below then reports the difference.
+	// Enabling waits when the create's answer already differs from the plan
+	// otherwise, so the integration is not turned on with other settings
+	// than planned; disabling always goes out. The check below then
+	// reports the difference.
+	differs := slices.ContainsFunc(scimChangedSince(planned, data), func(a string) bool { return a != "enabled" })
 	if !planned.Enabled.IsNull() && !planned.Enabled.IsUnknown() && planned.Enabled.ValueBool() != scim.Enabled &&
-		!slices.ContainsFunc(scimChangedSince(planned, data), func(a string) bool { return a != "enabled" }) {
+		(!planned.Enabled.ValueBool() || !differs) {
 		enabled := planned.Enabled.ValueBool()
 		// Only enabled: the create already set the rest, and sending it
 		// again could overwrite a change made in between.
@@ -230,6 +232,7 @@ func scimChangedSince(planned, read ScimModel) []string {
 		name          string
 		planned, read attr.Value
 	}{
+		{"provider_name", planned.ProviderName, read.ProviderName},
 		{"prefix", planned.Prefix, read.Prefix},
 		{"enabled", planned.Enabled, read.Enabled},
 		{"group_prefixes", planned.GroupPrefixes, read.GroupPrefixes},

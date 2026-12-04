@@ -565,7 +565,7 @@ func Test_scim_updateSendsConfiguredPrefix(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&put)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"new","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
+		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"new","enabled":true,"group_prefixes":["eng"],"user_group_prefixes":["users"],"auth_token":"nbs_****","last_synced_at":"2026-01-01T00:00:00Z"}`)
 	}))
 	defer srv.Close()
 	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
@@ -577,6 +577,9 @@ func Test_scim_updateSendsConfiguredPrefix(t *testing.T) {
 		"prefix":        tftypes.NewValue(tftypes.String, "old"),
 		"enabled":       tftypes.NewValue(tftypes.Bool, true),
 		"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
+		// Unchanged filters, which the rename must not send.
+		"group_prefixes":      tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "eng")}),
+		"user_group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "users")}),
 	}
 	state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
 	set["prefix"] = tftypes.NewValue(tftypes.String, "new")
@@ -700,9 +703,13 @@ func Test_scim_disableWithOptions(t *testing.T) {
 // integration and its token.
 func Test_scim_disableReportsEnabled(t *testing.T) {
 	ctx := context.Background()
+	var puts []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := "full-token"
 		if r.Method == http.MethodPut {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			puts = append(puts, body)
 			token = "nbs_****"
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -719,6 +726,9 @@ func Test_scim_disableReportsEnabled(t *testing.T) {
 	})
 	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
 	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if len(puts) != 1 || !reflect.DeepEqual(puts[0], map[string]any{"enabled": false}) {
+		t.Errorf("expected one update disabling the integration, found %v", puts)
+	}
 	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "enabled") {
 		t.Fatalf("expected an error naming enabled, found %v", create.Diagnostics)
 	}
@@ -887,5 +897,73 @@ func Test_scim_noEnableOnDifferentPrefix(t *testing.T) {
 	}
 	if got.Id.ValueString() != "7" || got.AuthToken.ValueString() != "full-token" || got.Enabled.ValueBool() {
 		t.Errorf("expected the disabled integration and its token in the state, found %+v", got)
+	}
+}
+
+// Test_scim_disableDespiteDifferentFilters: the create's answer is enabled
+// with other filters than planned; the planned disable still goes out, and
+// the apply fails naming the filters.
+func Test_scim_disableDespiteDifferentFilters(t *testing.T) {
+	ctx := context.Background()
+	var puts []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enabled, token := true, "full-token"
+		if r.Method == http.MethodPut {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			puts = append(puts, body)
+			enabled, token = false, "nbs_****"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":7,"provider":"okta","prefix":"p","enabled":%t,"group_prefixes":[],"user_group_prefixes":[],"auth_token":%q,"last_synced_at":"2026-01-01T00:00:00Z"}`, enabled, token)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name":  tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":         tftypes.NewValue(tftypes.String, "p"),
+		"enabled":        tftypes.NewValue(tftypes.Bool, false),
+		"group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "eng")}),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if len(puts) != 1 || !reflect.DeepEqual(puts[0], map[string]any{"enabled": false}) {
+		t.Errorf("expected one update disabling the integration, found %v", puts)
+	}
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "group_prefixes") {
+		t.Fatalf("expected an error naming group_prefixes, found %v", create.Diagnostics)
+	}
+}
+
+// Test_scim_noEnableOnDifferentProvider: the create's answer has another
+// provider than planned; the integration is not enabled.
+func Test_scim_noEnableOnDifferentProvider(t *testing.T) {
+	ctx := context.Background()
+	puts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts++
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":7,"provider":"azure","prefix":"p","enabled":false,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"full-token","last_synced_at":"2026-01-01T00:00:00Z"}`)
+	}))
+	defer srv.Close()
+	r := &Scim{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	plan := scimValue(t, sch, map[string]tftypes.Value{
+		"provider_name": tftypes.NewValue(tftypes.String, "okta"),
+		"prefix":        tftypes.NewValue(tftypes.String, "p"),
+		"enabled":       tftypes.NewValue(tftypes.Bool, true),
+	})
+	create := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(plan.Type(), nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch.Schema, Raw: plan}, Config: tfsdk.Config{Schema: sch.Schema, Raw: plan}}, &create)
+	if puts != 0 {
+		t.Errorf("expected no update enabling the integration, found %d", puts)
+	}
+	if !create.Diagnostics.HasError() || !strings.Contains(create.Diagnostics.Errors()[0].Detail(), "provider_name") {
+		t.Fatalf("expected an error naming provider_name, found %v", create.Diagnostics)
 	}
 }
