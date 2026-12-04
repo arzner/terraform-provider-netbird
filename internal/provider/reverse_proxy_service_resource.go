@@ -283,7 +283,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"listen_port": schema.Int64Attribute{
-				MarkdownDescription: "Port the proxy listens on (L4/TLS only). Set to 0 on a new TCP or UDP service for auto-assignment: the state keeps 0, `port_auto_assigned` is true, and the data source shows the assigned port. On an existing service, 0 keeps its current port and assignment, and configuring the assigned port itself pins it with the next update (after an import the state already holds that number, so the port alone plans no change there). A cluster without custom ports refuses a nonzero TCP or UDP port on create, so a pinned port cannot be recreated there by a replacement. A TLS service needs a nonzero port. Left out, an existing service keeps its port.",
+				MarkdownDescription: "Port the proxy listens on (L4/TLS only). Set to 0 on a new TCP or UDP service for auto-assignment: the state keeps 0, `port_auto_assigned` is true, and the data source shows the assigned port. On an existing service, 0 keeps its current port and assignment, and configuring the assigned port itself pins it with the next update (after an import the state already holds that number, so the port alone plans no change there). A cluster without custom ports refuses a nonzero TCP or UDP port on create, so a pinned port cannot be recreated there by a replacement. On NetBird v0.84.1 and v0.83.2 the proxy keeps listening on a TCP service's old port after a change (#127). A TLS service needs a nonzero port. Left out, an existing service keeps its port.",
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.Int64{int64validator.Between(0, 65535)},
@@ -1887,7 +1887,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			for _, e := range d {
 				if wp, ok := e.(diag.DiagnosticWithPath); ok {
 					resp.Diagnostics.AddAttributeWarning(wp.Path(), e.Summary(), e.Detail()+
-						" An in-place update stops before changing anything, and a replacement with an L4 mode refuses it too: enable the target, or set enabled = false on the service.")
+						" An in-place update stops before changing anything, and a replacement with an L4 mode refuses it too: enable the target or remove it. Disabling the service instead does not keep a replacement off the proxy, which NetBird serves on create whatever enabled says.")
 				}
 			}
 		} else {

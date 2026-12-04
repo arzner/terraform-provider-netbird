@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -2767,7 +2766,8 @@ func Test_reverseProxyService_updateWarnsDirectUpstreamForLiveMode(t *testing.T)
 	found := false
 	for _, d := range resp.Diagnostics.Warnings() {
 		wp, ok := d.(diag.DiagnosticWithPath)
-		found = found || (ok && strings.Contains(strings.ToLower(d.Summary()), "direct") && wp.Path().String() != "")
+		found = found || (ok && d.Summary() == "direct_upstream has no effect in this mode" &&
+			wp.Path().Equal(path.Root("targets").AtListIndex(0).AtName("options").AtName("direct_upstream")))
 	}
 	if !found {
 		t.Errorf("expected a direct_upstream warning on a target path, found %v", resp.Diagnostics)

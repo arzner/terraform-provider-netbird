@@ -2543,11 +2543,12 @@ resource "netbird_reverse_proxy_service" %q {
 					if len(svc.Targets) != 2 {
 						return fmt.Errorf("expected two targets on the server, found %+v", svc.Targets)
 					}
+					got := map[string]bool{}
 					for _, tg := range svc.Targets {
-						want := tg.Port == 8080 // the http one is enabled
-						if tg.Enabled != want || (string(tg.Protocol) == "http") != want {
-							return fmt.Errorf("expected the http target enabled and the tcp one disabled, found %+v", svc.Targets)
-						}
+						got[fmt.Sprintf("%d/%s/%t", tg.Port, tg.Protocol, tg.Enabled)] = true
+					}
+					if !got["8080/http/true"] || !got["9090/tcp/false"] {
+						return fmt.Errorf("expected an enabled http target on 8080 and a disabled tcp one on 9090, found %+v", svc.Targets)
 					}
 					return nil
 				},

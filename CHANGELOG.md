@@ -108,7 +108,8 @@ it is based on.
   then, so a replacement of an L4 service by an HTTP one does not delete it first; an update of an
   enabled HTTP service refuses it before writing. On NetBird v0.84.1 and v0.83.2 an update through the API makes a service
   created by `netbird expose` permanent, also with this fix (#123), and an update of a disabled
-  service, such as a rename or a domain change, can serve it on the proxy again (#126).
+  service, such as a rename or a domain change, can serve it on the proxy again (#126), and the
+  proxy keeps listening on a TCP service's old port after a `listen_port` change (#127).
 - `netbird_scim`: `prefix` is read from the server, so a change outside Terraform shows and an
   import has it (the data source has it too). A change of `prefix` is made in place instead of
   replacing the integration, so it keeps its ID and the token the identity provider uses.
