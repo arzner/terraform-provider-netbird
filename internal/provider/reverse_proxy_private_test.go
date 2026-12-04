@@ -1164,3 +1164,67 @@ func Test_reconcileOptions_legacyDirectUpstream(t *testing.T) {
 		t.Errorf("state without the attribute must refresh to the default false, found %v", v)
 	}
 }
+
+// A disabled target on a service whose L4 mode comes only from state is a
+// warning at plan time, since -replace plans against the current service
+// first and the new one defaults to HTTP; a configured L4 mode refuses it.
+func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("10.0.0.5", types.BoolNull()).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["enabled"] = types.BoolValue(false)
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	tcp := tftypes.NewValue(tftypes.String, "tcp")
+	// A rename: the plan writes.
+	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	for name, tc := range map[string]struct {
+		config    tftypes.Value
+		wantError bool
+	}{
+		"mode from state": {tftypes.NewValue(tftypes.String, nil), false},
+		"mode configured": {tcp, true},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+			State:  state,
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		found := false
+		for _, d := range resp.Diagnostics {
+			if d.Summary() == "L4 targets are always enabled" {
+				found = true
+			}
+		}
+		if !found || resp.Diagnostics.HasError() != tc.wantError {
+			t.Errorf("%s: expected the target problem (error %v), found %v", name, tc.wantError, resp.Diagnostics)
+		}
+	}
+}

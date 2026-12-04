@@ -2030,8 +2030,8 @@ func testImportedTargets(stored *map[string]map[string]string) resource.ImportSt
 }
 
 // Test_ReverseProxyService_TLSModeOmitted: a TLS service updated with mode
-// left out keeps (and sends) tls; the server requires listen_port on every
-// TLS request, so the configuration keeps it.
+// and listen_port left out keeps (and sends) tls and its current port, which
+// the server requires on every TLS request.
 func Test_ReverseProxyService_TLSModeOmitted(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -2045,7 +2045,6 @@ resource "netbird_reverse_proxy_service" %q {
   name        = %q
   domain      = %q
   %s
-  listen_port = 15443
 
   targets = [{
     target_id   = %q
@@ -2102,9 +2101,10 @@ resource "netbird_reverse_proxy_service" %q {
 				PlanOnly: true,
 			},
 			{
-				// The server keeps an L4 target enabled.
+				// The server keeps an L4 target enabled. With the mode only
+				// from state the plan warns (a -replace would create an HTTP
+				// service), and the update refuses it before writing.
 				Config:      config("", 5002, "enabled = false"),
-				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`L4 targets are always enabled`),
 			},
 			{
@@ -2121,10 +2121,97 @@ resource "netbird_reverse_proxy_service" %q {
 					if svc.Mode == nil || *svc.Mode != "tls" || len(svc.Targets) != 1 || svc.Targets[0].Port != 5002 {
 						return fmt.Errorf("expected a tls service with target port 5002 on the server, found mode %v and %+v", svc.Mode, svc.Targets)
 					}
+					// listen_port is left out: the update sent the current one.
+					if svc.ListenPort == nil || *svc.ListenPort != 15443 {
+						return fmt.Errorf("expected listen port 15443 kept, found %v", svc.ListenPort)
+					}
 					return nil
 				},
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_AutoListenPort: listen_port = 0 asks for
+// auto-assignment. The state keeps 0 while the server holds the assigned
+// port, an update keeps that port, and an import reads it.
+func Test_ReverseProxyService_AutoListenPort(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	var createdID string
+	var assigned int
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name        = %q
+  domain      = %q
+  mode        = "tcp"
+  listen_port = 0
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 5432
+    protocol    = "tcp"
+  }]
+
+  auth = {}
+}`, rName, name, domain, peerID)
+	}
+	serverPort := func(want *int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if svc.ListenPort == nil || *svc.ListenPort == 0 {
+				return fmt.Errorf("expected an assigned listen port on the server, found %v", svc.ListenPort)
+			}
+			if *want == 0 {
+				*want = *svc.ListenPort
+			} else if *svc.ListenPort != *want {
+				return fmt.Errorf("expected the listen port %d kept, found %d", *want, *svc.ListenPort)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "listen_port", "0"),
+					resource.TestCheckResourceAttr(rNameFull, "port_auto_assigned", "true"),
+					serverPort(&assigned),
+				),
+			},
+			{
+				// A rename sends 0, which keeps the assigned port.
+				Config: config(rName + "-renamed"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "listen_port", "0"),
+					serverPort(&assigned),
+				),
+			},
+			{
+				ResourceName: rNameFull,
+				ImportState:  true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 || states[0].Attributes["listen_port"] != fmt.Sprint(assigned) {
+						return fmt.Errorf("expected the import to read the assigned port %d, found %+v", assigned, states)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }

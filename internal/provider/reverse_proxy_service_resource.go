@@ -283,7 +283,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"listen_port": schema.Int64Attribute{
-				MarkdownDescription: "Port the proxy listens on (L4/TLS only). Set to 0 for auto-assignment.",
+				MarkdownDescription: "Port the proxy listens on (L4/TLS only). Set to 0 for auto-assignment: the state keeps 0, `port_auto_assigned` is true, and the data source shows the assigned port; on an existing service, 0 keeps its current port. Left out, an existing service keeps its port.",
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.Int64{int64validator.Between(0, 65535)},
@@ -674,10 +674,15 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 		data.Mode = types.StringValue(string(*svc.Mode))
 	}
 
-	if svc.ListenPort != nil {
-		data.ListenPort = types.Int64Value(int64(*svc.ListenPort))
-	} else {
+	switch {
+	case svc.ListenPort == nil:
 		data.ListenPort = types.Int64Null()
+	case data.ListenPort.Equal(types.Int64Value(0)):
+		// A configured 0 asks for auto-assignment: the server assigns a
+		// port on create and keeps the current one on an update, so the
+		// state keeps the 0 and port_auto_assigned reports the assignment.
+	default:
+		data.ListenPort = types.Int64Value(int64(*svc.ListenPort))
 	}
 
 	if svc.PortAutoAssigned != nil {
@@ -1650,6 +1655,12 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			resp.Diagnostics.Append(directUpstreamWarnings(config.Targets, string(*live.Mode))...)
 		}
 	}
+	if serviceReq.ListenPort == nil && liveMode.ValueString() == "tls" && live.ListenPort != nil {
+		// The server requires listen_port on every TLS request; a left-out
+		// one is the current port.
+		port := *live.ListenPort
+		serviceReq.ListenPort = &port
+	}
 	if liveMode.ValueString() != "http" {
 		// The server turns every L4 target on: refuse a disabled one before
 		// the write, also when the plan could not check it (no stored mode).
@@ -1677,6 +1688,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	// Save plan values to preserve fields the API may override
 	planAuth := data.Auth
 	planTargets := data.Targets
+	planMode := data.Mode
 
 	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
@@ -1696,6 +1708,11 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 	data.Targets = targets
+	// A stored "" (an older read) that ignore_changes keeps in the plan is
+	// sent and stored as HTTP; the state keeps the planned "".
+	if planMode.Equal(types.StringValue("")) && data.Mode.Equal(types.StringValue("http")) {
+		data.Mode = planMode
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -1825,7 +1842,13 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		// and v0.82.1), so a disabled one would be written enabled. With
 		// the mode changing, the update stops anyway and a replacement's
 		// create plan checks its own targets.
-		resp.Diagnostics.Append(l4DisabledTargetProblems(config.Targets)...)
+		// A mode only from state may be a -replace, whose new service
+		// defaults to HTTP: a warning then, and the update refuses it.
+		if d := l4DisabledTargetProblems(config.Targets); !create && config.Mode.IsNull() {
+			resp.Diagnostics.Append(inPlaceOnly(d)...)
+		} else {
+			resp.Diagnostics.Append(d...)
+		}
 	}
 	private := !plan.Private.IsUnknown() && plan.Private.ValueBool()
 	var existing []ReverseProxyServiceTargetModel

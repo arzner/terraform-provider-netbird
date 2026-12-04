@@ -87,10 +87,14 @@ it is based on.
 
 - `netbird_reverse_proxy_service`: a TCP, UDP or TLS service whose configuration leaves `mode` out
   (for example after an import) can be updated in place again; the stored mode is kept in the plan
-  and sent, where a request without one was validated as a change to HTTP and refused (a TLS
-  service also needs its `listen_port` in the configuration, which the server requires on every
-  TLS request). A mode change is a plan warning and the update stops before writing, since the
-  server does not change the mode of a service (#77).
+  and sent, where a request without one was validated as a change to HTTP and refused; a TLS
+  service left without `listen_port` sends its current port, which the server requires on every
+  TLS request. A mode change is a plan warning and the update stops before writing, since the
+  server does not change the mode of a service. A disabled target on a service whose L4 mode
+  comes only from state is a plan warning, so `-replace` can plan, and the update refuses it.
+  `listen_port = 0` (auto-assignment) stays 0 in the state, where the assigned port made every
+  apply fail as inconsistent; an import and the data source show the assigned port. A stored
+  `""` mode that `ignore_changes` keeps no longer fails an update (#77).
 - `netbird_reverse_proxy_service`: auth secrets the API does not return (`password_auth.password`,
   `pin_auth.pin`) are read as null instead of `""`, so an imported service matches a configuration
   that leaves them out; also in the data source. A service whose state still holds the `""` an

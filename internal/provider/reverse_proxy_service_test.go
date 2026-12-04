@@ -2704,3 +2704,118 @@ func Test_reverseProxyService_updateWarnsDirectUpstreamForLiveMode(t *testing.T)
 		t.Errorf("expected the PUT with mode tcp and the target, found %v", sent)
 	}
 }
+
+// rpUpdate runs Update against a stub that answers every request with svc,
+// and returns the PUT body and the resulting state.
+func rpUpdate(t *testing.T, svc string, set func(values map[string]tftypes.Value)) (map[string]any, resource.UpdateResponse) {
+	t.Helper()
+	ctx := context.Background()
+	var sent map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_ = json.NewDecoder(r.Body).Decode(&sent)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, svc)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["id"] = tftypes.NewValue(tftypes.String, "s1")
+	values["name"] = tftypes.NewValue(tftypes.String, "svc")
+	values["domain"] = tftypes.NewValue(tftypes.String, "svc.example")
+	values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+	set(values)
+	v := tftypes.NewValue(typ, values)
+	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: v}}
+	r.Update(ctx, resource.UpdateRequest{
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: v},
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: v},
+		State:  tfsdk.State{Schema: sch.Schema, Raw: v},
+	}, &resp)
+	return sent, resp
+}
+
+// A TLS service updated with listen_port left out sends its current port,
+// which the server requires on every TLS request.
+func Test_reverseProxyService_updateSendsLiveTLSPort(t *testing.T) {
+	sent, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tls","listen_port":15443,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
+		func(v map[string]tftypes.Value) {
+			v["mode"] = tftypes.NewValue(tftypes.String, "tls")
+			v["listen_port"] = tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
+		})
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if sent["listen_port"] != float64(15443) {
+		t.Errorf("expected the current port 15443 in the PUT, found %v", sent["listen_port"])
+	}
+}
+
+// listen_port = 0 asks for auto-assignment: an update sends 0, the server
+// keeps the current port, and the state keeps the planned 0.
+func Test_reverseProxyService_updateKeepsAutoPort(t *testing.T) {
+	sent, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15432,"port_auto_assigned":false,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
+		func(v map[string]tftypes.Value) {
+			v["mode"] = tftypes.NewValue(tftypes.String, "tcp")
+			v["listen_port"] = tftypes.NewValue(tftypes.Number, 0)
+		})
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	if sent["listen_port"] != float64(0) {
+		t.Errorf("expected listen_port 0 in the PUT, found %v", sent["listen_port"])
+	}
+	var got types.Int64
+	resp.State.GetAttribute(context.Background(), path.Root("listen_port"), &got)
+	if !got.Equal(types.Int64Value(0)) {
+		t.Errorf("expected the planned 0 in state, found %v", got)
+	}
+}
+
+// A stored "" mode (an older read) that ignore_changes keeps in the plan is
+// stored as HTTP by the server; the state keeps the planned "".
+func Test_reverseProxyService_updateKeepsLegacyEmptyMode(t *testing.T) {
+	_, resp := rpUpdate(t, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`,
+		func(v map[string]tftypes.Value) {
+			v["mode"] = tftypes.NewValue(tftypes.String, "")
+		})
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got types.String
+	resp.State.GetAttribute(context.Background(), path.Root("mode"), &got)
+	if !got.Equal(types.StringValue("")) {
+		t.Errorf("expected the planned \"\" in state, found %v", got)
+	}
+}
+
+// The read of a fresh state (an import, the data source) shows the assigned
+// port; a state holding 0 keeps it.
+func Test_reverseProxyServiceAPIToTerraform_autoPort(t *testing.T) {
+	port := 15432
+	svc := &api.Service{Id: "s1", Name: "s", Domain: "s.example", ListenPort: &port}
+	var fresh ReverseProxyServiceModel
+	if d := reverseProxyServiceAPIToTerraform(context.Background(), svc, &fresh); d.HasError() {
+		t.Fatal(d)
+	}
+	if !fresh.ListenPort.Equal(types.Int64Value(15432)) {
+		t.Errorf("fresh: expected 15432, found %v", fresh.ListenPort)
+	}
+	auto := ReverseProxyServiceModel{ListenPort: types.Int64Value(0)}
+	if d := reverseProxyServiceAPIToTerraform(context.Background(), svc, &auto); d.HasError() {
+		t.Fatal(d)
+	}
+	if !auto.ListenPort.Equal(types.Int64Value(0)) {
+		t.Errorf("auto: expected 0 kept, found %v", auto.ListenPort)
+	}
+}
