@@ -2791,6 +2791,8 @@ func Test_reverseProxyService_updateKeepsAutoAssignedFlag(t *testing.T) {
 	}{
 		"left out":   {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, nil) }, 0},
 		"configured": {nil, 15432},
+		// 0 under ignore_changes: the plan holds the current port.
+		"zero": {func(v map[string]tftypes.Value) { v["listen_port"] = tftypes.NewValue(tftypes.Number, 0) }, 0},
 	} {
 		sent, resp := rpUpdateConfig(t, svc, set, rename, tc.configChange)
 		if resp.Diagnostics.HasError() {

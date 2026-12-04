@@ -1305,6 +1305,57 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 	}
 }
 
+// A target problem an HTTP service has too stays an error with the mode left
+// out: a replacement would fail on it as well.
+func Test_reverseProxyService_storedModeKeepsSharedErrors(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target, ok := directTarget("", types.BoolNull()).(types.Object)
+	if !ok {
+		t.Fatal("target is not an object")
+	}
+	attrs := target.Attributes()
+	attrs["target_type"] = types.StringValue("subnet")
+	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	targets, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		values["mode"] = mode
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		return tftypes.NewValue(typ, values)
+	}
+	tcp := tftypes.NewValue(tftypes.String, "tcp")
+	req := resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tftypes.NewValue(tftypes.String, nil), "new")},
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+		State:  tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")},
+	}
+	resp := resource.ModifyPlanResponse{Plan: req.Plan}
+	r.ModifyPlan(ctx, req, &resp)
+	found := false
+	for _, d := range resp.Diagnostics.Errors() {
+		found = found || d.Summary() == "Host not usable"
+	}
+	if !found {
+		t.Errorf("expected the empty subnet host to stay an error, found %v", resp.Diagnostics)
+	}
+}
+
 // The listen port is checked against the mode at plan time: a TLS service
 // needs a nonzero one (left out, an existing one sends its current port),
 // and an HTTP service none. Refusing it there keeps a -replace from

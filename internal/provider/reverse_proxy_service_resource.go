@@ -1657,12 +1657,13 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if configPort.IsNull() && serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
+	if (configPort.IsNull() || configPort.Equal(types.Int64Value(0))) && serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
 		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" {
 		// The current auto-assigned port, carried by the plan while the
-		// configuration leaves the port out (an import, ignore_changes):
-		// the server keeps the assignment flag only for 0, which keeps
-		// the port. A configured port is sent as it is and pins it.
+		// configuration leaves the port out or sets 0 (an import,
+		// ignore_changes): the server keeps the assignment flag only for
+		// 0, which keeps the port. A configured nonzero port is sent as it
+		// is and pins it.
 		zero := 0
 		serviceReq.ListenPort = &zero
 	}
@@ -1814,7 +1815,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		// would otherwise pass for one that works.
 		d := directUpstreamWarnings(config.Targets, plan.Mode.ValueString())
 		if storedMode {
-			d = currentModeOnly(d)
+			d = currentModeOnly(d, nil)
 		}
 		resp.Diagnostics.Append(d...)
 	}
@@ -1930,9 +1931,11 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		hostProblems := targetHostProblems(config.Targets, modeKnown)
 		if storedMode && modeKnown != "" && modeKnown != "http" {
 			// Checked against the current L4 mode, which a replacement
-			// with mode left out does not have.
-			targetProblems = currentModeOnly(targetProblems)
-			hostProblems = currentModeOnly(hostProblems)
+			// with mode left out does not have: a problem an HTTP service
+			// has too stays an error, the others are warnings.
+			_, httpTargetProblems, _ := actions.problems(private, "http")
+			targetProblems = currentModeOnly(targetProblems, httpTargetProblems)
+			hostProblems = currentModeOnly(hostProblems, targetHostProblems(config.Targets, "http"))
 		}
 		resp.Diagnostics.Append(hostProblems...)
 	}
@@ -2405,10 +2408,15 @@ func inPlaceOnly(errs diag.Diagnostics) diag.Diagnostics {
 // currentModeOnly turns diagnostics found against the current service's mode
 // into warnings: the configuration leaves the mode out, so an in-place update
 // keeps that mode, but a -replace creates an HTTP service and checks its
-// targets at its own create plan.
-func currentModeOnly(diags diag.Diagnostics) diag.Diagnostics {
+// targets at its own create plan. A diagnostic also in asHTTP, the same
+// check against an HTTP service, applies to both and is kept as it is.
+func currentModeOnly(diags, asHTTP diag.Diagnostics) diag.Diagnostics {
 	var out diag.Diagnostics
 	for _, d := range diags {
+		if asHTTP.Contains(d) {
+			out.Append(d)
+			continue
+		}
 		detail := d.Detail() + " This applies to an in-place update, which keeps the current service's mode"
 		if d.Severity() == diag.SeverityError {
 			detail += " and is refused before changing anything"
