@@ -15,7 +15,8 @@ Coding conventions, the test rules and the review checklist are in
 3. **Pull request.** One pull request per purpose, with the PR template filled
    in. A standalone pull request targets `main`; when a change cannot be small,
    agree the split in the issue first and open each dependent pull request
-   against the branch below it. Reference the issue with `Refs #N`, and use
+   against the branch below it, as a plain chain of pull requests (not
+   GitHub's stack feature, whose rebases force-push). Reference the issue with `Refs #N`, and use
    `Closes #N` only in the pull request that finishes it. Push fixes as new
    commits rather than rewriting a branch under review.
 4. **CI.** The pull request must pass the checks the `main` ruleset requires:
@@ -38,15 +39,14 @@ Coding conventions, the test rules and the review checklist are in
    does not apply; problems that belong elsewhere become their own issues.
 6. **Merge.** The owner merges with **Squash and merge**, the only method the
    `main` ruleset allows. The pull request becomes one commit on `main` whose
-   subject is the pull request title (the commit subject for a single-commit
-   pull request) followed by `(#N)`, and whose body lists the branch's commit
-   messages. `main` history is never rewritten, and every commit on it is
-   signed. After a merge, the other standalone pull requests are brought up to
-   date by merging `main` into them. A stack of
-   [stacked pull requests](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/merging-stacked-pull-requests)
-   needs a linear history instead: when it falls behind `main`, use
-   **Rebase stack**; once the bottom pull request is merged, GitHub rebases the
-   next one onto `main` and retargets it.
+   subject defaults to the pull request title (the commit subject for a
+   single-commit pull request) followed by `(#N)`, and whose body defaults to
+   the messages of the branch's non-merge commits; the owner can edit both
+   when merging. `main` history is never rewritten, and every commit on it is
+   signed. After a merge, the other open pull requests are brought up to date
+   by merging `main` into them (`git merge -S origin/main`), never by a rebase
+   or force-push. In a chain, once the pull request below is merged, the next
+   one's base is changed to `main` and `main` is merged into it.
 7. **Release.** When a milestone is done, its changelog section
    `## [X.Y.Z] - date` is merged and the owner tags `vX.Y.Z` on `main`. The
    release workflow builds and signs the release and uses that section as the
@@ -85,17 +85,18 @@ and stays open to it.
 
 - **Merging upstream.** The `main` rules allow only squash merges and require
   every commit to be signed, so upstream's history cannot be merged into `main`
-  as it stands. How to do that is open in #124; until it is decided, upstream
-  changes come in by porting.
+  as it stands. How to do that is open in
+  [#124](https://github.com/arzner/terraform-provider-netbird/issues/124);
+  until it is decided, upstream changes come in by porting.
 - **Porting an upstream pull request.** Check the fix against the NetBird source
   at the pinned version first; port only what holds. Cherry-pick with
   `git cherry-pick -S -x <commit>` so the commits keep their author, name their
   origin and are signed. `-x` adds the `(cherry picked from commit ...)` line
   only to a cherry-pick without conflicts, so check it after resolving one,
   and again in the squash message before merging. GitHub credits the upstream
-  author of a squashed port with a `Co-authored-by` trailer. Link the upstream pull
-  request in the issue and the pull request, and credit the author in the
-  changelog entry. Changes on top of the port go in separate commits.
+  author of a squashed port with a `Co-authored-by` trailer. Link the
+  upstream pull request in the issue and the pull request, and credit the
+  author in the changelog entry. Changes on top of the port go in separate commits.
 - **Offering fixes back.** A fix that applies upstream as well is offered there
   as its own pull request against upstream `main`, written for that codebase.
 
@@ -105,8 +106,8 @@ and stays open to it.
   `[provider] ...`, `[tests] ...`, `[ci] ...`), short and imperative; either
   can become the subject of the squashed commit on `main`.
 - The body gives the problem and the reason for the approach; the diff shows
-  the rest. The squashed commit carries every commit message of the branch, so
-  review fixes get real messages too.
+  the rest. By default the squashed commit carries the messages of the
+  branch's non-merge commits, so review fixes get real messages too.
 - Commits are signed; see GitHub's guide to
   [signing commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits).
 - User-visible changes get an entry in the `Unreleased` section of

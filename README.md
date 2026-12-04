@@ -29,7 +29,9 @@ How to contribute, the review and release process, roles and labels are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - Upstream changes are ported through pull requests (how upstream history is
-  merged is open in #124); history on `main` is never rewritten.
+  merged is open in
+  [#124](https://github.com/arzner/terraform-provider-netbird/issues/124));
+  history on `main` is never rewritten.
 - A ported upstream pull request keeps its author and links the original.
 - Issues and pull requests here track what the fork changes; upstream issues are
   linked from them.

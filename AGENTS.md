@@ -250,11 +250,12 @@ Follow NetBird's Go conventions:
   no trailing summary, no restating the diff in prose.
 - **No `Co-Authored-By` or tool-attribution trailers** in commits or PR
   descriptions. The one exception is the `Co-authored-by` trailer GitHub adds
-  for the human author of a ported commit when it squashes the port. The person opening the PR is its author and is accountable for
-  every line, whatever tooling produced the diff.
+  on a squash merge to credit a human author of the branch's commits. The
+  person opening the PR is its author and is accountable for every line,
+  whatever tooling produced the diff.
 - **One PR, one purpose**, and keep it small — split refactors out of fixes and
   fixes out of features. For a change that genuinely cannot be small, agree the
-  split in the issue first and prefer GitHub stacked PRs (each opened against the
+  split in the issue first and prefer a chain of PRs (each opened against the
   branch below it) over hand-managed base branches.
 - **Push review fixes as separate commits**; the PR squashes on merge, so there
   is no reason to rewrite history mid-review. Do not force-push a branch that is
