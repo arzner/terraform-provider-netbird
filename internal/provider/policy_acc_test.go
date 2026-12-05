@@ -710,30 +710,8 @@ func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
 		source: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("root")}),
 	})
 	authorizedGroupsPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups")
-	// serverHas checks the name and the map on the server; nil means no map.
 	serverHas := func(name string, want map[string][]string) resource.TestCheckFunc {
-		return func(*terraform.State) error {
-			policy, err := testClient().Policies.Get(context.Background(), createdID)
-			if err != nil {
-				return err
-			}
-			if policy.Name != name || len(policy.Rules) != 1 {
-				return fmt.Errorf("expected policy %q with one rule, found %q with %+v", name, policy.Name, policy.Rules)
-			}
-			var got map[string][]string
-			if g := policy.Rules[0].AuthorizedGroups; g != nil && len(*g) > 0 {
-				got = *g
-			}
-			if len(got) != len(want) {
-				return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
-			}
-			for k, users := range want {
-				if !slices.Equal(got[k], users) {
-					return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
-				}
-			}
-			return nil
-		}
+		return testPolicyServerHas(&createdID, name, want)
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -821,13 +799,37 @@ func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
 				ExpectError: regexp.MustCompile(`(?s)missing:\s+` + destination + `.*left\s+out\s+of\s+the\s+configuration`),
 			},
 			{
-				// The server keeps the map only for netbird-ssh: a rule that
-				// moves to tcp drops it, without a plan error.
+				// A source known only at apply: the plan leaves the map unknown
+				// in both planning passes, since the source could be one the map
+				// does not cover, and the update sends the map the server has by
+				// then, here one set between plan and apply that covers it.
 				PreConfig: func() {
 					if err := serverHas(rName+"-second", tightened)(nil); err != nil {
 						t.Fatalf("the refused update wrote: %v", err)
 					}
 				},
+				Config: config(rName+"-second", "netbird-ssh", fmt.Sprintf("[%q, terraform_data.source.output]", source), "") + fmt.Sprintf(`
+resource "terraform_data" "source" {
+  input = %q
+}`, destination),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(rNameFull, authorizedGroupsPath),
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &restricted }},
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, restrictedValue),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					serverHas(rName+"-second", restricted),
+				),
+			},
+			{
+				// The server keeps the map only for netbird-ssh: a rule that
+				// moves to tcp drops it, without a plan error.
 				Config:           config(rName+"-second", "tcp", sources, ""),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				ConfigStateChecks: []statecheck.StateCheck{
@@ -874,6 +876,144 @@ func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Test_Policy_AuthorizedGroupsIgnoredMap: with ignore_changes on
+// authorized_groups, the plan holds the stored map (unknown with none stored)
+// while the update gets the configured one, which it must not send: the
+// update keeps the map the server has, as for a map left out.
+func Test_Policy_AuthorizedGroupsIgnoredMap(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	source, destination := e2eGroupNotAllID(), e2eGroupAllID()
+	config := func(name string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name              = %q
+    action            = "accept"
+    bidirectional     = false
+    enabled           = true
+    protocol          = "netbird-ssh"
+    sources           = [%q]
+    destinations      = [%q]
+    authorized_groups = { %q = ["admin"] }
+  }
+
+  lifecycle {
+    ignore_changes = [rule[0].authorized_groups]
+  }
+}`, rName, name, rName, source, destination, source)
+	}
+	set := map[string][]string{source: {"root"}}
+	changed := map[string][]string{source: {"root", "ops"}}
+	authorizedGroupsPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups")
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// A rule without restrictions, created outside Terraform.
+				PreConfig: func() {
+					policy, err := testClient().Policies.Create(context.Background(), api.PostApiPoliciesJSONRequestBody{
+						Name: rName, Enabled: true,
+						Rules: []api.PolicyRuleUpdate{{
+							Name: rName, Action: api.PolicyRuleUpdateActionAccept, Enabled: true,
+							Protocol:     api.PolicyRuleUpdateProtocolNetbirdSsh,
+							Sources:      &[]string{source},
+							Destinations: &[]string{destination},
+						}},
+					})
+					if err != nil {
+						t.Fatalf("could not create the policy to import: %v", err)
+					}
+					createdID = *policy.Id
+				},
+				Config:             config(rName),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+			},
+			{
+				// None stored: the plan leaves the map unknown, and the update
+				// sends the map set on the server between plan and apply, not
+				// the configured one.
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(rNameFull, authorizedGroupsPath),
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &set }},
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					testPolicyServerHas(&createdID, rName+"-renamed", set),
+				),
+			},
+			{
+				// The plan holds the stored map; it changes on the server
+				// between plan and apply, so the update stops.
+				Config: config(rName + "-second"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{
+							source: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("root")}),
+						})),
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &changed }},
+					},
+				},
+				ExpectError: regexp.MustCompile(`changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
+				// Nothing was written; a new plan keeps the changed map.
+				PreConfig: func() {
+					if err := testPolicyServerHas(&createdID, rName+"-renamed", changed)(nil); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: config(rName + "-second"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					testPolicyServerHas(&createdID, rName+"-second", changed),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// testPolicyServerHas checks the name of a one-rule policy and its rule's
+// authorized_groups on the server; nil means no map.
+func testPolicyServerHas(id *string, name string, want map[string][]string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		policy, err := testClient().Policies.Get(context.Background(), *id)
+		if err != nil {
+			return err
+		}
+		if policy.Name != name || len(policy.Rules) != 1 {
+			return fmt.Errorf("expected policy %q with one rule, found %q with %+v", name, policy.Name, policy.Rules)
+		}
+		var got map[string][]string
+		if g := policy.Rules[0].AuthorizedGroups; g != nil && len(*g) > 0 {
+			got = *g
+		}
+		if len(got) != len(want) {
+			return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
+		}
+		for k, users := range want {
+			if !slices.Equal(got[k], users) {
+				return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
+			}
+		}
+		return nil
+	}
 }
 
 // policyRuleChangedOutside changes the rule of a policy through the API, as an

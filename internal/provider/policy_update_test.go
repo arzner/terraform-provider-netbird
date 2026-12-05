@@ -138,6 +138,18 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 			config: func(r *PolicyRuleModel) { r.Sources = testStringList("g1", "g3") },
 			want:   types.Map.IsUnknown,
 		},
+		// A source known only at apply could be one the map does not cover,
+		// and a map planned known must stay known at the apply-time plan.
+		"left out, a source unknown": {
+			config: func(r *PolicyRuleModel) {
+				r.Sources = types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1"), types.StringUnknown()})
+			},
+			want: types.Map.IsUnknown,
+		},
+		"left out, sources unknown": {
+			config: func(r *PolicyRuleModel) { r.Sources = types.ListUnknown(types.StringType) },
+			want:   types.Map.IsUnknown,
+		},
 		// The server takes an empty key; one it has is kept, not refused.
 		"left out, stored empty key": {
 			storedMap: ptr(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "": {"admin"}})),
@@ -217,7 +229,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		protocol   string
 		sources    []string
 		planned    types.Map
-		configured bool // the configuration sets the planned map
+		config     *types.Map // the map the configuration sets; nil leaves it out
 		liveRuleID string
 		live       map[string][]string
 		wantGets   int
@@ -240,8 +252,18 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			wantGets: 1, wantError: "no rule with the stored ID"},
 		"kept, stored rule gone": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), liveRuleID: "other",
 			live: map[string][]string{"g1": {"root"}}, wantGets: 1, wantError: "no rule with the stored ID"},
-		"configured": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), configured: true,
+		"configured": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"root"}})),
 			live: map[string][]string{"g1": {"admin"}}, wantSent: map[string][]string{"g1": {"root"}}},
+		// With ignore_changes on the map, the plan holds the stored map (or
+		// unknown, with none stored) while the update gets the configured one.
+		"ignored, unknown": {planned: unknown, config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
+			live: map[string][]string{"g1": {"root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root"}}},
+		"ignored, stored map, live unchanged": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
+			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
+			live:   map[string][]string{"g1": {"root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root"}}},
+		"ignored, stored map, live changed since the plan": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
+			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
+			live:   map[string][]string{"g1": {"root"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed on the server after this plan"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
@@ -314,8 +336,9 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			configured := testPolicyModel("new", testPolicyRule(t, func(r *PolicyRuleModel) {
 				rule(r)
 				r.Id = types.StringNull()
-				if !tc.configured {
-					r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				if tc.config != nil {
+					r.AuthorizedGroups = *tc.config
 				}
 			}))
 			configured.Id = types.StringNull()

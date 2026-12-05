@@ -166,7 +166,7 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	}
 }
 
-const keptAuthorizedGroupsHint = "authorized_groups is left out of the configuration, so the rule keeps the map the server has; set it to cover every source, or to {} to lift the restrictions."
+const keptAuthorizedGroupsHint = "authorized_groups is left out of the configuration or ignored, so the rule keeps the map the server has; set it to cover every source, or to {} to lift the restrictions."
 
 // authorizedGroupsLeftOut reports whether the configuration leaves the map at
 // this path out.
@@ -186,7 +186,9 @@ func authorizedGroupsLeftOut(ctx context.Context, config tfsdk.Config, at path.P
 // request without the map lifts the SSH restrictions of the rule. A stored
 // map without an entry for a planned source stays unknown: the update refuses
 // it against the live map, while a replacement, planned first as an update,
-// creates the new rule without one.
+// creates the new rule without one. So does a map while a source is unknown:
+// the source known at apply could be one the map does not cover, and a map
+// once planned known must stay known.
 type keepStoredAuthorizedGroups struct{}
 
 func (keepStoredAuthorizedGroups) Description(context.Context) string {
@@ -214,16 +216,19 @@ func (keepStoredAuthorizedGroups) PlanModifyMap(ctx context.Context, req planmod
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !sources.IsNull() && !sources.IsUnknown() {
-		var known []string
-		for _, v := range sources.Elements() {
-			if str, ok := v.(types.String); ok && !str.IsNull() && !str.IsUnknown() {
-				known = append(known, str.ValueString())
-			}
-		}
-		if len(sourcesWithoutAuthorizedUsers(&known, req.StateValue)) > 0 {
+	if sources.IsUnknown() {
+		return
+	}
+	var known []string
+	for _, v := range sources.Elements() {
+		str, ok := v.(types.String)
+		if !ok || str.IsUnknown() {
 			return
 		}
+		known = append(known, str.ValueString())
+	}
+	if len(sourcesWithoutAuthorizedUsers(&known, req.StateValue)) > 0 {
+		return
 	}
 	resp.PlanValue = req.StateValue
 }
@@ -889,7 +894,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
-		if leftOut := leftOutAuthorizedGroups(ctx, rules, req.Config); len(leftOut) > 0 {
+		if inherited := inheritedAuthorizedGroups(ctx, rules, data, req.Config); len(inherited) > 0 {
 			var prior PolicyModel
 			resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 			if resp.Diagnostics.HasError() {
@@ -900,7 +905,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 				resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
 				return
 			}
-			resp.Diagnostics.Append(keepLiveAuthorizedGroups(leftOut, rules, data, prior, live)...)
+			resp.Diagnostics.Append(keepLiveAuthorizedGroups(inherited, rules, data, prior, live)...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
@@ -921,17 +926,25 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// leftOutAuthorizedGroups lists the netbird-ssh rules whose configuration
-// leaves authorized_groups out, so the server's map is what they keep.
-func leftOutAuthorizedGroups(ctx context.Context, rules []api.PolicyRuleUpdate, config tfsdk.Config) []int {
-	var leftOut []int
+// inheritedAuthorizedGroups lists the netbird-ssh rules whose planned
+// authorized_groups is not the map the configuration sets: unknown, or taken
+// from the state because the configuration leaves it out or ignore_changes
+// covers it (the update gets the configuration without ignore_changes). The
+// server's map is what these rules keep.
+func inheritedAuthorizedGroups(ctx context.Context, rules []api.PolicyRuleUpdate, plan PolicyModel, config tfsdk.Config) []int {
+	var inherited []int
 	for i, rule := range rules {
-		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
-		if rule.Protocol == api.PolicyRuleUpdateProtocolNetbirdSsh && authorizedGroupsLeftOut(ctx, config, at) {
-			leftOut = append(leftOut, i)
+		if rule.Protocol != api.PolicyRuleUpdateProtocolNetbirdSsh {
+			continue
+		}
+		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
+		var configured types.Map
+		if config.Raw.IsNull() || config.GetAttribute(ctx, path.Root("rule").AtListIndex(i).AtName("authorized_groups"), &configured).HasError() ||
+			planned.IsUnknown() || configured.IsNull() || !configured.Equal(planned) {
+			inherited = append(inherited, i)
 		}
 	}
-	return leftOut
+	return inherited
 }
 
 // keepLiveAuthorizedGroups makes each listed rule's request carry the live map,
@@ -940,9 +953,9 @@ func leftOutAuthorizedGroups(ctx context.Context, rules []api.PolicyRuleUpdate, 
 // planned one must still be the live one, or a map changed since the plan
 // would be overwritten. Without the live rule, the one with the stored rule ID,
 // nothing says which restrictions to keep, so the update stops.
-func keepLiveAuthorizedGroups(leftOut []int, rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+func keepLiveAuthorizedGroups(inherited []int, rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
-	for _, i := range leftOut {
+	for _, i := range inherited {
 		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
 		id := objectStringAttr(listElementObject(prior.Rules, i), "id")
 		var liveRule *api.PolicyRule
