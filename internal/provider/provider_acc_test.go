@@ -92,7 +92,6 @@ resource "netbird_group" %[1]q {
 func Test_Provider_UnknownManagementURL(t *testing.T) {
 	env := testE2E(t)
 	fallback := newAccountsServer(t, 200, `[]`)
-	t.Setenv("NB_MANAGEMENT_URL", fallback.URL)
 	rName := "tf_" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_group." + rName
 	providerBlock := fmt.Sprintf(`
@@ -117,7 +116,11 @@ resource "netbird_group" %[1]q {
 	}
 	var groupID string
 	resource.Test(t, resource.TestCase{
-		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		PreCheck: func() {
+			testEnsureManagementRunning(t)
+			// After the harness, which points NB_MANAGEMENT_URL at the deployment.
+			t.Setenv("NB_MANAGEMENT_URL", fallback.URL)
+		},
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy: resource.ComposeTestCheckFunc(
 			testCheckGone(testClient().Groups.Get, &groupID), fallbackUnused),
@@ -129,6 +132,7 @@ data "netbird_groups" "all" {
   name = "All"
 }
 `,
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`management_url,\s+token\s+or\s+tenant_account\s+is\s+not\s+known\s+until\s+apply`),
 			},
 			{
