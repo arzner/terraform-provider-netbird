@@ -112,7 +112,6 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 		config    func(*PolicyRuleModel)
 		storedMap *types.Map // the map in the state, when not the default
 		want      func(types.Map) bool
-		wantError string
 	}{
 		"left out, renamed": {
 			want: func(m types.Map) bool { return m.Equal(stored) },
@@ -133,9 +132,18 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 			config: func(r *PolicyRuleModel) { r.Protocol = types.StringUnknown() },
 			want:   types.Map.IsUnknown,
 		},
+		// The update refuses it against the live map; a replacement, planned
+		// first as this update, creates the rule without a map.
 		"left out, source added": {
-			config:    func(r *PolicyRuleModel) { r.Sources = testStringList("g1", "g3") },
-			wantError: "missing: g3",
+			config: func(r *PolicyRuleModel) { r.Sources = testStringList("g1", "g3") },
+			want:   types.Map.IsUnknown,
+		},
+		// The server takes an empty key; one it has is kept, not refused.
+		"left out, stored empty key": {
+			storedMap: ptr(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "": {"admin"}})),
+			want: func(m types.Map) bool {
+				return m.Equal(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "": {"admin"}}))
+			},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -178,12 +186,6 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 					errs = append(errs, d.Summary+": "+d.Detail)
 				}
 			}
-			if tc.wantError != "" {
-				if len(errs) != 1 || !strings.Contains(errs[0], tc.wantError) || !strings.Contains(errs[0], "left out") {
-					t.Fatalf("expected one error with %q that names the left-out map, found %v", tc.wantError, errs)
-				}
-				return
-			}
 			if len(errs) > 0 {
 				t.Fatalf("plan: %v", errs)
 			}
@@ -204,31 +206,54 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 	}
 }
 
-// Test_Policy_Update_keepsLiveAuthorizedGroups drives Update with a plan that
-// leaves authorized_groups unknown, as a plan does where it cannot keep a
-// stored map: the request carries the live map of a netbird-ssh rule.
+// Test_Policy_Update_keepsLiveAuthorizedGroups drives Update for a netbird-ssh
+// rule whose configuration leaves authorized_groups out. A map the plan leaves
+// unknown is sent as the server has it; a planned map is sent only while the
+// server still has it, and nothing is written without the stored rule.
 func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	ctx := context.Background()
+	unknown := types.MapUnknown(types.ListType{ElemType: types.StringType})
 	for name, tc := range map[string]struct {
-		protocol  string
-		sources   []string
-		live      map[string][]string
-		wantGets  int
-		wantSent  map[string][]string
-		wantError string
+		protocol   string
+		sources    []string
+		planned    types.Map
+		configured bool // the configuration sets the planned map
+		liveRuleID string
+		live       map[string][]string
+		wantGets   int
+		wantSent   map[string][]string
+		wantError  string
 	}{
-		"live map sent":     {protocol: "netbird-ssh", live: map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root"}, "g4": {}}},
-		"no live map":       {protocol: "netbird-ssh", wantGets: 1},
-		"protocol tcp":      {protocol: "tcp", live: map[string][]string{"g1": {"root"}}},
-		"source not in map": {protocol: "netbird-ssh", sources: []string{"g1", "g3"}, live: map[string][]string{"g1": {"root"}}, wantGets: 1, wantError: "missing: g3"},
+		"unknown, live map sent": {planned: unknown, live: map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1,
+			wantSent: map[string][]string{"g1": {"root"}, "g4": {}}},
+		"unknown, no live map":  {planned: unknown, wantGets: 1},
+		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: map[string][]string{"g1": {"root"}}},
+		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: map[string][]string{"g1": {"root"}},
+			wantGets: 1, wantError: "missing: g3"},
+		"kept, live unchanged": {planned: testAuthorizedGroups(map[string][]string{"g1": {"admin", "root"}}),
+			live: map[string][]string{"g1": {"root", "admin"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"admin", "root"}}},
+		"kept {}, live restricted since the plan": {planned: testAuthorizedGroups(nil), live: map[string][]string{"g1": {"root"}},
+			wantGets: 1, wantError: "changed on the server after this plan"},
+		"kept, live changed since the plan": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
+			live: map[string][]string{"g1": {"root"}, "g4": {"admin"}}, wantGets: 1, wantError: "changed on the server after this plan"},
+		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: map[string][]string{"g1": {"root"}},
+			wantGets: 1, wantError: "no rule with the stored ID"},
+		"kept, stored rule gone": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), liveRuleID: "other",
+			live: map[string][]string{"g1": {"root"}}, wantGets: 1, wantError: "no rule with the stored ID"},
+		"configured": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), configured: true,
+			live: map[string][]string{"g1": {"admin"}}, wantSent: map[string][]string{"g1": {"root"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
 			var sent []api.PolicyUpdate
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				liveRuleID := tc.liveRuleID
+				if liveRuleID == "" {
+					liveRuleID = "r1"
+				}
 				liveRule := api.PolicyRule{
-					Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true,
+					Id: ptr(liveRuleID), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true,
 					Protocol: api.PolicyRuleProtocolNetbirdSsh,
 					Sources:  &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g2"}},
 				}
@@ -251,7 +276,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 						return &out
 					}
 					live = api.Policy{Id: ptr("p1"), Name: body.Name, Enabled: body.Enabled, Rules: []api.PolicyRule{{
-						Id: ptr("r2"), Name: rule.Name, Action: api.PolicyRuleAction(rule.Action), Enabled: rule.Enabled,
+						Id: ptr("p1"), Name: rule.Name, Action: api.PolicyRuleAction(rule.Action), Enabled: rule.Enabled,
 						Bidirectional: rule.Bidirectional, Protocol: api.PolicyRuleProtocol(rule.Protocol),
 						Sources: groups(rule.Sources), Destinations: groups(rule.Destinations), AuthorizedGroups: rule.AuthorizedGroups,
 					}}}
@@ -267,29 +292,44 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			var sch resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &sch)
 
+			protocol := tc.protocol
+			if protocol == "" {
+				protocol = "netbird-ssh"
+			}
 			sources := tc.sources
 			if sources == nil {
 				sources = []string{"g1"}
 			}
+			rule := func(r *PolicyRuleModel) {
+				r.Id = types.StringUnknown()
+				r.Protocol = types.StringValue(protocol)
+				r.Sources = testStringList(sources...)
+				r.AuthorizedGroups = tc.planned
+			}
 			state := tfsdk.State{Schema: sch.Schema}
 			plan := tfsdk.Plan{Schema: sch.Schema}
 			config := tfsdk.Config{Schema: sch.Schema}
-			prior := testPolicyModel("old", testPolicyRule(t, func(r *PolicyRuleModel) {
-				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+			prior := testPolicyModel("old", testPolicyRule(t, nil))
+			planned := testPolicyModel("new", testPolicyRule(t, rule))
+			configured := testPolicyModel("new", testPolicyRule(t, func(r *PolicyRuleModel) {
+				rule(r)
+				r.Id = types.StringNull()
+				if !tc.configured {
+					r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				}
 			}))
-			planned := testPolicyModel("new", testPolicyRule(t, func(r *PolicyRuleModel) {
-				r.Id = types.StringUnknown()
-				r.Protocol = types.StringValue(tc.protocol)
-				r.Sources = testStringList(sources...)
-				r.AuthorizedGroups = types.MapUnknown(types.ListType{ElemType: types.StringType})
-			}))
+			configured.Id = types.StringNull()
 			if err := diagErr(state.Set(ctx, prior)); err != nil {
 				t.Fatal(err)
 			}
 			if err := diagErr(plan.Set(ctx, planned)); err != nil {
 				t.Fatal(err)
 			}
-			config.Raw = plan.Raw.Copy()
+			state2 := tfsdk.State{Schema: sch.Schema}
+			if err := diagErr(state2.Set(ctx, configured)); err != nil {
+				t.Fatal(err)
+			}
+			config.Raw = state2.Raw
 			resp := resource.UpdateResponse{State: state}
 			r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, &resp)
 			if gets != tc.wantGets {

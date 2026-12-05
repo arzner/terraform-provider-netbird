@@ -701,20 +701,24 @@ func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
 	}
 	sources := fmt.Sprintf("[%q]", source)
 	restricted := map[string][]string{source: {"root"}, destination: {"admin"}}
+	tightened := map[string][]string{source: {"root"}}
 	restrictedValue := knownvalue.MapExact(map[string]knownvalue.Check{
 		source:      knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("root")}),
 		destination: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("admin")}),
 	})
+	tightenedValue := knownvalue.MapExact(map[string]knownvalue.Check{
+		source: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("root")}),
+	})
 	authorizedGroupsPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups")
-	// serverHas checks the map on the server; nil means none.
-	serverHas := func(want map[string][]string) resource.TestCheckFunc {
+	// serverHas checks the name and the map on the server; nil means no map.
+	serverHas := func(name string, want map[string][]string) resource.TestCheckFunc {
 		return func(*terraform.State) error {
 			policy, err := testClient().Policies.Get(context.Background(), createdID)
 			if err != nil {
 				return err
 			}
-			if len(policy.Rules) != 1 {
-				return fmt.Errorf("expected one rule, found %+v", policy.Rules)
+			if policy.Name != name || len(policy.Rules) != 1 {
+				return fmt.Errorf("expected policy %q with one rule, found %q with %+v", name, policy.Name, policy.Rules)
 			}
 			var got map[string][]string
 			if g := policy.Rules[0].AuthorizedGroups; g != nil && len(*g) > 0 {
@@ -775,69 +779,140 @@ func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
-					resource.TestCheckResourceAttr(rNameFull, "name", rName+"-renamed"),
-					serverHas(restricted),
+					serverHas(rName+"-renamed", restricted),
 				),
 			},
 			{
-				// The protocol is known only at apply, so the plan cannot keep
-				// the map; the update sends the map the server has.
-				Config: strings.Replace(config(rName+"-renamed", "netbird-ssh", sources, ""), `"netbird-ssh"`, "terraform_data.protocol.output", 1) + `
-resource "terraform_data" "protocol" {
-  input = "netbird-ssh"
-}`,
+				// The map changes on the server between plan and apply: the
+				// planned map would overwrite it, so the update stops.
+				Config: config(rName+"-second", "netbird-ssh", sources, ""),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{
-						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
-						plancheck.ExpectUnknownValue(rNameFull, authorizedGroupsPath),
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, restrictedValue),
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &tightened }},
 					},
 				},
+				ExpectError: regexp.MustCompile(`changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
+				// Nothing was written; a new plan keeps the changed map.
+				PreConfig: func() {
+					if err := serverHas(rName+"-renamed", tightened)(nil); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: config(rName+"-second", "netbird-ssh", sources, ""),
 				ConfigStateChecks: []statecheck.StateCheck{
-					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, restrictedValue),
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, tightenedValue),
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
-					serverHas(restricted),
+					serverHas(rName+"-second", tightened),
 				),
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 			{
-				// A new source the kept map has no entry for is refused at plan
-				// time, naming the left-out map.
-				Config:      config(rName+"-renamed", "netbird-ssh", fmt.Sprintf("[%q, %q]", source, destination+"x"), ""),
-				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`(?s)missing:\s+` + destination + `x.*left\s+out\s+of\s+the\s+configuration`),
+				// A new source the stored map has no entry for: the plan leaves
+				// the map unknown, and the update refuses it before writing.
+				Config: config(rName+"-second", "netbird-ssh", fmt.Sprintf("[%q, %q]", source, destination), ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectUnknownValue(rNameFull, authorizedGroupsPath)},
+				},
+				ExpectError: regexp.MustCompile(`(?s)missing:\s+` + destination + `.*left\s+out\s+of\s+the\s+configuration`),
 			},
 			{
 				// The server keeps the map only for netbird-ssh: a rule that
 				// moves to tcp drops it, without a plan error.
-				Config:           config(rName+"-renamed", "tcp", sources, ""),
+				PreConfig: func() {
+					if err := serverHas(rName+"-second", tightened)(nil); err != nil {
+						t.Fatalf("the refused update wrote: %v", err)
+					}
+				},
+				Config:           config(rName+"-second", "tcp", sources, ""),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.Null()),
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
-					serverHas(nil),
+					serverHas(rName+"-second", nil),
 				),
 			},
 			{
-				Config: config(rName+"-renamed", "netbird-ssh", sources, fmt.Sprintf(`authorized_groups = { %q = ["root"] }`, source)),
-				Check:  serverHas(map[string][]string{source: {"root"}}),
+				// Back to netbird-ssh with the map left out: nothing is stored, so
+				// the plan leaves the map unknown, and the update sends the map
+				// the server has by then, here one set between plan and apply.
+				Config: config(rName+"-third", "netbird-ssh", sources, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(rNameFull, authorizedGroupsPath),
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) {
+							r.Protocol = api.PolicyRuleUpdateProtocolNetbirdSsh
+							r.AuthorizedGroups = &tightened
+						}},
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, tightenedValue),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					serverHas(rName+"-third", tightened),
+				),
 			},
 			{
 				// An explicit {} still lifts the restrictions.
-				Config: config(rName+"-renamed", "netbird-ssh", sources, "authorized_groups = {}"),
+				Config: config(rName+"-third", "netbird-ssh", sources, "authorized_groups = {}"),
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
-					serverHas(nil),
+					serverHas(rName+"-third", nil),
 				),
 			},
 		},
 	})
+}
+
+// policyRuleChangedOutside changes the rule of a policy through the API, as an
+// administrator would between plan and apply; the rule keeps its ID.
+type policyRuleChangedOutside struct {
+	id     *string
+	change func(*api.PolicyRuleUpdate)
+}
+
+func (c policyRuleChangedOutside) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	policy, err := testClient().Policies.Get(ctx, *c.id)
+	if err != nil {
+		resp.Error = err
+		return
+	}
+	ids := func(groups *[]api.GroupMinimum) *[]string {
+		if groups == nil {
+			return nil
+		}
+		out := []string{}
+		for _, g := range *groups {
+			out = append(out, g.Id)
+		}
+		return &out
+	}
+	req := api.PolicyUpdate{Name: policy.Name, Description: policy.Description, Enabled: policy.Enabled,
+		SourcePostureChecks: &policy.SourcePostureChecks}
+	for _, r := range policy.Rules {
+		rule := api.PolicyRuleUpdate{
+			Id: r.Id, Name: r.Name, Description: r.Description, Action: api.PolicyRuleUpdateAction(r.Action),
+			Bidirectional: r.Bidirectional, Enabled: r.Enabled, Protocol: api.PolicyRuleUpdateProtocol(r.Protocol),
+			Ports: r.Ports, PortRanges: r.PortRanges, AuthorizedGroups: r.AuthorizedGroups,
+			Sources: ids(r.Sources), Destinations: ids(r.Destinations),
+			SourceResource: r.SourceResource, DestinationResource: r.DestinationResource,
+		}
+		c.change(&rule)
+		req.Rules = append(req.Rules, rule)
+	}
+	_, resp.Error = testClient().Policies.Update(ctx, *c.id, api.PutApiPoliciesPolicyIdJSONRequestBody(req))
 }
 
 // Test_Policy_EmptyGroupLists: a rule with sources = [] or destinations = []
