@@ -2351,6 +2351,105 @@ resource "netbird_reverse_proxy_service" %q {
 	})
 }
 
+// Test_ReverseProxyService_ReplacementModeChecks: a replacement deletes the
+// current service before it creates the new one, so a setting the new mode
+// does not take must be refused at plan time, while the current service is
+// still there. A tainted service plans as a replacement, like -replace: a TCP
+// service with proxy_protocol is replaced neither by a UDP nor by an HTTP
+// service, and stays on the server untouched.
+func Test_ReverseProxyService_ReplacementModeChecks(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(mode, port, protocol string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name        = %q
+  domain      = %q
+  mode        = %q
+  %s
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 5001
+    protocol    = %q
+    options = {
+      proxy_protocol = true
+    }
+  }]
+
+  auth = {}
+}`, rName, rName, domain, mode, port, peerID, protocol)
+	}
+	tcp := config("tcp", "listen_port = 15437", "tcp")
+	// The first service is still on the server, as created.
+	untouched := func() {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), firstID)
+		if err != nil {
+			t.Fatalf("expected the TCP service %s to stay after the refused replacement: %v", firstID, err)
+		}
+		if svc.Mode == nil || *svc.Mode != "tcp" || len(svc.Targets) != 1 || svc.Targets[0].Options == nil ||
+			svc.Targets[0].Options.ProxyProtocol == nil || !*svc.Targets[0].Options.ProxyProtocol {
+			t.Fatalf("expected the TCP service with proxy_protocol unchanged, found mode %v targets %+v", svc.Mode, svc.Targets)
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: tcp,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "mode", "tcp"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.options.proxy_protocol", "true"),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "tcp" || len(svc.Targets) != 1 || svc.Targets[0].Options == nil ||
+							svc.Targets[0].Options.ProxyProtocol == nil || !*svc.Targets[0].Options.ProxyProtocol {
+							return fmt.Errorf("expected a TCP service with proxy_protocol, found mode %v targets %+v", svc.Mode, svc.Targets)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// NetBird refuses proxy_protocol on a UDP service.
+				Config:      config("udp", "listen_port = 15437", "udp"),
+				Taint:       []string{rNameFull},
+				ExpectError: regexp.MustCompile(`PROXY protocol needs TCP or TLS`),
+			},
+			{
+				// And on an HTTP service.
+				PreConfig:   untouched,
+				Config:      config("http", "", "http"),
+				Taint:       []string{rNameFull},
+				ExpectError: regexp.MustCompile(`PROXY protocol needs TCP or TLS`),
+			},
+			{
+				// The service is still tainted, so this replaces it with the
+				// same configuration.
+				PreConfig: untouched,
+				Config:    tcp,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: testRecordID(rNameFull, &createdID),
+			},
+		},
+	})
+}
+
 // Test_ReverseProxyService_ImportedAutoPortRename: an imported service holds
 // its auto-assigned port number in the state. A rename that leaves
 // listen_port out, or sets 0 or another port under ignore_changes, keeps both

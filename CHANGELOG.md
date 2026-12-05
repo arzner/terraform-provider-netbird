@@ -107,8 +107,11 @@ it is based on.
   current service before the create fails; on an existing service it is a warning, and the
   update is refused before writing. With `mode` left out, target checks that only the current L4
   mode fails (such as an `access_action` on a target) are warnings too, as a replacement is an
-  HTTP service. Other settings the server refuses only for the new mode (such as `proxy_protocol` on
-  UDP) are not checked before a replacement. `listen_port = 0` (auto-assignment) stays 0 in the
+  HTTP service. The other settings the server refuses for a mode are checked the same way, so a
+  replacement that changes the mode does not delete the current service either: enabled auth
+  (other than `link_auth`), a target count other than one, a target `port` of 0, a target `path`
+  other than `/`, and `skip_tls_verify`, `path_rewrite` or `custom_headers` on a TCP, UDP or TLS
+  service, and `proxy_protocol` on an HTTP or UDP service (#121). `listen_port = 0` (auto-assignment) stays 0 in the
   state, where the assigned port made every apply fail as inconsistent; an import and the data
   source show the assigned port, and an update that does not configure the assigned port itself
   (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's
