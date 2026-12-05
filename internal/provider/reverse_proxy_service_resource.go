@@ -1820,9 +1820,14 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		plan.Private = types.BoolValue(false)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("private"), plan.Private)...)
 	}
-	// A left-out mode on an existing service is the current one, but a
-	// -replace plans against this service first and creates an HTTP one.
-	storedMode := !create && config.Mode.IsNull()
+	// A left-out mode on an existing service is the current one, and so is a
+	// configured one that ignore_changes replaces with it, but a -replace
+	// plans against this service first and creates one with its own mode.
+	var stored types.String
+	if !create {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("mode"), &stored)...)
+	}
+	storedMode := !create && (config.Mode.IsNull() || config.Mode.Equal(stored))
 	if !plan.Mode.IsNull() && !plan.Mode.IsUnknown() && normalMode(plan.Mode) != "http" {
 		// Also on a plan without changes, which is where an imported value
 		// would otherwise pass for one that works.
@@ -1875,6 +1880,12 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	if !mode.IsNull() && !mode.IsUnknown() {
 		modeKnown = normalMode(mode)
 	}
+	// A plan against the current service that checks its stored L4 mode. A
+	// -replace plans against this service first and only then plans the new
+	// one, whose mode may differ, so problems only this mode has are warnings
+	// here; the create plan and, for an in-place update, the server refuse
+	// them before anything is written.
+	storedL4 := storedMode && modeKnown != "" && modeKnown != "http"
 	if modeKnown != "" && modeKnown != "http" && (create || normalMode(state.Mode) == modeKnown) {
 		// The server turns every L4 target on (validateL4Target, v0.83.2
 		// and v0.82.1), so a disabled one would be written enabled. With
@@ -1946,10 +1957,10 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		targetPrivacy, targetProblems, updateOnly = actions.problems(private, modeKnown)
 		resp.Diagnostics.Append(inPlaceOnly(updateOnly)...)
 		hostProblems := targetHostProblems(config.Targets, modeKnown)
-		if storedMode && modeKnown != "" && modeKnown != "http" {
-			// Checked against the current L4 mode, which a replacement
-			// with mode left out does not have: a problem an HTTP service
-			// has too stays an error, the others are warnings.
+		if storedL4 {
+			// Checked against the current L4 mode, which a replacement may
+			// not have: a problem an HTTP service has too stays an error
+			// (every L4 mode checks targets alike), the others are warnings.
 			_, httpTargetProblems, _ := actions.problems(private, "http")
 			targetProblems = currentModeOnly(targetProblems, httpTargetProblems)
 			hostProblems = currentModeOnly(hostProblems, targetHostProblems(config.Targets, "http"))
@@ -2000,6 +2011,10 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		mode = types.StringValue(modeKnown) // "" is HTTP
 	}
 	problems := privateServiceProblems(mode, plan.AccessGroups, plan.Auth, checkBlank)
+	if storedL4 {
+		// The new service of a -replace may be HTTP, which can be private.
+		problems = currentModeOnly(problems, privateServiceProblems(types.StringValue("http"), plan.AccessGroups, plan.Auth, checkBlank))
+	}
 	problems.Append(targetPrivacy...)
 	// The hint covers errors that come from the service being private, not
 	// the ones that public would leave in place.
@@ -2532,9 +2547,10 @@ func inPlaceOnly(errs diag.Diagnostics) diag.Diagnostics {
 }
 
 // currentModeOnly turns diagnostics found against the current service's mode
-// into warnings: the configuration leaves the mode out, so an in-place update
-// keeps that mode, but a -replace creates an HTTP service and checks its
-// targets at its own create plan. asHTTP is the same check against an HTTP
+// into warnings: an in-place update keeps that mode, but the new service of a
+// -replace may have another one (HTTP when the configuration leaves the mode
+// out, the configured one when ignore_changes shows the stored one here) and
+// is checked at its own create plan. asHTTP is the same check against an HTTP
 // service: a diagnostic in both is kept as it is. Problems only the HTTP
 // check finds are left to the replacement's create plan, whose targets
 // can differ from this plan's (ignore_changes), and to the server.
@@ -2550,7 +2566,7 @@ func currentModeOnly(diags, asHTTP diag.Diagnostics) diag.Diagnostics {
 		if d.Severity() == diag.SeverityError {
 			detail += " and is refused before changing anything"
 		}
-		detail += "; a replacement with mode left out is an HTTP service and checks its targets at its create plan."
+		detail += "; a replacement checks the new service against its own mode at its create plan, and one with mode left out is an HTTP service."
 		if wp, ok := d.(diag.DiagnosticWithPath); ok {
 			out.AddAttributeWarning(wp.Path(), d.Summary(), detail)
 		} else {

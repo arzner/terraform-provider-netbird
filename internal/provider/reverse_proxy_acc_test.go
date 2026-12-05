@@ -2450,6 +2450,103 @@ resource "netbird_reverse_proxy_service" %q {
 	})
 }
 
+// Test_ReverseProxyService_ReplaceTriggeredModeChange: a replacement through
+// replace_triggered_by (as -replace) plans against the current service first,
+// with ignore_changes applied, and only then plans the new service. A TCP
+// service with ignore_changes = [mode] is replaced by an HTTP service that
+// blocks "/": the first pass checks the stored TCP mode and only warns about
+// the access action, so the replacement goes ahead.
+func Test_ReverseProxyService_ReplaceTriggeredModeChange(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(mode, port, protocol, action string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[2]q
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = %[3]q
+  mode   = %[2]q
+  %[4]s
+
+  targets = [{
+    target_id   = %[5]q
+    target_type = "peer"
+    port        = 8080
+    protocol    = %[6]q
+    %[7]s
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [mode]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, mode, domain, port, peerID, protocol, action)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("tcp", "listen_port = 15438", "tcp", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "mode", "tcp"),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "tcp" || svc.ListenPort == nil || *svc.ListenPort != 15438 {
+							return fmt.Errorf("expected a TCP service on port 15438, found mode %v port %v", svc.Mode, svc.ListenPort)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// The trigger changes with the mode, so the service is replaced.
+				Config: config("http", "", "http", `access_action = "block"`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "mode", "http"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.access_action", "block"),
+					testCheckGone(testClient().ReverseProxyServices.Get, &firstID),
+					func(*terraform.State) error {
+						if createdID == firstID {
+							return fmt.Errorf("expected a new service, found the ID %s kept", createdID)
+						}
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "http" || len(svc.Targets) != 1 || svc.Targets[0].AccessAction == nil ||
+							*svc.Targets[0].AccessAction != "block" {
+							return fmt.Errorf("expected an HTTP service blocking its target, found mode %v targets %+v", svc.Mode, svc.Targets)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_ImportedAutoPortRename: an imported service holds
 // its auto-assigned port number in the state. A rename that leaves
 // listen_port out, or sets 0 or another port under ignore_changes, keeps both

@@ -235,5 +235,78 @@ func Test_reverseProxyService_replacementPlanChecksModeSettings(t *testing.T) {
 		if tc.want == diag.SeverityError && len(resp.Diagnostics.Errors()) != 1 {
 			t.Errorf("%s: expected exactly one error, found %v", name, resp.Diagnostics)
 		}
+		if tc.want == diag.SeverityWarning && resp.Diagnostics.HasError() {
+			t.Errorf("%s: expected no error, which would stop a -replace before its create plan, found %v", name, resp.Diagnostics)
+		}
+	}
+}
+
+// A -replace (or replace_triggered_by) plans against the current service
+// first, with ignore_changes applied to the configuration, and then plans the
+// new service from the configuration as written (Terraform v1.17:
+// NodeAbstractResourceInstance.plan). A TCP service with ignore_changes =
+// [mode] replaced by an HTTP service that blocks "/" passes both: the first
+// pass sees the stored mode and only warns about the access action.
+func Test_reverseProxyService_replacePlansWithIgnoredMode(t *testing.T) {
+	ctx := context.Background()
+	r := &ReverseProxyService{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	target := func(protocol, action string) tftypes.Value {
+		v, err := modeTargets(modeTarget(func(a, _ map[string]attr.Value) {
+			a["protocol"] = types.StringValue(protocol)
+			a["port"] = types.Int64Value(8080)
+			if action != "" {
+				a["access_action"] = types.StringValue(action)
+			}
+		})).ToTerraformValue(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	auth, err := modeAuth(nil).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode string, port any, targets tftypes.Value) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "s1")
+		values["name"] = tftypes.NewValue(tftypes.String, "svc")
+		values["domain"] = tftypes.NewValue(tftypes.String, "svc.example")
+		values["mode"] = tftypes.NewValue(tftypes.String, mode)
+		values["listen_port"] = tftypes.NewValue(tftypes.Number, port)
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		values["private"] = tftypes.NewValue(tftypes.Bool, false)
+		values["targets"] = targets
+		values["auth"] = auth
+		return tftypes.NewValue(typ, values)
+	}
+	state := build("tcp", 15437, target("tcp", "inherit"))
+	written := build("http", nil, target("http", "block"))
+	ignored := build("tcp", nil, target("http", "block"))
+	for name, tc := range map[string]struct {
+		state, config tftypes.Value
+	}{
+		"against the current service": {state, ignored},
+		"the new service":             {tftypes.NewValue(typ, nil), written},
+	} {
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: tc.config},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tc.config},
+			State:  tfsdk.State{Schema: sch.Schema, Raw: tc.state},
+		}
+		resp := resource.ModifyPlanResponse{Plan: req.Plan}
+		r.ModifyPlan(ctx, req, &resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("%s: expected the replacement to plan, found %v", name, resp.Diagnostics)
+		}
 	}
 }
