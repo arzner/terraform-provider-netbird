@@ -989,6 +989,115 @@ func Test_Policy_AuthorizedGroupsIgnoredMap(t *testing.T) {
 	})
 }
 
+// Test_Policy_AuthorizedGroupsIgnoredKeys: the update checks the server
+// against the stored map, not the plan. With ignore_changes on the map and
+// {} in the configuration, the plan holds the stored {} as configured; a
+// restriction made on the server after the plan stops the update. With
+// ignore_changes on one key, the plan keeps that key's stored users and
+// changes another key; the server still has the stored map, so the change
+// is sent.
+func Test_Policy_AuthorizedGroupsIgnoredKeys(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	source, destination := e2eGroupNotAllID(), e2eGroupAllID()
+	config := func(name, groups, ignore string) string {
+		lifecycle := ""
+		if ignore != "" {
+			lifecycle = fmt.Sprintf(`
+
+  lifecycle {
+    ignore_changes = [%s]
+  }`, ignore)
+		}
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name              = %q
+    action            = "accept"
+    bidirectional     = false
+    enabled           = true
+    protocol          = "netbird-ssh"
+    sources           = [%q]
+    destinations      = [%q]
+    authorized_groups = %s
+  }%s
+}`, rName, name, rName, source, destination, groups, lifecycle)
+	}
+	ignoreMap := "rule[0].authorized_groups"
+	ignoreSource := fmt.Sprintf("rule[0].authorized_groups[%q]", source)
+	restricted := map[string][]string{source: {"root"}}
+	edited := map[string][]string{source: {"root"}, destination: {"admin"}}
+	authorizedGroupsPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups")
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// {} is stored as configured.
+				Config: config(rName, "{}", ""),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testPolicyServerHas(&createdID, rName, nil),
+				),
+			},
+			{
+				// Configuration, state and plan all hold {}; the rule is
+				// restricted on the server between plan and apply, so the
+				// rename stops instead of lifting the restriction.
+				Config: config(rName+"-renamed", "{}", ignoreMap),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &restricted }},
+					},
+				},
+				ExpectError: regexp.MustCompile(`changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
+				// Nothing was written; a new plan keeps the restriction.
+				PreConfig: func() {
+					if err := testPolicyServerHas(&createdID, rName, restricted)(nil); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: config(rName+"-renamed", "{}", ignoreMap),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					testPolicyServerHas(&createdID, rName+"-renamed", restricted),
+				),
+			},
+			{
+				// The source's key is ignored (the configuration names other
+				// users) and another key is added: the plan keeps the stored
+				// users and adds the key, and the update sends both.
+				Config: config(rName+"-renamed", fmt.Sprintf(`{ %q = ["other"], %q = ["admin"] }`, source, destination), ignoreSource),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{
+							source:      knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("root")}),
+							destination: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("admin")}),
+						})),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					testPolicyServerHas(&createdID, rName+"-renamed", edited),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // testPolicyServerHas checks the name of a one-rule policy and its rule's
 // authorized_groups on the server, users in any order; nil means no map.
 func testPolicyServerHas(id *string, name string, want map[string][]string) resource.TestCheckFunc {

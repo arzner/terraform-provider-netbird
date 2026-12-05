@@ -894,7 +894,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
-		if inherited := inheritedAuthorizedGroups(ctx, rules, data, req.Config); len(inherited) > 0 {
+		if ssh := netbirdSSHRules(rules); len(ssh) > 0 {
 			var prior PolicyModel
 			resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 			if resp.Diagnostics.HasError() {
@@ -905,7 +905,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 				resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
 				return
 			}
-			resp.Diagnostics.Append(keepLiveAuthorizedGroups(inherited, rules, data, prior, live)...)
+			resp.Diagnostics.Append(keepLiveAuthorizedGroups(ssh, rules, data, prior, live)...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
@@ -926,38 +926,31 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// inheritedAuthorizedGroups lists the netbird-ssh rules whose planned
-// authorized_groups is not the map the configuration sets: unknown, or taken
-// from the state because the configuration leaves it out or ignore_changes
-// covers it (the update gets the configuration without ignore_changes). The
-// server's map is what these rules keep.
-func inheritedAuthorizedGroups(ctx context.Context, rules []api.PolicyRuleUpdate, plan PolicyModel, config tfsdk.Config) []int {
-	var inherited []int
+// netbirdSSHRules lists the rules the update sends as netbird-ssh, the only
+// protocol the server keeps authorized_groups for.
+func netbirdSSHRules(rules []api.PolicyRuleUpdate) []int {
+	var ssh []int
 	for i, rule := range rules {
-		if rule.Protocol != api.PolicyRuleUpdateProtocolNetbirdSsh {
-			continue
-		}
-		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
-		var configured types.Map
-		if config.Raw.IsNull() || config.GetAttribute(ctx, path.Root("rule").AtListIndex(i).AtName("authorized_groups"), &configured).HasError() ||
-			planned.IsUnknown() || configured.IsNull() || !configured.Equal(planned) {
-			inherited = append(inherited, i)
+		if rule.Protocol == api.PolicyRuleUpdateProtocolNetbirdSsh {
+			ssh = append(ssh, i)
 		}
 	}
-	return inherited
+	return ssh
 }
 
-// keepLiveAuthorizedGroups makes each listed rule's request carry the live map,
-// so the update, which replaces the rule, keeps the SSH restrictions instead of
-// lifting them. A map the plan leaves unknown is taken from the live rule; a
-// planned one must still be the live one, or a map changed since the plan
-// would be overwritten. Without the live rule, the one with the stored rule ID,
-// nothing says which restrictions to keep, so the update stops.
-func keepLiveAuthorizedGroups(inherited []int, rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+// keepLiveAuthorizedGroups checks the listed rules against the live ones
+// before the update, which replaces each rule with what the request carries.
+// The live rule is the one with the stored rule ID; without it, nothing says
+// which SSH restrictions the rule has, so the update stops. A map the plan
+// leaves unknown is sent as the live one. A planned map is sent as planned
+// while the live map is still the stored one the plan was made from; a live
+// map changed since would be overwritten, so the update stops.
+func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
-	for _, i := range inherited {
+	for _, i := range ssh {
 		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
-		id := objectStringAttr(listElementObject(prior.Rules, i), "id")
+		priorRule := listElementObject(prior.Rules, i)
+		id := objectStringAttr(priorRule, "id")
 		var liveRule *api.PolicyRule
 		for j := range live.Rules {
 			if l := &live.Rules[j]; l.Id != nil && !id.IsNull() && !id.IsUnknown() && *l.Id == id.ValueString() {
@@ -976,7 +969,8 @@ func keepLiveAuthorizedGroups(inherited []int, rules []api.PolicyRuleUpdate, pla
 		}
 		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if !planned.IsUnknown() {
-			if !sameAuthorizedGroups(planned, liveGroups) {
+			stored, _ := priorRule.Attributes()["authorized_groups"].(types.Map)
+			if !sameAuthorizedGroups(stored, liveGroups) {
 				diags.AddAttributeError(at, "Policy rule changed after the plan",
 					"The rule's authorized_groups changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.")
 			}
@@ -1005,11 +999,14 @@ func keepLiveAuthorizedGroups(inherited []int, rules []api.PolicyRuleUpdate, pla
 	return diags
 }
 
-// sameAuthorizedGroups reports whether a planned map grants what the live one
+// sameAuthorizedGroups reports whether a stored map grants what the live one
 // does: the same groups, each with the same users in any order. A null or
 // empty map is no map.
-func sameAuthorizedGroups(planned types.Map, live map[string][]string) bool {
-	entries := planned.Elements()
+func sameAuthorizedGroups(stored types.Map, live map[string][]string) bool {
+	if stored.IsUnknown() {
+		return false
+	}
+	entries := stored.Elements()
 	if len(entries) != len(live) {
 		return false
 	}

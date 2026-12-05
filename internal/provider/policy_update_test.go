@@ -225,9 +225,11 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	ctx := context.Background()
 	unknown := types.MapUnknown(types.ListType{ElemType: types.StringType})
+	root := map[string][]string{"g1": {"root"}}
 	for name, tc := range map[string]struct {
 		protocol   string
 		sources    []string
+		stored     map[string][]string // the map in the state; nil stores none
 		planned    types.Map
 		config     *types.Map // the map the configuration sets; nil leaves it out
 		liveRuleID string
@@ -239,31 +241,45 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"unknown, live map sent": {planned: unknown, live: map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1,
 			wantSent: map[string][]string{"g1": {"root"}, "g4": {}}},
 		"unknown, no live map":  {planned: unknown, wantGets: 1},
-		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: map[string][]string{"g1": {"root"}}},
-		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: map[string][]string{"g1": {"root"}},
+		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: root},
+		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: root,
 			wantGets: 1, wantError: "missing: g3"},
-		"kept, live unchanged": {planned: testAuthorizedGroups(map[string][]string{"g1": {"admin", "root"}}),
-			live: map[string][]string{"g1": {"root", "admin"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"admin", "root"}}},
-		"kept {}, live restricted since the plan": {planned: testAuthorizedGroups(nil), live: map[string][]string{"g1": {"root"}},
-			wantGets: 1, wantError: "changed on the server after this plan"},
-		"kept, live changed since the plan": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
-			live: map[string][]string{"g1": {"root"}, "g4": {"admin"}}, wantGets: 1, wantError: "changed on the server after this plan"},
-		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: map[string][]string{"g1": {"root"}},
+		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: root,
 			wantGets: 1, wantError: "no rule with the stored ID"},
-		"kept, stored rule gone": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), liveRuleID: "other",
-			live: map[string][]string{"g1": {"root"}}, wantGets: 1, wantError: "no rule with the stored ID"},
-		"configured": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"root"}})),
-			live: map[string][]string{"g1": {"admin"}}, wantSent: map[string][]string{"g1": {"root"}}},
+		"kept, live unchanged": {stored: map[string][]string{"g1": {"admin", "root"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"admin", "root"}}),
+			live: map[string][]string{"g1": {"root", "admin"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"admin", "root"}}},
+		"kept {}, live restricted since the plan": {stored: map[string][]string{}, planned: testAuthorizedGroups(nil), live: root,
+			wantGets: 1, wantError: "changed on the server after this plan"},
+		"kept, live changed since the plan": {stored: root, planned: testAuthorizedGroups(root),
+			live: map[string][]string{"g1": {"root"}, "g4": {"admin"}}, wantGets: 1, wantError: "changed on the server after this plan"},
+		"kept, stored rule gone": {stored: root, planned: testAuthorizedGroups(root), liveRuleID: "other",
+			live: root, wantGets: 1, wantError: "no rule with the stored ID"},
+		// A configured map is checked against the server too: the plan is
+		// made from the stored map.
+		"configured, live unchanged": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
+			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"admin"}}, wantGets: 1, wantSent: root},
+		"configured, live changed since the plan": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
+			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"ops"}}, wantGets: 1, wantError: "changed on the server after this plan"},
 		// With ignore_changes on the map, the plan holds the stored map (or
 		// unknown, with none stored) while the update gets the configured one.
 		"ignored, unknown": {planned: unknown, config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
-			live: map[string][]string{"g1": {"root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root"}}},
-		"ignored, stored map, live unchanged": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
-			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
-			live:   map[string][]string{"g1": {"root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root"}}},
-		"ignored, stored map, live changed since the plan": {planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
+			live: root, wantGets: 1, wantSent: root},
+		"ignored, stored map, live unchanged": {stored: root, planned: testAuthorizedGroups(root),
+			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})), live: root, wantGets: 1, wantSent: root},
+		"ignored, stored map, live changed since the plan": {stored: root, planned: testAuthorizedGroups(root),
 			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
 			live:   map[string][]string{"g1": {"root"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed on the server after this plan"},
+		// The configuration equals the plan, both {} as stored, and the
+		// server is restricted after the plan.
+		"ignored {}, live restricted since the plan": {stored: map[string][]string{}, planned: testAuthorizedGroups(nil),
+			config: ptr(testAuthorizedGroups(nil)), live: root, wantGets: 1, wantError: "changed on the server after this plan"},
+		// ignore_changes on g1, g4 changed: the plan keeps g1 and changes g4,
+		// and the server still has the stored map.
+		"one key ignored, another changed": {stored: map[string][]string{"g1": {"root"}, "g4": {"ops"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "g4": {"admin"}}),
+			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"other"}, "g4": {"admin"}})),
+			live:    map[string][]string{"g1": {"root"}, "g4": {"ops"}}, wantGets: 1,
+			wantSent: map[string][]string{"g1": {"root"}, "g4": {"admin"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
@@ -331,7 +347,12 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			state := tfsdk.State{Schema: sch.Schema}
 			plan := tfsdk.Plan{Schema: sch.Schema}
 			config := tfsdk.Config{Schema: sch.Schema}
-			prior := testPolicyModel("old", testPolicyRule(t, nil))
+			prior := testPolicyModel("old", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				if tc.stored != nil {
+					r.AuthorizedGroups = testAuthorizedGroups(tc.stored)
+				}
+			}))
 			planned := testPolicyModel("new", testPolicyRule(t, rule))
 			configured := testPolicyModel("new", testPolicyRule(t, func(r *PolicyRuleModel) {
 				rule(r)
