@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -163,5 +164,41 @@ func unsetProviderEnv(t *testing.T) {
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A refresh during such a plan keeps the object in state and reports why: an
+// error some reads take for a missing object would drop it from state while
+// it stays on the server.
+func TestConfigure_unknownConfigResourceReadKeepsState(t *testing.T) {
+	unsetProviderEnv(t)
+	resp := configureProvider(t, map[string]tftypes.Value{"management_url": unknownString, "token": str("t")})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Configure failed: %s", diagText(resp.Diagnostics))
+	}
+
+	r := &Group{}
+	var configureResp resource.ConfigureResponse
+	r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: resp.ResourceData}, &configureResp)
+	if configureResp.Diagnostics.HasError() {
+		t.Fatalf("configure the resource: %s", diagText(configureResp.Diagnostics))
+	}
+	var schemaResp resource.SchemaResponse
+	r.Schema(context.Background(), resource.SchemaRequest{}, &schemaResp)
+	attrs := map[string]tftypes.Value{}
+	for name, attr := range schemaResp.Schema.Attributes {
+		attrs[name] = tftypes.NewValue(attr.GetType().TerraformType(context.Background()), nil)
+	}
+	attrs["id"] = str("group-1")
+	attrs["name"] = str("group")
+	prior := tftypes.NewValue(schemaResp.Schema.Type().TerraformType(context.Background()), attrs)
+	readResp := resource.ReadResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior}}
+	r.Read(context.Background(), resource.ReadRequest{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior}}, &readResp)
+
+	if got, want := diagText(readResp.Diagnostics), errProviderConfigUnknown.Error(); !strings.Contains(got, want) {
+		t.Errorf("read diagnostics %q do not contain %q", got, want)
+	}
+	if !readResp.State.Raw.Equal(prior) {
+		t.Errorf("the read changed the state to %v, want the prior state kept", readResp.State.Raw)
 	}
 }
