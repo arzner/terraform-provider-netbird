@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 func Test_Policy_Create_Groups(t *testing.T) {
@@ -666,6 +667,174 @@ func Test_Policy_AuthorizedGroupsIgnoredProtocol(t *testing.T) {
 				Config:      config("netbird-ssh", fmt.Sprintf(`authorized_groups = { %q = ["root"] }`, e2eGroupNotAllID())),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`authorized_groups needs netbird-ssh`),
+			},
+		},
+	})
+}
+
+// Test_Policy_AuthorizedGroupsLeftOut: an imported netbird-ssh policy whose
+// configuration leaves authorized_groups out keeps the map the server has
+// when it is updated. The update replaces the rule, and a request without the
+// map would lift the SSH restrictions; an explicit {} still lifts them.
+func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	source, destination := e2eGroupNotAllID(), e2eGroupAllID()
+	config := func(name, protocol, sources, groups string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name          = %q
+    action        = "accept"
+    bidirectional = false
+    enabled       = true
+    protocol      = %q
+    sources       = %s
+    destinations  = [%q]
+    %s
+  }
+}`, rName, name, rName, protocol, sources, destination, groups)
+	}
+	sources := fmt.Sprintf("[%q]", source)
+	restricted := map[string][]string{source: {"root"}, destination: {"admin"}}
+	restrictedValue := knownvalue.MapExact(map[string]knownvalue.Check{
+		source:      knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("root")}),
+		destination: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("admin")}),
+	})
+	authorizedGroupsPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups")
+	// serverHas checks the map on the server; nil means none.
+	serverHas := func(want map[string][]string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			policy, err := testClient().Policies.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if len(policy.Rules) != 1 {
+				return fmt.Errorf("expected one rule, found %+v", policy.Rules)
+			}
+			var got map[string][]string
+			if g := policy.Rules[0].AuthorizedGroups; g != nil && len(*g) > 0 {
+				got = *g
+			}
+			if len(got) != len(want) {
+				return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
+			}
+			for k, users := range want {
+				if !slices.Equal(got[k], users) {
+					return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
+				}
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// The policy is created outside Terraform and imported.
+				PreConfig: func() {
+					policy, err := testClient().Policies.Create(context.Background(), api.PostApiPoliciesJSONRequestBody{
+						Name: rName, Enabled: true,
+						Rules: []api.PolicyRuleUpdate{{
+							Name: rName, Action: api.PolicyRuleUpdateActionAccept, Enabled: true,
+							Protocol:         api.PolicyRuleUpdateProtocolNetbirdSsh,
+							Sources:          &[]string{source},
+							Destinations:     &[]string{destination},
+							AuthorizedGroups: &restricted,
+						}},
+					})
+					if err != nil {
+						t.Fatalf("could not create the policy to import: %v", err)
+					}
+					createdID = *policy.Id
+				},
+				Config:             config(rName, "netbird-ssh", sources, ""),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+			},
+			{
+				// Only the name changes: the plan keeps the map, and the server
+				// still has it after the update.
+				Config: config(rName+"-renamed", "netbird-ssh", sources, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, restrictedValue),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, restrictedValue),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "name", rName+"-renamed"),
+					serverHas(restricted),
+				),
+			},
+			{
+				// The protocol is known only at apply, so the plan cannot keep
+				// the map; the update sends the map the server has.
+				Config: strings.Replace(config(rName+"-renamed", "netbird-ssh", sources, ""), `"netbird-ssh"`, "terraform_data.protocol.output", 1) + `
+resource "terraform_data" "protocol" {
+  input = "netbird-ssh"
+}`,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(rNameFull, authorizedGroupsPath),
+					},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, restrictedValue),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					serverHas(restricted),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// A new source the kept map has no entry for is refused at plan
+				// time, naming the left-out map.
+				Config:      config(rName+"-renamed", "netbird-ssh", fmt.Sprintf("[%q, %q]", source, destination+"x"), ""),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)missing:\s+` + destination + `x.*left\s+out\s+of\s+the\s+configuration`),
+			},
+			{
+				// The server keeps the map only for netbird-ssh: a rule that
+				// moves to tcp drops it, without a plan error.
+				Config:           config(rName+"-renamed", "tcp", sources, ""),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.Null()),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					serverHas(nil),
+				),
+			},
+			{
+				Config: config(rName+"-renamed", "netbird-ssh", sources, fmt.Sprintf(`authorized_groups = { %q = ["root"] }`, source)),
+				Check:  serverHas(map[string][]string{source: {"root"}}),
+			},
+			{
+				// An explicit {} still lifts the restrictions.
+				Config: config(rName+"-renamed", "netbird-ssh", sources, "authorized_groups = {}"),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					serverHas(nil),
+				),
 			},
 		},
 	})

@@ -95,6 +95,12 @@ it is based on.
 
 ### Fixed
 
+- `netbird_policy`: an update of a `netbird-ssh` rule whose configuration leaves `authorized_groups`
+  out (for example after an import) keeps the rule's SSH restrictions. The update replaces the
+  rule, and the request carried no map, so the server stored none and every active NetBird user
+  could log in as any local user. The plan now keeps the stored map; when it cannot (the protocol
+  is known only at apply), the update sends the map the server has. A new source the kept map has
+  no entry for is a plan error, and `authorized_groups = {}` still lifts the restrictions (#118).
 - `netbird_reverse_proxy_service`: a TCP, UDP or TLS service whose configuration leaves `mode` out
   (for example after an import) can be updated in place again; the stored mode is kept in the plan
   and sent, where a request without one was validated as a change to HTTP and refused; a TLS

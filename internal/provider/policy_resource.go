@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -99,8 +101,8 @@ func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfig
 }
 
 // checkAuthorizedSources reports the known sources a non-empty
-// authorized_groups has no entry for.
-func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path) diag.Diagnostics {
+// authorized_groups has no entry for; hint, when set, ends the message.
+func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path, hint string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	groups, _ := attrs["authorized_groups"].(types.Map)
 	sources, _ := attrs["sources"].(types.List)
@@ -115,7 +117,8 @@ func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path) diag.Diag
 	}
 	if missing := sourcesWithoutAuthorizedUsers(&known, groups); len(missing) > 0 {
 		diags.AddAttributeError(at, "authorized_groups incomplete",
-			fmt.Sprintf("The server needs an entry for every group in sources when authorized_groups is set; missing: %s.", strings.Join(missing, ", ")))
+			strings.TrimSpace(fmt.Sprintf("The server needs an entry for every group in sources when authorized_groups is set; missing: %s. %s",
+				strings.Join(missing, ", "), hint)))
 	}
 	return diags
 }
@@ -158,8 +161,55 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 		}
 		// With the protocol not known yet, only netbird-ssh can take the
 		// map, so the source entries are checked already.
-		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
+		var hint string
+		if authorizedGroupsLeftOut(ctx, req.Config, at) {
+			hint = keptAuthorizedGroupsHint
+		}
+		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at, hint)...)
 	}
+}
+
+const keptAuthorizedGroupsHint = "authorized_groups is left out of the configuration, so the rule keeps the map it has; set it to cover every source, or to {} to lift the restrictions."
+
+// authorizedGroupsLeftOut reports whether the configuration leaves the map at
+// this path out.
+func authorizedGroupsLeftOut(ctx context.Context, config tfsdk.Config, at path.Path) bool {
+	if config.Raw.IsNull() {
+		return false
+	}
+	var groups types.Map
+	if d := config.GetAttribute(ctx, at, &groups); d.HasError() {
+		return false
+	}
+	return groups.IsNull()
+}
+
+// keepStoredAuthorizedGroups plans a left-out authorized_groups of a rule that
+// stays netbird-ssh as the stored map. The update replaces the rule, and a
+// request without the map lifts the SSH restrictions of the rule.
+type keepStoredAuthorizedGroups struct{}
+
+func (keepStoredAuthorizedGroups) Description(context.Context) string {
+	return "Keeps the stored map while the configuration leaves it out and the rule stays netbird-ssh."
+}
+
+func (m keepStoredAuthorizedGroups) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (keepStoredAuthorizedGroups) PlanModifyMap(ctx context.Context, req planmodifier.MapRequest, resp *planmodifier.MapResponse) {
+	if req.State.Raw.IsNull() || !req.ConfigValue.IsNull() || !req.PlanValue.IsUnknown() ||
+		req.StateValue.IsNull() || req.StateValue.IsUnknown() {
+		return
+	}
+	// The server keeps a map only on netbird-ssh rules; a rule that moves to
+	// another protocol drops it. An unknown protocol is left to the update.
+	var protocol types.String
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, req.Path.ParentPath().AtName("protocol"), &protocol)...)
+	if protocol.IsUnknown() || protocol.ValueString() != string(api.PolicyRuleProtocolNetbirdSsh) {
+		return
+	}
+	resp.PlanValue = req.StateValue
 }
 
 const portStringRegex = "^([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
@@ -371,13 +421,14 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Not set or empty, every active NetBird user (not only those in `sources`) may log in as any local user. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
 							// An empty key matches no group, and a peer reads a map
 							// without groups as no restriction at all.
-							Validators: []validator.Map{mapvalidator.KeysAre(stringvalidator.LengthAtLeast(1))},
+							Validators:    []validator.Map{mapvalidator.KeysAre(stringvalidator.LengthAtLeast(1))},
+							PlanModifiers: []planmodifier.Map{keepStoredAuthorizedGroups{}},
 						},
 					},
 				},
@@ -822,6 +873,22 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
+		if len(unknownAuthorizedGroups(rules, data)) > 0 {
+			var prior PolicyModel
+			resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
+			if getErr != nil {
+				resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
+				return
+			}
+			resp.Diagnostics.Append(keepLiveAuthorizedGroups(rules, data, prior, live)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+		}
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
 	}
 	if err != nil {
@@ -836,6 +903,56 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// unknownAuthorizedGroups lists the netbird-ssh rules whose plan leaves
+// authorized_groups unknown: the plan could not keep a stored map for them.
+func unknownAuthorizedGroups(rules []api.PolicyRuleUpdate, plan PolicyModel) []int {
+	var unknown []int
+	for i, rule := range rules {
+		groups, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
+		if groups.IsUnknown() && rule.Protocol == api.PolicyRuleUpdateProtocolNetbirdSsh {
+			unknown = append(unknown, i)
+		}
+	}
+	return unknown
+}
+
+// keepLiveAuthorizedGroups sends the live map of each rule whose plan leaves
+// authorized_groups unknown, so the update, which replaces the rule, keeps the
+// SSH restrictions instead of lifting them. The live rule is the one with the
+// stored rule ID.
+func keepLiveAuthorizedGroups(rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for _, i := range unknownAuthorizedGroups(rules, plan) {
+		id := objectStringAttr(listElementObject(prior.Rules, i), "id")
+		if id.IsNull() || id.IsUnknown() {
+			continue
+		}
+		for _, l := range live.Rules {
+			if l.Id == nil || *l.Id != id.ValueString() || l.AuthorizedGroups == nil || len(*l.AuthorizedGroups) == 0 {
+				continue
+			}
+			var missing []string
+			if rules[i].Sources != nil {
+				for _, s := range *rules[i].Sources {
+					if _, ok := (*l.AuthorizedGroups)[s]; !ok {
+						missing = append(missing, s)
+					}
+				}
+			}
+			if len(missing) > 0 {
+				diags.AddAttributeError(path.Root("rule").AtListIndex(i).AtName("authorized_groups"), "authorized_groups incomplete",
+					fmt.Sprintf("The server needs an entry for every group in sources when authorized_groups is set; missing: %s. %s Nothing was changed.",
+						strings.Join(missing, ", "), keptAuthorizedGroupsHint))
+				break
+			}
+			kept := maps.Clone(*l.AuthorizedGroups)
+			rules[i].AuthorizedGroups = &kept
+			break
+		}
+	}
+	return diags
 }
 
 func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
