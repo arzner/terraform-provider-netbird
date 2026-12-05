@@ -49,8 +49,8 @@ func (s *accountsServer) seen() []string {
 }
 
 // configureProvider runs the provider's Configure with the given provider
-// block values; a missing key is null.
-func configureProvider(t *testing.T, values map[string]tftypes.Value) provider.ConfigureResponse {
+// block values; a missing key is null. The options change the request.
+func configureProvider(t *testing.T, values map[string]tftypes.Value, opts ...func(*provider.ConfigureRequest)) provider.ConfigureResponse {
 	t.Helper()
 	p := New("test")()
 	var schemaResp provider.SchemaResponse
@@ -71,6 +71,9 @@ func configureProvider(t *testing.T, values map[string]tftypes.Value) provider.C
 			Raw:    tftypes.NewValue(schemaResp.Schema.Type().TerraformType(context.Background()), attrs),
 			Schema: schemaResp.Schema,
 		},
+	}
+	for _, opt := range opts {
+		opt(&req)
 	}
 	var resp provider.ConfigureResponse
 	p.Configure(context.Background(), req, &resp)

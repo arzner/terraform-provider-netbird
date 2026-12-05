@@ -72,3 +72,18 @@ func (b *boundedBody) Close() error {
 	b.closed = true
 	return b.body.Close()
 }
+
+// errProviderConfigUnknown is what every request returns while a provider value
+// that decides where requests go or what they carry is known only at apply.
+var errProviderConfigUnknown = errors.New("management_url, token or tenant_account is not known until apply, " +
+	"so the provider sends no request to the NetBird Management API while planning; apply what the value " +
+	"depends on first (for example with -target), or use a value that is known while planning")
+
+// unknownConfigClient stands in for the HTTP client while the provider
+// configuration is not known yet. It sends nothing: the fallback endpoint,
+// token and account are not the ones the configuration will name at apply.
+type unknownConfigClient struct{}
+
+func (unknownConfigClient) Do(*http.Request) (*http.Response, error) {
+	return nil, errProviderConfigUnknown
+}
