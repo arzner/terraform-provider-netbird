@@ -105,11 +105,12 @@ it is based on.
   known at plan time are checked against each other when a service is created: a TLS service needs a
   nonzero one and an HTTP service none, so a replacement with such a port does not delete the
   current service before the create fails; on an existing service it is a warning, and the
-  update is refused before writing. With `mode` left out, or set to the stored mode (which is
-  also what `ignore_changes = [mode]` shows), checks that only the current L4 mode fails (such
-  as an `access_action` on a target, or `private = true`) are warnings too, since `-replace` and
-  `replace_triggered_by` plan against the current service before the new one, whose mode may
-  differ (#121). The other settings the server refuses for a mode are checked the same way, so a
+  update is refused before writing. `-replace` and `replace_triggered_by` plan against the
+  current service before the new one, whose mode may differ: on that first pass, with `mode`
+  left out or with the stored L4 mode that Terraform puts in for `ignore_changes = [mode]`,
+  checks that only the current L4 mode fails (such as an `access_action` on a target, or
+  `private = true`) are warnings too, and the new service's create plan checks its own mode
+  (#121). A configuration that sets an L4 mode together with `private = true` is still refused. The other settings the server refuses for a mode are checked the same way, so a
   replacement that changes the mode does not delete the current service either. On a TCP, UDP
   or TLS service these are `enabled = true` in `password_auth`, `pin_auth`, `bearer_auth` or a
   `header_auths` entry (`link_auth` is accepted), a `targets` list without exactly one target,
