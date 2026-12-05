@@ -1820,9 +1820,14 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		plan.Private = types.BoolValue(false)
 		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("private"), plan.Private)...)
 	}
-	// A left-out mode on an existing service is the current one, but a
-	// -replace plans against this service first and creates an HTTP one.
-	storedMode := !create && config.Mode.IsNull()
+	// A left-out mode on an existing service is the current one, and so is a
+	// configured one that ignore_changes replaces with it, but a -replace
+	// plans against this service first and creates one with its own mode.
+	var stored types.String
+	if !create {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("mode"), &stored)...)
+	}
+	storedMode := !create && (config.Mode.IsNull() || config.Mode.Equal(stored))
 	if !plan.Mode.IsNull() && !plan.Mode.IsUnknown() && normalMode(plan.Mode) != "http" {
 		// Also on a plan without changes, which is where an imported value
 		// would otherwise pass for one that works.
@@ -1875,6 +1880,12 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	if !mode.IsNull() && !mode.IsUnknown() {
 		modeKnown = normalMode(mode)
 	}
+	// A plan against the current service that checks its stored L4 mode. A
+	// -replace plans against this service first and only then plans the new
+	// one, whose mode may differ, so problems only this mode has are warnings
+	// here; the create plan and, for an in-place update, the server refuse
+	// them before anything is written.
+	storedL4 := storedMode && modeKnown != "" && modeKnown != "http"
 	if modeKnown != "" && modeKnown != "http" && (create || normalMode(state.Mode) == modeKnown) {
 		// The server turns every L4 target on (validateL4Target, v0.83.2
 		// and v0.82.1), so a disabled one would be written enabled. With
@@ -1894,16 +1905,18 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			resp.Diagnostics.Append(d...)
 		}
 	}
-	// Ports the server refuses for the mode (validateTLSMode and
-	// validateHTTPMode, v0.84.1 and v0.83.2). Refusing a known one here also
-	// keeps a -replace from deleting the current service before the create
-	// fails; one known only at apply is checked by the server.
+	// Ports and other settings the server refuses for the mode (validateHTTPMode,
+	// validateTCPUDPMode, validateTLSMode and their target checks, v0.84.1 and
+	// v0.83.2). Refusing a known one here also keeps a -replace from deleting
+	// the current service before the create fails; one known only at apply is
+	// checked by the server.
 	// On a plan against the current service these are warnings: it may be a
 	// -replace, whose create plan checks the new service's own mode, and the
 	// server refuses such an update before writing.
-	if !config.ListenPort.IsUnknown() {
+	{
 		var d diag.Diagnostics
 		switch {
+		case config.ListenPort.IsUnknown():
 		case modeKnown == "tls" && (config.ListenPort.IsNull() && create || config.ListenPort.Equal(types.Int64Value(0))):
 			// Left out, an existing TLS service sends its current port.
 			d.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
@@ -1912,11 +1925,12 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			d.AddAttributeError(path.Root("listen_port"), "HTTP services have no listen port",
 				"NetBird refuses listen_port on an HTTP service; leave it out or set it to 0.")
 		}
+		d.Append(modeSettingProblems(config.Auth, config.Targets, modeKnown)...)
 		if !create {
 			for _, e := range d {
 				if wp, ok := e.(diag.DiagnosticWithPath); ok {
 					resp.Diagnostics.AddAttributeWarning(wp.Path(), e.Summary(), e.Detail()+
-						" An in-place update stops before changing anything; a replacement checks the new service's mode and port at its create plan.")
+						" An in-place update stops before changing anything; a replacement checks the new service's settings against its mode at its create plan.")
 				}
 			}
 		} else {
@@ -1943,10 +1957,10 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		targetPrivacy, targetProblems, updateOnly = actions.problems(private, modeKnown)
 		resp.Diagnostics.Append(inPlaceOnly(updateOnly)...)
 		hostProblems := targetHostProblems(config.Targets, modeKnown)
-		if storedMode && modeKnown != "" && modeKnown != "http" {
-			// Checked against the current L4 mode, which a replacement
-			// with mode left out does not have: a problem an HTTP service
-			// has too stays an error, the others are warnings.
+		if storedL4 {
+			// Checked against the current L4 mode, which a replacement may
+			// not have: a problem an HTTP service has too stays an error
+			// (every L4 mode checks targets alike), the others are warnings.
 			_, httpTargetProblems, _ := actions.problems(private, "http")
 			targetProblems = currentModeOnly(targetProblems, httpTargetProblems)
 			hostProblems = currentModeOnly(hostProblems, targetHostProblems(config.Targets, "http"))
@@ -1997,6 +2011,10 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		mode = types.StringValue(modeKnown) // "" is HTTP
 	}
 	problems := privateServiceProblems(mode, plan.AccessGroups, plan.Auth, checkBlank)
+	if storedL4 {
+		// The new service of a -replace may be HTTP, which can be private.
+		problems = currentModeOnly(problems, privateServiceProblems(types.StringValue("http"), plan.AccessGroups, plan.Auth, checkBlank))
+	}
 	problems.Append(targetPrivacy...)
 	// The hint covers errors that come from the service being private, not
 	// the ones that public would leave in place.
@@ -2410,6 +2428,99 @@ func l4DisabledTargetProblems(targets types.List) diag.Diagnostics {
 	return d
 }
 
+// modeSettingProblems refuses configured auth and target settings the server
+// refuses for the mode (v0.84.1, v0.83.2: validateHTTPTarget,
+// validateTCPUDPMode, validateTLSMode, validateL4Target), which the old mode
+// of a replaced service may have accepted. mode is "" when not known; unknown
+// values are not checked. Values are not repeated in diagnostics, since a
+// mistaken one may carry a secret.
+func modeSettingProblems(auth types.Object, targets types.List, mode string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if mode == "" {
+		return diags
+	}
+	l4 := mode != "http"
+	if l4 && !auth.IsNull() && !auth.IsUnknown() {
+		// isAuthEnabled: link auth does not count.
+		for _, method := range []string{"password_auth", "pin_auth", "bearer_auth"} {
+			if obj, ok := auth.Attributes()[method].(types.Object); ok && knownTrue(obj, "enabled") {
+				diags.AddAttributeError(path.Root("auth").AtName(method).AtName("enabled"), "Auth needs HTTP",
+					fmt.Sprintf("NetBird refuses %s on a %q service; authentication applies to HTTP services only. Disable it or leave it out.", method, mode))
+			}
+		}
+		if headers, ok := auth.Attributes()["header_auths"].(types.List); ok && !headers.IsNull() && !headers.IsUnknown() {
+			for i, e := range headers.Elements() {
+				if obj, ok := e.(types.Object); ok && knownTrue(obj, "enabled") {
+					diags.AddAttributeError(path.Root("auth").AtName("header_auths").AtListIndex(i).AtName("enabled"), "Auth needs HTTP",
+						fmt.Sprintf("NetBird refuses header_auths on a %q service; authentication applies to HTTP services only. Disable it or leave it out.", mode))
+				}
+			}
+		}
+	}
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	if n := len(targets.Elements()); l4 && n != 1 {
+		diags.AddAttributeError(path.Root("targets"), "L4 services take one target",
+			fmt.Sprintf("A %q service needs exactly one target; the configuration has %d.", mode, n))
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		at := path.Root("targets").AtListIndex(i)
+		attrs := obj.Attributes()
+		if l4 {
+			if port, ok := attrs["port"].(types.Int64); ok && port.Equal(types.Int64Value(0)) {
+				diags.AddAttributeError(at.AtName("port"), "L4 targets need a port",
+					fmt.Sprintf("NetBird refuses target port 0 on a %q service; only an HTTP service reads it as the scheme default.", mode))
+			}
+			if p, ok := attrs["path"].(types.String); ok && !p.IsNull() && !p.IsUnknown() && p.ValueString() != "" && p.ValueString() != "/" {
+				diags.AddAttributeError(at.AtName("path"), "Target path needs HTTP",
+					fmt.Sprintf("NetBird refuses a target path other than \"/\" on a %q service. Leave it out.", mode))
+			}
+		}
+		opts, ok := attrs["options"].(types.Object)
+		if !ok || opts.IsNull() || opts.IsUnknown() {
+			continue
+		}
+		if (mode == "http" || mode == "udp") && knownTrue(opts, "proxy_protocol") {
+			diags.AddAttributeError(at.AtName("options").AtName("proxy_protocol"), "PROXY protocol needs TCP or TLS",
+				fmt.Sprintf("NetBird refuses proxy_protocol = true on a %q service; it applies to TCP and TLS services only. Leave it out or set it to false.", mode))
+		}
+		if !l4 {
+			continue
+		}
+		optAttrs := opts.Attributes()
+		var refused []string
+		if knownTrue(opts, "skip_tls_verify") {
+			refused = append(refused, "skip_tls_verify")
+		}
+		if v, ok := optAttrs["path_rewrite"].(types.String); ok && !v.IsNull() && !v.IsUnknown() && v.ValueString() != "" {
+			refused = append(refused, "path_rewrite")
+		}
+		if v, ok := optAttrs["custom_headers"].(types.Map); ok && !v.IsNull() && !v.IsUnknown() && len(v.Elements()) > 0 {
+			refused = append(refused, "custom_headers")
+		}
+		for _, name := range refused {
+			diags.AddAttributeError(at.AtName("options").AtName(name), "Target option needs HTTP",
+				fmt.Sprintf("NetBird refuses %s on a %q service; it applies to HTTP services only. Leave it out.", name, mode))
+		}
+	}
+	return diags
+}
+
+// knownTrue reports whether the object is known and its attribute name is a
+// known true.
+func knownTrue(obj types.Object, name string) bool {
+	if obj.IsNull() || obj.IsUnknown() {
+		return false
+	}
+	v, ok := obj.Attributes()[name].(types.Bool)
+	return ok && v.Equal(types.BoolValue(true))
+}
+
 // normalMode is a known mode with unset read as HTTP, as the server does.
 func normalMode(v types.String) string {
 	if v.ValueString() == "" {
@@ -2436,9 +2547,10 @@ func inPlaceOnly(errs diag.Diagnostics) diag.Diagnostics {
 }
 
 // currentModeOnly turns diagnostics found against the current service's mode
-// into warnings: the configuration leaves the mode out, so an in-place update
-// keeps that mode, but a -replace creates an HTTP service and checks its
-// targets at its own create plan. asHTTP is the same check against an HTTP
+// into warnings: an in-place update keeps that mode, but the new service of a
+// -replace may have another one (HTTP when the configuration leaves the mode
+// out, the configured one when ignore_changes shows the stored one here) and
+// is checked at its own create plan. asHTTP is the same check against an HTTP
 // service: a diagnostic in both is kept as it is. Problems only the HTTP
 // check finds are left to the replacement's create plan, whose targets
 // can differ from this plan's (ignore_changes), and to the server.
@@ -2454,7 +2566,7 @@ func currentModeOnly(diags, asHTTP diag.Diagnostics) diag.Diagnostics {
 		if d.Severity() == diag.SeverityError {
 			detail += " and is refused before changing anything"
 		}
-		detail += "; a replacement with mode left out is an HTTP service and checks its targets at its create plan."
+		detail += "; a replacement checks the new service against its own mode at its create plan, and one with mode left out is an HTTP service."
 		if wp, ok := d.(diag.DiagnosticWithPath); ok {
 			out.AddAttributeWarning(wp.Path(), d.Summary(), detail)
 		} else {
