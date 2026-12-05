@@ -990,7 +990,7 @@ func Test_Policy_AuthorizedGroupsIgnoredMap(t *testing.T) {
 }
 
 // testPolicyServerHas checks the name of a one-rule policy and its rule's
-// authorized_groups on the server; nil means no map.
+// authorized_groups on the server, users in any order; nil means no map.
 func testPolicyServerHas(id *string, name string, want map[string][]string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		policy, err := testClient().Policies.Get(context.Background(), *id)
@@ -1007,8 +1007,13 @@ func testPolicyServerHas(id *string, name string, want map[string][]string) reso
 		if len(got) != len(want) {
 			return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
 		}
+		// The users of a group are a set: the provider sends them in the
+		// stored order.
 		for k, users := range want {
-			if !slices.Equal(got[k], users) {
+			gotUsers, wantUsers := slices.Clone(got[k]), slices.Clone(users)
+			slices.Sort(gotUsers)
+			slices.Sort(wantUsers)
+			if _, ok := got[k]; !ok || !slices.Equal(gotUsers, wantUsers) {
 				return fmt.Errorf("authorized groups on the server: %v, expected %v", got, want)
 			}
 		}
