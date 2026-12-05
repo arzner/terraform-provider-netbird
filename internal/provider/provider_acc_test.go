@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -75,6 +76,85 @@ resource "netbird_group" %[1]q {
 				PreConfig: func() { t.Setenv("NB_PAT", env.Token) },
 				Config:    group,
 				PlanOnly:  true,
+			},
+		},
+	})
+}
+
+// A management_url known only at apply, as when the configuration creates
+// the server, must not send the token anywhere during planning.
+//
+// The provider used to plan against NB_MANAGEMENT_URL (or api.netbird.io)
+// instead: a data source read there with the token and took whatever that
+// server answered. NB_MANAGEMENT_URL here is a stub that records every request
+// it gets; the configured URL is the deployment's, passed through
+// terraform_data so that it is unknown until terraform_data is created.
+func Test_Provider_UnknownManagementURL(t *testing.T) {
+	env := testE2E(t)
+	fallback := newAccountsServer(t, 200, `[]`)
+	t.Setenv("NB_MANAGEMENT_URL", fallback.URL)
+	rName := "tf_" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_group." + rName
+	providerBlock := fmt.Sprintf(`
+resource "terraform_data" "url" {
+  input = %q
+}
+
+provider "netbird" {
+  management_url = terraform_data.url.output
+}
+`, env.ManagementURL)
+	group := fmt.Sprintf(`
+resource "netbird_group" %[1]q {
+  name = %[1]q
+}
+`, rName)
+	fallbackUnused := func(*terraform.State) error {
+		if seen := fallback.seen(); len(seen) != 0 {
+			return fmt.Errorf("the fallback endpoint got %d requests, want none", len(seen))
+		}
+		return nil
+	}
+	var groupID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: resource.ComposeTestCheckFunc(
+			testCheckGone(testClient().Groups.Get, &groupID), fallbackUnused),
+		Steps: []resource.TestStep{
+			{
+				// A data source is read while planning, before the URL is known.
+				Config: providerBlock + `
+data "netbird_groups" "all" {
+  name = "All"
+}
+`,
+				ExpectError: regexp.MustCompile(`management_url,\s+token\s+or\s+tenant_account\s+is\s+not\s+known\s+until\s+apply`),
+			},
+			{
+				// A resource needs no request while planning; the apply, with the
+				// URL known, creates the group on the deployment.
+				PreConfig: func() {
+					if seen := fallback.seen(); len(seen) != 0 {
+						t.Fatalf("the fallback endpoint got %d requests while planning, want none", len(seen))
+					}
+				},
+				Config: providerBlock + group,
+				Check: resource.ComposeTestCheckFunc(
+					testRecordID(address, &groupID),
+					resource.TestCheckResourceAttr(address, "name", rName),
+					func(*terraform.State) error {
+						got, err := testClient().Groups.Get(context.Background(), groupID)
+						if err != nil {
+							return fmt.Errorf("get the group from the deployment: %w", err)
+						}
+						if got.Name != rName {
+							return fmt.Errorf("the deployment holds the group as %q, want %q", got.Name, rName)
+						}
+						return nil
+					},
+					fallbackUnused,
+				),
 			},
 		},
 	})

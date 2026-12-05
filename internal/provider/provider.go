@@ -53,8 +53,11 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with " +
 			"404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token " +
 			"the server accepts but denies reading the account (HTTP 403) passes unless `account_id` is set. " +
-			"The check is " +
-			"skipped while `management_url`, `token` or `tenant_account` is unknown during planning.",
+			"While `management_url`, `token` or `tenant_account` is unknown during planning, for example " +
+			"when the same configuration creates the server, the provider sends no request at all: the check " +
+			"is skipped, and a data source read, refresh or import that needs the API fails until the value " +
+			"is known (a Terraform that supports deferred actions defers them instead). Resources it only " +
+			"creates are planned as usual.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
 				MarkdownDescription: "NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence",
@@ -95,13 +98,13 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	}
 
 	managementURL := "https://api.netbird.io"
-	if !data.ManagementURL.IsUnknown() && !data.ManagementURL.IsNull() {
+	if !data.ManagementURL.IsNull() {
 		managementURL = data.ManagementURL.ValueString()
 	} else if v, ok := os.LookupEnv("NB_MANAGEMENT_URL"); ok {
 		managementURL = v
 	}
 	token := data.Token.ValueString()
-	if data.Token.IsNull() || data.Token.IsUnknown() {
+	if data.Token.IsNull() {
 		if v, ok := os.LookupEnv("NB_PAT"); ok {
 			token = v
 		} else {
@@ -111,23 +114,31 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// An unknown value is known only at apply; the fallback endpoint, token or
+	// account would send the token to another server or act on another account.
+	if data.ManagementURL.IsUnknown() || data.Token.IsUnknown() || data.TenantAccount.IsUnknown() {
+		if req.ClientCapabilities.DeferralAllowed {
+			resp.Deferred = &provider.Deferred{Reason: provider.DeferredReasonProviderConfigUnknown}
+			return
+		}
+		client := netbird.NewWithOptions(netbird.WithHttpClient(unknownConfigClient{}))
+		resp.DataSourceData = client
+		resp.ResourceData = client
+		return
+	}
 	client := netbird.NewWithOptions(
 		netbird.WithManagementURL(managementURL),
 		netbird.WithPAT(token),
 		netbird.WithHttpClient(newBoundedClient()),
 		netbird.WithUserAgent(fmt.Sprintf("terraform-provider-netbird/%s Terraform/%s", p.version, req.TerraformVersion)))
-	if !data.TenantAccount.IsNull() && !data.TenantAccount.IsUnknown() {
+	if !data.TenantAccount.IsNull() {
 		client = client.Impersonate(data.TenantAccount.ValueString())
 	} else if v, ok := os.LookupEnv("NB_ACCOUNT"); ok {
 		client = client.Impersonate(v)
 	}
-	// An unknown value is only known at apply, so a check against the fallback
-	// would send the token to the wrong server or account.
-	if !data.ManagementURL.IsUnknown() && !data.Token.IsUnknown() && !data.TenantAccount.IsUnknown() {
-		resp.Diagnostics.Append(checkToken(ctx, client, managementURL, expectedAccountID(data.AccountID))...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
+	resp.Diagnostics.Append(checkToken(ctx, client, managementURL, expectedAccountID(data.AccountID))...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 	resp.DataSourceData = client
 	resp.ResourceData = client
