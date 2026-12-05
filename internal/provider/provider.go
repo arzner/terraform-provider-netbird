@@ -56,8 +56,8 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"While `management_url`, `token` or `tenant_account` is unknown during planning, for example " +
 			"when the same configuration creates the server, the provider sends no request at all: the check " +
 			"is skipped, and a data source read, refresh or import that needs the API fails until the value " +
-			"is known (a Terraform that supports deferred actions defers them instead). Resources it only " +
-			"creates are planned as usual.",
+			"is known, while resources it only creates are planned as usual. A Terraform that supports " +
+			"deferred actions defers all of them instead.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
 				MarkdownDescription: "NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence",
