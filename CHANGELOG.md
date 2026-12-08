@@ -15,7 +15,7 @@ it is based on.
   revoked token with 404, so a refresh or `terraform destroy` with such a token used to drop
   every object from state while the objects stayed on the server. A token the server accepts
   but denies reading the account passes. The check is skipped while `management_url`, `token`
-  or `tenant_account` is unknown during planning, and such a plan's reads go unchecked as before (#90) (#111).
+  or `tenant_account` is unknown during planning (#111).
 - Provider: `account_id` (or `NB_ACCOUNT_ID`): the provider stops unless the Management API
   reports this account for the token, which catches a token of another account, server or
   environment. The request carries `tenant_account` like every other; a server that does not
@@ -95,6 +95,13 @@ it is based on.
 
 ### Fixed
 
+- Provider: while `management_url`, `token` or `tenant_account` is unknown during planning (for
+  example when the same configuration creates the server), the provider sends no request. It
+  used to plan against `NB_MANAGEMENT_URL`, `NB_PAT`, `NB_ACCOUNT` or `https://api.netbird.io`
+  instead, so a data source read sent the token to that server and planned with its answer. A
+  data source read, refresh or import that needs the API now fails with an error that names the
+  unknown value; a Terraform that supports deferred actions defers them instead. An unknown
+  `token` is no longer reported as missing (#90).
 - `netbird_policy`: an update of a `netbird-ssh` rule whose configuration leaves `authorized_groups`
   out (for example after an import) or covers it with `ignore_changes` keeps the rule's SSH
   restrictions. The update replaces the rule, and the request carried no map, so the server stored
