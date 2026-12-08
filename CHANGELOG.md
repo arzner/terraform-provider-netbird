@@ -115,10 +115,18 @@ it is based on.
   known at plan time are checked against each other when a service is created: a TLS service needs a
   nonzero one and an HTTP service none, so a replacement with such a port does not delete the
   current service before the create fails; on an existing service it is a warning, and the
-  update is refused before writing. With `mode` left out, target checks that only the current L4
-  mode fails (such as an `access_action` on a target) are warnings too, as a replacement is an
-  HTTP service. Other settings the server refuses only for the new mode (such as `proxy_protocol` on
-  UDP) are not checked before a replacement. `listen_port = 0` (auto-assignment) stays 0 in the
+  update is refused before writing. `-replace` and `replace_triggered_by` plan against the
+  current service before the new one, whose mode may differ: on that first pass, with `mode`
+  left out or with the stored L4 mode that Terraform puts in for `ignore_changes = [mode]`,
+  checks that only the current L4 mode fails (such as an `access_action` on a target, or
+  `private = true`) are warnings too, and the new service's create plan checks its own mode
+  (#121). A configuration that sets an L4 mode together with `private = true` is still refused. The other settings the server refuses for a mode are checked the same way, so a
+  replacement that changes the mode does not delete the current service either. On a TCP, UDP
+  or TLS service these are `enabled = true` in `password_auth`, `pin_auth`, `bearer_auth` or a
+  `header_auths` entry (`link_auth` is accepted), a `targets` list without exactly one target,
+  a target with `port = 0`, a target `path` other than `""` or `"/"`, and target options
+  `skip_tls_verify = true`, `path_rewrite` set, or `custom_headers` with at least one entry;
+  on an HTTP or UDP service, `proxy_protocol = true` (#121). `listen_port = 0` (auto-assignment) stays 0 in the
   state, where the assigned port made every apply fail as inconsistent; an import and the data
   source show the assigned port, and an update that does not configure the assigned port itself
   (left out after an import, or 0 or another port under `ignore_changes`) keeps the server's

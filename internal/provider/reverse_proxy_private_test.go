@@ -234,6 +234,7 @@ func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 		wantError           bool
 		wantPublic          bool
 		wantModeWarning     bool
+		wantWarning         string // a summary expected as a warning
 	}{
 		"new without groups":     {create: true, config: vals{"private": on}, plan: vals{"private": on, "access_groups": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue)}, wantError: true},
 		"new with groups":        {create: true, config: vals{"private": on, "access_groups": groups}, plan: vals{"private": on, "access_groups": groups}},
@@ -248,10 +249,26 @@ func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 		},
 		"new without access settings": {create: true, config: vals{}, plan: vals{"mode": http, "private": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)}, wantPublic: true},
 		"new with groups only":        {create: true, config: vals{"access_groups": groups}, plan: vals{"mode": http, "private": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), "access_groups": groups}, wantPublic: true},
+		// A -replace plans against the current service first, and its new
+		// service may be HTTP: with mode left out, or with the stored mode
+		// that ignore_changes = [mode] shows. The server refuses the
+		// in-place update before writing.
 		"made private, mode tcp from state": {
+			state:       vals{"private": tftypes.NewValue(tftypes.Bool, false), "mode": tcp, "access_groups": groups},
+			config:      vals{"private": on, "access_groups": groups},
+			plan:        vals{"private": on, "mode": tftypes.NewValue(tftypes.String, tftypes.UnknownValue), "access_groups": groups},
+			wantWarning: "Private services are HTTP only",
+		},
+		"made private, stored tcp configured": {
+			state:       vals{"private": tftypes.NewValue(tftypes.Bool, false), "mode": tcp, "access_groups": groups},
+			config:      vals{"private": on, "mode": tcp, "access_groups": groups},
+			plan:        vals{"private": on, "mode": tcp, "access_groups": groups},
+			wantWarning: "Private services are HTTP only",
+		},
+		"made private, mode tcp from state, bearer": {
 			state:  vals{"private": tftypes.NewValue(tftypes.Bool, false), "mode": tcp, "access_groups": groups},
-			config: vals{"private": on, "access_groups": groups},
-			plan:   vals{"private": on, "mode": tftypes.NewValue(tftypes.String, tftypes.UnknownValue), "access_groups": groups}, wantError: true,
+			config: vals{"private": on, "access_groups": groups, "auth": bearer},
+			plan:   vals{"private": on, "mode": tcp, "access_groups": groups, "auth": bearer}, wantError: true,
 		},
 		"made private, mode http from state": {
 			state:  vals{"private": tftypes.NewValue(tftypes.Bool, false), "mode": http, "access_groups": groups},
@@ -308,6 +325,15 @@ func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 			r.ModifyPlan(ctx, req, &resp)
 			if resp.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("expected error %v, found %v", tc.wantError, resp.Diagnostics)
+			}
+			if tc.wantWarning != "" {
+				found := false
+				for _, d := range resp.Diagnostics.Warnings() {
+					found = found || d.Summary() == tc.wantWarning
+				}
+				if !found {
+					t.Errorf("expected the warning %q, found %v", tc.wantWarning, resp.Diagnostics)
+				}
 			}
 			if tc.wantModeWarning {
 				found := false
@@ -1237,9 +1263,12 @@ func Test_reverseProxyService_l4DisabledTargetFromStateWarns(t *testing.T) {
 }
 
 // Target checks against the current L4 mode are warnings when the
-// configuration leaves the mode out: a -replace plans against the current
-// service first, and its new service is HTTP, where block on "/" and
-// direct_upstream work. A configured L4 mode keeps them errors.
+// configuration leaves the mode out or sets the stored one, as
+// ignore_changes = [mode] shows it when the configuration has another: a
+// -replace plans against the current service first, and its new service may
+// be HTTP, where block on "/" and direct_upstream work. A configured mode that
+// differs from the stored one keeps them errors (that plan's create plan finds
+// them too).
 func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 	ctx := context.Background()
 	r := &ReverseProxyService{}
@@ -1275,16 +1304,24 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 	}
 	tcp := tftypes.NewValue(tftypes.String, "tcp")
 	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	// A left-out mode is planned from state.
+	planned := func(config tftypes.Value) tftypes.Value {
+		if config.IsNull() {
+			return tcp
+		}
+		return config
+	}
 	for name, tc := range map[string]struct {
 		config    tftypes.Value
 		wantError bool
 	}{
-		"mode left out":   {tftypes.NewValue(tftypes.String, nil), false},
-		"mode configured": {tcp, true},
+		"mode left out":        {tftypes.NewValue(tftypes.String, nil), false},
+		"stored mode":          {tcp, false},
+		"another mode, L4 too": {tftypes.NewValue(tftypes.String, "udp"), true},
 	} {
 		req := resource.ModifyPlanRequest{
 			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
-			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(planned(tc.config), "new")},
 			State:  state,
 		}
 		resp := resource.ModifyPlanResponse{Plan: req.Plan}
@@ -1295,7 +1332,7 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 		found := map[string]bool{}
 		for _, d := range resp.Diagnostics {
 			found[d.Summary()] = true
-			if !tc.wantError && !strings.Contains(d.Detail(), "a replacement with mode left out is an HTTP service") {
+			if !tc.wantError && !strings.Contains(d.Detail(), "a replacement checks the new service against its own mode at its create plan") {
 				t.Errorf("%s: expected the warning to qualify the replacement, found %q", name, d.Detail())
 			}
 		}
