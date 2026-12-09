@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -455,6 +456,60 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 			},
 			{
 				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080), PlanOnly: true,
+			},
+			{
+				// Outside Terraform the first target is disabled and the
+				// targets are sent in the reverse order, which the server
+				// stores. Each endpoint pairs in one way only, so the refresh
+				// keeps the stored order with the change, and the plan shows
+				// the change, not a reordering.
+				PreConfig: func() {
+					err := changeServiceOutside(context.Background(), createdID, func(req *api.ServiceRequest) {
+						slices.Reverse(*req.Targets)
+						for i, tg := range *req.Targets {
+							if tg.TargetId == peerID2 {
+								(*req.Targets)[i].Enabled = false
+							}
+						}
+					})
+					if err != nil {
+						t.Fatalf("change the service outside Terraform: %v", err)
+					}
+				},
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID2),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.port", "9090"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.enabled", "false"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.target_id", peerID1),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.port", "8080"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.enabled", "true"),
+				),
+			},
+			{
+				// The update only enables the first target again.
+				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("targets").AtSliceIndex(0).AtMapKey("enabled"),
+						knownvalue.Bool(true)),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.enabled", "true"),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						for _, tg := range svc.Targets {
+							if !tg.Enabled {
+								return fmt.Errorf("target %s:%d is still disabled on the server", tg.TargetId, tg.Port)
+							}
+						}
+						return nil
+					},
+				),
 			},
 			{
 				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
@@ -1729,10 +1784,15 @@ type serviceChangedOutside struct {
 }
 
 func (c serviceChangedOutside) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
-	svc, err := testClient().ReverseProxyServices.Get(ctx, *c.id)
+	resp.Error = changeServiceOutside(ctx, *c.id, c.change)
+}
+
+// changeServiceOutside sends the service back to the server with change
+// applied, as an operator would outside Terraform.
+func changeServiceOutside(ctx context.Context, id string, change func(*api.ServiceRequest)) error {
+	svc, err := testClient().ReverseProxyServices.Get(ctx, id)
 	if err != nil {
-		resp.Error = err
-		return
+		return err
 	}
 	auth := svc.Auth
 	targets := svc.Targets
@@ -1746,8 +1806,9 @@ func (c serviceChangedOutside) CheckPlan(ctx context.Context, _ plancheck.CheckP
 		mode := api.ServiceRequestMode(*svc.Mode)
 		req.Mode = &mode
 	}
-	c.change(&req)
-	_, resp.Error = testClient().ReverseProxyServices.Update(ctx, *c.id, req)
+	change(&req)
+	_, err = testClient().ReverseProxyServices.Update(ctx, id, req)
+	return err
 }
 
 // Test_ReverseProxyService_SubnetHost covers the host of a subnet target,

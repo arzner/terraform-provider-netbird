@@ -1953,10 +1953,11 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "/", true), target("c", "/", true)},
 			[]out{{"a", true}, {"b", true}, {"c", true}},
 		},
-		"an empty path and / are routed apart": {
+		// One path to the proxy under strict path handling.
+		"an empty path and / may route as one": {
 			[]ReverseProxyServiceTargetModel{target("a", "", true), target("b", "/", true)},
 			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "", true)},
-			[]out{{"a", true}, {"b", true}},
+			[]out{{"b", true}, {"a", true}},
 		},
 		"enabled targets on other paths swapped": {
 			[]ReverseProxyServiceTargetModel{target("a", "/a", true), target("b", "/b", true)},
@@ -2195,8 +2196,9 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	}
 }
 
-// Read keeps the server's order when a target changed on the server, so
-// the plan shows the change.
+// Read keeps the stored order when a target changed on the server and each
+// endpoint pairs in one way only, so the plan shows the change and no
+// reordering.
 func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2252,10 +2254,10 @@ func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
 	var targets types.List
 	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
 	targets.ElementsAs(ctx, &got, false)
-	// b changed on the server, so the server's order stands, with the change.
-	if len(got) != 2 || got[0].TargetId.ValueString() != "b" || got[0].Enabled.ValueBool() ||
-		got[1].TargetId.ValueString() != "a" || got[1].Port.ValueInt64() != 8080 {
-		t.Errorf("expected the server order b (disabled), a, found %+v", got)
+	// b changed on the server and keeps its stored position, with the change.
+	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
+		got[1].TargetId.ValueString() != "b" || got[1].Enabled.ValueBool() {
+		t.Errorf("expected the stored order a, b (disabled), found %+v", got)
 	}
 }
 
