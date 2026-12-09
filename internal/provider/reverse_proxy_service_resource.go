@@ -962,9 +962,9 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	// when each endpoint is held by one target on both sides, so that a
 	// target changed outside Terraform has no other counterpart, they keep
 	// the planned order unless that order changes which target serves a
-	// path. Otherwise a target was added or removed, or the pairing has an
-	// alternative, and the API order stands with the change; only targets
-	// that still pair in one way keep planned values.
+	// path. Otherwise a target was added or removed, the pairing has an
+	// alternative, or the order routes, and the API order stands with the
+	// change; only targets that pair in one way keep planned values.
 	reorder := false
 	matches, ok := sameTargets(planModels, apiModels)
 	if !ok {
@@ -972,7 +972,10 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	}
 	if ok {
 		reorder = !swapsRouting(apiModels, matches)
-	} else {
+	}
+	if !reorder {
+		// Targets that share an endpoint pair in more than one way here,
+		// and nothing tells which planned value belongs to which of them.
 		matches = onlyPairs(planModels, apiModels)
 	}
 	for i, apiModel := range apiModels {

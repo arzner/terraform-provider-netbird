@@ -91,6 +91,21 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{orderTarget("b", root, "", true), orderTarget("a", root, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("b", root, "", true), orderTarget("a", root, "", true)},
 		},
+		// The two A targets share the full endpoint and swapped their flags
+		// outside Terraform, so A now serves "/" and the server order stands;
+		// nothing tells which stored host belongs to which A, so both keep
+		// the server's.
+		"ambiguous targets keep the server values when the server order stands": {
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("a", root, "one.example", true), orderTarget("a", root, "two.example", false), orderTarget("b", root, "", true),
+			},
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("b", root, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
+			},
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("b", root, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
+			},
+		},
 		"a path moved outside Terraform keeps the server order": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", a, "", true), orderTarget("b", b, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("b", valPtr("/c"), "", true), orderTarget("a", a, "", true)},
@@ -248,5 +263,77 @@ func Test_reverseProxyService_updateSendsPlannedTargetOrder(t *testing.T) {
 	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
 		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9090 {
 		t.Errorf("expected the planned order a, b in state, found %+v", got)
+	}
+}
+
+// Read keeps the server's values on targets that share a full endpoint when
+// the server's order stands: the two A targets swapped their enabled flags
+// outside Terraform and B moved first, so A serves "/" now.
+func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
+			`"targets":[{"target_id":"b","target_type":"peer","host":"100.64.0.2","port":80,"protocol":"http","path":"/","enabled":true},`+
+			`{"target_id":"a","target_type":"peer","host":"100.64.0.1","port":80,"protocol":"http","path":"/","enabled":false},`+
+			`{"target_id":"a","target_type":"peer","host":"100.64.0.1","port":80,"protocol":"http","path":"/","enabled":true}],`+
+			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	targetsType, ok := typ.AttributeTypes["targets"].(tftypes.List)
+	if !ok {
+		t.Fatal("targets is not a list")
+	}
+	targetType, ok := targetsType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a target is not an object")
+	}
+	target := func(id, host string, enabled bool) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range targetType.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["target_id"] = tftypes.NewValue(tftypes.String, id)
+		values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
+		values["host"] = tftypes.NewValue(tftypes.String, host)
+		values["port"] = tftypes.NewValue(tftypes.Number, 80)
+		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
+		values["path"] = tftypes.NewValue(tftypes.String, "/")
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, enabled)
+		return tftypes.NewValue(targetType, values)
+	}
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["id"] = tftypes.NewValue(tftypes.String, "s1")
+	values["targets"] = tftypes.NewValue(targetsType, []tftypes.Value{
+		target("a", "one.example", true), target("a", "two.example", false), target("b", "b.example", true),
+	})
+	state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
+	resp := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatal(resp.Diagnostics)
+	}
+	var got []ReverseProxyServiceTargetModel
+	var targets types.List
+	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
+	targets.ElementsAs(ctx, &got, false)
+	var found []string
+	for _, m := range got {
+		found = append(found, fmt.Sprintf("%s %s %t", m.TargetId.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
+	}
+	// B pairs in one way only and keeps its configured host.
+	want := []string{"b b.example true", "a 100.64.0.1 false", "a 100.64.0.1 true"}
+	if !slices.Equal(found, want) {
+		t.Errorf("expected %q, found %q", want, found)
 	}
 }
