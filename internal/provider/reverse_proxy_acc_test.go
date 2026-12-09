@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -465,12 +464,18 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 				// the change, not a reordering.
 				PreConfig: func() {
 					err := changeServiceOutside(context.Background(), createdID, func(req *api.ServiceRequest) {
-						slices.Reverse(*req.Targets)
-						for i, tg := range *req.Targets {
-							if tg.TargetId == peerID2 {
-								(*req.Targets)[i].Enabled = false
-							}
+						// The order the server returned is not guaranteed, so
+						// the request names it: peerID1 first, opposite to state.
+						byID := map[string]api.ServiceTarget{}
+						for _, tg := range *req.Targets {
+							byID[tg.TargetId] = tg
 						}
+						first, second := byID[peerID1], byID[peerID2]
+						if first.TargetId == "" || second.TargetId == "" || len(byID) != 2 {
+							t.Fatalf("expected the targets %s and %s on the server, found %d", peerID1, peerID2, len(*req.Targets))
+						}
+						second.Enabled = false
+						*req.Targets = []api.ServiceTarget{first, second}
 					})
 					if err != nil {
 						t.Fatalf("change the service outside Terraform: %v", err)

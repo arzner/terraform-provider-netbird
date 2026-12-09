@@ -1096,7 +1096,7 @@ func Test_preserveTargetPlanValues_extraAPITarget(t *testing.T) {
 			Protocol:   types.StringValue("http"),
 			Enabled:    types.BoolValue(true),
 			Host:       types.StringValue("100.0.219.86"),
-			Path:       types.StringValue("/"),
+			Path:       types.StringNull(), // the server keeps a left-out path left out
 			Options:    types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
 		},
 		{
@@ -1605,77 +1605,55 @@ func Test_preserveTargetPlanValues_samePathPairsOnce(t *testing.T) {
 	}
 }
 
-// Targets of one backend that share a path pair on port and protocol: on
-// create with the paths left out, and on refresh after one was removed.
-func Test_matchPlanTargets_portDecides(t *testing.T) {
-	target := func(port int64, path types.String, host string) ReverseProxyServiceTargetModel {
+// A target pairs only with its one candidate on endpoint, a planned path not
+// known yet standing for any path; targets that share an endpoint stay
+// unpaired, whatever else tells them apart.
+func Test_onlyPairs(t *testing.T) {
+	target := func(id, typ string, port int64, path types.String, host string) ReverseProxyServiceTargetModel {
 		return ReverseProxyServiceTargetModel{
-			TargetId: types.StringValue("peer1"), Port: types.Int64Value(port), Protocol: types.StringValue("http"),
-			Path: path, Host: types.StringValue(host),
+			TargetId: types.StringValue(id), TargetType: types.StringValue(typ), Port: types.Int64Value(port),
+			Protocol: types.StringValue("http"), Path: path, Host: types.StringValue(host),
 		}
 	}
 	unknown, root := types.StringUnknown(), types.StringValue("/")
-	// Create: both paths unknown in the plan.
-	got := matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target(8080, unknown, "a"), target(8081, unknown, "b")},
-		[]ReverseProxyServiceTargetModel{target(8081, root, ""), target(8080, root, "")})
-	if got[0].Host.ValueString() != "b" || got[1].Host.ValueString() != "a" {
-		t.Errorf("create: expected 8081->b and 8080->a, found %v", got)
-	}
-	// Refresh after 8080 was removed outside Terraform.
-	got = matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target(8080, root, "a"), target(8081, root, "b")},
-		[]ReverseProxyServiceTargetModel{target(8081, root, "")})
-	if len(got) != 1 || got[0].Host.ValueString() != "b" {
-		t.Errorf("refresh: the survivor must pair with its own prior target, found %v", got)
-	}
-}
-
-// Targets of one subnet resource that share path, port and protocol pair on
-// their host.
-func Test_matchPlanTargets_hostDecides(t *testing.T) {
-	target := func(path types.String, host string) ReverseProxyServiceTargetModel {
-		return ReverseProxyServiceTargetModel{
-			TargetId: types.StringValue("subnet"), Port: types.Int64Value(80), Protocol: types.StringValue("http"),
-			Path: path, Host: types.StringValue(host), TargetType: types.StringValue("subnet"),
+	for name, tc := range map[string]struct {
+		planned, live []ReverseProxyServiceTargetModel
+		want          map[int]int
+	}{
+		"ports decide while the paths are unknown": {
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 8080, unknown, "a"), target("p", "peer", 8081, unknown, "b")},
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 8081, root, ""), target("p", "peer", 8080, root, "")},
+			map[int]int{0: 1, 1: 0},
+		},
+		"the survivor of a removal pairs on its port": {
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 8080, root, "a"), target("p", "peer", 8081, root, "b")},
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 8081, root, "")},
+			map[int]int{0: 1},
+		},
+		"hosts on a shared endpoint do not decide": {
+			[]ReverseProxyServiceTargetModel{target("s", "subnet", 80, root, "10.0.0.1"), target("s", "subnet", 80, root, "10.0.0.2")},
+			[]ReverseProxyServiceTargetModel{target("s", "subnet", 80, root, "10.0.0.2")},
+			map[int]int{},
+		},
+		"an unknown path on a shared base does not decide": {
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 80, unknown, "a"), target("p", "peer", 80, root, "b")},
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 80, root, ""), target("p", "peer", 80, types.StringValue("/x"), "")},
+			map[int]int{},
+		},
+		"a moved port leaves the target unpaired": {
+			[]ReverseProxyServiceTargetModel{target("x", "peer", 80, root, "a")},
+			[]ReverseProxyServiceTargetModel{target("x", "peer", 81, root, "")},
+			map[int]int{},
+		},
+		"equal survivors of a removal stay unpaired": {
+			[]ReverseProxyServiceTargetModel{target("a", "peer", 80, root, ""), target("p", "peer", 80, root, ""), target("p", "peer", 80, root, "")},
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 80, root, ""), target("p", "peer", 80, root, "")},
+			map[int]int{},
+		},
+	} {
+		if got := onlyPairs(tc.planned, tc.live); !maps.Equal(got, tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
 		}
-	}
-	unknown, root := types.StringUnknown(), types.StringValue("/")
-	got := matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target(root, "10.0.0.1"), target(root, "10.0.0.2")},
-		[]ReverseProxyServiceTargetModel{target(root, "10.0.0.2")})
-	if len(got) != 1 || got[0].Host.ValueString() != "10.0.0.2" {
-		t.Errorf("refresh: the survivor must pair with its own prior target, found %v", got)
-	}
-	got = matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target(unknown, "10.0.0.1"), target(unknown, "10.0.0.2")},
-		[]ReverseProxyServiceTargetModel{target(root, "10.0.0.2"), target(root, "10.0.0.1")})
-	if len(got) != 2 || got[0].Host.ValueString() != "10.0.0.2" || got[1].Host.ValueString() != "10.0.0.1" {
-		t.Errorf("create: expected pairs by host, found %v", got)
-	}
-}
-
-// Targets equal in every compared field pair in list order; a survivor whose
-// port changed still pairs on its host.
-func Test_matchPlanTargets_duplicatesAndMovedPort(t *testing.T) {
-	target := func(port int64, host types.String, tag string) ReverseProxyServiceTargetModel {
-		return ReverseProxyServiceTargetModel{
-			TargetId: types.StringValue("x"), Port: types.Int64Value(port), Protocol: types.StringValue("http"),
-			Path: types.StringValue("/"), Host: host, TargetType: types.StringValue(tag),
-		}
-	}
-	null := types.StringNull()
-	got := matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target(80, null, "first"), target(80, null, "second")},
-		[]ReverseProxyServiceTargetModel{target(80, types.StringValue("100.0.0.1"), ""), target(80, types.StringValue("100.0.0.1"), "")})
-	if len(got) != 2 || got[0].TargetType.ValueString() != "first" || got[1].TargetType.ValueString() != "second" {
-		t.Errorf("duplicates: expected pairs in list order, found %v", got)
-	}
-	got = matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target(80, types.StringValue("10.0.0.1"), "A"), target(80, types.StringValue("10.0.0.2"), "B")},
-		[]ReverseProxyServiceTargetModel{target(81, types.StringValue("10.0.0.2"), "")})
-	if len(got) != 1 || got[0].TargetType.ValueString() != "B" {
-		t.Errorf("moved port: expected the survivor to pair with B, found %v", got)
 	}
 }
 
@@ -1737,23 +1715,6 @@ func Test_preserveTargetPlanValues_subnetHostAndPosition(t *testing.T) {
 	}
 	if timeout(out[0]) != "5s" || timeout(out[1]) != "10s" {
 		t.Errorf("options must stay with their own target, found %s, %s", timeout(out[0]), timeout(out[1]))
-	}
-}
-
-// After an earlier target was removed outside Terraform, equal survivors keep
-// their relative order.
-func Test_matchPlanTargets_removalKeepsRelativeOrder(t *testing.T) {
-	target := func(id, tag string) ReverseProxyServiceTargetModel {
-		return ReverseProxyServiceTargetModel{
-			TargetId: types.StringValue(id), Port: types.Int64Value(80), Protocol: types.StringValue("http"),
-			Path: types.StringValue("/"), Host: types.StringNull(), TargetType: types.StringValue(tag),
-		}
-	}
-	got := matchPlanTargets(
-		[]ReverseProxyServiceTargetModel{target("a", "A"), target("p", "B"), target("p", "C")},
-		[]ReverseProxyServiceTargetModel{target("p", ""), target("p", "")})
-	if len(got) != 2 || got[0].TargetType.ValueString() != "B" || got[1].TargetType.ValueString() != "C" {
-		t.Errorf("expected B, C in order, found %v", got)
 	}
 }
 

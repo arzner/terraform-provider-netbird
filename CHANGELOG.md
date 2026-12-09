@@ -284,7 +284,9 @@ it is based on.
   change without a reordering, and each configured host stays on its own target (#115). When a
   target was added or removed, an endpoint is shared, or the stored order would change which
   target serves a path (the last enabled one listed for it, with `""` and `"/"` counted as one
-  path as well as two), the server's order stands with the change.
+  path as well as two), the server's order stands with the change, and a configured host, path
+  spelling or option is kept only on a target that pairs with its configured one in one way;
+  targets that share an endpoint keep the server's values.
 - `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
   variable) no longer fails the apply with an inconsistent result. The server reports no groups as
   null; a side without groups or a resource reads as `[]`, also on import and in the

@@ -96,6 +96,28 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{orderTarget("b", valPtr("/c"), "", true), orderTarget("a", a, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("b", valPtr("/c"), "", true), orderTarget("a", a, "", true)},
 		},
+		// The third target moved from a left-out path to "/" outside
+		// Terraform, so two live targets hold the "/" endpoint and either
+		// could be the stored "/" one: both keep the server's values. Only
+		// the "" target pairs in one way and gets its configured host.
+		"an ambiguous endpoint copies nothing": {
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("a", empty, "one.example", true), orderTarget("a", root, "two.example", true), orderTarget("a", nil, "", true),
+			},
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", true),
+			},
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "one.example", true), orderTarget("a", root, "100.64.0.1", true),
+			},
+		},
+		// The same backend serves "" and "/", so their order routes alike
+		// whether the proxy merges the two paths or not.
+		"identical backends on \"\" and / keep the stored order": {
+			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "", true), orderTarget("a", root, "", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "", true), orderTarget("a", empty, "", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "", true), orderTarget("a", root, "", true)},
+		},
 	} {
 		got, d := preserveTargetPlanValues(ctx, list(tc.stored...), list(tc.live...))
 		if d.HasError() {
@@ -114,6 +136,11 @@ func Test_swapsRouting_emptyPathAndRoot(t *testing.T) {
 	live := []ReverseProxyServiceTargetModel{orderTarget("b", valPtr("/"), "", true), orderTarget("a", valPtr(""), "", true)}
 	if !swapsRouting(live, map[int]int{0: 1, 1: 0}) {
 		t.Error("swapping the targets on \"\" and \"/\" is no change in routing")
+	}
+	// One backend on both paths serves alike in either order.
+	live = []ReverseProxyServiceTargetModel{orderTarget("a", valPtr("/"), "", true), orderTarget("a", valPtr(""), "", true)}
+	if swapsRouting(live, map[int]int{0: 1, 1: 0}) {
+		t.Error("one backend on \"\" and \"/\" in either order counts as a change in routing")
 	}
 }
 
