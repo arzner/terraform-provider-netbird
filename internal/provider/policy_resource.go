@@ -174,8 +174,8 @@ var ruleSides = [][2]string{{"sources", "source_resource"}, {"destinations", "de
 
 // checkRuleSides reports the rules of a new policy whose configuration leaves
 // both selectors of a side out: the server refuses a rule without a source or
-// a destination (policies_handler.go, v0.83.2 and v0.84.1). An existing rule
-// keeps the selectors it has, and an unknown value can still be set at apply.
+// a destination (policies_handler.go, v0.83.2 and v0.84.1). Only policy
+// creation is checked, and an unknown value can still be set at apply.
 func checkRuleSides(ctx context.Context, config tfsdk.Config) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if config.Raw.IsNull() {
