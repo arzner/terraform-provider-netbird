@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -415,4 +416,107 @@ func diagErr(diags diag.Diagnostics) error {
 		msgs = append(msgs, d.Summary()+": "+d.Detail())
 	}
 	return errors.New(strings.Join(msgs, "; "))
+}
+
+// Test_Policy_planRuleSides plans a new policy and an update through the
+// provider server: the server refuses a rule without a source or a
+// destination, so a create that leaves both selectors of a side out fails at
+// plan, while an unknown or an empty selector, a resource, or an existing rule
+// passes.
+func Test_Policy_planRuleSides(t *testing.T) {
+	ctx := context.Background()
+	server, err := providerserver.NewProtocol6WithError(New("test")())()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	var sch resource.SchemaResponse
+	(&Policy{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ := sch.Schema.Type().TerraformType(ctx)
+	dynamic := func(m PolicyModel) *tfprotov6.DynamicValue {
+		state := tfsdk.State{Schema: sch.Schema}
+		if d := state.Set(ctx, m); d.HasError() {
+			t.Fatal(d)
+		}
+		v, err := tfprotov6.NewDynamicValue(typ, state.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &v
+	}
+	resourceType := PolicyRuleResourceModel{}.TFType().AttrTypes
+	networkResource := types.ObjectValueMust(resourceType, map[string]attr.Value{
+		"id": types.StringValue("res1"), "type": types.StringValue("host"),
+	})
+	for name, tc := range map[string]struct {
+		edit      func(*PolicyRuleModel)
+		update    bool
+		wantError string
+	}{
+		"both sides":       {},
+		"sources left out": {edit: func(r *PolicyRuleModel) { r.Sources = types.ListNull(types.StringType) }, wantError: "Rule needs sources"},
+		"destinations left out": {
+			edit:      func(r *PolicyRuleModel) { r.Destinations = types.ListNull(types.StringType) },
+			wantError: "Rule needs destinations",
+		},
+		"sources unknown": {edit: func(r *PolicyRuleModel) { r.Sources = types.ListUnknown(types.StringType) }},
+		"sources empty":   {edit: func(r *PolicyRuleModel) { r.Sources = testStringList() }},
+		"source_resource": {edit: func(r *PolicyRuleModel) {
+			r.Sources = types.ListNull(types.StringType)
+			r.SourceResource = networkResource
+		}},
+		"source_resource unknown": {edit: func(r *PolicyRuleModel) {
+			r.Sources = types.ListNull(types.StringType)
+			r.SourceResource = types.ObjectUnknown(resourceType)
+		}},
+		"sources left out of an existing rule": {
+			edit:   func(r *PolicyRuleModel) { r.Sources = types.ListNull(types.StringType) },
+			update: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The configuration: computed values null, authorized_groups left out.
+			configRule := func(r *PolicyRuleModel) {
+				r.Id = types.StringNull()
+				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				if tc.edit != nil {
+					tc.edit(r)
+				}
+			}
+			config := testPolicyModel("p", testPolicyRule(t, configRule))
+			config.Id = types.StringNull()
+			// A new policy has a null prior state.
+			prior, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.update {
+				prior = *dynamic(testPolicyModel("p", testPolicyRule(t, nil)))
+			}
+			req := &tfprotov6.PlanResourceChangeRequest{
+				TypeName:         "netbird_policy",
+				PriorState:       &prior,
+				ProposedNewState: dynamic(config),
+				Config:           dynamic(config),
+			}
+			resp, err := server.PlanResourceChange(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var errs []string
+			for _, d := range resp.Diagnostics {
+				if d.Severity == tfprotov6.DiagnosticSeverityError {
+					errs = append(errs, d.Summary+": "+d.Detail)
+				}
+			}
+			switch {
+			case tc.wantError == "" && len(errs) > 0:
+				t.Fatalf("plan: %v", errs)
+			case tc.wantError != "" && (len(errs) != 1 || !strings.HasPrefix(errs[0], tc.wantError)):
+				t.Fatalf("expected %q, found %v", tc.wantError, errs)
+			}
+		})
+	}
 }

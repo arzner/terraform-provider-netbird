@@ -1339,3 +1339,92 @@ func Test_Policy_EmptyRuleDescription(t *testing.T) {
 		},
 	})
 }
+
+// Test_Policy_RuleSides: the server refuses a rule without a source or a
+// destination selector, so a create that leaves both selectors of a side out
+// fails at plan. A selector known only at apply still plans and is created.
+func Test_Policy_RuleSides(t *testing.T) {
+	testE2E(t)
+	for _, side := range []string{"sources", "destinations"} {
+		t.Run(side, func(t *testing.T) {
+			rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			rNameFull := "netbird_policy." + rName
+			var createdID string
+			other := "destinations"
+			if side == "destinations" {
+				other = "sources"
+			}
+			// selector is the line for side, or nothing to leave it out.
+			config := func(selector string) string {
+				return fmt.Sprintf(`resource "terraform_data" "group" {
+  input = [%q]
+}
+
+resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name     = %q
+    action   = "accept"
+    protocol = "all"
+    %s = [%q]
+    %s
+  }
+}`, e2eGroupAllID(), rName, rName, rName, other, e2eGroupNotAllID(), selector)
+			}
+			onServer := func(want string) resource.TestCheckFunc {
+				return func(*terraform.State) error {
+					policy, err := testClient().Policies.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if len(policy.Rules) != 1 {
+						return fmt.Errorf("expected one rule, found %d", len(policy.Rules))
+					}
+					groups := policy.Rules[0].Sources
+					if side == "destinations" {
+						groups = policy.Rules[0].Destinations
+					}
+					var got []string
+					if groups != nil {
+						for _, g := range *groups {
+							got = append(got, g.Id)
+						}
+					}
+					if !slices.Equal(got, []string{want}) {
+						return fmt.Errorf("%s on the server: expected [%s], found %v", side, want, got)
+					}
+					return nil
+				}
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+				Steps: []resource.TestStep{
+					{
+						// Neither selector of the side: refused at plan, before
+						// the server is asked.
+						Config:      config(""),
+						PlanOnly:    true,
+						ExpectError: regexp.MustCompile(`(?s)Rule needs ` + side + `.*` + strings.TrimSuffix(side, "s") + `_resource`),
+					},
+					{
+						// Known only at apply, the side plans and is created.
+						Config: config(side + " = terraform_data.group.output"),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side)),
+						}},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							testRecordID(rNameFull, &createdID),
+							resource.TestCheckResourceAttr(rNameFull, "rule.0."+side+".0", e2eGroupAllID()),
+							onServer(e2eGroupAllID()),
+						),
+					},
+					{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+				},
+			})
+		})
+	}
+}
