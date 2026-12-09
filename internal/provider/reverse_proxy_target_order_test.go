@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -173,6 +174,9 @@ func Test_swapsRouting_emptyPathAndRoot(t *testing.T) {
 	}
 }
 
+// unknownPath marks a planned path not known yet; the request leaves it out.
+var unknownPath = valPtr("(unknown)")
+
 // applyTarget describes a target for runApply; a nil path is left out.
 type applyTarget struct {
 	id, host string
@@ -200,6 +204,9 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 		var out []api.ServiceTarget
 		for _, tg := range ts {
 			host := "100.64.0.1"
+			if tg.path == unknownPath {
+				t.Fatal("stored targets have known paths")
+			}
 			out = append(out, api.ServiceTarget{
 				TargetId: tg.id, TargetType: "peer", Host: &host, Port: tg.port,
 				Protocol: "http", Path: tg.path, Enabled: tg.enabled,
@@ -260,7 +267,10 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 			}
 			values["port"] = tftypes.NewValue(tftypes.Number, tg.port)
 			values["protocol"] = tftypes.NewValue(tftypes.String, "http")
-			if tg.path != nil {
+			switch {
+			case tg.path == unknownPath:
+				values["path"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+			case tg.path != nil:
 				values["path"] = tftypes.NewValue(tftypes.String, *tg.path)
 			}
 			values["enabled"] = tftypes.NewValue(tftypes.Bool, tg.enabled)
@@ -300,7 +310,10 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 	}
 	var targets types.List
 	state.GetAttribute(ctx, path.Root("targets"), &targets)
-	var got []ReverseProxyServiceTargetModel
+	if targets.IsNull() {
+		return sent, nil, diags
+	}
+	got := []ReverseProxyServiceTargetModel{}
 	targets.ElementsAs(ctx, &got, false)
 	return sent, got, diags
 }
@@ -454,4 +467,54 @@ func readAmbiguous(t *testing.T, bPath string) []string {
 		found = append(found, fmt.Sprintf("%s %s %t", m.TargetId.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
 	}
 	return found
+}
+
+// A planned endpoint not fully known pairs nothing: the answer is checked
+// against the target the request sent, and the position keeps the server's
+// values, the configured host included.
+func Test_reverseProxyService_applyUnknownPathCopiesNothing(t *testing.T) {
+	root := valPtr("/")
+	planned := []applyTarget{{"a", "configured.example", 80, unknownPath, true}}
+	inOrder := func(ts []api.ServiceTarget) []api.ServiceTarget { return ts }
+	for name, stored := range map[string][]applyTarget{
+		"create": nil,
+		"update": {{"a", "configured.example", 80, root, true}},
+	} {
+		sent, got, d := runApply(t, planned, stored, inOrder)
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if len(sent) != 1 || sent[0].Path != nil {
+			t.Fatalf("%s: expected one target sent without a path, found %+v", name, sent)
+		}
+		if g, want := describeApplied(got), []string{"a 100.64.0.1 true"}; !slices.Equal(g, want) {
+			t.Errorf("%s: expected %q in state, found %q", name, want, g)
+		}
+	}
+}
+
+// An answer without targets fails with the provider's own diagnostic and
+// leaves an empty list in state, not null.
+func Test_reverseProxyService_applyEmptyAnswer(t *testing.T) {
+	root, b := valPtr("/"), valPtr("/b")
+	planned := []applyTarget{{"a", "", 80, root, true}, {"b", "", 80, b, true}}
+	none := func([]api.ServiceTarget) []api.ServiceTarget { return []api.ServiceTarget{} }
+	for name, stored := range map[string][]applyTarget{
+		"create": nil,
+		"update": planned,
+	} {
+		_, got, d := runApply(t, planned, stored, none)
+		found := false
+		for _, e := range d.Errors() {
+			if e.Summary() == "Unexpected targets in the server's answer" && strings.Contains(e.Detail(), "sent 2 targets") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected the target count diagnostic, found %v", name, d)
+		}
+		if got == nil || len(got) != 0 {
+			t.Errorf("%s: expected an empty target list in state, found %q", name, describeApplied(got))
+		}
+	}
 }

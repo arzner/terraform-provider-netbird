@@ -2662,11 +2662,15 @@ func Test_reverseProxyService_updateWarnsDirectUpstreamForLiveMode(t *testing.T)
 	ctx := context.Background()
 	var sent map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targets := []byte("[]")
 		if r.Method == http.MethodPut {
 			_ = json.NewDecoder(r.Body).Decode(&sent)
+			// The server answers with the targets it was sent.
+			targets, _ = json.Marshal(sent["targets"])
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15432,"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
+		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15432,"targets":`+
+			string(targets)+`,"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
 	}))
 	defer srv.Close()
 	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
