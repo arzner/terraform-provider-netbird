@@ -288,8 +288,9 @@ it is based on.
   from the values: a refresh keeps a configured host, path spelling or option only on a target
   whose endpoint occurs once in state and once on the server, so targets that share an endpoint
   keep the server's values. A create or update pairs the server's answer with the configuration
-  by position, since NetBird answers in request order, and fails without writing state if a
-  position holds another endpoint.
+  by position, since NetBird answers in request order. If a position holds another endpoint,
+  the apply fails and state takes the server's targets, so a created service stays tracked
+  (tainted).
 - `netbird_policy`: a rule with `sources = []` or `destinations = []` (for example from an empty
   variable) no longer fails the apply with an inconsistent result. The server reports no groups as
   null; a side without groups or a resource reads as `[]`, also on import and in the

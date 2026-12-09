@@ -347,9 +347,10 @@ func Test_reverseProxyService_applyPairsByPosition(t *testing.T) {
 }
 
 // An answer whose targets do not hold the planned endpoints position by
-// position cannot be matched without a guess: the apply fails and writes no
-// state.
-func Test_reverseProxyService_applyRefusesAnotherOrder(t *testing.T) {
+// position cannot be matched without a guess: the apply fails, and state
+// takes the server's targets with nothing from the plan, so a created
+// service stays tracked (tainted) and an update shows what the server holds.
+func Test_reverseProxyService_applyKeepsServerTargetsOnAnotherOrder(t *testing.T) {
 	root, b := valPtr("/"), valPtr("/b")
 	planned := []applyTarget{
 		{"a", "one.example", 80, root, true}, {"a", "two.example", 80, root, false}, {"b", "b.example", 80, b, true},
@@ -366,8 +367,9 @@ func Test_reverseProxyService_applyRefusesAnotherOrder(t *testing.T) {
 		if !d.HasError() {
 			t.Fatalf("%s: expected an error for an answer in another order", name)
 		}
-		if got != nil {
-			t.Errorf("%s: expected no state written, found %q", name, describeApplied(got))
+		want := []string{"b 100.64.0.1 true", "a 100.64.0.1 false", "a 100.64.0.1 true"}
+		if g := describeApplied(got); !slices.Equal(g, want) {
+			t.Errorf("%s: expected the server's targets %q in state, found %q", name, want, g)
 		}
 	}
 }

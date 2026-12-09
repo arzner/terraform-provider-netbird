@@ -988,8 +988,9 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 // targets in request order (service.targetsFromAPI, Service.ToAPIResponse;
 // Manager.CreateService and UpdateService return the request's service), so
 // each target pairs with the planned one at its position. A position whose
-// endpoint differs from the planned one means that no longer holds, and is
-// an error rather than a guess.
+// endpoint differs from the planned one means that no longer holds: the
+// targets are returned as the server reports them, with an error rather
+// than a guess.
 func appliedTargetValues(ctx context.Context, planTargets, apiTargets types.List) (types.List, diag.Diagnostics) {
 	var ret diag.Diagnostics
 
@@ -1617,11 +1618,12 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	}
 	data.Auth = auth
 
+	// An answer that cannot be matched with the plan still holds the
+	// server's targets: state takes them with the error, so a created
+	// service is kept (tainted) rather than lost and an update shows what
+	// the server holds.
 	targets, targetDiags := appliedTargetValues(ctx, planTargets, data.Targets)
 	resp.Diagnostics.Append(targetDiags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
 	data.Targets = targets
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -1806,11 +1808,12 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	data.Auth = auth
 
+	// An answer that cannot be matched with the plan still holds the
+	// server's targets: state takes them with the error, so a created
+	// service is kept (tainted) rather than lost and an update shows what
+	// the server holds.
 	targets, targetDiags := appliedTargetValues(ctx, planTargets, data.Targets)
 	resp.Diagnostics.Append(targetDiags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
 	data.Targets = targets
 	// A stored "" (an older read) that ignore_changes keeps in the plan is
 	// sent and stored as HTTP; the state keeps the planned "".
