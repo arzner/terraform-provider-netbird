@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -106,6 +107,19 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("b", root, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
 			},
 		},
+		// As above with B on its own path: the stored order now routes alike
+		// and is restored, but still no stored host lands on either A.
+		"ambiguous targets keep the server values when the stored order is restored": {
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("a", root, "one.example", true), orderTarget("a", root, "two.example", false), orderTarget("b", b, "b.example", true),
+			},
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("b", b, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
+			},
+			[]ReverseProxyServiceTargetModel{
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("b", b, "b.example", true),
+			},
+		},
 		"a path moved outside Terraform keeps the server order": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", a, "", true), orderTarget("b", b, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("b", valPtr("/c"), "", true), orderTarget("a", a, "", true)},
@@ -159,21 +173,45 @@ func Test_swapsRouting_emptyPathAndRoot(t *testing.T) {
 	}
 }
 
-// Update sends the targets in the planned order and keeps that order in
-// state, also when the server answers in another order.
-func Test_reverseProxyService_updateSendsPlannedTargetOrder(t *testing.T) {
+// applyTarget describes a target for runApply; a nil path is left out.
+type applyTarget struct {
+	id, host string
+	port     int
+	path     *string
+	enabled  bool
+}
+
+// runApply runs Create (stored == nil) or Update against a stub server whose
+// GET returns the stored targets and whose POST or PUT answers with what
+// answer makes of the request's targets. It returns the request's targets,
+// the state targets written (nil when none) and the diagnostics.
+func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.ServiceTarget) []api.ServiceTarget) ([]api.ServiceTarget, []ReverseProxyServiceTargetModel, diag.Diagnostics) {
+	t.Helper()
 	ctx := context.Background()
-	liveTargets := `[{"target_id":"b","target_type":"peer","port":9090,"protocol":"http","path":"/b","enabled":true},` +
-		`{"target_id":"a","target_type":"peer","port":8080,"protocol":"http","path":"/a","enabled":true}]`
-	service := func(targets string) string {
+	service := func(targets []api.ServiceTarget) string {
+		body, err := json.Marshal(targets)
+		if err != nil {
+			t.Fatal(err)
+		}
 		return `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,` +
-			`"targets":` + targets + `,"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`
+			`"targets":` + string(body) + `,"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`
+	}
+	apiTargets := func(ts []applyTarget) []api.ServiceTarget {
+		var out []api.ServiceTarget
+		for _, tg := range ts {
+			host := "100.64.0.1"
+			out = append(out, api.ServiceTarget{
+				TargetId: tg.id, TargetType: "peer", Host: &host, Port: tg.port,
+				Protocol: "http", Path: tg.path, Enabled: tg.enabled,
+			})
+		}
+		return out
 	}
 	var sent []api.ServiceTarget
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method != http.MethodPut {
-			_, _ = io.WriteString(w, service(liveTargets))
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, service(apiTargets(stored)))
 			return
 		}
 		var req api.ServiceRequest
@@ -184,16 +222,13 @@ func Test_reverseProxyService_updateSendsPlannedTargetOrder(t *testing.T) {
 		if req.Targets != nil {
 			sent = *req.Targets
 		}
-		// The server stores the targets without an order and answers in
-		// the reverse one.
-		reversed := slices.Clone(sent)
-		slices.Reverse(reversed)
-		body, err := json.Marshal(reversed)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
+		// The server resolves the peer's address as the host.
+		answered := answer(slices.Clone(sent))
+		for i := range answered {
+			host := "100.64.0.1"
+			answered[i].Host = &host
 		}
-		_, _ = io.WriteString(w, service(string(body)))
+		_, _ = io.WriteString(w, service(answered))
 	}))
 	defer srv.Close()
 	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
@@ -211,20 +246,26 @@ func Test_reverseProxyService_updateSendsPlannedTargetOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("a target is not an object")
 	}
-	target := func(id string, port int) tftypes.Value {
-		values := map[string]tftypes.Value{}
-		for n, at := range targetType.AttributeTypes {
-			values[n] = tftypes.NewValue(at, nil)
+	object := func(ts []applyTarget) tftypes.Value {
+		var targets []tftypes.Value
+		for _, tg := range ts {
+			values := map[string]tftypes.Value{}
+			for n, at := range targetType.AttributeTypes {
+				values[n] = tftypes.NewValue(at, nil)
+			}
+			values["target_id"] = tftypes.NewValue(tftypes.String, tg.id)
+			values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
+			if tg.host != "" {
+				values["host"] = tftypes.NewValue(tftypes.String, tg.host)
+			}
+			values["port"] = tftypes.NewValue(tftypes.Number, tg.port)
+			values["protocol"] = tftypes.NewValue(tftypes.String, "http")
+			if tg.path != nil {
+				values["path"] = tftypes.NewValue(tftypes.String, *tg.path)
+			}
+			values["enabled"] = tftypes.NewValue(tftypes.Bool, tg.enabled)
+			targets = append(targets, tftypes.NewValue(targetType, values))
 		}
-		values["target_id"] = tftypes.NewValue(tftypes.String, id)
-		values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
-		values["port"] = tftypes.NewValue(tftypes.Number, port)
-		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
-		values["path"] = tftypes.NewValue(tftypes.String, "/"+id)
-		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
-		return tftypes.NewValue(targetType, values)
-	}
-	object := func(targets ...tftypes.Value) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range typ.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
@@ -237,32 +278,97 @@ func Test_reverseProxyService_updateSendsPlannedTargetOrder(t *testing.T) {
 		values["targets"] = tftypes.NewValue(targetsType, targets)
 		return tftypes.NewValue(typ, values)
 	}
-	// The stored order is b, a; the configuration swaps it to a, b.
-	state := tfsdk.State{Schema: sch.Schema, Raw: object(target("b", 9090), target("a", 8080))}
-	planned := object(target("a", 8080), target("b", 9090))
-	resp := resource.UpdateResponse{State: state}
-	r.Update(ctx, resource.UpdateRequest{
-		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
-		State:  state,
-	}, &resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatal(resp.Diagnostics)
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: object(planned)}
+	config := tfsdk.Config{Schema: sch.Schema, Raw: object(planned)}
+	var state tfsdk.State
+	var diags diag.Diagnostics
+	if stored == nil {
+		resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+		r.Create(ctx, resource.CreateRequest{Plan: plan, Config: config}, &resp)
+		state, diags = resp.State, resp.Diagnostics
+	} else {
+		prior := tfsdk.State{Schema: sch.Schema, Raw: object(stored)}
+		resp := resource.UpdateResponse{State: prior}
+		r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: prior}, &resp)
+		state, diags = resp.State, resp.Diagnostics
+		if state.Raw.Equal(prior.Raw) {
+			return sent, nil, diags
+		}
 	}
-	var sentIDs []string
-	for _, st := range sent {
-		sentIDs = append(sentIDs, st.TargetId)
+	if state.Raw.IsNull() {
+		return sent, nil, diags
 	}
-	if !slices.Equal(sentIDs, []string{"a", "b"}) {
-		t.Errorf("expected the PUT to carry the planned order a, b, found %v", sentIDs)
-	}
-	var got []ReverseProxyServiceTargetModel
 	var targets types.List
-	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
+	state.GetAttribute(ctx, path.Root("targets"), &targets)
+	var got []ReverseProxyServiceTargetModel
 	targets.ElementsAs(ctx, &got, false)
-	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
-		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9090 {
-		t.Errorf("expected the planned order a, b in state, found %+v", got)
+	return sent, got, diags
+}
+
+// describeApplied lists targets as "id host enabled".
+func describeApplied(targets []ReverseProxyServiceTargetModel) []string {
+	var out []string
+	for _, m := range targets {
+		out = append(out, fmt.Sprintf("%s %s %t", m.TargetId.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
+	}
+	return out
+}
+
+// NetBird answers a create or update with the targets in request order, so
+// each pairs with the planned one at its position, also among targets that
+// share an endpoint. The request carries the planned order.
+func Test_reverseProxyService_applyPairsByPosition(t *testing.T) {
+	root, b := valPtr("/"), valPtr("/b")
+	planned := []applyTarget{
+		{"a", "one.example", 80, root, true}, {"a", "two.example", 80, root, false}, {"b", "b.example", 80, b, true},
+	}
+	inOrder := func(ts []api.ServiceTarget) []api.ServiceTarget { return ts }
+	want := []string{"a one.example true", "a two.example false", "b b.example true"}
+	for name, stored := range map[string][]applyTarget{
+		"create": nil,
+		// The stored order differs from the planned one.
+		"update": {{"b", "b.example", 80, b, true}, {"a", "two.example", 80, root, false}, {"a", "one.example", 80, root, true}},
+	} {
+		sent, got, d := runApply(t, planned, stored, inOrder)
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var sentIDs []string
+		for _, st := range sent {
+			sentIDs = append(sentIDs, fmt.Sprintf("%s %t", st.TargetId, st.Enabled))
+		}
+		if w := []string{"a true", "a false", "b true"}; !slices.Equal(sentIDs, w) {
+			t.Errorf("%s: expected the request to carry the planned order %q, found %q", name, w, sentIDs)
+		}
+		if g := describeApplied(got); !slices.Equal(g, want) {
+			t.Errorf("%s: expected %q in state, found %q", name, want, g)
+		}
+	}
+}
+
+// An answer whose targets do not hold the planned endpoints position by
+// position cannot be matched without a guess: the apply fails and writes no
+// state.
+func Test_reverseProxyService_applyRefusesAnotherOrder(t *testing.T) {
+	root, b := valPtr("/"), valPtr("/b")
+	planned := []applyTarget{
+		{"a", "one.example", 80, root, true}, {"a", "two.example", 80, root, false}, {"b", "b.example", 80, b, true},
+	}
+	// B first, then the two A targets in reverse.
+	moved := func(ts []api.ServiceTarget) []api.ServiceTarget {
+		return []api.ServiceTarget{ts[2], ts[1], ts[0]}
+	}
+	for name, stored := range map[string][]applyTarget{
+		"create": nil,
+		"update": planned,
+	} {
+		_, got, d := runApply(t, planned, stored, moved)
+		if !d.HasError() {
+			t.Fatalf("%s: expected an error for an answer in another order", name)
+		}
+		if got != nil {
+			t.Errorf("%s: expected no state written, found %q", name, describeApplied(got))
+		}
 	}
 }
 
@@ -270,11 +376,25 @@ func Test_reverseProxyService_updateSendsPlannedTargetOrder(t *testing.T) {
 // the server's order stands: the two A targets swapped their enabled flags
 // outside Terraform and B moved first, so A serves "/" now.
 func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T) {
+	// B on "/": A serves "/" now and the server order stands.
+	if got, want := readAmbiguous(t, "/"), []string{"b b.example true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
+		t.Errorf("B on /: expected %q, found %q", want, got)
+	}
+	// B on "/b": the stored order routes alike and is restored.
+	if got, want := readAmbiguous(t, "/b"), []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b b.example true"}; !slices.Equal(got, want) {
+		t.Errorf("B on /b: expected %q, found %q", want, got)
+	}
+}
+
+// readAmbiguous runs Read for that scenario with B on bPath and returns the
+// state targets as "id host enabled".
+func readAmbiguous(t *testing.T, bPath string) []string {
+	t.Helper()
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","listen_port":0,`+
-			`"targets":[{"target_id":"b","target_type":"peer","host":"100.64.0.2","port":80,"protocol":"http","path":"/","enabled":true},`+
+			`"targets":[{"target_id":"b","target_type":"peer","host":"100.64.0.2","port":80,"protocol":"http","path":"`+bPath+`","enabled":true},`+
 			`{"target_id":"a","target_type":"peer","host":"100.64.0.1","port":80,"protocol":"http","path":"/","enabled":false},`+
 			`{"target_id":"a","target_type":"peer","host":"100.64.0.1","port":80,"protocol":"http","path":"/","enabled":true}],`+
 			`"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
@@ -295,7 +415,7 @@ func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T)
 	if !ok {
 		t.Fatal("a target is not an object")
 	}
-	target := func(id, host string, enabled bool) tftypes.Value {
+	target := func(id, host, p string, enabled bool) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range targetType.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
@@ -305,7 +425,7 @@ func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T)
 		values["host"] = tftypes.NewValue(tftypes.String, host)
 		values["port"] = tftypes.NewValue(tftypes.Number, 80)
 		values["protocol"] = tftypes.NewValue(tftypes.String, "http")
-		values["path"] = tftypes.NewValue(tftypes.String, "/")
+		values["path"] = tftypes.NewValue(tftypes.String, p)
 		values["enabled"] = tftypes.NewValue(tftypes.Bool, enabled)
 		return tftypes.NewValue(targetType, values)
 	}
@@ -315,7 +435,7 @@ func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T)
 	}
 	values["id"] = tftypes.NewValue(tftypes.String, "s1")
 	values["targets"] = tftypes.NewValue(targetsType, []tftypes.Value{
-		target("a", "one.example", true), target("a", "two.example", false), target("b", "b.example", true),
+		target("a", "one.example", "/", true), target("a", "two.example", "/", false), target("b", "b.example", bPath, true),
 	})
 	state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}
 	resp := resource.ReadResponse{State: state}
@@ -331,9 +451,5 @@ func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T)
 	for _, m := range got {
 		found = append(found, fmt.Sprintf("%s %s %t", m.TargetId.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
 	}
-	// B pairs in one way only and keeps its configured host.
-	want := []string{"b b.example true", "a 100.64.0.1 false", "a 100.64.0.1 true"}
-	if !slices.Equal(found, want) {
-		t.Errorf("expected %q, found %q", want, found)
-	}
+	return found
 }

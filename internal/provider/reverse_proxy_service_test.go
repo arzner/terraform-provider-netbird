@@ -1605,9 +1605,9 @@ func Test_preserveTargetPlanValues_samePathPairsOnce(t *testing.T) {
 	}
 }
 
-// A target pairs only with its one candidate on endpoint, a planned path not
-// known yet standing for any path; targets that share an endpoint stay
-// unpaired, whatever else tells them apart.
+// A target pairs only through an endpoint that is fully known and occurs once
+// on each side; targets that share an endpoint stay unpaired, whatever else
+// tells them apart, and a planned endpoint not fully known pairs nothing.
 func Test_onlyPairs(t *testing.T) {
 	target := func(id, typ string, port int64, path types.String, host string) ReverseProxyServiceTargetModel {
 		return ReverseProxyServiceTargetModel{
@@ -1620,10 +1620,10 @@ func Test_onlyPairs(t *testing.T) {
 		planned, live []ReverseProxyServiceTargetModel
 		want          map[int]int
 	}{
-		"ports decide while the paths are unknown": {
-			[]ReverseProxyServiceTargetModel{target("p", "peer", 8080, unknown, "a"), target("p", "peer", 8081, unknown, "b")},
+		"an unknown path pairs nothing": {
+			[]ReverseProxyServiceTargetModel{target("p", "peer", 8080, unknown, "a"), target("p", "peer", 8081, root, "b")},
 			[]ReverseProxyServiceTargetModel{target("p", "peer", 8081, root, ""), target("p", "peer", 8080, root, "")},
-			map[int]int{0: 1, 1: 0},
+			map[int]int{},
 		},
 		"the survivor of a removal pairs on its port": {
 			[]ReverseProxyServiceTargetModel{target("p", "peer", 8080, root, "a"), target("p", "peer", 8081, root, "b")},
