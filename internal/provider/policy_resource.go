@@ -204,6 +204,62 @@ func checkRuleSides(ctx context.Context, config tfsdk.Config) diag.Diagnostics {
 	return diags
 }
 
+// keepStoredRuleSide plans the stored selectors of a rule side while the
+// configuration leaves both of them out. Optional and Computed, they would
+// plan unknown on any update, the request would carry no selector for the
+// side, and the server refuses a rule without one (policies_handler.go,
+// v0.83.2 and v0.84.1). A side with one selector configured is left alone, so
+// the other plans null and is not sent next to it.
+type keepStoredRuleSide struct{}
+
+func (keepStoredRuleSide) Description(context.Context) string {
+	return "Keeps the stored selectors of a rule side while the configuration leaves both of them out."
+}
+
+func (m keepStoredRuleSide) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (keepStoredRuleSide) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.PlanValue.IsUnknown() && keepRuleSide(ctx, req.Config, req.State, req.Path, &resp.Diagnostics) {
+		resp.PlanValue = req.StateValue
+	}
+}
+
+func (keepStoredRuleSide) PlanModifyObject(ctx context.Context, req planmodifier.ObjectRequest, resp *planmodifier.ObjectResponse) {
+	if req.PlanValue.IsUnknown() && keepRuleSide(ctx, req.Config, req.State, req.Path, &resp.Diagnostics) {
+		resp.PlanValue = req.StateValue
+	}
+}
+
+// keepRuleSide reports whether the selector at this path belongs to a side
+// the configuration leaves out entirely, of a stored rule with a selector on
+// that side.
+func keepRuleSide(ctx context.Context, config tfsdk.Config, state tfsdk.State, at path.Path, diags *diag.Diagnostics) bool {
+	if state.Raw.IsNull() {
+		return false
+	}
+	rule := at.ParentPath()
+	for _, side := range ruleSides {
+		if !at.Equal(rule.AtName(side[0])) && !at.Equal(rule.AtName(side[1])) {
+			continue
+		}
+		var configGroups, stateGroups types.List
+		var configResource, stateResource types.Object
+		diags.Append(config.GetAttribute(ctx, rule.AtName(side[0]), &configGroups)...)
+		diags.Append(config.GetAttribute(ctx, rule.AtName(side[1]), &configResource)...)
+		diags.Append(state.GetAttribute(ctx, rule.AtName(side[0]), &stateGroups)...)
+		diags.Append(state.GetAttribute(ctx, rule.AtName(side[1]), &stateResource)...)
+		if diags.HasError() || !configGroups.IsNull() || !configResource.IsNull() {
+			return false
+		}
+		// A rule beyond the stored ones reads as null in the state.
+		return !stateGroups.IsNull() && !stateGroups.IsUnknown() ||
+			!stateResource.IsNull() && !stateResource.IsUnknown()
+	}
+	return false
+}
+
 const keptAuthorizedGroupsHint = "authorized_groups is left out of the configuration or ignored, so the rule keeps the map the server has; set it to cover every source, or to {} to lift the restrictions."
 
 // authorizedGroupsLeftOut reports whether the configuration leaves the map at
@@ -254,7 +310,13 @@ func (keepStoredAuthorizedGroups) PlanModifyMap(ctx context.Context, req planmod
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if sources.IsUnknown() {
+	// Plan modifiers see the plan before the others ran, so sources that
+	// keepStoredRuleSide keeps are still unknown here.
+	sourcesPath := req.Path.ParentPath().AtName("sources")
+	if sources.IsUnknown() && keepRuleSide(ctx, req.Config, req.State, sourcesPath, &resp.Diagnostics) {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, sourcesPath, &sources)...)
+	}
+	if resp.Diagnostics.HasError() || sources.IsUnknown() {
 		return
 	}
 	var known []string
@@ -446,38 +508,42 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource)",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources)",
+							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.",
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
 							},
-							Optional:   true,
-							Computed:   true,
-							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("sources"))},
+							Optional:      true,
+							Computed:      true,
+							Validators:    []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("sources"))},
+							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"destinations": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource)",
+							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destination_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations)",
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.",
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
 							},
-							Optional:   true,
-							Computed:   true,
-							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
+							Optional:      true,
+							Computed:      true,
+							Validators:    []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
+							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"authorized_groups": schema.MapAttribute{
 							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
