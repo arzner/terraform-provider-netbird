@@ -92,6 +92,11 @@ it is based on.
   address the server refuses (outside the account range, peer not in an IPv6-enabled group,
   already in use) changes nothing else, and changing login or inactivity expiration on a peer
   added with a setup key is refused before anything is sent.
+- `netbird_policy`: the `authorized_groups` docs name two known limitations. Under
+  `ignore_changes` on `sources`, a forced replacement is planned first as an update with the
+  stored sources, so a non-empty map that omits a stored source is rejected during
+  planning; and an imported rule without restrictions reads the map as null, so `{}` plans
+  one update that sends the same permissions (#120).
 
 ### Fixed
 
