@@ -1462,6 +1462,9 @@ resource "netbird_policy" %q {
 						Config: config(rName, side+" = terraform_data.group.output"),
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 							plancheck.ExpectUnknownValue(rNameFull, sidePath),
+							// The groups could still resolve to null, so the
+							// resource is not planned null yet.
+							plancheck.ExpectUnknownValue(rNameFull, resourcePath),
 						}},
 						Check: resource.ComposeAggregateTestCheckFunc(
 							testRecordID(rNameFull, &createdID),
@@ -1484,12 +1487,47 @@ resource "netbird_policy" %q {
 							onServer(e2eGroupAllID(), ""),
 						),
 					},
+					{
+						// The groups change on the server between plan and
+						// apply: the kept groups would overwrite them, so the
+						// update stops.
+						Config: config(rName+"-second", ""),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupAllID())})),
+							policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) {
+								if side == "sources" {
+									r.Sources = &[]string{e2eGroupNotAllID()}
+								} else {
+									r.Destinations = &[]string{e2eGroupNotAllID()}
+								}
+							}},
+						}},
+						ExpectError: regexp.MustCompile(`(?s)` + side + `\s+or\s+` + sideResource + `\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+					},
+					{
+						// Nothing was written; a new plan keeps the changed groups.
+						PreConfig: func() {
+							if err := onServer(e2eGroupNotAllID(), "")(nil); err != nil {
+								t.Fatalf("the stopped update wrote: %v", err)
+							}
+						},
+						Config: config(rName+"-second", ""),
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupNotAllID())})),
+						},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(rNameFull, "name", rName+"-second"),
+							onServer(e2eGroupNotAllID(), ""),
+						),
+					},
 					{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 					{
-						// Switching to the resource drops the groups.
+						// Switching to the resource drops the groups, and the
+						// plan says so.
 						Config: config(rName, resourceLine),
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 							plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+							plancheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.Null()),
 						}},
 						ConfigStateChecks: []statecheck.StateCheck{statecheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.Null())},
 						Check:             onServer("", resourceID),
@@ -1511,7 +1549,16 @@ resource "netbird_policy" %q {
 						),
 					},
 					{
-						// And switching back to groups drops the resource.
+						// Switching back to an empty group list drops the
+						// resource, and the plan says so.
+						Config: config(rName, side+" = []"),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null()),
+						}},
+						ConfigStateChecks: []statecheck.StateCheck{statecheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null())},
+						Check:             onServer("", ""),
+					},
+					{
 						Config:            config(rName, fmt.Sprintf("%s = [%q]", side, e2eGroupAllID())),
 						ConfigStateChecks: []statecheck.StateCheck{statecheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null())},
 						Check:             onServer(e2eGroupAllID(), ""),
