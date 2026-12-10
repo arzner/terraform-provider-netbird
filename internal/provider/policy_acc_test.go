@@ -677,6 +677,7 @@ resource "netbird_policy" %q {
 				// The replacement would create the rule with the second source
 				// and its entry, but the update planned first keeps the first.
 				Config:      config("2", second, "rule[0].sources"),
+				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`authorized_groups incomplete`),
 			},
 			{
@@ -699,12 +700,7 @@ resource "netbird_policy" %q {
 						}
 						return nil
 					},
-					func(*terraform.State) error {
-						if _, err := testClient().Policies.Get(context.Background(), firstID); err == nil {
-							return fmt.Errorf("the replaced policy %s is still on the server", firstID)
-						}
-						return nil
-					},
+					testCheckGone(testClient().Policies.Get, &firstID),
 				),
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
@@ -791,6 +787,12 @@ func Test_Policy_AuthorizedGroupsImportEmpty(t *testing.T) {
 				ConfigStateChecks: []statecheck.StateCheck{
 					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
 				},
+			},
+			{
+				// The import still reads null; an empty map counts as unset in the
+				// comparison with the state.
+				ResourceName: rNameFull, ImportState: true, ImportStateVerify: true,
+				ImportStateCheck: testImportedAttrAbsent("rule.0.authorized_groups.%"),
 			},
 		},
 	})
