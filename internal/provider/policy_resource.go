@@ -123,13 +123,16 @@ func checkAuthorizedSources(attrs map[string]attr.Value, at path.Path) diag.Diag
 	return diags
 }
 
-// ModifyPlan checks authorized_groups against the planned rule: only for
-// netbird-ssh, and with an entry for every source. The plan, not the
-// configuration, holds what is sent: ignore_changes can keep a protocol or a
-// source from the state.
+// ModifyPlan checks that a new rule has both sides, and authorized_groups
+// against the planned rule: only for netbird-ssh, and with an entry for every
+// source. The plan, not the configuration, holds what is sent: ignore_changes
+// can keep a protocol or a source from the state.
 func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
+	}
+	if req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(checkRuleSides(ctx, req.Config)...)
 	}
 	var rules types.List
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("rule"), &rules)...)
@@ -164,6 +167,41 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 		// map, so the source entries are checked already.
 		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
 	}
+}
+
+// ruleSides pairs the two selectors of each side of a rule.
+var ruleSides = [][2]string{{"sources", "source_resource"}, {"destinations", "destination_resource"}}
+
+// checkRuleSides reports the rules of a new policy whose configuration leaves
+// both selectors of a side out: the server refuses a rule without a source or
+// a destination (policies_handler.go, v0.83.2 and v0.84.1). Only policy
+// creation is checked, and an unknown value can still be set at apply.
+func checkRuleSides(ctx context.Context, config tfsdk.Config) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if config.Raw.IsNull() {
+		return nil
+	}
+	var rules types.List
+	diags.Append(config.GetAttribute(ctx, path.Root("rule"), &rules)...)
+	if diags.HasError() || rules.IsNull() || rules.IsUnknown() {
+		return diags
+	}
+	for i, e := range rules.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		for _, side := range ruleSides {
+			groups, res := attrs[side[0]], attrs[side[1]]
+			if groups == nil || res == nil || !groups.IsNull() || !res.IsNull() {
+				continue
+			}
+			diags.AddAttributeError(path.Root("rule").AtListIndex(i), "Rule needs "+side[0],
+				fmt.Sprintf("Set %s or %s: the server refuses a rule without either.", side[0], side[1]))
+		}
+	}
+	return diags
 }
 
 const keptAuthorizedGroupsHint = "authorized_groups is left out of the configuration or ignored, so the rule keeps the map the server has; set it to cover every source, or to {} to lift the restrictions."
