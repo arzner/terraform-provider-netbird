@@ -99,6 +99,14 @@ it is based on.
   `destinations` nor `destination_resource`, fails at plan. The server refuses a rule without a
   source or a destination, so such a configuration used to plan and fail at apply. A selector
   known only at apply, or set to an empty list, still plans (#119).
+- `netbird_policy`: an existing rule whose configuration leaves out both selectors of a side
+  (`sources` and `source_resource`, or `destinations` and `destination_resource`) keeps the
+  selector it has. Such an update used to plan the side as unknown, send no selector for it and
+  fail at apply, as soon as anything else in the policy changed. Every update now reads the policy
+  before writing and stops when a rule's selectors or `authorized_groups` on the server are no
+  longer the ones the plan was made from, instead of overwriting that change; this also covers
+  values kept through `ignore_changes`. A selector whose counterpart is set in the configuration
+  now plans as null instead of unknown (#134).
 - Provider: while `management_url`, `token` or `tenant_account` is unknown during planning (for
   example when the same configuration creates the server), the provider sends no request. It
   used to plan against `NB_MANAGEMENT_URL`, `NB_PAT`, `NB_ACCOUNT` or `https://api.netbird.io`

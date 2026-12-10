@@ -828,6 +828,20 @@ resource "terraform_data" "source" {
 				),
 			},
 			{
+				// A saved plan moving the rule to tcp drops the map; a map
+				// changed on the server after that plan would be lost with
+				// it, so the update stops.
+				Config: config(rName+"-second", "tcp", sources, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) {
+							r.AuthorizedGroups = &map[string][]string{source: {"root"}, destination: {"ops"}}
+						}},
+					},
+				},
+				ExpectError: regexp.MustCompile(`authorized_groups\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
 				// The server keeps the map only for netbird-ssh: a rule that
 				// moves to tcp drops it, without a plan error.
 				Config:           config(rName+"-second", "tcp", sources, ""),
@@ -861,6 +875,33 @@ resource "terraform_data" "source" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
 					serverHas(rName+"-third", tightened),
+				),
+			},
+			{
+				// With sources left out as well, the rule keeps its sources,
+				// and so the map that covers them is planned too.
+				Config: config(rName+"-fourth", "netbird-ssh", "null", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("sources"),
+							knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(source)})),
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, tightenedValue),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					serverHas(rName+"-fourth", tightened),
+					func(*terraform.State) error {
+						policy, err := testClient().Policies.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if s := policy.Rules[0].Sources; s == nil || len(*s) != 1 || (*s)[0].Id != source {
+							return fmt.Errorf("sources on the server: expected [%s], found %+v", source, s)
+						}
+						return nil
+					},
 				),
 			},
 			{
@@ -1343,6 +1384,8 @@ func Test_Policy_EmptyRuleDescription(t *testing.T) {
 // Test_Policy_RuleSides: the server refuses a rule without a source or a
 // destination selector, so a create that leaves both selectors of a side out
 // fails at plan. A selector known only at apply still plans and is created.
+// On an update, a side the configuration leaves out keeps the selector the
+// rule has, a group list or a resource.
 func Test_Policy_RuleSides(t *testing.T) {
 	testE2E(t)
 	for _, side := range []string{"sources", "destinations"} {
@@ -1351,11 +1394,14 @@ func Test_Policy_RuleSides(t *testing.T) {
 			rNameFull := "netbird_policy." + rName
 			var createdID string
 			other := "destinations"
+			sideResource, resourceID, resourceType := "source_resource", e2eResourceSubnetID(), "subnet"
 			if side == "destinations" {
 				other = "sources"
+				sideResource, resourceID, resourceType = "destination_resource", e2eResourceDomainID(), "domain"
 			}
+			resourceLine := fmt.Sprintf("%s = { id = %q, type = %q }", sideResource, resourceID, resourceType)
 			// selector is the line for side, or nothing to leave it out.
-			config := func(selector string) string {
+			config := func(name, selector string) string {
 				return fmt.Sprintf(`resource "terraform_data" "group" {
   input = [%q]
 }
@@ -1371,9 +1417,11 @@ resource "netbird_policy" %q {
     %s = [%q]
     %s
   }
-}`, e2eGroupAllID(), rName, rName, rName, other, e2eGroupNotAllID(), selector)
+}`, e2eGroupAllID(), rName, name, rName, other, e2eGroupNotAllID(), selector)
 			}
-			onServer := func(want string) resource.TestCheckFunc {
+			// onServer checks the side on the server: the group, or with
+			// an empty group the resource.
+			onServer := func(group, resourceID string) resource.TestCheckFunc {
 				return func(*terraform.State) error {
 					policy, err := testClient().Policies.Get(context.Background(), createdID)
 					if err != nil {
@@ -1382,9 +1430,9 @@ resource "netbird_policy" %q {
 					if len(policy.Rules) != 1 {
 						return fmt.Errorf("expected one rule, found %d", len(policy.Rules))
 					}
-					groups := policy.Rules[0].Sources
+					groups, res := policy.Rules[0].Sources, policy.Rules[0].SourceResource
 					if side == "destinations" {
-						groups = policy.Rules[0].Destinations
+						groups, res = policy.Rules[0].Destinations, policy.Rules[0].DestinationResource
 					}
 					var got []string
 					if groups != nil {
@@ -1392,12 +1440,25 @@ resource "netbird_policy" %q {
 							got = append(got, g.Id)
 						}
 					}
-					if !slices.Equal(got, []string{want}) {
-						return fmt.Errorf("%s on the server: expected [%s], found %v", side, want, got)
+					var want []string
+					if group != "" {
+						want = []string{group}
+					}
+					if !slices.Equal(got, want) {
+						return fmt.Errorf("%s on the server: expected %v, found %v", side, want, got)
+					}
+					gotResource := ""
+					if res != nil {
+						gotResource = res.Id
+					}
+					if gotResource != resourceID {
+						return fmt.Errorf("%s on the server: expected %q, found %q", sideResource, resourceID, gotResource)
 					}
 					return nil
 				}
 			}
+			sidePath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side)
+			resourcePath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(sideResource)
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -1406,25 +1467,305 @@ resource "netbird_policy" %q {
 					{
 						// Neither selector of the side: refused at plan, before
 						// the server is asked.
-						Config:      config(""),
+						Config:      config(rName, ""),
 						PlanOnly:    true,
-						ExpectError: regexp.MustCompile(`(?s)Rule needs ` + side + `.*` + strings.TrimSuffix(side, "s") + `_resource`),
+						ExpectError: regexp.MustCompile(`(?s)Rule needs ` + side + `.*` + sideResource),
 					},
 					{
 						// Known only at apply, the side plans and is created.
-						Config: config(side + " = terraform_data.group.output"),
+						Config: config(rName, side+" = terraform_data.group.output"),
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-							plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(side)),
+							plancheck.ExpectUnknownValue(rNameFull, sidePath),
+							// The groups could still resolve to null, so the
+							// resource is not planned null yet.
+							plancheck.ExpectUnknownValue(rNameFull, resourcePath),
 						}},
 						Check: resource.ComposeAggregateTestCheckFunc(
 							testRecordID(rNameFull, &createdID),
 							resource.TestCheckResourceAttr(rNameFull, "rule.0."+side+".0", e2eGroupAllID()),
-							onServer(e2eGroupAllID()),
+							onServer(e2eGroupAllID(), ""),
 						),
+					},
+					{
+						// Left out on an update with another change, the side
+						// keeps its groups instead of planning them unknown
+						// and sending none.
+						Config: config(rName+"-renamed", ""),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+							plancheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupAllID())})),
+							plancheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null()),
+						}},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(rNameFull, "name", rName+"-renamed"),
+							onServer(e2eGroupAllID(), ""),
+						),
+					},
+					{
+						// The groups change on the server between plan and
+						// apply: the kept groups would overwrite them, so the
+						// update stops.
+						Config: config(rName+"-second", ""),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupAllID())})),
+							policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) {
+								if side == "sources" {
+									r.Sources = &[]string{e2eGroupNotAllID()}
+								} else {
+									r.Destinations = &[]string{e2eGroupNotAllID()}
+								}
+							}},
+						}},
+						ExpectError: regexp.MustCompile(`(?s)` + side + `\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+					},
+					{
+						// Nothing was written; a new plan keeps the changed groups.
+						PreConfig: func() {
+							if err := onServer(e2eGroupNotAllID(), "")(nil); err != nil {
+								t.Fatalf("the stopped update wrote: %v", err)
+							}
+						},
+						Config: config(rName+"-second", ""),
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupNotAllID())})),
+						},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(rNameFull, "name", rName+"-second"),
+							onServer(e2eGroupNotAllID(), ""),
+						),
+					},
+					{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+					{
+						// Switching to the resource drops the groups, and the
+						// plan says so.
+						Config: config(rName, resourceLine),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+							plancheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.Null()),
+						}},
+						ConfigStateChecks: []statecheck.StateCheck{statecheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.Null())},
+						Check:             onServer("", resourceID),
+					},
+					{
+						// Left out again, the side keeps the resource.
+						Config: config(rName+"-renamed", ""),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+							plancheck.ExpectKnownValue(rNameFull, sidePath, knownvalue.Null()),
+							plancheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.ObjectExact(map[string]knownvalue.Check{
+								"id":   knownvalue.StringExact(resourceID),
+								"type": knownvalue.StringExact(resourceType),
+							})),
+						}},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(rNameFull, "name", rName+"-renamed"),
+							onServer("", resourceID),
+						),
+					},
+					{
+						// Switching back to an empty group list drops the
+						// resource, and the plan says so.
+						Config: config(rName, side+" = []"),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null()),
+						}},
+						ConfigStateChecks: []statecheck.StateCheck{statecheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null())},
+						Check:             onServer("", ""),
+					},
+					{
+						Config:            config(rName, fmt.Sprintf("%s = [%q]", side, e2eGroupAllID())),
+						ConfigStateChecks: []statecheck.StateCheck{statecheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.Null())},
+						Check:             onServer(e2eGroupAllID(), ""),
 					},
 					{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 				},
 			})
 		})
 	}
+}
+
+// Test_Policy_RuleSideIgnoredSelector: with ignore_changes on source_resource,
+// the configured resource is ignored and the plan keeps the stored groups. A
+// change of those groups on the server between plan and apply stops the
+// update instead of being overwritten.
+func Test_Policy_RuleSideIgnoredSelector(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	sourcesPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("sources")
+	config := func(name, selector, lifecycle string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name         = %q
+    action       = "accept"
+    protocol     = "tcp"
+    ports        = ["22"]
+    destinations = [%q]
+    %s
+  }
+  %s
+}`, rName, name, rName, e2eGroupNotAllID(), selector, lifecycle)
+	}
+	ignored := config(rName+"-renamed", fmt.Sprintf("source_resource = { id = %q, type = %q }", e2eResourceSubnetID(), "subnet"),
+		"lifecycle {\n    ignore_changes = [rule[0].source_resource]\n  }")
+	onServer := func(name, group string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			policy, err := testClient().Policies.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if policy.Name != name || len(policy.Rules) != 1 {
+				return fmt.Errorf("expected policy %q with one rule, found %q with %d", name, policy.Name, len(policy.Rules))
+			}
+			r := policy.Rules[0]
+			if r.SourceResource != nil || r.Sources == nil || len(*r.Sources) != 1 || (*r.Sources)[0].Id != group {
+				return fmt.Errorf("expected sources [%s] and no source resource, found %+v and %+v", group, r.Sources, r.SourceResource)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName, fmt.Sprintf("sources = [%q]", e2eGroupAllID()), ""),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), onServer(rName, e2eGroupAllID())),
+			},
+			{
+				// The ignored resource leaves the groups kept; they change on
+				// the server after the plan, so the update stops.
+				Config: ignored,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectKnownValue(rNameFull, sourcesPath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupAllID())})),
+					policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.Sources = &[]string{e2eGroupNotAllID()} }},
+				}},
+				ExpectError: regexp.MustCompile(`(?s)sources\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
+				// Nothing was written; a new plan keeps the changed groups.
+				PreConfig: func() {
+					if err := onServer(rName, e2eGroupNotAllID())(nil); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: ignored,
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, sourcesPath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupNotAllID())})),
+				},
+				Check: onServer(rName+"-renamed", e2eGroupNotAllID()),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_Policy_RuleSideEmptyResourceID: the server accepts and returns a
+// source resource with an empty ID, and an update compares it as stored: an
+// unchanged one passes, and one set on the server after the plan stops an
+// update that would write the stored empty group list back.
+func Test_Policy_RuleSideEmptyResourceID(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	resourcePath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("source_resource")
+	config := func(name, selector string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name         = %q
+    action       = "accept"
+    protocol     = "all"
+    destinations = [%q]
+    %s
+  }
+}`, rName, name, rName, e2eGroupNotAllID(), selector)
+	}
+	emptyID := `source_resource = { id = "", type = "subnet" }`
+	// onServer checks the name and the source side: no groups, and the
+	// resource type, or "" for none.
+	onServer := func(name, resourceType string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			policy, err := testClient().Policies.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if policy.Name != name || len(policy.Rules) != 1 {
+				return fmt.Errorf("expected policy %q with one rule, found %q with %d", name, policy.Name, len(policy.Rules))
+			}
+			r := policy.Rules[0]
+			if r.Sources != nil && len(*r.Sources) > 0 {
+				return fmt.Errorf("expected no source groups, found %+v", *r.Sources)
+			}
+			got := ""
+			if r.SourceResource != nil {
+				if r.SourceResource.Id != "" {
+					return fmt.Errorf("expected a source resource without an ID, found %+v", *r.SourceResource)
+				}
+				got = string(r.SourceResource.Type)
+			}
+			if got != resourceType {
+				return fmt.Errorf("source resource type: expected %q, found %q", resourceType, got)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName, emptyID),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, resourcePath, knownvalue.ObjectExact(map[string]knownvalue.Check{
+						"id": knownvalue.StringExact(""), "type": knownvalue.StringExact("subnet"),
+					})),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), onServer(rName, "subnet")),
+			},
+			{
+				// Unchanged, the resource matches the live one.
+				Config:           config(rName+"-renamed", emptyID),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            onServer(rName+"-renamed", "subnet"),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				Config: config(rName, "sources = []"),
+				Check:  onServer(rName, ""),
+			},
+			{
+				// The resource is set on the server after the plan: writing
+				// the stored empty group list would drop it, so the update
+				// stops.
+				Config: config(rName+"-renamed", "sources = []"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) {
+						r.Sources = nil
+						r.SourceResource = &api.Resource{Id: "", Type: "subnet"}
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`(?s)changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
+				// Nothing was written; a new plan switches back to the groups.
+				PreConfig: func() {
+					if err := onServer(rName, "subnet")(nil); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: config(rName+"-renamed", "sources = []"),
+				Check:  onServer(rName+"-renamed", ""),
+			},
+		},
+	})
 }

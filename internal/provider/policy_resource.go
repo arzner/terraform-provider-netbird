@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
@@ -204,6 +203,102 @@ func checkRuleSides(ctx context.Context, config tfsdk.Config) diag.Diagnostics {
 	return diags
 }
 
+// keepStoredRuleSide plans the selectors of a rule side the configuration
+// does not set. Optional and Computed, they would plan unknown on any update.
+// While the configuration leaves both selectors of a side out, the stored ones
+// are planned: a request without a selector for the side is refused by the
+// server (policies_handler.go, v0.83.2 and v0.84.1). While it sets the other
+// selector, this one is planned null, which is what the server reports and
+// what it needs, since it refuses both selectors on one side.
+type keepStoredRuleSide struct{}
+
+func (keepStoredRuleSide) Description(context.Context) string {
+	return "Keeps the stored selectors of a rule side while the configuration leaves both of them out, and plans a selector null while the configuration sets the other."
+}
+
+func (m keepStoredRuleSide) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (keepStoredRuleSide) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if !req.PlanValue.IsUnknown() {
+		return
+	}
+	switch planRuleSide(ctx, req.Config, req.State, req.Path, &resp.Diagnostics) {
+	case ruleSideStored:
+		resp.PlanValue = req.StateValue
+	case ruleSideNull:
+		resp.PlanValue = types.ListNull(req.PlanValue.ElementType(ctx))
+	}
+}
+
+func (keepStoredRuleSide) PlanModifyObject(ctx context.Context, req planmodifier.ObjectRequest, resp *planmodifier.ObjectResponse) {
+	if !req.PlanValue.IsUnknown() {
+		return
+	}
+	switch planRuleSide(ctx, req.Config, req.State, req.Path, &resp.Diagnostics) {
+	case ruleSideStored:
+		resp.PlanValue = req.StateValue
+	case ruleSideNull:
+		resp.PlanValue = types.ObjectNull(req.PlanValue.AttributeTypes(ctx))
+	}
+}
+
+// ruleSidePlan is how keepStoredRuleSide plans a selector.
+type ruleSidePlan int
+
+const (
+	// ruleSideUnknown leaves the planned value as it is.
+	ruleSideUnknown ruleSidePlan = iota
+	// ruleSideStored plans the stored value.
+	ruleSideStored
+	// ruleSideNull plans null.
+	ruleSideNull
+)
+
+// planRuleSide decides how the selector at this path is planned. An
+// unknown other selector could still resolve to null, so it decides nothing.
+func planRuleSide(ctx context.Context, config tfsdk.Config, state tfsdk.State, at path.Path, diags *diag.Diagnostics) ruleSidePlan {
+	if config.Raw.IsNull() {
+		return ruleSideUnknown
+	}
+	rule := at.ParentPath()
+	for _, side := range ruleSides {
+		own, other := rule.AtName(side[0]), rule.AtName(side[1])
+		if at.Equal(other) {
+			own, other = other, own
+		} else if !at.Equal(own) {
+			continue
+		}
+		var ownValue, otherValue attr.Value
+		diags.Append(config.GetAttribute(ctx, own, &ownValue)...)
+		diags.Append(config.GetAttribute(ctx, other, &otherValue)...)
+		if diags.HasError() || !ownValue.IsNull() || otherValue.IsUnknown() {
+			return ruleSideUnknown
+		}
+		if !otherValue.IsNull() {
+			return ruleSideNull
+		}
+		if state.Raw.IsNull() {
+			return ruleSideUnknown
+		}
+		var storedGroups types.List
+		var storedResource types.Object
+		diags.Append(state.GetAttribute(ctx, rule.AtName(side[0]), &storedGroups)...)
+		diags.Append(state.GetAttribute(ctx, rule.AtName(side[1]), &storedResource)...)
+		if diags.HasError() {
+			return ruleSideUnknown
+		}
+		// A rule beyond the stored ones reads as null in the state.
+		if !storedGroups.IsNull() && !storedGroups.IsUnknown() ||
+			!storedResource.IsNull() && !storedResource.IsUnknown() {
+			return ruleSideStored
+		}
+		return ruleSideUnknown
+	}
+	return ruleSideUnknown
+}
+
 const keptAuthorizedGroupsHint = "authorized_groups is left out of the configuration or ignored, so the rule keeps the map the server has; set it to cover every source, or to {} to lift the restrictions."
 
 // authorizedGroupsLeftOut reports whether the configuration leaves the map at
@@ -254,7 +349,18 @@ func (keepStoredAuthorizedGroups) PlanModifyMap(ctx context.Context, req planmod
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Plan modifiers see the plan before the others ran, so sources that
+	// keepStoredRuleSide plans are still unknown here.
+	sourcesPath := req.Path.ParentPath().AtName("sources")
 	if sources.IsUnknown() {
+		switch planRuleSide(ctx, req.Config, req.State, sourcesPath, &resp.Diagnostics) {
+		case ruleSideStored:
+			resp.Diagnostics.Append(req.State.GetAttribute(ctx, sourcesPath, &sources)...)
+		case ruleSideNull:
+			sources = types.ListNull(types.StringType)
+		}
+	}
+	if resp.Diagnostics.HasError() || sources.IsUnknown() {
 		return
 	}
 	var known []string
@@ -446,38 +552,42 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource)",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources)",
+							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.",
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
 							},
-							Optional:   true,
-							Computed:   true,
-							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("sources"))},
+							Optional:      true,
+							Computed:      true,
+							Validators:    []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("sources"))},
+							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"destinations": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource)",
+							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destination_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations)",
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.",
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
 							},
-							Optional:   true,
-							Computed:   true,
-							Validators: []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
+							Optional:      true,
+							Computed:      true,
+							Validators:    []validator.Object{objectvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("destinations"))},
+							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"authorized_groups": schema.MapAttribute{
 							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.",
@@ -932,21 +1042,23 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
-		if ssh := netbirdSSHRules(rules); len(ssh) > 0 {
-			var prior PolicyModel
-			resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
-			if getErr != nil {
-				resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
-				return
-			}
-			resp.Diagnostics.Append(keepLiveAuthorizedGroups(ssh, rules, data, prior, live)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
+		var prior PolicyModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
+		if getErr != nil {
+			resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
+			return
+		}
+		resp.Diagnostics.Append(checkStoredRuleValues(ctx, data, prior, live)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.Diagnostics.Append(keepLiveAuthorizedGroups(netbirdSSHRules(rules), rules, data, prior, live)...)
+		if resp.Diagnostics.HasError() {
+			return
 		}
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
 	}
@@ -976,26 +1088,88 @@ func netbirdSSHRules(rules []api.PolicyRuleUpdate) []int {
 	return ssh
 }
 
+// liveRuleByID returns the live rule with this stored ID, or nil.
+func liveRuleByID(live *api.Policy, id types.String) *api.PolicyRule {
+	if id.IsNull() || id.IsUnknown() {
+		return nil
+	}
+	for j := range live.Rules {
+		if l := &live.Rules[j]; l.Id != nil && *l.Id == id.ValueString() {
+			return l
+		}
+	}
+	return nil
+}
+
+// checkedRuleValues are the rule attributes an update rewrites in full, also
+// where the configuration does not set them: kept from the state by a plan
+// modifier or by ignore_changes.
+var checkedRuleValues = []string{"sources", "source_resource", "destinations", "destination_resource", "authorized_groups"}
+
+// checkStoredRuleValues stops an update that would overwrite a change made
+// on the server after the plan: the live rule, found by the stored rule ID and
+// mapped as Read maps it, must still hold the stored value of each checked
+// attribute, whether or not the plan changes it. An authorized_groups map the
+// plan leaves unknown on a netbird-ssh rule is sent as the server has it, so
+// it is not checked.
+func checkStoredRuleValues(ctx context.Context, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if plan.Rules.IsNull() || plan.Rules.IsUnknown() || prior.Rules.IsNull() || prior.Rules.IsUnknown() {
+		return diags
+	}
+	n := min(len(plan.Rules.Elements()), len(prior.Rules.Elements()))
+	for i := range n {
+		priorRule := listElementObject(prior.Rules, i)
+		at := path.Root("rule").AtListIndex(i)
+		id := objectStringAttr(priorRule, "id")
+		liveRule := liveRuleByID(live, id)
+		if liveRule == nil {
+			diags.AddAttributeError(at, "Policy rule changed after the plan",
+				fmt.Sprintf("The server has no rule with the stored ID %s, so this plan was made from a rule the server no longer has. Nothing was changed. Run plan again.", id))
+			continue
+		}
+		mapped := PolicyModel{
+			Description:         prior.Description,
+			SourcePostureChecks: prior.SourcePostureChecks,
+			Rules:               types.ListValueMust(priorRule.Type(ctx), []attr.Value{priorRule}),
+		}
+		d := policyAPIToTerraform(ctx, &api.Policy{Id: live.Id, Rules: []api.PolicyRule{*liveRule}}, &mapped)
+		diags.Append(d...)
+		if d.HasError() {
+			continue
+		}
+		liveAttrs := listElementObject(mapped.Rules, 0).Attributes()
+		plannedAttrs := listElementObject(plan.Rules, i).Attributes()
+		for _, name := range checkedRuleValues {
+			// A map the plan leaves unknown on a rule sent as netbird-ssh is
+			// not written from the plan: keepLiveAuthorizedGroups sends the
+			// live one. For any other protocol the request drops the map.
+			protocol, _ := plannedAttrs["protocol"].(types.String)
+			if v, ok := plannedAttrs[name].(types.Map); ok && v.IsUnknown() &&
+				protocol.ValueString() == string(api.PolicyRuleProtocolNetbirdSsh) {
+				continue
+			}
+			if !liveAttrs[name].Equal(priorRule.Attributes()[name]) {
+				diags.AddAttributeError(at.AtName(name), "Policy rule changed after the plan",
+					fmt.Sprintf("The rule's %s changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.", name))
+			}
+		}
+	}
+	return diags
+}
+
 // keepLiveAuthorizedGroups checks the listed rules against the live ones
 // before the update, which replaces each rule with what the request carries.
 // The live rule is the one with the stored rule ID; without it, nothing says
 // which SSH restrictions the rule has, so the update stops. A map the plan
-// leaves unknown is sent as the live one. A planned map is sent as planned
-// while the live map is still the stored one the plan was made from; a live
-// map changed since would be overwritten, so the update stops.
+// leaves unknown is sent as the live one.
 func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, i := range ssh {
 		at := path.Root("rule").AtListIndex(i).AtName("authorized_groups")
 		priorRule := listElementObject(prior.Rules, i)
 		id := objectStringAttr(priorRule, "id")
-		var liveRule *api.PolicyRule
-		for j := range live.Rules {
-			if l := &live.Rules[j]; l.Id != nil && !id.IsNull() && !id.IsUnknown() && *l.Id == id.ValueString() {
-				liveRule = l
-				break
-			}
-		}
+		liveRule := liveRuleByID(live, id)
 		if liveRule == nil {
 			diags.AddAttributeError(at, "Policy rule changed after the plan",
 				fmt.Sprintf("The server has no rule with the stored ID %s, so it is not known which SSH restrictions the rule keeps. Nothing was changed. Run plan again.", id))
@@ -1005,13 +1179,10 @@ func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, pri
 		if liveRule.AuthorizedGroups != nil && len(*liveRule.AuthorizedGroups) > 0 {
 			liveGroups = *liveRule.AuthorizedGroups
 		}
+		// checkStoredRuleValues has stopped an update whose live map is no
+		// longer the stored one, so a planned map is sent as planned.
 		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if !planned.IsUnknown() {
-			stored, _ := priorRule.Attributes()["authorized_groups"].(types.Map)
-			if !sameAuthorizedGroups(stored, liveGroups) {
-				diags.AddAttributeError(at, "Policy rule changed after the plan",
-					"The rule's authorized_groups changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.")
-			}
 			continue
 		}
 		if len(liveGroups) == 0 {
@@ -1035,41 +1206,6 @@ func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, pri
 		rules[i].AuthorizedGroups = &kept
 	}
 	return diags
-}
-
-// sameAuthorizedGroups reports whether a stored map grants what the live one
-// does: the same groups, each with the same users in any order. A null or
-// empty map is no map.
-func sameAuthorizedGroups(stored types.Map, live map[string][]string) bool {
-	if stored.IsUnknown() {
-		return false
-	}
-	entries := stored.Elements()
-	if len(entries) != len(live) {
-		return false
-	}
-	for k, v := range entries {
-		users, ok := live[k]
-		list, isList := v.(types.List)
-		if !ok || !isList {
-			return false
-		}
-		var want []string
-		for _, u := range list.Elements() {
-			str, ok := u.(types.String)
-			if !ok || str.IsNull() || str.IsUnknown() {
-				return false
-			}
-			want = append(want, str.ValueString())
-		}
-		got := slices.Clone(users)
-		slices.Sort(want)
-		slices.Sort(got)
-		if !slices.Equal(want, got) {
-			return false
-		}
-	}
-	return true
 }
 
 func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

@@ -83,14 +83,14 @@ Optional:
 - `authorized_groups` (Map of List of String) Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. Only applicable when protocol is `netbird-ssh`.
 - `bidirectional` (Boolean) Policy Rule Bidirectional
 - `description` (String) Policy description
-- `destination_resource` (Object) Policy Rule Destination Resource (mutually exclusive with destinations) (see [below for nested schema](#nestedatt--rule--destination_resource))
-- `destinations` (List of String) Policy Rule Destination Groups (mutually exclusive with destination_resource)
+- `destination_resource` (Object) Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. (see [below for nested schema](#nestedatt--rule--destination_resource))
+- `destinations` (List of String) Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.
 - `enabled` (Boolean) Policy Rule Enabled
 - `port_ranges` (Attributes List) Policy Rule Port Ranges (mutually exclusive with ports) (see [below for nested schema](#nestedatt--rule--port_ranges))
 - `ports` (List of String) Policy Rule Ports (mutually exclusive with port_ranges)
 - `protocol` (String) Policy Rule Protocol (tcp|udp|icmp|all|netbird-ssh)
-- `source_resource` (Object) Policy Rule Source Resource (mutually exclusive with sources) (see [below for nested schema](#nestedatt--rule--source_resource))
-- `sources` (List of String) Policy Rule Source Groups (mutually exclusive with source_resource)
+- `source_resource` (Object) Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. (see [below for nested schema](#nestedatt--rule--source_resource))
+- `sources` (List of String) Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.
 
 Read-Only:
 

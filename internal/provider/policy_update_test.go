@@ -222,7 +222,8 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 // Test_Policy_Update_keepsLiveAuthorizedGroups drives Update for a netbird-ssh
 // rule whose configuration leaves authorized_groups out. A map the plan leaves
 // unknown is sent as the server has it; a planned map is sent only while the
-// server still has it, and nothing is written without the stored rule.
+// server still has the stored one, and nothing is written without the stored
+// rule.
 func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	ctx := context.Background()
 	unknown := types.MapUnknown(types.ListType{ElemType: types.StringType})
@@ -241,8 +242,11 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	}{
 		"unknown, live map sent": {planned: unknown, live: map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1,
 			wantSent: map[string][]string{"g1": {"root"}, "g4": {}}},
-		"unknown, no live map":  {planned: unknown, wantGets: 1},
-		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: root},
+		"unknown, no live map": {planned: unknown, wantGets: 1},
+		// A rule leaving netbird-ssh drops the map, so a map set on the
+		// server after the plan would be lost: the update stops.
+		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: root, wantGets: 1,
+			wantError: "authorized_groups changed on the server after this plan"},
 		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: root,
 			wantGets: 1, wantError: "missing: g3"},
 		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: root,
@@ -281,6 +285,12 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"other"}, "g4": {"admin"}})),
 			live:    map[string][]string{"g1": {"root"}, "g4": {"ops"}}, wantGets: 1,
 			wantSent: map[string][]string{"g1": {"root"}, "g4": {"admin"}}},
+		// The same, with the ignored key changed on the server after the
+		// plan: writing the planned map would drop that change.
+		"one key ignored and changed on the server, another changed": {stored: map[string][]string{"g1": {"root"}, "g4": {"ops"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "g4": {"admin"}}),
+			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"other"}, "g4": {"admin"}})),
+			live:    map[string][]string{"g1": {"ops"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed on the server after this plan"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
