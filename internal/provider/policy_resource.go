@@ -1052,7 +1052,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 			resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
 			return
 		}
-		resp.Diagnostics.Append(checkUnchangedRuleValues(ctx, data, prior, live)...)
+		resp.Diagnostics.Append(checkStoredRuleValues(ctx, data, prior, live)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -1101,38 +1101,30 @@ func liveRuleByID(live *api.Policy, id types.String) *api.PolicyRule {
 	return nil
 }
 
-// checkedRuleValues are the rule attributes an update sends from the plan
-// even where the configuration does not set them: kept from the state by a
-// plan modifier or by ignore_changes.
+// checkedRuleValues are the rule attributes an update rewrites in full, also
+// where the configuration does not set them: kept from the state by a plan
+// modifier or by ignore_changes.
 var checkedRuleValues = []string{"sources", "source_resource", "destinations", "destination_resource", "authorized_groups"}
 
-// checkUnchangedRuleValues stops an update that would overwrite a change made
-// on the server after the plan. A value the plan does not change is sent as
-// stored, so the live value, mapped as Read maps it, must still be the stored
-// one. The live rule is the one with the stored rule ID.
-func checkUnchangedRuleValues(ctx context.Context, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+// checkStoredRuleValues stops an update that would overwrite a change made
+// on the server after the plan: the live rule, found by the stored rule ID and
+// mapped as Read maps it, must still hold the stored value of each checked
+// attribute, whether or not the plan changes it. An authorized_groups map the
+// plan leaves unknown is taken from the server instead, so it is not checked.
+func checkStoredRuleValues(ctx context.Context, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if plan.Rules.IsNull() || plan.Rules.IsUnknown() || prior.Rules.IsNull() || prior.Rules.IsUnknown() {
 		return diags
 	}
 	n := min(len(plan.Rules.Elements()), len(prior.Rules.Elements()))
 	for i := range n {
-		planned, priorRule := listElementObject(plan.Rules, i), listElementObject(prior.Rules, i)
-		var unchanged []string
-		for _, name := range checkedRuleValues {
-			if v, ok := planned.Attributes()[name]; ok && v.Equal(priorRule.Attributes()[name]) {
-				unchanged = append(unchanged, name)
-			}
-		}
-		if len(unchanged) == 0 {
-			continue
-		}
+		priorRule := listElementObject(prior.Rules, i)
 		at := path.Root("rule").AtListIndex(i)
 		id := objectStringAttr(priorRule, "id")
 		liveRule := liveRuleByID(live, id)
 		if liveRule == nil {
 			diags.AddAttributeError(at, "Policy rule changed after the plan",
-				fmt.Sprintf("The server has no rule with the stored ID %s, so the values this plan keeps from the state may no longer apply. Nothing was changed. Run plan again.", id))
+				fmt.Sprintf("The server has no rule with the stored ID %s, so this plan was made from a rule the server no longer has. Nothing was changed. Run plan again.", id))
 			continue
 		}
 		mapped := PolicyModel{
@@ -1146,7 +1138,13 @@ func checkUnchangedRuleValues(ctx context.Context, plan, prior PolicyModel, live
 			continue
 		}
 		liveAttrs := listElementObject(mapped.Rules, 0).Attributes()
-		for _, name := range unchanged {
+		plannedAttrs := listElementObject(plan.Rules, i).Attributes()
+		for _, name := range checkedRuleValues {
+			// A map the plan leaves unknown is not written from the plan:
+			// keepLiveAuthorizedGroups sends the live one.
+			if v, ok := plannedAttrs[name].(types.Map); ok && v.IsUnknown() {
+				continue
+			}
 			if !liveAttrs[name].Equal(priorRule.Attributes()[name]) {
 				diags.AddAttributeError(at.AtName(name), "Policy rule changed after the plan",
 					fmt.Sprintf("The rule's %s changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.", name))
@@ -1177,8 +1175,8 @@ func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, pri
 		if liveRule.AuthorizedGroups != nil && len(*liveRule.AuthorizedGroups) > 0 {
 			liveGroups = *liveRule.AuthorizedGroups
 		}
-		// A planned map is sent as planned; checkUnchangedRuleValues stops an
-		// update that would overwrite a live map changed since the plan.
+		// checkStoredRuleValues has stopped an update whose live map is no
+		// longer the stored one, so a planned map is sent as planned.
 		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if !planned.IsUnknown() {
 			continue

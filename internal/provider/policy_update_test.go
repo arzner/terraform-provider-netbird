@@ -221,9 +221,9 @@ func Test_Policy_planKeepsStoredAuthorizedGroups(t *testing.T) {
 
 // Test_Policy_Update_keepsLiveAuthorizedGroups drives Update for a netbird-ssh
 // rule whose configuration leaves authorized_groups out. A map the plan leaves
-// unknown is sent as the server has it; a map the plan does not change is sent
-// only while the server still has it, a map the plan changes is sent as
-// planned, and nothing is written without the stored rule.
+// unknown is sent as the server has it; a planned map is sent only while the
+// server still has the stored one, and nothing is written without the stored
+// rule.
 func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	ctx := context.Background()
 	unknown := types.MapUnknown(types.ListType{ElemType: types.StringType})
@@ -257,12 +257,12 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			live: map[string][]string{"g1": {"root"}, "g4": {"admin"}}, wantGets: 1, wantError: "changed on the server after this plan"},
 		"kept, stored rule gone": {stored: root, planned: testAuthorizedGroups(root), liveRuleID: "other",
 			live: root, wantGets: 1, wantError: "no rule with the stored ID"},
-		// A configured map the plan changes replaces the live one: the
-		// configuration decides it, not the stored map.
+		// A configured map is checked against the server too: the plan is
+		// made from the stored map.
 		"configured, live unchanged": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
 			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"admin"}}, wantGets: 1, wantSent: root},
-		"configured, live changed since the plan, overwritten": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
-			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"ops"}}, wantGets: 1, wantSent: root},
+		"configured, live changed since the plan": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
+			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"ops"}}, wantGets: 1, wantError: "changed on the server after this plan"},
 		// With ignore_changes on the map, the plan holds the stored map (or
 		// unknown, with none stored) while the update gets the configured one.
 		"ignored, unknown": {planned: unknown, config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
@@ -283,6 +283,12 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"other"}, "g4": {"admin"}})),
 			live:    map[string][]string{"g1": {"root"}, "g4": {"ops"}}, wantGets: 1,
 			wantSent: map[string][]string{"g1": {"root"}, "g4": {"admin"}}},
+		// The same, with the ignored key changed on the server after the
+		// plan: writing the planned map would drop that change.
+		"one key ignored and changed on the server, another changed": {stored: map[string][]string{"g1": {"root"}, "g4": {"ops"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "g4": {"admin"}}),
+			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"other"}, "g4": {"admin"}})),
+			live:    map[string][]string{"g1": {"ops"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed on the server after this plan"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
