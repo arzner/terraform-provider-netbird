@@ -1110,7 +1110,8 @@ var checkedRuleValues = []string{"sources", "source_resource", "destinations", "
 // on the server after the plan: the live rule, found by the stored rule ID and
 // mapped as Read maps it, must still hold the stored value of each checked
 // attribute, whether or not the plan changes it. An authorized_groups map the
-// plan leaves unknown is taken from the server instead, so it is not checked.
+// plan leaves unknown on a netbird-ssh rule is sent as the server has it, so
+// it is not checked.
 func checkStoredRuleValues(ctx context.Context, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if plan.Rules.IsNull() || plan.Rules.IsUnknown() || prior.Rules.IsNull() || prior.Rules.IsUnknown() {
@@ -1140,9 +1141,12 @@ func checkStoredRuleValues(ctx context.Context, plan, prior PolicyModel, live *a
 		liveAttrs := listElementObject(mapped.Rules, 0).Attributes()
 		plannedAttrs := listElementObject(plan.Rules, i).Attributes()
 		for _, name := range checkedRuleValues {
-			// A map the plan leaves unknown is not written from the plan:
-			// keepLiveAuthorizedGroups sends the live one.
-			if v, ok := plannedAttrs[name].(types.Map); ok && v.IsUnknown() {
+			// A map the plan leaves unknown on a rule sent as netbird-ssh is
+			// not written from the plan: keepLiveAuthorizedGroups sends the
+			// live one. For any other protocol the request drops the map.
+			protocol, _ := plannedAttrs["protocol"].(types.String)
+			if v, ok := plannedAttrs[name].(types.Map); ok && v.IsUnknown() &&
+				protocol.ValueString() == string(api.PolicyRuleProtocolNetbirdSsh) {
 				continue
 			}
 			if !liveAttrs[name].Equal(priorRule.Attributes()[name]) {

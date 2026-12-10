@@ -243,8 +243,10 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"unknown, live map sent": {planned: unknown, live: map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1,
 			wantSent: map[string][]string{"g1": {"root"}, "g4": {}}},
 		"unknown, no live map": {planned: unknown, wantGets: 1},
-		// Every update reads the policy first, whatever the protocol.
-		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: root, wantGets: 1},
+		// A rule leaving netbird-ssh drops the map, so a map set on the
+		// server after the plan would be lost: the update stops.
+		"unknown, protocol tcp": {protocol: "tcp", planned: unknown, live: root, wantGets: 1,
+			wantError: "authorized_groups changed on the server after this plan"},
 		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: root,
 			wantGets: 1, wantError: "missing: g3"},
 		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: root,

@@ -828,6 +828,20 @@ resource "terraform_data" "source" {
 				),
 			},
 			{
+				// A saved plan moving the rule to tcp drops the map; a map
+				// changed on the server after that plan would be lost with
+				// it, so the update stops.
+				Config: config(rName+"-second", "tcp", sources, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) {
+							r.AuthorizedGroups = &map[string][]string{source: {"root"}, destination: {"ops"}}
+						}},
+					},
+				},
+				ExpectError: regexp.MustCompile(`authorized_groups\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+			},
+			{
 				// The server keeps the map only for netbird-ssh: a rule that
 				// moves to tcp drops it, without a plan error.
 				Config:           config(rName+"-second", "tcp", sources, ""),
