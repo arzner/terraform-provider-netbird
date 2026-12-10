@@ -622,6 +622,194 @@ func Test_Policy_AuthorizedGroupsIgnoredSource(t *testing.T) {
 	})
 }
 
+// Test_Policy_AuthorizedGroupsIgnoredSourceReplace pins a known limitation: a
+// forced replacement (here replace_triggered_by, planned by Terraform like
+// -replace) is first planned as an update, where ignore_changes keeps the
+// stored source and the configuration is sent with it. The provider cannot
+// tell that plan from a plain update, which the server would refuse, so a map
+// keyed by the new source is refused although the replacement would send that
+// source. Taking the source out of ignore_changes for the apply replaces it.
+func Test_Policy_AuthorizedGroupsIgnoredSourceReplace(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID, firstID string
+	config := func(trigger, source, ignore string) string {
+		return fmt.Sprintf(`resource "terraform_data" "trigger" {
+  input = %q
+}
+
+resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name              = %q
+    action            = "accept"
+    bidirectional     = false
+    enabled           = true
+    protocol          = "netbird-ssh"
+    sources           = [%q]
+    destinations      = [%q]
+    authorized_groups = { %q = ["root"] }
+  }
+
+  lifecycle {
+    ignore_changes       = [%s]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, trigger, rName, rName, rName, source, e2eGroupAllID(), source, ignore)
+	}
+	first, second := e2eGroupNotAllID(), e2eGroupAllID()
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("1", first, "rule[0].sources"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+				),
+			},
+			{
+				// The replacement would create the rule with the second source
+				// and its entry, but the update planned first keeps the first.
+				Config:      config("2", second, "rule[0].sources"),
+				ExpectError: regexp.MustCompile(`authorized_groups incomplete`),
+			},
+			{
+				// Without ignore_changes on sources, the replacement goes through.
+				Config: config("2", second, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionReplace)},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testIDChanged(rNameFull, &firstID),
+					testRecordID(rNameFull, &createdID),
+					testPolicyServerHas(&createdID, rName, map[string][]string{second: {"root"}}),
+					func(*terraform.State) error {
+						policy, err := testClient().Policies.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if s := policy.Rules[0].Sources; s == nil || len(*s) != 1 || (*s)[0].Id != second {
+							return fmt.Errorf("sources on the server: %+v", s)
+						}
+						return nil
+					},
+					func(*terraform.State) error {
+						if _, err := testClient().Policies.Get(context.Background(), firstID); err == nil {
+							return fmt.Errorf("the replaced policy %s is still on the server", firstID)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_Policy_AuthorizedGroupsImportEmpty pins a known limitation: the server
+// leaves an empty map out of the response, so an imported netbird-ssh rule
+// without restrictions reads authorized_groups as null, and a configuration
+// with {} plans one update that sends the same permissions. The applied {} is
+// kept from then on.
+func Test_Policy_AuthorizedGroupsImportEmpty(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	source, destination := e2eGroupNotAllID(), e2eGroupAllID()
+	config := fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name              = %q
+    action            = "accept"
+    bidirectional     = false
+    enabled           = true
+    protocol          = "netbird-ssh"
+    sources           = [%q]
+    destinations      = [%q]
+    authorized_groups = {}
+  }
+}`, rName, rName, rName, source, destination)
+	authorizedGroupsPath := tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("authorized_groups")
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// A rule without restrictions, created outside Terraform.
+				PreConfig: func() {
+					policy, err := testClient().Policies.Create(context.Background(), api.PostApiPoliciesJSONRequestBody{
+						Name: rName, Enabled: true,
+						Rules: []api.PolicyRuleUpdate{{
+							Name: rName, Action: api.PolicyRuleUpdateActionAccept, Enabled: true,
+							Protocol:     api.PolicyRuleUpdateProtocolNetbirdSsh,
+							Sources:      &[]string{source},
+							Destinations: &[]string{destination},
+						}},
+					})
+					if err != nil {
+						t.Fatalf("could not create the policy to import: %v", err)
+					}
+					createdID = *policy.Id
+				},
+				Config:             config,
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+				ImportStateCheck:   testImportedAttrAbsent("rule.0.authorized_groups.%"),
+			},
+			{
+				// The import read null, so {} plans one in-place update.
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						testExpectUpdateInPlace(rNameFull),
+						plancheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					testPolicyServerHas(&createdID, rName, nil),
+				),
+			},
+			{
+				// After that apply the {} is kept: nothing more is planned.
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+				},
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, authorizedGroupsPath, knownvalue.MapExact(map[string]knownvalue.Check{})),
+				},
+			},
+		},
+	})
+}
+
+// testImportedAttrAbsent checks that the single imported instance has no
+// value for key.
+func testImportedAttrAbsent(key string) resource.ImportStateCheckFunc {
+	return func(is []*terraform.InstanceState) error {
+		if len(is) != 1 {
+			return fmt.Errorf("expected one imported instance, found %d", len(is))
+		}
+		if got, ok := is[0].Attributes[key]; ok {
+			return fmt.Errorf("imported %s: expected no value, found %q", key, got)
+		}
+		return nil
+	}
+}
+
 // Test_Policy_AuthorizedGroupsIgnoredProtocol: with ignore_changes on the
 // protocol, the plan keeps tcp, which the server ignores the map for.
 func Test_Policy_AuthorizedGroupsIgnoredProtocol(t *testing.T) {
