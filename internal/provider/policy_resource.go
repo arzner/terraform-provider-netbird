@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
@@ -1043,30 +1042,23 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
-		// Values the plan took from the state are checked against the live
-		// rules, so that applying a saved plan does not overwrite a change
-		// made on the server since.
-		kept := keptRuleSides(ctx, req.Config, req.State, len(rules), &resp.Diagnostics)
-		ssh := netbirdSSHRules(rules)
+		var prior PolicyModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if len(ssh) > 0 || len(kept) > 0 {
-			var prior PolicyModel
-			resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
-			if getErr != nil {
-				resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
-				return
-			}
-			resp.Diagnostics.Append(checkKeptRuleSides(kept, prior, live)...)
-			resp.Diagnostics.Append(keepLiveAuthorizedGroups(ssh, rules, data, prior, live)...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
+		live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
+		if getErr != nil {
+			resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
+			return
+		}
+		resp.Diagnostics.Append(checkUnchangedRuleValues(ctx, data, prior, live)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.Diagnostics.Append(keepLiveAuthorizedGroups(netbirdSSHRules(rules), rules, data, prior, live)...)
+		if resp.Diagnostics.HasError() {
+			return
 		}
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
 	}
@@ -1109,72 +1101,56 @@ func liveRuleByID(live *api.Policy, id types.String) *api.PolicyRule {
 	return nil
 }
 
-// keptRuleSide is a side of a planned rule whose selectors the plan took from
-// the state: index into the rule list and into ruleSides.
-type keptRuleSide struct{ rule, side int }
+// checkedRuleValues are the rule attributes an update sends from the plan
+// even where the configuration does not set them: kept from the state by a
+// plan modifier or by ignore_changes.
+var checkedRuleValues = []string{"sources", "source_resource", "destinations", "destination_resource", "authorized_groups"}
 
-// keptRuleSides lists the sides of the first n rules that keepStoredRuleSide
-// planned from the state.
-func keptRuleSides(ctx context.Context, config tfsdk.Config, state tfsdk.State, n int, diags *diag.Diagnostics) []keptRuleSide {
-	var kept []keptRuleSide
+// checkUnchangedRuleValues stops an update that would overwrite a change made
+// on the server after the plan. A value the plan does not change is sent as
+// stored, so the live value, mapped as Read maps it, must still be the stored
+// one. The live rule is the one with the stored rule ID.
+func checkUnchangedRuleValues(ctx context.Context, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if plan.Rules.IsNull() || plan.Rules.IsUnknown() || prior.Rules.IsNull() || prior.Rules.IsUnknown() {
+		return diags
+	}
+	n := min(len(plan.Rules.Elements()), len(prior.Rules.Elements()))
 	for i := range n {
-		for k, side := range ruleSides {
-			at := path.Root("rule").AtListIndex(i).AtName(side[0])
-			if planRuleSide(ctx, config, state, at, diags) == ruleSideStored {
-				kept = append(kept, keptRuleSide{rule: i, side: k})
+		planned, priorRule := listElementObject(plan.Rules, i), listElementObject(prior.Rules, i)
+		var unchanged []string
+		for _, name := range checkedRuleValues {
+			if v, ok := planned.Attributes()[name]; ok && v.Equal(priorRule.Attributes()[name]) {
+				unchanged = append(unchanged, name)
 			}
 		}
-	}
-	return kept
-}
-
-// checkKeptRuleSides reports the kept sides whose live selectors differ from
-// the stored ones.
-func checkKeptRuleSides(kept []keptRuleSide, prior PolicyModel, live *api.Policy) diag.Diagnostics {
-	var diags diag.Diagnostics
-	for _, k := range kept {
-		side := ruleSides[k.side]
-		at := path.Root("rule").AtListIndex(k.rule).AtName(side[0])
-		priorRule := listElementObject(prior.Rules, k.rule)
+		if len(unchanged) == 0 {
+			continue
+		}
+		at := path.Root("rule").AtListIndex(i)
 		id := objectStringAttr(priorRule, "id")
 		liveRule := liveRuleByID(live, id)
 		if liveRule == nil {
 			diags.AddAttributeError(at, "Policy rule changed after the plan",
-				fmt.Sprintf("The server has no rule with the stored ID %s, so the stored %s and %s this plan keeps may no longer apply. Nothing was changed. Run plan again.", id, side[0], side[1]))
+				fmt.Sprintf("The server has no rule with the stored ID %s, so the values this plan keeps from the state may no longer apply. Nothing was changed. Run plan again.", id))
 			continue
 		}
-		liveGroups, liveResource := liveRule.Sources, liveRule.SourceResource
-		if k.side == 1 {
-			liveGroups, liveResource = liveRule.Destinations, liveRule.DestinationResource
+		mapped := PolicyModel{
+			Description:         prior.Description,
+			SourcePostureChecks: prior.SourcePostureChecks,
+			Rules:               types.ListValueMust(priorRule.Type(ctx), []attr.Value{priorRule}),
 		}
-		var live []string
-		if liveGroups != nil {
-			for _, g := range *liveGroups {
-				live = append(live, g.Id)
+		d := policyAPIToTerraform(ctx, &api.Policy{Id: live.Id, Rules: []api.PolicyRule{*liveRule}}, &mapped)
+		diags.Append(d...)
+		if d.HasError() {
+			continue
+		}
+		liveAttrs := listElementObject(mapped.Rules, 0).Attributes()
+		for _, name := range unchanged {
+			if !liveAttrs[name].Equal(priorRule.Attributes()[name]) {
+				diags.AddAttributeError(at.AtName(name), "Policy rule changed after the plan",
+					fmt.Sprintf("The rule's %s changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.", name))
 			}
-		}
-		var stored []string
-		if groups, ok := priorRule.Attributes()[side[0]].(types.List); ok {
-			for _, v := range groups.Elements() {
-				if str, ok := v.(types.String); ok {
-					stored = append(stored, str.ValueString())
-				}
-			}
-		}
-		slices.Sort(live)
-		slices.Sort(stored)
-		same := slices.Equal(live, stored)
-		storedResource, _ := priorRule.Attributes()[side[1]].(types.Object)
-		if liveResource == nil || liveResource.Id == "" {
-			same = same && storedResource.IsNull()
-		} else {
-			same = same && !storedResource.IsNull() &&
-				objectStringAttr(storedResource, "id").ValueString() == liveResource.Id &&
-				objectStringAttr(storedResource, "type").ValueString() == string(liveResource.Type)
-		}
-		if !same {
-			diags.AddAttributeError(at, "Policy rule changed after the plan",
-				fmt.Sprintf("The rule's %s or %s changed on the server after this plan was made. The configuration leaves both out, so the plan keeps the stored value, and applying it would overwrite that change. Nothing was changed. Run plan again.", side[0], side[1]))
 		}
 	}
 	return diags
@@ -1184,9 +1160,7 @@ func checkKeptRuleSides(kept []keptRuleSide, prior PolicyModel, live *api.Policy
 // before the update, which replaces each rule with what the request carries.
 // The live rule is the one with the stored rule ID; without it, nothing says
 // which SSH restrictions the rule has, so the update stops. A map the plan
-// leaves unknown is sent as the live one. A planned map is sent as planned
-// while the live map is still the stored one the plan was made from; a live
-// map changed since would be overwritten, so the update stops.
+// leaves unknown is sent as the live one.
 func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, i := range ssh {
@@ -1203,13 +1177,10 @@ func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, pri
 		if liveRule.AuthorizedGroups != nil && len(*liveRule.AuthorizedGroups) > 0 {
 			liveGroups = *liveRule.AuthorizedGroups
 		}
+		// A planned map is sent as planned; checkUnchangedRuleValues stops an
+		// update that would overwrite a live map changed since the plan.
 		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if !planned.IsUnknown() {
-			stored, _ := priorRule.Attributes()["authorized_groups"].(types.Map)
-			if !sameAuthorizedGroups(stored, liveGroups) {
-				diags.AddAttributeError(at, "Policy rule changed after the plan",
-					"The rule's authorized_groups changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.")
-			}
 			continue
 		}
 		if len(liveGroups) == 0 {
@@ -1233,41 +1204,6 @@ func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, pri
 		rules[i].AuthorizedGroups = &kept
 	}
 	return diags
-}
-
-// sameAuthorizedGroups reports whether a stored map grants what the live one
-// does: the same groups, each with the same users in any order. A null or
-// empty map is no map.
-func sameAuthorizedGroups(stored types.Map, live map[string][]string) bool {
-	if stored.IsUnknown() {
-		return false
-	}
-	entries := stored.Elements()
-	if len(entries) != len(live) {
-		return false
-	}
-	for k, v := range entries {
-		users, ok := live[k]
-		list, isList := v.(types.List)
-		if !ok || !isList {
-			return false
-		}
-		var want []string
-		for _, u := range list.Elements() {
-			str, ok := u.(types.String)
-			if !ok || str.IsNull() || str.IsUnknown() {
-				return false
-			}
-			want = append(want, str.ValueString())
-		}
-		got := slices.Clone(users)
-		slices.Sort(want)
-		slices.Sort(got)
-		if !slices.Equal(want, got) {
-			return false
-		}
-	}
-	return true
 }
 
 func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

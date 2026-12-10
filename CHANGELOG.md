@@ -102,9 +102,11 @@ it is based on.
 - `netbird_policy`: an existing rule whose configuration leaves out both selectors of a side
   (`sources` and `source_resource`, or `destinations` and `destination_resource`) keeps the
   selector it has. Such an update used to plan the side as unknown, send no selector for it and
-  fail at apply, as soon as anything else in the policy changed. The update stops before writing
-  if the kept selector changed on the server after the plan. A selector whose counterpart is set
-  in the configuration now plans as null instead of unknown (#134).
+  fail at apply, as soon as anything else in the policy changed. Every update now reads the policy
+  before writing and stops when a rule's selector or `authorized_groups` that the plan shows
+  unchanged (kept, left out or covered by `ignore_changes`) changed on the server after the plan,
+  instead of writing the stored value back. A selector whose counterpart is set in the
+  configuration now plans as null instead of unknown (#134).
 - Provider: while `management_url`, `token` or `tenant_account` is unknown during planning (for
   example when the same configuration creates the server), the provider sends no request. It
   used to plan against `NB_MANAGEMENT_URL`, `NB_PAT`, `NB_ACCOUNT` or `https://api.netbird.io`
@@ -116,9 +118,9 @@ it is based on.
   out (for example after an import) or covers it with `ignore_changes` keeps the rule's SSH
   restrictions. The update replaces the rule, and the request carried no map, so the server stored
   none and every active NetBird user could log in as any local user. The plan now keeps the stored
-  map, and the update reads the rule from the server before writing: a planned map is sent only
-  while the server still has the stored map the plan was made from, and the update stops when that
-  map changed since; where the plan could not keep a map (nothing stored, the protocol or a source
+  map, and the update reads the rule from the server before writing: a map the plan shows
+  unchanged is sent only while the server still has it, and the update stops when that map
+  changed since (#134); where the plan could not keep a map (nothing stored, the protocol or a source
   known only at apply), the update sends the map the server has, and stops when it has no entry for
   a new source. The update also stops when the stored rule is gone. A replacement creates the new
   rule without a map as before, and `authorized_groups = {}` still lifts the restrictions (#118).
