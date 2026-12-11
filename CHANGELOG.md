@@ -100,6 +100,11 @@ it is based on.
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: `targets = []` and a target with `target_id = ""` fail at
+  plan. The server refuses both in every mode, so such a configuration used to plan and fail at
+  apply, and a replacement deleted the current service before its create failed. A list or an
+  ID known only at apply still plans. The configuration is checked as written, also for a
+  service whose `targets` are under `ignore_changes` (#131).
 - `netbird_policy`: a new rule that sets neither `sources` nor `source_resource`, or neither
   `destinations` nor `destination_resource`, fails at plan. The server refuses a rule without a
   source or a destination, so such a configuration used to plan and fail at apply. A selector
