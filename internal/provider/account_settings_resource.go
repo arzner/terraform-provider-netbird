@@ -266,8 +266,12 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				MarkdownDescription: pqMlkemModeDescription + " Left out, the account's mode is kept. An older management server ignores the mode: the attribute is null there, and an apply that sets it stops before it writes anything." + pqMlkemModeSince,
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.String{stringvalidator.OneOf(pqMlkemModes...)},
+				// Only a mode the state holds is kept in the plan. Without one
+				// (a state from before the attribute existed, a server that
+				// did not report the mode) a known null would contradict the
+				// mode a v0.85 server reports after the update.
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf(pqMlkemModes...)},
 			},
 			"agent_network_only": schema.BoolAttribute{
 				MarkdownDescription: "Limits the dashboard to the Agent Network surface. Requires the Agent Network menu (`dashboard_features.agent_network`) to be shown on the account; setting it false together with this is rejected at plan time.",

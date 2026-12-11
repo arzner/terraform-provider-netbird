@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -249,7 +250,8 @@ func stubAccountsWithMode(t *testing.T, mode string) string {
 }
 
 // settingsServer serves accounts and answers an update of acc1 with the
-// settings it was sent. put returns those settings, nil while no update came.
+// settings it was sent, and with the account's mode when the request has
+// none. put returns the settings sent, nil while no update came.
 func settingsServer(t *testing.T, accounts string) (srv *httptest.Server, put func() map[string]json.RawMessage) {
 	t.Helper()
 	var sent map[string]map[string]json.RawMessage
@@ -264,7 +266,14 @@ func settingsServer(t *testing.T, accounts string) (srv *httptest.Server, put fu
 			}
 			var list []map[string]json.RawMessage
 			_ = json.Unmarshal([]byte(accounts), &list)
-			list[0]["settings"], _ = json.Marshal(sent["settings"])
+			var current map[string]json.RawMessage
+			_ = json.Unmarshal(list[0]["settings"], &current)
+			stored := maps.Clone(sent["settings"])
+			// NetBird keeps the mode when a request leaves it out.
+			if mode, ok := current["pq_mlkem_mode"]; ok && stored["pq_mlkem_mode"] == nil {
+				stored["pq_mlkem_mode"] = mode
+			}
+			list[0]["settings"], _ = json.Marshal(stored)
 			out, _ := json.Marshal(list[0])
 			_, _ = w.Write(out)
 		default:

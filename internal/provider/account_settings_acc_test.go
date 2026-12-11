@@ -730,11 +730,14 @@ data "netbird_account_settings" "test" {
 			},
 			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
 			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", expiration)},
-			// The same with ignore_changes keeping permissive in the plan:
-			// the update would send it and weaken the account without the
-			// plan ever having shown a change of the mode.
+			// The same with ignore_changes keeping permissive in the plan,
+			// against a configuration that says off: the update would send
+			// permissive and weaken the account without the plan ever
+			// having shown a change of the mode. Without the lifecycle block
+			// the plan would change the mode to off, and a planned change is
+			// written.
 			{
-				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withBefore + "\n  lifecycle {\n    ignore_changes = [pq_mlkem_mode]\n  }"),
+				Config:           config("pq_mlkem_mode = \"off\"\n  " + withBefore + "\n  lifecycle {\n    ignore_changes = [pq_mlkem_mode]\n  }"),
 				ConfigPlanChecks: changedOutside("strict"),
 				ExpectError:      changedAfterPlan,
 			},

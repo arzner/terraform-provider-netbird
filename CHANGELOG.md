@@ -78,11 +78,12 @@ it is based on.
   ML-KEM post-quantum mode for peers that support it (experimental in NetBird); left out, the
   account's mode is kept: an update that does not set it leaves it out of the request. Also in
   the data source. Requires NetBird 0.85 or newer: a 0.84 server ignores the mode and does not
-  report it, so the attribute stays null there, and an apply that sets it stops before it
-  writes anything. When the plan shows the mode unchanged and it changed on the server after
-  the plan was made, an update stops before writing and asks for a new plan, instead of
-  reverting the change or ending with another result than planned; a mode the plan changes is
-  written as planned (#133; #74 extends this to the other account settings).
+  report it, so the attribute stays null there (a plan that changes another setting shows it
+  as known after apply), and an apply that sets it stops before it writes anything. When the
+  plan shows the mode unchanged and it changed on the server after the plan was made, an
+  update stops before writing and asks for a new plan, instead of reverting the change or
+  ending with another result than planned; a mode the plan changes is written as planned
+  (#133; #74 extends this to the other account settings).
 
 ### Changed
 
