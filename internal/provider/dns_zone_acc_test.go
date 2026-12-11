@@ -385,6 +385,12 @@ resource "netbird_dns_zone" %[1]q {
 					testRecordID(rNameFull, &zoneID),
 					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
 					testCheckGone(testClient().DNSZones.GetZone, &firstZone),
+					// The server looks a record up by zone and record ID
+					// without asking for the zone first, so a record left
+					// behind under the deleted zone would still be found.
+					testCheckGone(func(ctx context.Context, id string) (*api.DNSRecord, error) {
+						return testClient().DNSZones.GetRecord(ctx, firstZone, id)
+					}, &outsideRecord),
 					func(*terraform.State) error {
 						zone, err := testClient().DNSZones.GetZone(context.Background(), zoneID)
 						if err != nil {
@@ -444,7 +450,11 @@ resource "netbird_dns_zone" %q {
 						DistributionGroups: []string{e2eGroupAllID()},
 					})
 					if err == nil {
-						_ = testClient().DNSZones.DeleteZone(context.Background(), zone.Id)
+						t.Cleanup(func() {
+							if err := testClient().DNSZones.DeleteZone(context.Background(), zone.Id); err != nil {
+								t.Errorf("delete zone %s, which the server accepted with the long name: %v", zone.Id, err)
+							}
+						})
 						t.Fatalf("the server accepted a zone name of %d bytes in %d characters", len(twoByte), utf8.RuneCountInString(twoByte))
 					}
 					if !strings.Contains(err.Error(), "exceeds maximum length") {
