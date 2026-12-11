@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -230,4 +231,80 @@ func compact(t *testing.T, raw json.RawMessage) string {
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// A server before v0.85 neither stores nor reports pq_mlkem_mode: stubAccounts
+// stands for it, and withMode for a server that knows the mode.
+func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
+	withMode := strings.Replace(stubAccounts, `"local_mfa_enabled": true,`, `"local_mfa_enabled": true, "pq_mlkem_mode": "permissive",`, 1)
+	if withMode == stubAccounts {
+		t.Fatal("the stub account was not given a mode")
+	}
+	for name, tc := range map[string]struct {
+		accounts string
+		planned  types.String
+		wantErr  bool
+		// sent is the mode in the update request; "<absent>" when the key is
+		// left out.
+		sent string
+	}{
+		"set, server does not know the mode":      {accounts: stubAccounts, planned: types.StringValue("strict"), wantErr: true},
+		"left out, server does not know the mode": {accounts: stubAccounts, planned: types.StringNull(), sent: "<absent>"},
+		"unknown, server does not know the mode":  {accounts: stubAccounts, planned: types.StringUnknown(), sent: "<absent>"},
+		"set, server knows the mode":              {accounts: withMode, planned: types.StringValue("strict"), sent: `"strict"`},
+		"left out, server knows the mode":         {accounts: withMode, planned: types.StringNull(), sent: `"permissive"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var put map[string]map[string]json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/accounts":
+					_, _ = io.WriteString(w, tc.accounts)
+				case r.Method == http.MethodPut && r.URL.Path == "/api/accounts/acc1":
+					body, _ := io.ReadAll(r.Body)
+					if err := json.Unmarshal(body, &put); err != nil {
+						t.Errorf("request body is not a JSON object: %v", err)
+					}
+					var accounts []map[string]json.RawMessage
+					_ = json.Unmarshal([]byte(tc.accounts), &accounts)
+					accounts[0]["settings"], _ = json.Marshal(put["settings"])
+					out, _ := json.Marshal(accounts[0])
+					_, _ = w.Write(out)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			data := AccountSettingsModel{
+				Id:                       types.StringValue("acc1"),
+				PeerLoginExpiration:      types.Int32Value(3600),
+				PqMlkemMode:              tc.planned,
+				NetworkTrafficLogsGroups: types.ListNull(types.StringType),
+				PeerExposeGroups:         types.ListNull(types.StringType),
+				JwtAllowGroups:           types.ListNull(types.StringType),
+			}
+			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", data)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "pq_mlkem_mode needs NetBird 0.85 or newer") {
+					t.Fatalf("expected the version error, found %v", err)
+				}
+				// The other settings of the plan must not be written either.
+				if put != nil {
+					t.Errorf("no update may be sent, found %v", put)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("update: %v", err)
+			}
+			if got := compact(t, put["settings"]["pq_mlkem_mode"]); got != tc.sent {
+				t.Errorf("pq_mlkem_mode in the request: expected %s, found %s", tc.sent, got)
+			}
+			if got := compact(t, put["settings"]["peer_login_expiration"]); got != "3600" {
+				t.Errorf("peer_login_expiration in the request: expected 3600, found %s", got)
+			}
+		})
+	}
 }

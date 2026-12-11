@@ -232,6 +232,7 @@ var pointerSettings = map[string]struct{}{
 	"metrics_push_enabled":             {},
 	"auto_update_always":               {},
 	"peer_hostname_collision_rejected": {},
+	"pq_mlkem_mode":                    {},
 	"agent_network_only":               {},
 	"dashboard_features":               {},
 }
@@ -563,6 +564,155 @@ data "netbird_account_settings" "test" {
 			{Config: config(""), Check: checkOff},
 		},
 	})
+}
+
+// Test_Account_PqMlkemMode covers pq_mlkem_mode on both supported server lines.
+// A v0.85 server stores the mode and reports it for every account; an older
+// one ignores it in a request and never reports it. Which of the two the
+// server under test is comes from its API spec rather than from its answer, so
+// a server that should report the mode and does not fails here instead of
+// passing as an older one.
+func Test_Account_PqMlkemMode(t *testing.T) {
+	env := testE2E(t)
+	rName := "acc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	rNameFull := "netbird_account_settings." + rName
+	dsName := "data.netbird_account_settings.test"
+
+	props, ok := loadSpec(t).properties("AccountSettings")
+	if !ok {
+		t.Fatal("the spec of the server under test has no AccountSettings schema")
+	}
+	_, known := props["pq_mlkem_mode"]
+	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	if _, reported := snapshot["pq_mlkem_mode"]; reported != known {
+		t.Fatalf("pq_mlkem_mode: in the spec of the server under test: %t, reported by the server: %t "+
+			"(NB_SPEC_VERSION names the spec when the images are not built from the pinned module)", known, reported)
+	}
+	keys := []string{"pq_mlkem_mode", "peer_login_expiration"}
+	t.Cleanup(func() {
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, keys); err != nil {
+			t.Errorf("could not restore the account settings: %v", err)
+		}
+	})
+
+	config := func(attrs string) string {
+		return fmt.Sprintf(`resource "netbird_account_settings" %q {
+  %s
+}
+data "netbird_account_settings" "test" {
+  depends_on = [netbird_account_settings.%s]
+}`, rName, attrs, rName)
+	}
+	// checkAPI compares the mode the server holds; "" stands for none reported.
+	checkAPI := func(want string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			settings, err := testAccountSettings(env.AccountID)
+			if err != nil {
+				return err
+			}
+			if got := string(valOr(settings.PqMlkemMode, "")); got != want {
+				return fmt.Errorf("pq_mlkem_mode on the server: expected %q, found %q", want, got)
+			}
+			return nil
+		}
+	}
+
+	if !known {
+		before, err := testAccountSettings(env.AccountID)
+		if err != nil {
+			t.Fatalf("could not read the account's settings: %v", err)
+		}
+		unreported := resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckNoResourceAttr(rNameFull, "pq_mlkem_mode"),
+			resource.TestCheckNoResourceAttr(dsName, "pq_mlkem_mode"),
+			checkAPI(""),
+		)
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testEnsureManagementRunning(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{Config: config(""), Check: unreported},
+				{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+				// The server would drop the mode and answer without it, so the
+				// apply stops before it writes anything, the other setting of
+				// the same plan included.
+				{
+					Config:      config(fmt.Sprintf("pq_mlkem_mode = \"permissive\"\n  peer_login_expiration = %d", before.PeerLoginExpiration+3600)),
+					ExpectError: regexp.MustCompile(`pq_mlkem_mode\s+needs\s+NetBird\s+0\.85\s+or\s+newer`),
+				},
+				{
+					Config: config(""),
+					Check: resource.ComposeAggregateTestCheckFunc(
+						unreported,
+						resource.TestCheckResourceAttr(rNameFull, "peer_login_expiration", fmt.Sprint(before.PeerLoginExpiration)),
+						func(*terraform.State) error {
+							settings, err := testAccountSettings(env.AccountID)
+							if err != nil {
+								return err
+							}
+							if settings.PeerLoginExpiration != before.PeerLoginExpiration {
+								return fmt.Errorf("peer_login_expiration on the server: expected the refused apply to leave %d, found %d",
+									before.PeerLoginExpiration, settings.PeerLoginExpiration)
+							}
+							return nil
+						},
+					),
+				},
+			},
+		})
+		return
+	}
+
+	checkMode := func(mode string) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(rNameFull, "pq_mlkem_mode", mode),
+			resource.TestCheckResourceAttr(dsName, "pq_mlkem_mode", mode),
+			checkAPI(mode),
+		)
+	}
+	set := func(mode string) string { return config(fmt.Sprintf("pq_mlkem_mode = %q", mode)) }
+	// The mode the account starts with: "off" on a new one.
+	initial := compactJSONString(t, snapshot["pq_mlkem_mode"])
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			// Left out, the account's mode is adopted.
+			{Config: config(""), Check: checkMode(initial)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive")},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{Config: set("strict"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("strict")},
+			// Left out again, the mode set before is kept, not reset.
+			{Config: config(""), Check: checkMode("strict")},
+			{Config: set("off"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("off")},
+			{Config: set("hybrid"), ExpectError: regexp.MustCompile(`Invalid Attribute Value Match`)},
+			// Changed outside Terraform: the next apply puts the configured
+			// mode back.
+			{
+				PreConfig: func() {
+					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PqMlkemMode: valPtr(api.AccountSettingsPqMlkemModePermissive)}); err != nil {
+						t.Fatalf("could not change the mode through the API: %v", err)
+					}
+				},
+				Config:           set("off"),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            checkMode("off"),
+			},
+		},
+	})
+}
+
+// compactJSONString decodes a raw JSON string.
+func compactJSONString(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("not a JSON string: %s: %v", raw, err)
+	}
+	return s
 }
 
 // snapshotAccountSettingsRaw returns the account's settings as the server sent them.

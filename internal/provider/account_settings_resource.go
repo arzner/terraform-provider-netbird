@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -43,6 +44,18 @@ func NewAccountSettings() resource.Resource {
 // reads false there whatever was sent, and servers before v0.84 leave it out.
 const userEmailMappingDescription = "(Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84 does not report it at all."
 
+// pqMlkemModes are the modes NetBird v0.85 knows (PQMLKEMMode.IsValid in
+// management/server/types/settings.go). Test_pqMlkemModes checks the list
+// against the enum in the pinned OpenAPI spec.
+var pqMlkemModes = []string{"off", "permissive", "strict"}
+
+// pqMlkemModeDescription is shared with the data source.
+const pqMlkemModeDescription = "Minimum ML-KEM post-quantum mode for peers that support it: `off`, `permissive` or `strict`. A peer runs the stricter of this mode and its local setting, so `off` leaves the local setting in charge and never turns ML-KEM off on a peer. `strict` blocks traffic to a peer until the ML-KEM key is established; embedded proxy peers run at most `permissive`. Experimental in NetBird."
+
+// pqMlkemModeSince ends the attribute's description; an older management
+// server neither stores nor reports the mode.
+const pqMlkemModeSince = " Requires NetBird 0.85 or newer."
+
 // AccountSettings defines the resource implementation.
 type AccountSettings struct {
 	client *netbird.Client
@@ -75,6 +88,7 @@ type AccountSettingsModel struct {
 	MetricsPushEnabled                 types.Bool   `tfsdk:"metrics_push_enabled"`
 	AutoUpdateAlways                   types.Bool   `tfsdk:"auto_update_always"`
 	PeerHostnameCollisionRejected      types.Bool   `tfsdk:"peer_hostname_collision_rejected"`
+	PqMlkemMode                        types.String `tfsdk:"pq_mlkem_mode"`
 	AgentNetworkOnly                   types.Bool   `tfsdk:"agent_network_only"`
 	DashboardFeatures                  types.Object `tfsdk:"dashboard_features"`
 	UserApprovalRequired               types.Bool   `tfsdk:"user_approval_required"`
@@ -247,6 +261,13 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"pq_mlkem_mode": schema.StringAttribute{
+				MarkdownDescription: pqMlkemModeDescription + " Left out, the account's mode is kept. An older management server ignores the mode: the attribute is null there, and an apply that sets it stops before it writes anything." + pqMlkemModeSince,
+				Optional:            true,
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:          []validator.String{stringvalidator.OneOf(pqMlkemModes...)},
+			},
 			"agent_network_only": schema.BoolAttribute{
 				MarkdownDescription: "Limits the dashboard to the Agent Network surface. Requires the Agent Network menu (`dashboard_features.agent_network`) to be shown on the account; setting it false together with this is rejected at plan time.",
 				Optional:            true,
@@ -346,6 +367,7 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	data.MetricsPushEnabled = types.BoolPointerValue(account.Settings.MetricsPushEnabled)
 	data.AutoUpdateAlways = types.BoolPointerValue(account.Settings.AutoUpdateAlways)
 	data.PeerHostnameCollisionRejected = types.BoolPointerValue(account.Settings.PeerHostnameCollisionRejected)
+	data.PqMlkemMode = pqMlkemModeValue(account.Settings.PqMlkemMode)
 	data.AgentNetworkOnly = types.BoolPointerValue(account.Settings.AgentNetworkOnly)
 	features, df := dashboardFeaturesValue(account.Settings.DashboardFeatures)
 	ret.Append(df...)
@@ -404,6 +426,7 @@ func accountTerraformToAPI(ctx context.Context, account *api.Account, data Accou
 	settings.MetricsPushEnabled = boolDefaultPointer(data.MetricsPushEnabled, account.Settings.MetricsPushEnabled)
 	settings.AutoUpdateAlways = boolDefaultPointer(data.AutoUpdateAlways, account.Settings.AutoUpdateAlways)
 	settings.PeerHostnameCollisionRejected = boolDefaultPointer(data.PeerHostnameCollisionRejected, account.Settings.PeerHostnameCollisionRejected)
+	settings.PqMlkemMode = pqMlkemModeRequest(data.PqMlkemMode, account.Settings.PqMlkemMode)
 	settings.AgentNetworkOnly = boolDefaultPointer(data.AgentNetworkOnly, account.Settings.AgentNetworkOnly)
 	settings.DashboardFeatures = dashboardFeaturesRequest(data.DashboardFeatures, account.Settings.DashboardFeatures)
 	settings.PeerExposeEnabled = boolDefault(data.PeerExposeEnabled, account.Settings.PeerExposeEnabled)
@@ -536,6 +559,24 @@ func (r *AccountSettings) ImportState(ctx context.Context, req resource.ImportSt
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), accounts[0].Id)...)
+}
+
+// pqMlkemModeValue maps the account's ML-KEM mode; a server before v0.85
+// leaves it out, which reads as null.
+func pqMlkemModeValue(mode *api.AccountSettingsPqMlkemMode) types.String {
+	if mode == nil {
+		return types.StringNull()
+	}
+	return types.StringValue(string(*mode))
+}
+
+// pqMlkemModeRequest keeps the current mode unless the plan sets one.
+func pqMlkemModeRequest(planned types.String, current *api.AccountSettingsPqMlkemMode) *api.AccountSettingsPqMlkemMode {
+	if planned.IsNull() || planned.IsUnknown() {
+		return current
+	}
+	mode := api.AccountSettingsPqMlkemMode(planned.ValueString())
+	return &mode
 }
 
 // dashboardFeaturesValue maps the API's dashboard overrides; a missing object

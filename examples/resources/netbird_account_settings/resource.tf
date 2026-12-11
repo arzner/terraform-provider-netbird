@@ -13,4 +13,7 @@ resource "netbird_account_settings" "example" {
   peer_approval_enabled                  = false
   network_traffic_logs_enabled           = false
   network_traffic_packet_counter_enabled = false
+
+  # Requires NetBird 0.85 or newer.
+  pq_mlkem_mode = "permissive"
 }

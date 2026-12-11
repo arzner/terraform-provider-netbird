@@ -2,8 +2,13 @@ package provider
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -13,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"go.yaml.in/yaml/v3"
 )
 
 func Test_AccountSettings_LocalMFASchema(t *testing.T) {
@@ -668,4 +674,114 @@ func Test_nullUnconfigured_objectMembers(t *testing.T) {
 	if v := plan.DashboardFeatures.Attributes()["agent_network"].(types.Bool); !v.ValueBool() { //nolint:forcetypeassert
 		t.Error("the plan must not be modified")
 	}
+}
+
+// Test_pqMlkemModes compares the accepted modes with the enum of
+// AccountSettings.pq_mlkem_mode in the OpenAPI spec of the pinned netbird
+// module, so a mode NetBird adds or drops fails here instead of at plan time
+// for users.
+func Test_pqMlkemModes(t *testing.T) {
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/netbirdio/netbird").Output()
+	if err != nil {
+		t.Fatalf("locate the netbird module (run `go mod download`): %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(out)), "shared", "management", "http", "api", "openapi.yml"))
+	if err != nil {
+		t.Fatalf("read the OpenAPI spec: %v", err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas struct {
+				AccountSettings struct {
+					Properties struct {
+						PqMlkemMode struct {
+							Enum []string `yaml:"enum"`
+						} `yaml:"pq_mlkem_mode"`
+					} `yaml:"properties"`
+				} `yaml:"AccountSettings"`
+			} `yaml:"schemas"`
+		} `yaml:"components"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse the OpenAPI spec: %v", err)
+	}
+	spec := doc.Components.Schemas.AccountSettings.Properties.PqMlkemMode.Enum
+	if len(spec) == 0 {
+		t.Fatal("the spec has no enum for AccountSettings.pq_mlkem_mode")
+	}
+	want, got := slices.Sorted(slices.Values(spec)), slices.Sorted(slices.Values(pqMlkemModes))
+	if !slices.Equal(want, got) {
+		t.Errorf("pqMlkemModes: the spec has %v, the provider accepts %v", want, got)
+	}
+	for _, mode := range pqMlkemModes {
+		if !api.AccountSettingsPqMlkemMode(mode).Valid() {
+			t.Errorf("%q is not a mode of the API enum", mode)
+		}
+	}
+}
+
+func Test_accountSettings_pqMlkemMode(t *testing.T) {
+	ctx := context.Background()
+	permissive := api.AccountSettingsPqMlkemModePermissive
+	account := func(mode *api.AccountSettingsPqMlkemMode) *api.Account {
+		return &api.Account{Id: "a", Settings: api.AccountSettings{PqMlkemMode: mode, Extra: &api.AccountExtraSettings{}}}
+	}
+
+	var read AccountSettingsModel
+	if d := accountAPIToTerraform(ctx, account(&permissive), &read); d.HasError() {
+		t.Fatal(d)
+	}
+	if !read.PqMlkemMode.Equal(types.StringValue("permissive")) {
+		t.Errorf("read: expected permissive, found %v", read.PqMlkemMode)
+	}
+	// A server before v0.85 leaves the mode out.
+	var older AccountSettingsModel
+	if d := accountAPIToTerraform(ctx, account(nil), &older); d.HasError() {
+		t.Fatal(d)
+	}
+	if !older.PqMlkemMode.IsNull() {
+		t.Errorf("read without a mode: expected null, found %v", older.PqMlkemMode)
+	}
+
+	for name, tc := range map[string]struct {
+		current *api.AccountSettingsPqMlkemMode
+		planned types.String
+		want    *api.AccountSettingsPqMlkemMode
+	}{
+		"set":                          {&permissive, types.StringValue("strict"), valPtr(api.AccountSettingsPqMlkemModeStrict)},
+		"set to off":                   {&permissive, types.StringValue("off"), valPtr(api.AccountSettingsPqMlkemModeOff)},
+		"left out keeps the current":   {&permissive, types.StringNull(), &permissive},
+		"unknown keeps the current":    {&permissive, types.StringUnknown(), &permissive},
+		"left out, none on the server": {nil, types.StringNull(), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := accountTerraformToAPI(ctx, account(tc.current), AccountSettingsModel{
+				Id: types.StringValue("a"), PqMlkemMode: tc.planned, DashboardFeatures: types.ObjectNull(dashboardFeaturesTypes),
+			}).Settings.PqMlkemMode
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Errorf("expected %v, found %v", strPtr(tc.want), strPtr(got))
+			}
+		})
+	}
+
+	// Configurable on the resource; the data source only reports it.
+	var schemaResp resource.SchemaResponse
+	(&AccountSettings{}).Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+	attribute, ok := schemaResp.Schema.Attributes["pq_mlkem_mode"]
+	if !ok || !attribute.IsOptional() || !attribute.IsComputed() {
+		t.Fatal("account settings resource must expose pq_mlkem_mode as optional and computed")
+	}
+	var dsResp datasource.SchemaResponse
+	(&AccountSettingsDataSource{}).Schema(ctx, datasource.SchemaRequest{}, &dsResp)
+	if ds, ok := dsResp.Schema.Attributes["pq_mlkem_mode"]; !ok || !ds.IsComputed() || ds.IsOptional() {
+		t.Fatal("account settings data source must expose pq_mlkem_mode as computed")
+	}
+}
+
+// strPtr renders an optional mode for a test message.
+func strPtr(mode *api.AccountSettingsPqMlkemMode) string {
+	if mode == nil {
+		return "<nil>"
+	}
+	return string(*mode)
 }

@@ -28,6 +28,9 @@ resource "netbird_account_settings" "example" {
   peer_approval_enabled                  = false
   network_traffic_logs_enabled           = false
   network_traffic_packet_counter_enabled = false
+
+  # Requires NetBird 0.85 or newer.
+  pq_mlkem_mode = "permissive"
 }
 ```
 
@@ -62,6 +65,7 @@ resource "netbird_account_settings" "example" {
 - `peer_inactivity_expiration_enabled` (Boolean) Enables or disables peer inactivity expiration globally. After peer's session has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login).
 - `peer_login_expiration` (Number) Period of time after which peer login expires (seconds).
 - `peer_login_expiration_enabled` (Boolean) Enables or disables peer login expiration globally. After peer's login has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login).
+- `pq_mlkem_mode` (String) Minimum ML-KEM post-quantum mode for peers that support it: `off`, `permissive` or `strict`. A peer runs the stricter of this mode and its local setting, so `off` leaves the local setting in charge and never turns ML-KEM off on a peer. `strict` blocks traffic to a peer until the ML-KEM key is established; embedded proxy peers run at most `permissive`. Experimental in NetBird. Left out, the account's mode is kept. An older management server ignores the mode: the attribute is null there, and an apply that sets it stops before it writes anything. Requires NetBird 0.85 or newer.
 - `regular_users_view_blocked` (Boolean) Allows blocking regular users from viewing parts of the system.
 - `routing_peer_dns_resolution_enabled` (Boolean) Enables or disables DNS resolution on the routing peers
 - `user_approval_required` (Boolean) Enables manual approval for new users joining via domain matching. When enabled, users are blocked with pending approval status until explicitly approved by an admin.

@@ -172,6 +172,9 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSettingsKnown(current.settings, data); err != nil {
+		return nil, err
+	}
 	settings, err := mergeSettings(current.settings, accountTerraformToAPI(ctx, &current.account, data))
 	if err != nil {
 		return nil, err
@@ -193,6 +196,21 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 		return nil, fmt.Errorf("decoding the updated account: %w", err)
 	}
 	return &updated, nil
+}
+
+// checkSettingsKnown refuses a plan that sets a setting the management server
+// does not know. A server before v0.85 ignores pq_mlkem_mode in a request and
+// never reports it, so the apply would write the other settings and then end
+// with a result that contradicts the plan; a server that knows the mode
+// reports it for every account. A mode the plan leaves out is not sent.
+func checkSettingsKnown(current map[string]json.RawMessage, data AccountSettingsModel) error {
+	if data.PqMlkemMode.IsNull() || data.PqMlkemMode.IsUnknown() {
+		return nil
+	}
+	if _, reported := current["pq_mlkem_mode"]; reported {
+		return nil
+	}
+	return fmt.Errorf("pq_mlkem_mode needs NetBird 0.85 or newer: the management server does not report the setting and would ignore it, so no setting was written")
 }
 
 func readBody(resp *http.Response) ([]byte, error) {
