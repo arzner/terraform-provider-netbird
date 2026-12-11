@@ -105,10 +105,10 @@ it is based on.
   configuration used to plan and fail at apply (an empty list on a service whose configuration
   sets a TCP, UDP or TLS mode was already refused at the create plan), and a replacement that
   destroys before it creates deleted the current service before the create failed. A list or
-  an ID known only at apply still plans. Every command checks the configuration as written,
-  before `ignore_changes` applies: a configuration that kept such a placeholder for an existing
-  service under `ignore_changes` must give a valid target instead, also to refresh or destroy
-  the service, and a literal `targets = []` is refused in a resource with `count = 0` too (#131).
+  an ID known only at apply still plans. Terraform validates these values before it applies
+  `ignore_changes`, including during destroy and refresh-only plans: a configuration that kept
+  such a placeholder for an existing service under `ignore_changes` must give a valid target
+  instead, and a literal `targets = []` is refused in a resource with `count = 0` too (#131).
 - `netbird_policy`: a new rule that sets neither `sources` nor `source_resource`, or neither
   `destinations` nor `destination_resource`, fails at plan. The server refuses a rule without a
   source or a destination, so such a configuration used to plan and fail at apply. A selector
