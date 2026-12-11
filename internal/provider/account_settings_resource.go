@@ -426,7 +426,7 @@ func accountTerraformToAPI(ctx context.Context, account *api.Account, data Accou
 	settings.MetricsPushEnabled = boolDefaultPointer(data.MetricsPushEnabled, account.Settings.MetricsPushEnabled)
 	settings.AutoUpdateAlways = boolDefaultPointer(data.AutoUpdateAlways, account.Settings.AutoUpdateAlways)
 	settings.PeerHostnameCollisionRejected = boolDefaultPointer(data.PeerHostnameCollisionRejected, account.Settings.PeerHostnameCollisionRejected)
-	settings.PqMlkemMode = pqMlkemModeRequest(data.PqMlkemMode, account.Settings.PqMlkemMode)
+	settings.PqMlkemMode = pqMlkemModeRequest(data.PqMlkemMode)
 	settings.AgentNetworkOnly = boolDefaultPointer(data.AgentNetworkOnly, account.Settings.AgentNetworkOnly)
 	settings.DashboardFeatures = dashboardFeaturesRequest(data.DashboardFeatures, account.Settings.DashboardFeatures)
 	settings.PeerExposeEnabled = boolDefault(data.PeerExposeEnabled, account.Settings.PeerExposeEnabled)
@@ -570,10 +570,12 @@ func pqMlkemModeValue(mode *api.AccountSettingsPqMlkemMode) types.String {
 	return types.StringValue(string(*mode))
 }
 
-// pqMlkemModeRequest keeps the current mode unless the plan sets one.
-func pqMlkemModeRequest(planned types.String, current *api.AccountSettingsPqMlkemMode) *api.AccountSettingsPqMlkemMode {
+// pqMlkemModeRequest is the mode the plan sets, or nil: the server keeps the
+// account's mode when a request leaves it out, so the mode read before the
+// update is not sent back (see dropUnsetPqMlkemMode).
+func pqMlkemModeRequest(planned types.String) *api.AccountSettingsPqMlkemMode {
 	if planned.IsNull() || planned.IsUnknown() {
-		return current
+		return nil
 	}
 	mode := api.AccountSettingsPqMlkemMode(planned.ValueString())
 	return &mode

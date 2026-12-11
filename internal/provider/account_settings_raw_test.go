@@ -252,7 +252,10 @@ func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
 		"left out, server does not know the mode": {accounts: stubAccounts, planned: types.StringNull(), sent: "<absent>"},
 		"unknown, server does not know the mode":  {accounts: stubAccounts, planned: types.StringUnknown(), sent: "<absent>"},
 		"set, server knows the mode":              {accounts: withMode, planned: types.StringValue("strict"), sent: `"strict"`},
-		"left out, server knows the mode":         {accounts: withMode, planned: types.StringNull(), sent: `"permissive"`},
+		// The server keeps an omitted mode, so the one read before the update
+		// is not sent back: it could only undo a change made in between.
+		"left out, server knows the mode": {accounts: withMode, planned: types.StringNull(), sent: "<absent>"},
+		"unknown, server knows the mode":  {accounts: withMode, planned: types.StringUnknown(), sent: "<absent>"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var put map[string]map[string]json.RawMessage

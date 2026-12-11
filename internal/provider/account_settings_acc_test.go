@@ -606,71 +606,72 @@ data "netbird_account_settings" "test" {
   depends_on = [netbird_account_settings.%s]
 }`, rName, attrs, rName)
 	}
-	// checkAPI compares the mode the server holds; "" stands for none reported.
-	checkAPI := func(want string) resource.TestCheckFunc {
+	before, err := testAccountSettings(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	// A second setting to change next to the mode: an update that does not
+	// configure the mode has to send something.
+	expiration := before.PeerLoginExpiration + 3600
+	withExpiration := fmt.Sprintf("peer_login_expiration = %d", expiration)
+	// checkAPI compares what the server holds: the mode, "" for none reported,
+	// and peer_login_expiration.
+	checkAPI := func(mode string, loginExpiration int) resource.TestCheckFunc {
 		return func(*terraform.State) error {
 			settings, err := testAccountSettings(env.AccountID)
 			if err != nil {
 				return err
 			}
-			if got := string(valOr(settings.PqMlkemMode, "")); got != want {
-				return fmt.Errorf("pq_mlkem_mode on the server: expected %q, found %q", want, got)
+			if got := string(valOr(settings.PqMlkemMode, "")); got != mode {
+				return fmt.Errorf("pq_mlkem_mode on the server: expected %q, found %q", mode, got)
+			}
+			if settings.PeerLoginExpiration != loginExpiration {
+				return fmt.Errorf("peer_login_expiration on the server: expected %d, found %d", loginExpiration, settings.PeerLoginExpiration)
 			}
 			return nil
 		}
 	}
 
 	if !known {
-		before, err := testAccountSettings(env.AccountID)
-		if err != nil {
-			t.Fatalf("could not read the account's settings: %v", err)
+		unreported := func(loginExpiration int) resource.TestCheckFunc {
+			return resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckNoResourceAttr(rNameFull, "pq_mlkem_mode"),
+				resource.TestCheckNoResourceAttr(dsName, "pq_mlkem_mode"),
+				resource.TestCheckResourceAttr(rNameFull, "peer_login_expiration", fmt.Sprint(loginExpiration)),
+				checkAPI("", loginExpiration),
+			)
 		}
-		unreported := resource.ComposeAggregateTestCheckFunc(
-			resource.TestCheckNoResourceAttr(rNameFull, "pq_mlkem_mode"),
-			resource.TestCheckNoResourceAttr(dsName, "pq_mlkem_mode"),
-			checkAPI(""),
-		)
 		resource.Test(t, resource.TestCase{
 			PreCheck:                 func() { testEnsureManagementRunning(t) },
 			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			// Destroying the resource only drops it from the state: the account
+			// keeps what was applied last. The cleanup above restores the
+			// shared fixture afterwards.
+			CheckDestroy: checkAPI("", expiration),
 			Steps: []resource.TestStep{
-				{Config: config(""), Check: unreported},
+				{Config: config(""), Check: unreported(before.PeerLoginExpiration)},
 				{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 				// The server would drop the mode and answer without it, so the
 				// apply stops before it writes anything, the other setting of
 				// the same plan included.
 				{
-					Config:      config(fmt.Sprintf("pq_mlkem_mode = \"permissive\"\n  peer_login_expiration = %d", before.PeerLoginExpiration+3600)),
+					Config:      config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
 					ExpectError: regexp.MustCompile(`pq_mlkem_mode\s+needs\s+NetBird\s+0\.85\s+or\s+newer`),
 				},
-				{
-					Config: config(""),
-					Check: resource.ComposeAggregateTestCheckFunc(
-						unreported,
-						resource.TestCheckResourceAttr(rNameFull, "peer_login_expiration", fmt.Sprint(before.PeerLoginExpiration)),
-						func(*terraform.State) error {
-							settings, err := testAccountSettings(env.AccountID)
-							if err != nil {
-								return err
-							}
-							if settings.PeerLoginExpiration != before.PeerLoginExpiration {
-								return fmt.Errorf("peer_login_expiration on the server: expected the refused apply to leave %d, found %d",
-									before.PeerLoginExpiration, settings.PeerLoginExpiration)
-							}
-							return nil
-						},
-					),
-				},
+				{Config: config(""), Check: unreported(before.PeerLoginExpiration)},
+				// Without the mode the same setting applies.
+				{Config: config(withExpiration), ConfigPlanChecks: updatesInPlace(rNameFull), Check: unreported(expiration)},
 			},
 		})
 		return
 	}
 
-	checkMode := func(mode string) resource.TestCheckFunc {
+	checkMode := func(mode string, loginExpiration int) resource.TestCheckFunc {
 		return resource.ComposeAggregateTestCheckFunc(
 			resource.TestCheckResourceAttr(rNameFull, "pq_mlkem_mode", mode),
 			resource.TestCheckResourceAttr(dsName, "pq_mlkem_mode", mode),
-			checkAPI(mode),
+			resource.TestCheckResourceAttr(rNameFull, "peer_login_expiration", fmt.Sprint(loginExpiration)),
+			checkAPI(mode, loginExpiration),
 		)
 	}
 	set := func(mode string) string { return config(fmt.Sprintf("pq_mlkem_mode = %q", mode)) }
@@ -679,27 +680,33 @@ data "netbird_account_settings" "test" {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// Destroying the resource only drops it from the state: the account
+		// keeps what was applied last, a mode other than the default "off"
+		// included. The cleanup above restores the shared fixture afterwards.
+		CheckDestroy: checkAPI("permissive", expiration),
 		Steps: []resource.TestStep{
 			// Left out, the account's mode is adopted.
-			{Config: config(""), Check: checkMode(initial)},
-			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive")},
+			{Config: config(""), Check: checkMode(initial, before.PeerLoginExpiration)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", before.PeerLoginExpiration)},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
-			{Config: set("strict"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("strict")},
-			// Left out again, the mode set before is kept, not reset.
-			{Config: config(""), Check: checkMode("strict")},
-			{Config: set("off"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("off")},
+			{Config: set("strict"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("strict", before.PeerLoginExpiration)},
+			// An update that does not configure the mode leaves it out of the
+			// request, and the server keeps it.
+			{Config: config(withExpiration), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("strict", expiration)},
+			{Config: set("off"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("off", expiration)},
 			{Config: set("hybrid"), ExpectError: regexp.MustCompile(`Invalid Attribute Value Match`)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", expiration)},
 			// Changed outside Terraform: the next apply puts the configured
 			// mode back.
 			{
 				PreConfig: func() {
-					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PqMlkemMode: valPtr(api.AccountSettingsPqMlkemModePermissive)}); err != nil {
+					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PqMlkemMode: valPtr(api.AccountSettingsPqMlkemModeStrict)}); err != nil {
 						t.Fatalf("could not change the mode through the API: %v", err)
 					}
 				},
-				Config:           set("off"),
+				Config:           set("permissive"),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
-				Check:            checkMode("off"),
+				Check:            checkMode("permissive", expiration),
 			},
 		},
 	})

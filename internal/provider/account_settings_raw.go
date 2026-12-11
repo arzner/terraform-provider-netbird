@@ -179,6 +179,7 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 	if err != nil {
 		return nil, err
 	}
+	dropUnsetPqMlkemMode(settings, data)
 	body, err := json.Marshal(map[string]any{"settings": settings})
 	if err != nil {
 		return nil, err
@@ -202,7 +203,7 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 // does not know. A server before v0.85 ignores pq_mlkem_mode in a request and
 // never reports it, so the apply would write the other settings and then end
 // with a result that contradicts the plan; a server that knows the mode
-// reports it for every account. A mode the plan leaves out is not sent.
+// reports it for every account. A mode the plan leaves out is never sent.
 func checkSettingsKnown(current map[string]json.RawMessage, data AccountSettingsModel) error {
 	if data.PqMlkemMode.IsNull() || data.PqMlkemMode.IsUnknown() {
 		return nil
@@ -211,6 +212,18 @@ func checkSettingsKnown(current map[string]json.RawMessage, data AccountSettings
 		return nil
 	}
 	return fmt.Errorf("pq_mlkem_mode needs NetBird 0.85 or newer: the management server does not report the setting and would ignore it, so no setting was written")
+}
+
+// dropUnsetPqMlkemMode leaves pq_mlkem_mode out of the request when the plan
+// does not set it. Unlike the settings the server resets when a request omits
+// them, it keeps an omitted mode, inside the transaction that locks the
+// settings (UpdateAccountSettings in management/server/account.go, v0.85.0).
+// Sending back the mode read before the update could therefore only undo a
+// change made in between.
+func dropUnsetPqMlkemMode(settings map[string]json.RawMessage, data AccountSettingsModel) {
+	if data.PqMlkemMode.IsNull() || data.PqMlkemMode.IsUnknown() {
+		delete(settings, "pq_mlkem_mode")
+	}
 }
 
 func readBody(resp *http.Response) ([]byte, error) {

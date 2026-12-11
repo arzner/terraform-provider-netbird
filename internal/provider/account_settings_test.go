@@ -748,10 +748,11 @@ func Test_accountSettings_pqMlkemMode(t *testing.T) {
 		planned types.String
 		want    *api.AccountSettingsPqMlkemMode
 	}{
-		"set":                          {&permissive, types.StringValue("strict"), valPtr(api.AccountSettingsPqMlkemModeStrict)},
-		"set to off":                   {&permissive, types.StringValue("off"), valPtr(api.AccountSettingsPqMlkemModeOff)},
-		"left out keeps the current":   {&permissive, types.StringNull(), &permissive},
-		"unknown keeps the current":    {&permissive, types.StringUnknown(), &permissive},
+		"set":        {&permissive, types.StringValue("strict"), valPtr(api.AccountSettingsPqMlkemModeStrict)},
+		"set to off": {&permissive, types.StringValue("off"), valPtr(api.AccountSettingsPqMlkemModeOff)},
+		// Left out, the request carries no mode: the server keeps the account's.
+		"left out":                     {&permissive, types.StringNull(), nil},
+		"unknown":                      {&permissive, types.StringUnknown(), nil},
 		"left out, none on the server": {nil, types.StringNull(), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
