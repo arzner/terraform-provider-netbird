@@ -76,17 +76,22 @@ it is based on.
   (#109).
 - `netbird_account_settings`: `pq_mlkem_mode` (`off`, `permissive` or `strict`), the minimum
   ML-KEM post-quantum mode for peers that support it (experimental in NetBird); left out, the
-  account's mode is kept. Also in the data source. Requires NetBird 0.85 or newer: a 0.84
-  server ignores the mode and does not report it, so the attribute stays null there, and an
-  apply that sets it stops before it writes anything (#133).
+  account's mode is kept: an update that does not set it leaves it out of the request. Also in
+  the data source. Requires NetBird 0.85 or newer: a 0.84 server ignores the mode and does not
+  report it, so the attribute stays null there, and an apply that sets it stops before it
+  writes anything (#133).
 
 ### Changed
 
 - Built against the NetBird client library v0.85.0 (was v0.83.2); the acceptance suite runs
-  against a NetBird v0.85.0 server, and against the newest v0.84 release as the previous minor
-  line. The supported NetBird lines are 0.85 and 0.84 (#108, #109, #133).
-- NetBird 0.82 is supported too: the acceptance suite also runs against the newest release of the
-  previous NetBird minor line (v0.82.1 today), and passes with the 0.1.0 provider code (#32).
+  against a NetBird v0.85.0 server (#108, #109, #133). NetBird v0.85 also updates a peer's
+  stored location when the geolocation data gives another country or city for the address the
+  peer already connects from, so `country_code` and `city_name` of `netbird_peer` can change
+  while the peer's address stays the same.
+- The NetBird minor line before the tested one is supported as well: the acceptance suite also
+  runs against its newest release (v0.84.1 today), with the provider unchanged. The supported
+  NetBird lines are 0.85 and 0.84; 0.83 and 0.82, which 0.1.x supports, are no longer tested
+  (#32, #133).
 - `netbird_account_settings` sends only the settings the configuration sets; the others keep
   the server's current values even if they changed between plan and apply (previously the
   planned prior state was sent back).
