@@ -693,7 +693,7 @@ data "netbird_account_settings" "test" {
 		// Destroying the resource only drops it from the state: the account
 		// keeps what it held last, a mode other than the default "off"
 		// included. The cleanup above restores the shared fixture afterwards.
-		CheckDestroy: checkAPI("strict", expiration),
+		CheckDestroy: checkAPI("permissive", expiration),
 		Steps: []resource.TestStep{
 			// Left out, the account's mode is adopted.
 			{Config: config(""), Check: checkMode(initial, before.PeerLoginExpiration)},
@@ -739,6 +739,13 @@ data "netbird_account_settings" "test" {
 				ExpectError:      changedAfterPlan,
 			},
 			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
+			// A mode the plan itself changes is written as the plan shows,
+			// whatever the server holds by then.
+			{
+				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
+				ConfigPlanChecks: changedOutside("off"),
+				Check:            checkMode("permissive", expiration),
+			},
 		},
 	})
 }

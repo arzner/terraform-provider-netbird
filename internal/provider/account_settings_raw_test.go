@@ -340,48 +340,57 @@ func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
 }
 
 // An update is checked against what it was planned from. prior is the mode in
-// the state, planned the mode in the plan as Terraform sent it, sentByPlan the
-// mode nullUnconfigured leaves of it (null when the configuration leaves the
-// mode out), and live the mode the server holds when the update reads the
-// settings, "" for a server that does not report one.
+// the state, planned the mode in the plan as Terraform sent it, configured the
+// mode in the configuration (null when it leaves the mode out), and live the
+// mode the server holds when the update reads the settings, "" for a server
+// that does not report one.
 func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 	mode, none := types.StringValue, types.StringNull()
+	const versionError = "pq_mlkem_mode needs NetBird 0.85 or newer"
 	for name, tc := range map[string]struct {
-		prior, planned, sentByPlan types.String
+		prior, planned, configured types.String
 		live                       string
 		stops                      bool
+		// wantErr is another error that ends the update before the write.
+		wantErr string
 		// sent is the mode in the update request when it proceeds.
 		sent string
 	}{
 		// ignore_changes keeps permissive in the plan; someone raised the
 		// account to strict meanwhile. Writing the plan would weaken it.
 		"kept by ignore_changes, changed on the server": {
-			prior: mode("permissive"), planned: mode("permissive"), sentByPlan: mode("permissive"), live: "strict", stops: true},
+			prior: mode("permissive"), planned: mode("permissive"), configured: mode("off"), live: "strict", stops: true},
+		"configured to the mode in state, changed on the server": {
+			prior: mode("permissive"), planned: mode("permissive"), configured: mode("permissive"), live: "strict", stops: true},
 		// Left out of the configuration, the plan promises the prior mode;
 		// the server would keep strict and the result contradict the plan.
 		"left out, changed on the server": {
-			prior: mode("permissive"), planned: mode("permissive"), sentByPlan: none, live: "strict", stops: true},
-		"planned change against an outdated mode": {
-			prior: mode("permissive"), planned: mode("off"), sentByPlan: mode("off"), live: "strict", stops: true},
+			prior: mode("permissive"), planned: mode("permissive"), configured: none, live: "strict", stops: true},
 		// A saved plan applied after a downgrade to a server without the mode.
 		"the server stopped reporting the mode": {
-			prior: mode("strict"), planned: mode("strict"), sentByPlan: mode("strict"), live: "", stops: true},
+			prior: mode("strict"), planned: mode("strict"), configured: mode("strict"), live: "", stops: true},
 		"left out, the server stopped reporting the mode": {
-			prior: mode("strict"), planned: mode("strict"), sentByPlan: none, live: "", stops: true},
+			prior: mode("strict"), planned: mode("strict"), configured: none, live: "", stops: true},
 
+		// A mode the plan changes is written as the plan shows, whatever the
+		// server holds by then.
+		"changed by the plan, changed on the server too": {
+			prior: mode("permissive"), planned: mode("off"), configured: mode("off"), live: "strict", sent: `"off"`},
+		"changed by the plan, unchanged on the server": {
+			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "permissive", sent: `"strict"`},
+		"changed by the plan, the server holds the planned mode": {
+			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "strict", sent: `"strict"`},
+		// Not a change after the plan: the server cannot take the mode at all.
+		"changed by the plan, the server stopped reporting the mode": {
+			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "", wantErr: versionError},
 		"unchanged on the server, mode left out": {
-			prior: mode("permissive"), planned: mode("permissive"), sentByPlan: none, live: "permissive", sent: "<absent>"},
-		"unchanged on the server, mode changed by the plan": {
-			prior: mode("permissive"), planned: mode("strict"), sentByPlan: mode("strict"), live: "permissive", sent: `"strict"`},
-		// The server already holds the planned mode: the write loses nothing.
-		"the server holds the planned mode": {
-			prior: mode("permissive"), planned: mode("strict"), sentByPlan: mode("strict"), live: "strict", sent: `"strict"`},
+			prior: mode("permissive"), planned: mode("permissive"), configured: none, live: "permissive", sent: "<absent>"},
 		// A state from before the attribute existed, or read from a server
 		// that did not report the mode, is no baseline.
 		"no mode in the prior state, mode set": {
-			prior: none, planned: mode("strict"), sentByPlan: mode("strict"), live: "permissive", sent: `"strict"`},
+			prior: none, planned: mode("strict"), configured: mode("strict"), live: "permissive", sent: `"strict"`},
 		"no mode in the prior state, mode left out": {
-			prior: none, planned: none, sentByPlan: none, live: "strict", sent: "<absent>"},
+			prior: none, planned: none, configured: none, live: "strict", sent: "<absent>"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			accounts := stubAccounts
@@ -389,12 +398,16 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 				accounts = stubAccountsWithMode(t, tc.live)
 			}
 			srv, put := settingsServer(t, accounts)
-			base := &settingsBaseline{prior: pqMlkemPlan(tc.prior), planned: pqMlkemPlan(tc.planned)}
-			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", pqMlkemPlan(tc.sentByPlan), base)
-			if tc.stops {
+			plan, config := pqMlkemPlan(tc.planned), pqMlkemPlan(tc.configured)
+			base := &settingsBaseline{prior: pqMlkemPlan(tc.prior), planned: plan, config: config}
+			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", nullUnconfigured(plan, config), base)
+			if tc.stops || tc.wantErr != "" {
 				var changed *settingsChangedError
-				if !errors.As(err, &changed) || !slices.Equal(changed.names, []string{"pq_mlkem_mode"}) {
+				switch {
+				case tc.stops && (!errors.As(err, &changed) || !slices.Equal(changed.names, []string{"pq_mlkem_mode"})):
 					t.Fatalf("expected pq_mlkem_mode reported as changed after the plan, found %v", err)
+				case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+					t.Fatalf("expected an error with %q, found %v", tc.wantErr, err)
 				}
 				if put() != nil {
 					t.Errorf("no update may be sent, found %v", put())

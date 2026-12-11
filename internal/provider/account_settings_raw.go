@@ -165,10 +165,10 @@ func stateAccount(accounts []api.Account, id string) *api.Account {
 }
 
 // settingsBaseline is what an update was planned from: the state the plan was
-// made from and the plan as Terraform sent it, ignore_changes and adopted
-// values included.
+// made from, the plan as Terraform sent it (ignore_changes and adopted values
+// included) and the configuration.
 type settingsBaseline struct {
-	prior, planned AccountSettingsModel
+	prior, planned, config AccountSettingsModel
 }
 
 // settingsChangedError names the settings that changed on the server after
@@ -181,24 +181,27 @@ func (e *settingsChangedError) Error() string {
 	return "changed on the server after the plan was made: " + strings.Join(e.names, ", ")
 }
 
-// settingsChangedSincePlan names the guarded settings that are neither as the
-// plan was made from nor as it wants them. Writing the planned value would
-// revert a change the plan never showed, such as a mode someone raised to
-// strict; keeping the server's would end the apply with a result that
-// contradicts the plan, after the other settings were written. A setting the
-// prior state does not hold (a state from before the attribute existed, a
-// server that did not report it) has no baseline and is not checked.
+// settingsChangedSincePlan names the guarded settings that the plan shows
+// unchanged and that changed on the server after the plan was made. Writing
+// the planned value would revert a change the plan never showed, such as a
+// mode someone raised to strict; keeping the server's would end the apply with
+// a result that contradicts the plan, after the other settings were written.
+// A setting the plan changes to its configured value is written as the plan
+// shows, whatever the server holds. A setting the prior state does not hold (a
+// state from before the attribute existed, a server that did not report it)
+// has no baseline and is not checked.
 //
 // Only pq_mlkem_mode is guarded so far; #74 adds the other settings.
 func settingsChangedSincePlan(base settingsBaseline, live api.AccountSettings) []string {
 	var names []string
 	for _, f := range []struct {
-		name                 string
-		prior, planned, live attr.Value
+		name                         string
+		prior, planned, config, live attr.Value
 	}{
-		{"pq_mlkem_mode", base.prior.PqMlkemMode, base.planned.PqMlkemMode, pqMlkemModeValue(live.PqMlkemMode)},
+		{"pq_mlkem_mode", base.prior.PqMlkemMode, base.planned.PqMlkemMode, base.config.PqMlkemMode, pqMlkemModeValue(live.PqMlkemMode)},
 	} {
-		if f.prior.IsNull() || f.prior.IsUnknown() || f.live.Equal(f.prior) || f.live.Equal(f.planned) {
+		changedByPlan := !f.planned.Equal(f.prior) && f.planned.Equal(f.config)
+		if changedByPlan || f.prior.IsNull() || f.prior.IsUnknown() || f.live.Equal(f.prior) || f.live.Equal(f.planned) {
 			continue
 		}
 		names = append(names, f.name)

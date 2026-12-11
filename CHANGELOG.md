@@ -79,10 +79,10 @@ it is based on.
   account's mode is kept: an update that does not set it leaves it out of the request. Also in
   the data source. Requires NetBird 0.85 or newer: a 0.84 server ignores the mode and does not
   report it, so the attribute stays null there, and an apply that sets it stops before it
-  writes anything. An update also stops before writing, and asks for a new plan, when the mode
-  on the server is neither the one the plan was made from nor the planned one: it changed
-  after the plan, and the update would revert it or end with another result than planned
-  (#133; #74 extends this to the other account settings).
+  writes anything. When the plan shows the mode unchanged and it changed on the server after
+  the plan was made, an update stops before writing and asks for a new plan, instead of
+  reverting the change or ending with another result than planned; a mode the plan changes is
+  written as planned (#133; #74 extends this to the other account settings).
 
 ### Changed
 
