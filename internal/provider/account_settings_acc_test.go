@@ -15,6 +15,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -675,15 +676,24 @@ data "netbird_account_settings" "test" {
 		)
 	}
 	set := func(mode string) string { return config(fmt.Sprintf("pq_mlkem_mode = %q", mode)) }
+	// The plans below change peer_login_expiration back while the mode
+	// changes on the server; a refused apply leaves both as they were.
+	withBefore := fmt.Sprintf("peer_login_expiration = %d", before.PeerLoginExpiration)
+	changedOutside := func(mode api.AccountSettingsPqMlkemMode) resource.ConfigPlanChecks {
+		return resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+			testExpectUpdateInPlace(rNameFull), accountModeChangedOutside{accountID: env.AccountID, mode: mode}}}
+	}
+	changedAfterPlan := regexp.MustCompile(`Account settings changed after the plan`)
+	emptyPlan := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
 	// The mode the account starts with: "off" on a new one.
 	initial := compactJSONString(t, snapshot["pq_mlkem_mode"])
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		// Destroying the resource only drops it from the state: the account
-		// keeps what was applied last, a mode other than the default "off"
+		// keeps what it held last, a mode other than the default "off"
 		// included. The cleanup above restores the shared fixture afterwards.
-		CheckDestroy: checkAPI("permissive", expiration),
+		CheckDestroy: checkAPI("strict", expiration),
 		Steps: []resource.TestStep{
 			// Left out, the account's mode is adopted.
 			{Config: config(""), Check: checkMode(initial, before.PeerLoginExpiration)},
@@ -708,8 +718,41 @@ data "netbird_account_settings" "test" {
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				Check:            checkMode("permissive", expiration),
 			},
+			// Raised to strict on the server between plan and apply, while
+			// the configuration leaves the mode out and the plan, which
+			// changes another setting, promises the prior permissive. The
+			// server would keep strict and the result contradict the plan, so
+			// the apply stops before it writes anything.
+			{
+				Config:           config(withBefore),
+				ConfigPlanChecks: changedOutside("strict"),
+				ExpectError:      changedAfterPlan,
+			},
+			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", expiration)},
+			// The same with ignore_changes keeping permissive in the plan:
+			// the update would send it and weaken the account without the
+			// plan ever having shown a change of the mode.
+			{
+				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withBefore + "\n  lifecycle {\n    ignore_changes = [pq_mlkem_mode]\n  }"),
+				ConfigPlanChecks: changedOutside("strict"),
+				ExpectError:      changedAfterPlan,
+			},
+			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
 		},
 	})
+}
+
+// accountModeChangedOutside is a plan check that sets the account's ML-KEM
+// mode through the API after the plan and before the apply, the way someone
+// working outside Terraform would.
+type accountModeChangedOutside struct {
+	accountID string
+	mode      api.AccountSettingsPqMlkemMode
+}
+
+func (c accountModeChangedOutside) CheckPlan(_ context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	resp.Error = setAccountSettingsRaw(c.accountID, api.AccountSettings{PqMlkemMode: &c.mode})
 }
 
 // compactJSONString decodes a raw JSON string.

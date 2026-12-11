@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
@@ -451,7 +452,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config))
+	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config), nil)
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating AccountSettings", err.Error())
 		return
@@ -519,7 +520,21 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config))
+	var prior AccountSettingsModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data})
+	var changed *settingsChangedError
+	if errors.As(err, &changed) {
+		for _, name := range changed.names {
+			resp.Diagnostics.AddAttributeError(path.Root(name), "Account settings changed after the plan",
+				"The account's "+name+" changed on the server after the plan was made. Nothing was changed. Run plan again.")
+		}
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error updating AccountSettings", err.Error())
 		return

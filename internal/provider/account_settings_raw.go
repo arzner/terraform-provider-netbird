@@ -11,6 +11,9 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -161,9 +164,53 @@ func stateAccount(accounts []api.Account, id string) *api.Account {
 	return nil
 }
 
+// settingsBaseline is what an update was planned from: the state the plan was
+// made from and the plan as Terraform sent it, ignore_changes and adopted
+// values included.
+type settingsBaseline struct {
+	prior, planned AccountSettingsModel
+}
+
+// settingsChangedError names the settings that changed on the server after
+// the plan was made. Nothing was written when it is returned.
+type settingsChangedError struct {
+	names []string
+}
+
+func (e *settingsChangedError) Error() string {
+	return "changed on the server after the plan was made: " + strings.Join(e.names, ", ")
+}
+
+// settingsChangedSincePlan names the guarded settings that are neither as the
+// plan was made from nor as it wants them. Writing the planned value would
+// revert a change the plan never showed, such as a mode someone raised to
+// strict; keeping the server's would end the apply with a result that
+// contradicts the plan, after the other settings were written. A setting the
+// prior state does not hold (a state from before the attribute existed, a
+// server that did not report it) has no baseline and is not checked.
+//
+// Only pq_mlkem_mode is guarded so far; #74 adds the other settings.
+func settingsChangedSincePlan(base settingsBaseline, live api.AccountSettings) []string {
+	var names []string
+	for _, f := range []struct {
+		name                 string
+		prior, planned, live attr.Value
+	}{
+		{"pq_mlkem_mode", base.prior.PqMlkemMode, base.planned.PqMlkemMode, pqMlkemModeValue(live.PqMlkemMode)},
+	} {
+		if f.prior.IsNull() || f.prior.IsUnknown() || f.live.Equal(f.prior) || f.live.Equal(f.planned) {
+			continue
+		}
+		names = append(names, f.name)
+	}
+	return names
+}
+
 // updateAccountSettings applies the plan to the account's settings and returns
-// the account as the server stored it.
-func updateAccountSettings(ctx context.Context, client *netbird.Client, id string, data AccountSettingsModel) (*api.Account, error) {
+// the account as the server stored it. With a baseline (an update of settings
+// in state) it first checks the settings read for the write against it, and
+// returns a *settingsChangedError before anything is sent.
+func updateAccountSettings(ctx context.Context, client *netbird.Client, id string, data AccountSettingsModel, base *settingsBaseline) (*api.Account, error) {
 	accounts, err := listAccountsRaw(ctx, client)
 	if err != nil {
 		return nil, err
@@ -171,6 +218,11 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 	current, err := selectAccount(accounts, id)
 	if err != nil {
 		return nil, err
+	}
+	if base != nil {
+		if names := settingsChangedSincePlan(*base, current.account.Settings); len(names) > 0 {
+			return nil, &settingsChangedError{names: names}
+		}
 	}
 	if err := checkSettingsKnown(current.settings, data); err != nil {
 		return nil, err

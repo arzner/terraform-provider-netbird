@@ -5,9 +5,11 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -85,7 +87,7 @@ func Test_updateAccountSettings_keepsSettingsUnknownToTheClient(t *testing.T) {
 		JwtAllowGroups:             types.ListNull(types.StringType),
 		PeerLoginExpirationEnabled: types.BoolNull(),
 	}
-	updated, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", data)
+	updated, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", data, nil)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
@@ -149,7 +151,7 @@ func Test_updateAccountSettings_refusesAMissingAccount(t *testing.T) {
 				_, _ = io.WriteString(w, tc.list)
 			}))
 			defer srv.Close()
-			if _, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), tc.id, AccountSettingsModel{}); err == nil {
+			if _, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), tc.id, AccountSettingsModel{}, nil); err == nil {
 				t.Fatalf("expected an error")
 			}
 		})
@@ -233,13 +235,67 @@ func compact(t *testing.T, raw json.RawMessage) string {
 	return string(b)
 }
 
-// A server before v0.85 neither stores nor reports pq_mlkem_mode: stubAccounts
-// stands for it, and withMode for a server that knows the mode.
-func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
-	withMode := strings.Replace(stubAccounts, `"local_mfa_enabled": true,`, `"local_mfa_enabled": true, "pq_mlkem_mode": "permissive",`, 1)
-	if withMode == stubAccounts {
+// stubAccountsWithMode is stubAccounts as a server that knows pq_mlkem_mode
+// reports it; a server before v0.85 neither stores nor reports the mode, and
+// stubAccounts itself stands for that.
+func stubAccountsWithMode(t *testing.T, mode string) string {
+	t.Helper()
+	const anchor = `"local_mfa_enabled": true,`
+	out := strings.Replace(stubAccounts, anchor, anchor+` "pq_mlkem_mode": "`+mode+`",`, 1)
+	if out == stubAccounts {
 		t.Fatal("the stub account was not given a mode")
 	}
+	return out
+}
+
+// settingsServer serves accounts and answers an update of acc1 with the
+// settings it was sent. put returns those settings, nil while no update came.
+func settingsServer(t *testing.T, accounts string) (srv *httptest.Server, put func() map[string]json.RawMessage) {
+	t.Helper()
+	var sent map[string]map[string]json.RawMessage
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/accounts":
+			_, _ = io.WriteString(w, accounts)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/accounts/acc1":
+			body, _ := io.ReadAll(r.Body)
+			if err := json.Unmarshal(body, &sent); err != nil {
+				t.Errorf("request body is not a JSON object: %v", err)
+			}
+			var list []map[string]json.RawMessage
+			_ = json.Unmarshal([]byte(accounts), &list)
+			list[0]["settings"], _ = json.Marshal(sent["settings"])
+			out, _ := json.Marshal(list[0])
+			_, _ = w.Write(out)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() map[string]json.RawMessage {
+		if sent == nil {
+			return nil
+		}
+		return sent["settings"]
+	}
+}
+
+// pqMlkemPlan is a plan that changes peer_login_expiration and carries the
+// given mode.
+func pqMlkemPlan(mode types.String) AccountSettingsModel {
+	return AccountSettingsModel{
+		Id:                       types.StringValue("acc1"),
+		PeerLoginExpiration:      types.Int32Value(3600),
+		PqMlkemMode:              mode,
+		NetworkTrafficLogsGroups: types.ListNull(types.StringType),
+		PeerExposeGroups:         types.ListNull(types.StringType),
+		JwtAllowGroups:           types.ListNull(types.StringType),
+	}
+}
+
+func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
+	withMode := stubAccountsWithMode(t, "permissive")
 	for name, tc := range map[string]struct {
 		accounts string
 		planned  types.String
@@ -258,56 +314,113 @@ func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
 		"unknown, server knows the mode":  {accounts: withMode, planned: types.StringUnknown(), sent: "<absent>"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			var put map[string]map[string]json.RawMessage
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/api/accounts":
-					_, _ = io.WriteString(w, tc.accounts)
-				case r.Method == http.MethodPut && r.URL.Path == "/api/accounts/acc1":
-					body, _ := io.ReadAll(r.Body)
-					if err := json.Unmarshal(body, &put); err != nil {
-						t.Errorf("request body is not a JSON object: %v", err)
-					}
-					var accounts []map[string]json.RawMessage
-					_ = json.Unmarshal([]byte(tc.accounts), &accounts)
-					accounts[0]["settings"], _ = json.Marshal(put["settings"])
-					out, _ := json.Marshal(accounts[0])
-					_, _ = w.Write(out)
-				default:
-					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-					w.WriteHeader(http.StatusNotFound)
-				}
-			}))
-			defer srv.Close()
-
-			data := AccountSettingsModel{
-				Id:                       types.StringValue("acc1"),
-				PeerLoginExpiration:      types.Int32Value(3600),
-				PqMlkemMode:              tc.planned,
-				NetworkTrafficLogsGroups: types.ListNull(types.StringType),
-				PeerExposeGroups:         types.ListNull(types.StringType),
-				JwtAllowGroups:           types.ListNull(types.StringType),
-			}
-			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", data)
+			srv, put := settingsServer(t, tc.accounts)
+			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", pqMlkemPlan(tc.planned), nil)
 			if tc.wantErr {
 				if err == nil || !strings.Contains(err.Error(), "pq_mlkem_mode needs NetBird 0.85 or newer") {
 					t.Fatalf("expected the version error, found %v", err)
 				}
 				// The other settings of the plan must not be written either.
-				if put != nil {
-					t.Errorf("no update may be sent, found %v", put)
+				if put() != nil {
+					t.Errorf("no update may be sent, found %v", put())
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("update: %v", err)
 			}
-			if got := compact(t, put["settings"]["pq_mlkem_mode"]); got != tc.sent {
+			if got := compact(t, put()["pq_mlkem_mode"]); got != tc.sent {
 				t.Errorf("pq_mlkem_mode in the request: expected %s, found %s", tc.sent, got)
 			}
-			if got := compact(t, put["settings"]["peer_login_expiration"]); got != "3600" {
+			if got := compact(t, put()["peer_login_expiration"]); got != "3600" {
 				t.Errorf("peer_login_expiration in the request: expected 3600, found %s", got)
 			}
 		})
 	}
+}
+
+// An update is checked against what it was planned from. prior is the mode in
+// the state, planned the mode in the plan as Terraform sent it, sentByPlan the
+// mode nullUnconfigured leaves of it (null when the configuration leaves the
+// mode out), and live the mode the server holds when the update reads the
+// settings, "" for a server that does not report one.
+func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
+	mode, none := types.StringValue, types.StringNull()
+	for name, tc := range map[string]struct {
+		prior, planned, sentByPlan types.String
+		live                       string
+		stops                      bool
+		// sent is the mode in the update request when it proceeds.
+		sent string
+	}{
+		// ignore_changes keeps permissive in the plan; someone raised the
+		// account to strict meanwhile. Writing the plan would weaken it.
+		"kept by ignore_changes, changed on the server": {
+			prior: mode("permissive"), planned: mode("permissive"), sentByPlan: mode("permissive"), live: "strict", stops: true},
+		// Left out of the configuration, the plan promises the prior mode;
+		// the server would keep strict and the result contradict the plan.
+		"left out, changed on the server": {
+			prior: mode("permissive"), planned: mode("permissive"), sentByPlan: none, live: "strict", stops: true},
+		"planned change against an outdated mode": {
+			prior: mode("permissive"), planned: mode("off"), sentByPlan: mode("off"), live: "strict", stops: true},
+		// A saved plan applied after a downgrade to a server without the mode.
+		"the server stopped reporting the mode": {
+			prior: mode("strict"), planned: mode("strict"), sentByPlan: mode("strict"), live: "", stops: true},
+		"left out, the server stopped reporting the mode": {
+			prior: mode("strict"), planned: mode("strict"), sentByPlan: none, live: "", stops: true},
+
+		"unchanged on the server, mode left out": {
+			prior: mode("permissive"), planned: mode("permissive"), sentByPlan: none, live: "permissive", sent: "<absent>"},
+		"unchanged on the server, mode changed by the plan": {
+			prior: mode("permissive"), planned: mode("strict"), sentByPlan: mode("strict"), live: "permissive", sent: `"strict"`},
+		// The server already holds the planned mode: the write loses nothing.
+		"the server holds the planned mode": {
+			prior: mode("permissive"), planned: mode("strict"), sentByPlan: mode("strict"), live: "strict", sent: `"strict"`},
+		// A state from before the attribute existed, or read from a server
+		// that did not report the mode, is no baseline.
+		"no mode in the prior state, mode set": {
+			prior: none, planned: mode("strict"), sentByPlan: mode("strict"), live: "permissive", sent: `"strict"`},
+		"no mode in the prior state, mode left out": {
+			prior: none, planned: none, sentByPlan: none, live: "strict", sent: "<absent>"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			accounts := stubAccounts
+			if tc.live != "" {
+				accounts = stubAccountsWithMode(t, tc.live)
+			}
+			srv, put := settingsServer(t, accounts)
+			base := &settingsBaseline{prior: pqMlkemPlan(tc.prior), planned: pqMlkemPlan(tc.planned)}
+			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", pqMlkemPlan(tc.sentByPlan), base)
+			if tc.stops {
+				var changed *settingsChangedError
+				if !errors.As(err, &changed) || !slices.Equal(changed.names, []string{"pq_mlkem_mode"}) {
+					t.Fatalf("expected pq_mlkem_mode reported as changed after the plan, found %v", err)
+				}
+				if put() != nil {
+					t.Errorf("no update may be sent, found %v", put())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("update: %v", err)
+			}
+			if got := compact(t, put()["pq_mlkem_mode"]); got != tc.sent {
+				t.Errorf("pq_mlkem_mode in the request: expected %s, found %s", tc.sent, got)
+			}
+			if got := compact(t, put()["peer_login_expiration"]); got != "3600" {
+				t.Errorf("peer_login_expiration in the request: expected 3600, found %s", got)
+			}
+		})
+	}
+
+	// Without a baseline (the resource is being created) nothing is compared.
+	t.Run("create", func(t *testing.T) {
+		srv, put := settingsServer(t, stubAccountsWithMode(t, "strict"))
+		if _, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "", pqMlkemPlan(mode("permissive")), nil); err != nil {
+			t.Fatalf("update: %v", err)
+		}
+		if got := compact(t, put()["pq_mlkem_mode"]); got != `"permissive"` {
+			t.Errorf("pq_mlkem_mode in the request: expected \"permissive\", found %s", got)
+		}
+	})
 }
