@@ -2613,6 +2613,102 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_ReplacementWithoutTargets: a replacement that
+// destroys before it creates deletes the current service and then creates the
+// new one from the configuration as written, where ignore_changes no longer
+// applies. A service with ignore_changes = [targets] plans against its stored
+// target, so nothing but the configuration shows that the new service would
+// have no target, or one without an ID. The server refuses both, after the
+// current service is gone. Both are refused when the configuration is
+// validated, and the service and its target are still there afterwards.
+func Test_ReverseProxyService_ReplacementWithoutTargets(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(trigger, targets string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[2]q
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = %[3]q
+
+  targets = %[4]s
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [targets]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, trigger, domain, targets)
+	}
+	target := func(id string) string {
+		return fmt.Sprintf(`[{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]`, id)
+	}
+	// survives looks the first service up by its ID: a replacement that got
+	// as far as the apply has deleted it, whatever the state says.
+	survives := func(*terraform.State) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return fmt.Errorf("the service the refused replacement would have deleted: %w", err)
+		}
+		if len(svc.Targets) != 1 || svc.Targets[0].TargetId != peerID {
+			return fmt.Errorf("expected the service to keep its target %s, found %+v", peerID, svc.Targets)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("one", target(peerID)),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.#", "1"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID),
+					survives,
+				),
+			},
+			{
+				// The trigger changes, so the service would be replaced.
+				Config:      config("two", "[]"),
+				ExpectError: noTargets,
+			},
+			{
+				Config:      config("two", target("")),
+				ExpectError: blankTargetID,
+			},
+			{
+				// A refused step runs no checks, so this one looks: the first
+				// configuration again plans no change, the state still holds
+				// the first service and so does the server.
+				Config: config("one", target(peerID)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					survives,
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_ImportedAutoPortRename: an imported service holds
 // its auto-assigned port number in the state. A rename that leaves
 // listen_port out, or sets 0 or another port under ignore_changes, keeps both
