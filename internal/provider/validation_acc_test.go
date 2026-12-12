@@ -24,6 +24,9 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 // The shapes terraform-plugin-framework produces for the validators used here.
@@ -32,6 +35,10 @@ var (
 	wrongSize  = regexp.MustCompile(`(?s)list must contain|Invalid Attribute Value|Insufficient|Too few`)
 	tooLong    = regexp.MustCompile(`(?s)length must be|Invalid Attribute Value`)
 	conflicts  = regexp.MustCompile(`(?s)Invalid Attribute Combination|cannot be specified when`)
+	// These two name the attribute and the bound: the server refuses the same
+	// values at apply, and that answer must not pass for the validator's.
+	noTargets     = regexp.MustCompile(`(?s)targets\s+list\s+must\s+contain\s+at\s+least\s+1\s+elements`)
+	blankTargetID = regexp.MustCompile(`(?s)target_id\s+string\s+length\s+must\s+be\s+at\s+least\s+1`)
 )
 
 // Test_Rejects_MutuallyExclusiveAttributes covers the thirteen ConflictsWith
@@ -379,6 +386,69 @@ resource "netbird_reverse_proxy_service" "%[1]s" {
 }`, rName),
 		},
 		{
+			// The server refuses a service without targets in every mode. A
+			// replacement deletes the current service before it creates the
+			// new one, so this must not get as far as the apply.
+			name: "reverse_proxy_service without targets",
+			want: noTargets,
+			config: fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" "%[1]s" {
+  name    = "%[1]s"
+  domain  = "%[1]s.reject.local"
+  enabled = true
+
+  targets = []
+  auth = {
+    link_auth = {
+      enabled = true
+    }
+  }
+}`, rName),
+		},
+		{
+			name: "reverse_proxy_service blank target_id",
+			want: blankTargetID,
+			config: fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" "%[1]s" {
+  name    = "%[1]s"
+  domain  = "%[1]s.reject.local"
+  enabled = true
+
+  targets = [{
+    target_id   = ""
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+  auth = {
+    link_auth = {
+      enabled = true
+    }
+  }
+}`, rName),
+		},
+		{
+			// TCP, UDP and TLS services go through another server check
+			// (validateL4Target) than HTTP ones.
+			name: "reverse_proxy_service blank target_id on a udp service",
+			want: blankTargetID,
+			config: fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" "%[1]s" {
+  name        = "%[1]s"
+  domain      = "%[1]s.reject.local"
+  mode        = "udp"
+  listen_port = 15353
+
+  targets = [{
+    target_id   = ""
+    target_type = "peer"
+    port        = 5001
+    protocol    = "udp"
+  }]
+  auth = {}
+}`, rName),
+		},
+		{
 			name: "route network_id longer than 40",
 			want: tooLong,
 			config: fmt.Sprintf(`
@@ -432,4 +502,78 @@ resource "netbird_setup_key" "%[1]s" {
 			rejects(t, c.config, c.want)
 		})
 	}
+}
+
+// Test_ReverseProxyService_PlansTargetsNotKnownYet is the other side of the two
+// target bounds above. A value Terraform learns at apply is not an empty one:
+// the ID of a network resource created in the same apply is unknown at plan
+// time, and so is a whole list built from such IDs when its length depends on
+// them. Both must plan, or a service could never be created together with the
+// resource it proxies to.
+//
+// The step only plans. Nothing is created, so it needs no proxy cluster.
+func Test_ReverseProxyService_PlansTargetsNotKnownYet(t *testing.T) {
+	testE2E(t)
+	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	unknownID := "netbird_reverse_proxy_service." + rName + "_id"
+	unknownList := "netbird_reverse_proxy_service." + rName + "_list"
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config: fmt.Sprintf(`
+resource "netbird_network_resource" "%[1]s" {
+  network_id = %[2]q
+  name       = %[1]q
+  address    = "example.com"
+  groups     = [%[3]q]
+}
+
+resource "netbird_reverse_proxy_service" "%[1]s_id" {
+  name   = "%[1]s-id"
+  domain = "%[1]s-id.plan.local"
+
+  targets = [{
+    target_id   = netbird_network_resource.%[1]s.id
+    target_type = "domain"
+    port        = 8080
+    protocol    = "http"
+  }]
+  auth = {
+    link_auth = {
+      enabled = true
+    }
+  }
+}
+
+resource "netbird_reverse_proxy_service" "%[1]s_list" {
+  name   = "%[1]s-list"
+  domain = "%[1]s-list.plan.local"
+
+  # Whether an ID not known yet passes the filter is not known either, so
+  # the list has no known length.
+  targets = [for id in [netbird_network_resource.%[1]s.id] : {
+    target_id   = id
+    target_type = "domain"
+    port        = 8080
+    protocol    = "http"
+  } if id != ""]
+  auth = {
+    link_auth = {
+      enabled = true
+    }
+  }
+}`, rName, e2eNetworkID(), e2eGroupNotAllID()),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+			// With PlanOnly these run on the plan the step makes.
+			ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{
+				plancheck.ExpectResourceAction(unknownID, plancheck.ResourceActionCreate),
+				plancheck.ExpectUnknownValue(unknownID,
+					tfjsonpath.New("targets").AtSliceIndex(0).AtMapKey("target_id")),
+				plancheck.ExpectResourceAction(unknownList, plancheck.ResourceActionCreate),
+				plancheck.ExpectUnknownValue(unknownList, tfjsonpath.New("targets")),
+			}},
+		}},
+	})
 }

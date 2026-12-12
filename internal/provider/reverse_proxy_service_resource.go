@@ -332,13 +332,19 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				},
 			},
 			"targets": schema.ListNestedAttribute{
-				MarkdownDescription: "List of target backends for this service",
+				MarkdownDescription: "List of target backends for this service, at least one",
 				Required:            true,
+				// The server refuses no targets and a blank target ID in every
+				// mode. A destroy-before-create replacement deletes the service
+				// and then creates it from the configuration as written, whatever
+				// ignore_changes says.
+				Validators: []validator.List{listvalidator.SizeAtLeast(1)},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"target_id": schema.StringAttribute{
-							MarkdownDescription: "Target ID (resource or peer ID)",
+							MarkdownDescription: "Target ID (resource or peer ID), not empty",
 							Required:            true,
+							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"target_type": schema.StringAttribute{
 							MarkdownDescription: "Target type (peer, host, domain, subnet)",
