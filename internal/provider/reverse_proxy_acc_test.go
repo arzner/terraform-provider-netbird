@@ -2948,3 +2948,223 @@ resource "netbird_reverse_proxy_service" %q {
 		},
 	})
 }
+
+// Test_ReverseProxyService_ReplaceTriggeredIgnoredTargetType: a replacement
+// through replace_triggered_by (as -replace) plans against the current
+// service first, with ignore_changes applied, and only then plans the new
+// service. A service with a subnet target and ignore_changes =
+// [targets[0].target_type] is replaced by one with a peer target whose host
+// is left out: the first plan sees the stored subnet type without a host and
+// only warns, so the replacement goes ahead.
+func Test_ReverseProxyService_ReplaceTriggeredIgnoredTargetType(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(trigger, targetID, targetType, host string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[2]q
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = %[3]q
+  mode   = "http"
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = %[5]q
+    port        = 8080
+    protocol    = "http"
+    %[6]s
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [targets[0].target_type]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, trigger, domain, targetID, targetType, host)
+	}
+	// onServer checks the one target of the current service.
+	onServer := func(targetID, targetType string, host func(*string) bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if len(svc.Targets) != 1 || svc.Targets[0].TargetId != targetID || string(svc.Targets[0].TargetType) != targetType ||
+				!host(svc.Targets[0].Host) {
+				return fmt.Errorf("expected one %s target %s on the server, found %+v", targetType, targetID, svc.Targets)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("subnet", e2eResourceSubnetID(), "subnet", `host = "192.168.10.5"`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_type", "subnet"),
+					onServer(e2eResourceSubnetID(), "subnet", func(h *string) bool { return h != nil && *h == "192.168.10.5" }),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// The trigger changes with the target, so the service is
+				// replaced. The server looks the peer's address up.
+				Config: config("peer", peerID, "peer", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testIDChanged(rNameFull, &firstID),
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_type", "peer"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID),
+					testCheckGone(testClient().ReverseProxyServices.Get, &firstID),
+					onServer(peerID, "peer", func(h *string) bool { return h != nil && *h != "" && *h != "192.168.10.5" }),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_HostUpdateRefusedByServer: on a plan against the
+// current service, a host the target's stored type (or stored host) makes
+// unusable is a warning, since that plan may be the first one of a -replace
+// with ignore_changes. An in-place update then sends the request, and the
+// server must refuse it before it writes anything: an HTTP and a TCP service
+// with a subnet target lose their host or get one the server does not take,
+// together with another port, and both keep host and port on the server.
+// The expected errors are the server's own (v0.85.0, v0.84.1:
+// validateSubnetTarget, validateL4Target), so the plan let the request through.
+func Test_ReverseProxyService_HostUpdateRefusedByServer(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	httpFull := "netbird_reverse_proxy_service." + rName
+	tcpFull := httpFull + "-tcp"
+	var httpID, tcpID string
+	const host = "192.168.10.5"
+	// Each argument is the host line and the port of one service's target.
+	config := func(httpHost string, httpPort int, tcpHost string, tcpPort int) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = "%[1]s.%[2]s"
+  mode   = "http"
+  auth   = {}
+
+  targets = [{
+    target_id   = %[3]q
+    target_type = "subnet"
+    port        = %[5]d
+    protocol    = "http"
+    %[4]s
+  }]
+}
+
+resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
+  name        = "%[1]s-tcp"
+  domain      = "%[1]s-tcp.%[2]s"
+  mode        = "tcp"
+  listen_port = 15446
+  auth        = {}
+
+  targets = [{
+    target_id   = %[3]q
+    target_type = "subnet"
+    port        = %[7]d
+    protocol    = "tcp"
+    %[6]s
+  }]
+}`, rName, cluster.Address, e2eResourceSubnetID(), httpHost, httpPort, tcpHost, tcpPort)
+	}
+	hostLine := fmt.Sprintf("host = %q", host)
+	unchanged := config(hostLine, 8080, hostLine, 5432)
+	// kept checks that both services still hold the host and port they
+	// were created with.
+	kept := func() error {
+		for id, port := range map[*string]int{&httpID: 8080, &tcpID: 5432} {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), *id)
+			if err != nil {
+				return fmt.Errorf("get service: %w", err)
+			}
+			if len(svc.Targets) != 1 || svc.Targets[0].Host == nil || *svc.Targets[0].Host != host || svc.Targets[0].Port != port {
+				return fmt.Errorf("expected service %s to keep one target at %s:%d, found %+v", svc.Name, host, port, svc.Targets)
+			}
+		}
+		return nil
+	}
+	// afterRefusal is the step after a refused update: the server is read
+	// before anything could reconcile it, and the unchanged configuration
+	// then plans nothing, which a refresh would not allow after a partial
+	// write.
+	afterRefusal := func() resource.TestStep {
+		return resource.TestStep{
+			PreConfig: func() {
+				if err := kept(); err != nil {
+					t.Fatalf("after the refused update: %v", err)
+				}
+			},
+			Config:           unchanged,
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttrPtr(httpFull, "id", &httpID),
+				resource.TestCheckResourceAttrPtr(tcpFull, "id", &tcpID),
+				func(*terraform.State) error { return kept() },
+			),
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: resource.ComposeAggregateTestCheckFunc(
+			testCheckGone(testClient().ReverseProxyServices.Get, &httpID),
+			testCheckGone(testClient().ReverseProxyServices.Get, &tcpID),
+		),
+		Steps: []resource.TestStep{
+			{
+				Config: unchanged,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(httpFull, &httpID),
+					testRecordID(tcpFull, &tcpID),
+					func(*terraform.State) error { return kept() },
+				),
+			},
+			{
+				// The host of the HTTP service's subnet target left out: a
+				// warning at plan time, and the server refuses the update.
+				Config:      config("", 8081, hostLine, 5432),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Error updating reverse proxy service.*has\s+empty\s+host\s+but\s+target_type`),
+			},
+			afterRefusal(),
+			{
+				// A zoned address, which the server refuses for a subnet
+				// target of an HTTP service.
+				Config:      config(`host = "fe80::1%eth0"`, 8081, hostLine, 5432),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Error updating reverse proxy service.*invalid\s+direct\s+upstream\s+host`),
+			},
+			afterRefusal(),
+			{
+				// The same for the TCP service, whose target the server
+				// validates on its own path.
+				Config:      config(hostLine, 8080, "", 5433),
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Error updating reverse proxy service.*target\s+host\s+is\s+required\s+for\s+subnet`),
+			},
+			afterRefusal(),
+			{ResourceName: httpFull, ImportState: true, ImportStateVerify: true},
+			{ResourceName: tcpFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
