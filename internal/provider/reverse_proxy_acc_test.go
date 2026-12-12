@@ -3032,7 +3032,12 @@ resource "netbird_reverse_proxy_service" %[1]q {
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_type", "peer"),
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID),
 					testCheckGone(testClient().ReverseProxyServices.Get, &firstID),
-					onServer(peerID, "peer", func(h *string) bool { return h != nil && *h != "" && *h != "192.168.10.5" }),
+					// The address the server looked up, not its placeholder
+					// for a peer it cannot resolve.
+					onServer(peerID, "peer", func(h *string) bool {
+						peer, err := testClient().Peers.Get(context.Background(), peerID)
+						return err == nil && peer.Ip != "" && h != nil && *h == peer.Ip
+					}),
 				),
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
@@ -3040,16 +3045,16 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
-// Test_ReverseProxyService_HostUpdateRefusedByServer: on a plan against the
-// current service, a host the target's stored type (or stored host) makes
-// unusable is a warning, since that plan may be the first one of a -replace
-// with ignore_changes. An in-place update then sends the request, and the
-// server must refuse it before it writes anything: an HTTP and a TCP service
-// with a subnet target lose their host or get one the server does not take,
-// together with another port, and both keep host and port on the server.
-// The expected errors are the server's own (v0.85.0, v0.84.1:
-// validateSubnetTarget, validateL4Target), so the plan let the request through.
-func Test_ReverseProxyService_HostUpdateRefusedByServer(t *testing.T) {
+// Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
+// current service, a host problem that depends on a value the current target
+// has too is a warning, since that plan may be the first one of a -replace
+// with ignore_changes. An in-place update then stops at apply before it sends
+// anything: an HTTP and a TCP service with a subnet target lose their host,
+// or get a URL as host, together with another port, the apply fails with the
+// provider's own error, and both keep host and port on the server. A last
+// step sends the requests without a host to NetBird itself, which refuses
+// them as well (v0.85.0, v0.84.1: validateSubnetTarget, validateL4Target).
+func Test_ReverseProxyService_HostUpdateStopsBeforeWrite(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
 	httpFull := "netbird_reverse_proxy_service." + rName
@@ -3126,6 +3131,11 @@ resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
 			),
 		}
 	}
+	// refused is the apply error of the update, raised by the provider; the
+	// plan's warning has the same summary under "Warning:".
+	refused := func(reason string) *regexp.Regexp {
+		return regexp.MustCompile(`(?s)Error running apply.*Error: Host not usable.*` + strings.ReplaceAll(reason, " ", `\s+`))
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -3144,25 +3154,45 @@ resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
 			},
 			{
 				// The host of the HTTP service's subnet target left out: a
-				// warning at plan time, and the server refuses the update.
+				// warning at plan time, and the update stops.
 				Config:      config("", 8081, hostLine, 5432),
-				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Error updating reverse proxy service.*has\s+empty\s+host\s+but\s+target_type`),
+				ExpectError: refused("a subnet target needs a host"),
 			},
 			afterRefusal(),
 			{
-				// A zoned address, which the server refuses for a subnet
-				// target of an HTTP service.
-				Config:      config(`host = "fe80::1%eth0"`, 8081, hostLine, 5432),
-				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Error updating reverse proxy service.*invalid\s+direct\s+upstream\s+host`),
+				// A URL, which the server would quote in its answer and
+				// its log.
+				Config:      config(`host = "https://user:s3cr3t@db.lan"`, 8081, hostLine, 5432),
+				ExpectError: refused("it contains a space, tab or slash"),
 			},
 			afterRefusal(),
 			{
-				// The same for the TCP service, whose target the server
-				// validates on its own path.
+				// The same for the TCP service.
 				Config:      config(hostLine, 8080, "", 5433),
-				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Error updating reverse proxy service.*target\s+host\s+is\s+required\s+for\s+subnet`),
+				ExpectError: refused("a subnet target needs a host"),
 			},
 			afterRefusal(),
+			{
+				// NetBird refuses the requests without a host too, before
+				// it writes: sent to the API directly, both fail and the
+				// services keep their targets.
+				PreConfig: func() {
+					for id, want := range map[*string]string{&httpID: "empty host", &tcpID: "host is required for subnet targets"} {
+						err := changeServiceOutside(context.Background(), *id, func(req *api.ServiceRequest) {
+							(*req.Targets)[0].Host = nil
+							(*req.Targets)[0].Port = 9000
+						})
+						if err == nil || !strings.Contains(err.Error(), want) {
+							t.Fatalf("expected the server to refuse a subnet target without a host (%q), found %v", want, err)
+						}
+					}
+					if err := kept(); err != nil {
+						t.Fatalf("after the requests the server refused: %v", err)
+					}
+				},
+				Config:           unchanged,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
 			{ResourceName: httpFull, ImportState: true, ImportStateVerify: true},
 			{ResourceName: tcpFull, ImportState: true, ImportStateVerify: true},
 		},

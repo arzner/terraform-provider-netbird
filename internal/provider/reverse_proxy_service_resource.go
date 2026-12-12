@@ -352,7 +352,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend IP or domain for this target. If omitted, the API resolves it from the target peer; a subnet target needs one. A host the server would refuse is refused at plan. On an existing service it is a warning when the check reads a `target_type`, `host` or `options.direct_upstream` that the current target at the same index has too: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The server refuses such an in-place update before changing anything.",
+							MarkdownDescription: "Backend IP or domain for this target. If omitted, the API resolves it from the target peer; a subnet target needs one. A host the server would refuse is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending anything.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -1790,6 +1790,16 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			return
 		}
 	}
+	// The hosts the request carries, with every value known. The plan only
+	// warns about a host that depends on a value the current target has too
+	// (it may be the first plan of a -replace), and cannot check one known
+	// only at apply; the server is not asked, since it quotes a refused host
+	// in its answer and its log, and takes any host for a cluster target of
+	// an L4 service.
+	if d := requestHostProblems(serviceReq, liveMode.ValueString()); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
 	keepLiveUnknownAccess(&serviceReq, data, live)
 	if err := privateRequestProblem(serviceReq, live.Private != nil && *live.Private); err != nil {
 		resp.Diagnostics.AddError("Private service without usable access groups", err.Error())
@@ -2061,7 +2071,8 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			// A value the current target has too may be one ignore_changes
 			// keeps on this plan only, when it is the first plan of a
 			// -replace: a host that fails whatever stands in its place stays
-			// an error, the others are warnings.
+			// an error, the others are warnings, and the update refuses them
+			// before it sends anything.
 			hostProblems = storedTargetOnly(hostProblems, targetHostProblems(config.Targets, modeKnown, existing))
 		}
 		resp.Diagnostics.Append(hostProblems...)
@@ -2681,9 +2692,8 @@ func currentModeOnly(diags, asHTTP diag.Diagnostics) diag.Diagnostics {
 // ignore_changes keeps on this plan only: a -replace plans against the
 // current service first and then plans the new one from the configuration as
 // written, where the error is raised if it still applies. An in-place update
-// sends the value, and the server validates the request before it writes
-// (v0.85.0, v0.84.1: updateService calls Service.Validate before
-// Manager.UpdateService).
+// would send the value, so Update runs the whole check on its request and
+// stops before the write.
 func storedTargetOnly(diags, apart diag.Diagnostics) diag.Diagnostics {
 	failing := map[string]bool{}
 	for _, d := range apart {
@@ -2699,9 +2709,9 @@ func storedTargetOnly(diags, apart diag.Diagnostics) diag.Diagnostics {
 			continue
 		}
 		out.AddAttributeWarning(wp.Path(), d.Summary(), d.Detail()+
-			" The check reads a target_type, host or direct_upstream that the current target has too, which ignore_changes may keep"+
-			" on this plan only. An in-place update sends it, and the server refuses the update before changing anything; a"+
-			" replacement checks the new service's targets at its create plan.")
+			" The problem depends on a target_type, host or direct_upstream that the current target has too, which ignore_changes"+
+			" may keep on this plan only. An in-place update stops at apply before anything is sent; a replacement checks the new"+
+			" service's targets at its create plan.")
 	}
 	return out
 }
@@ -2782,8 +2792,39 @@ func targetHostProblems(configured types.List, mode string, stored []ReverseProx
 			problem = directHostProblem(strings.TrimSpace(host.ValueString()), direct)
 		}
 		if problem != "" {
-			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host not usable",
-				fmt.Sprintf("The server refuses this target's host: %s.", problem))
+			diags.Append(hostNotUsable(i, problem))
+		}
+	}
+	return diags
+}
+
+// hostNotUsable is the diagnostic for the host of target i. It names the
+// reason and never the host.
+func hostNotUsable(i int, problem string) diag.Diagnostic {
+	return diag.NewAttributeErrorDiagnostic(path.Root("targets").AtListIndex(i).AtName("host"), "Host not usable",
+		fmt.Sprintf("The server refuses this target's host: %s.", problem))
+}
+
+// requestHostProblems is the host check on the targets an update request
+// carries, for the service's live mode. Nothing is unknown here: a host the
+// request leaves out is empty to the server. A cluster target, which only an
+// imported service has (the configuration does not take the type), is
+// checked like a peer target: the server validates no host for one on an L4
+// service (v0.85.0, v0.84.1: validateL4Target), so it would store what the
+// plan warned about.
+func requestHostProblems(req api.ServiceRequest, mode string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for i, t := range sentTargets(req) {
+		host := ""
+		if t.Host != nil {
+			host = *t.Host
+		}
+		direct := 0
+		if t.Options != nil && t.Options.DirectUpstream != nil && *t.Options.DirectUpstream {
+			direct = 1
+		}
+		if problem := hostProblem(mode, string(t.TargetType), host, direct); problem != "" {
+			diags.Append(hostNotUsable(i, problem))
 		}
 	}
 	return diags

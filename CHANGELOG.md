@@ -128,12 +128,13 @@ it is based on.
   `options.direct_upstream` that the new target's host does not fit, for example a stored
   `subnet` type next to the left-out host of the new `peer` target. Terraform plans against the
   current service first, with the kept values in the configuration, and only then plans the new
-  service as written. On that first plan a host problem is now a warning when the check reads a
-  value that the current target at the same index has too, and the new service's create plan
-  refuses what still applies. An in-place update with such a value gets the same warning
-  instead of the plan error, and the server refuses it before changing anything. A host
-  that fails whatever stands in place of those values, a target the current service does not
-  have, and every host problem of a new service stay plan errors (#132).
+  service as written. On that first plan a host problem is now a warning when it depends on a
+  value that the current target at the same index has, and the new service's create plan
+  refuses what still applies. An in-place update with such a problem gets the same warning
+  instead of the plan error, and its apply stops before sending anything; a host known only at
+  apply is checked there too. A host that fails whatever stands in place of those values, a
+  target the current service does not have, and every host problem of a new service stay plan
+  errors (#132).
 - `netbird_policy`: a new rule that sets neither `sources` nor `source_resource`, or neither
   `destinations` nor `destination_resource`, fails at plan. The server refuses a rule without a
   source or a destination, so such a configuration used to plan and fail at apply. A selector

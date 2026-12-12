@@ -2,13 +2,22 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 // hostPlanner plans netbird_reverse_proxy_service through the provider
@@ -16,6 +25,7 @@ import (
 type hostPlanner struct {
 	t          *testing.T
 	server     tfprotov6.ProviderServer
+	schema     schema.Schema
 	typ        tftypes.Object
 	targetType tftypes.Object
 	optsType   tftypes.Object
@@ -54,7 +64,7 @@ func newHostPlanner(t *testing.T) hostPlanner {
 	if !ok {
 		t.Fatal("auth is not an object")
 	}
-	return hostPlanner{t: t, server: server, typ: typ, targetType: targetType, optsType: optsType, authType: authType}
+	return hostPlanner{t: t, server: server, schema: sch.Schema, typ: typ, targetType: targetType, optsType: optsType, authType: authType}
 }
 
 // hostTarget is one target as a test case writes it: nil leaves a value out,
@@ -222,31 +232,48 @@ func (p hostPlanner) plan(prior, config tftypes.Value) []*tfprotov6.Diagnostic {
 	return resp.Diagnostics
 }
 
-// hostDiagnostics picks the "Host not usable" diagnostics by target index.
-func hostDiagnostics(diags []*tfprotov6.Diagnostic) map[int]*tfprotov6.Diagnostic {
-	out := map[int]*tfprotov6.Diagnostic{}
+const (
+	noHostProblem = iota
+	hostWarning
+	hostError
+)
+
+// checkHostDiagnostics compares a plan's diagnostics with want, the host
+// diagnostic expected per target index (a missing index is none). Every
+// "Host not usable" must sit at a target's host, once per target, and the
+// plan must raise no other error: an unrelated failure would stop it before
+// the host check and pass for "no host problem".
+func checkHostDiagnostics(t *testing.T, diags []*tfprotov6.Diagnostic, want map[int]int) {
+	t.Helper()
+	got := map[int]int{}
 	for _, d := range diags {
-		if d.Summary != "Host not usable" || d.Attribute == nil {
+		if d.Summary != "Host not usable" {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				t.Errorf("unexpected error %s: %s (%s)", d.Summary, d.Detail, d.Attribute)
+			}
 			continue
 		}
-		for i := 0; i < 4; i++ {
-			at := tftypes.NewAttributePath().WithAttributeName("targets").WithElementKeyInt(i).WithAttributeName("host")
-			if d.Attribute.Equal(at) {
-				out[i] = d
+		index := -1
+		if d.Attribute != nil {
+			if steps := d.Attribute.Steps(); len(steps) == 3 {
+				key, isKey := steps[1].(tftypes.ElementKeyInt)
+				if steps[0] == tftypes.AttributeName("targets") && isKey && steps[2] == tftypes.AttributeName("host") {
+					index = int(key)
+				}
 			}
 		}
-	}
-	return out
-}
-
-func errorsOf(diags []*tfprotov6.Diagnostic) []string {
-	var out []string
-	for _, d := range diags {
+		if _, twice := got[index]; index < 0 || twice {
+			t.Errorf("expected one host diagnostic per target, at its host, found another at %s: %s", d.Attribute, d.Detail)
+			continue
+		}
+		got[index] = hostWarning
 		if d.Severity == tfprotov6.DiagnosticSeverityError {
-			out = append(out, d.Summary+": "+d.Detail)
+			got[index] = hostError
 		}
 	}
-	return out
+	if !maps.Equal(got, want) {
+		t.Errorf("expected host diagnostics %v by target (1 warning, 2 error), found %v", want, got)
+	}
 }
 
 // Test_ReverseProxyService_replacePlansWithIgnoredTargetValue runs both
@@ -302,23 +329,18 @@ func Test_ReverseProxyService_replacePlansWithIgnoredTargetValue(t *testing.T) {
 			p.t = t
 			state := p.service(tc.mode, true, tc.state)
 			first := p.plan(state, p.service(tc.mode, false, tc.ignored))
-			if errs := errorsOf(first); len(errs) > 0 {
-				t.Errorf("against the current service: expected the plan to go on to the new service, found %v", errs)
-			}
-			d := hostDiagnostics(first)[0]
-			if d == nil || d.Severity != tfprotov6.DiagnosticSeverityWarning {
-				t.Fatalf("against the current service: expected a warning about the host, found %v", first)
-			}
-			if !strings.Contains(d.Detail, "a replacement checks") || !strings.Contains(d.Detail, "ignore_changes") {
-				t.Errorf("expected the warning to say what a replacement and an update do, found %q", d.Detail)
+			checkHostDiagnostics(t, first, map[int]int{0: hostWarning})
+			for _, d := range first {
+				if d.Summary != "Host not usable" {
+					continue
+				}
+				if !strings.Contains(d.Detail, "a replacement checks") || !strings.Contains(d.Detail, "ignore_changes") ||
+					!strings.Contains(d.Detail, "stops at apply before anything is sent") {
+					t.Errorf("expected the warning to say what a replacement and an update do, found %q", d.Detail)
+				}
 			}
 			second := p.plan(tftypes.NewValue(p.typ, nil), p.service(tc.mode, false, tc.written))
-			if errs := errorsOf(second); len(errs) > 0 {
-				t.Errorf("the new service: expected the replacement to plan, found %v", errs)
-			}
-			if d := hostDiagnostics(second)[0]; d != nil {
-				t.Errorf("the new service: expected no host diagnostic, found %s", d.Detail)
-			}
+			checkHostDiagnostics(t, second, nil)
 		})
 	}
 }
@@ -334,7 +356,7 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 	p := newHostPlanner(t)
 	peer := hostTarget{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")}
 	subnet := hostTarget{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5")}
-	const none, warning, failure = 0, 1, 2
+	const warning, failure = hostWarning, hostError
 	for name, tc := range map[string]struct {
 		mode   string
 		state  []hostTarget // nil for a create plan
@@ -372,8 +394,8 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 			want:   map[int]int{0: warning},
 		},
 		// The plain update that cannot be told from the first plan of a
-		// -replace: the stored subnet type, the host taken out. The server
-		// refuses it (Test_ReverseProxyService_HostUpdateRefusedByServer).
+		// -replace: the stored subnet type, the host taken out. The update
+		// refuses it (Test_reverseProxyService_updateRefusesHostBeforeWrite).
 		"stored subnet type, host left out": {
 			mode: "http", state: []hostTarget{subnet},
 			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}}, want: map[int]int{0: warning},
@@ -381,6 +403,16 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 		"tcp, stored subnet type, host left out": {
 			mode: "tcp", state: []hostTarget{subnet},
 			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}}, want: map[int]int{0: warning},
+		},
+		// An imported cluster target, a type the configuration does not
+		// take, so the plan holds it only through ignore_changes or a
+		// left-out change. The server validates no host for it on an L4
+		// service; the update refuses this one itself.
+		"tcp, stored cluster type, host with a port": {
+			mode:   "tcp",
+			state:  []hostTarget{{id: "cluster.example", targetType: "cluster", host: hostOf("10.0.0.5"), direct: directOf(true)}},
+			config: []hostTarget{{id: "cluster.example", targetType: "cluster", host: hostOf("10.0.0.5:8443"), direct: directOf(true)}},
+			want:   map[int]int{0: warning},
 		},
 		// The stored type with a new host only a subnet target is refused.
 		"stored subnet type, new zoned host": {
@@ -425,17 +457,115 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 			if tc.state != nil {
 				prior = p.service(tc.mode, true, tc.state...)
 			}
-			diags := p.plan(prior, p.service(tc.mode, false, tc.config...))
-			found := hostDiagnostics(diags)
-			for i := range tc.config {
-				got := none
-				if d := found[i]; d != nil && d.Severity == tfprotov6.DiagnosticSeverityError {
-					got = failure
-				} else if d != nil {
-					got = warning
+			checkHostDiagnostics(t, p.plan(prior, p.service(tc.mode, false, tc.config...)), tc.want)
+		})
+	}
+}
+
+// Test_reverseProxyService_updateRefusesHostBeforeWrite: the plan only warns
+// about a host problem that depends on a value the current target has too,
+// and cannot check a host known only at apply, so Update checks the hosts of
+// its request and stops before the PUT. The server is not left to refuse
+// them: it quotes the host in its answer and its log, and for a cluster
+// target of an L4 service (an imported one) it validates no host at all. The
+// diagnostic names the reason, never the host.
+func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	const secret = "s3cr3t"
+	for name, tc := range map[string]struct {
+		mode    string
+		target  hostTarget
+		refused bool
+	}{
+		// What the plan has when the configuration leaves the host out.
+		"http subnet, host left out": {
+			mode: "http", target: hostTarget{id: "res1", targetType: "subnet", unknownHost: true}, refused: true,
+		},
+		"tcp subnet, host left out": {
+			mode: "tcp", target: hostTarget{id: "res1", targetType: "subnet", unknownHost: true}, refused: true,
+		},
+		"http subnet, URL with credentials": {
+			mode:   "http",
+			target: hostTarget{id: "res1", targetType: "subnet", host: hostOf("https://user:" + secret + "@db.lan:5432")}, refused: true,
+		},
+		"http subnet, zoned address": {
+			mode: "http", target: hostTarget{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")}, refused: true,
+		},
+		"http peer, direct_upstream and loopback": {
+			mode:   "http",
+			target: hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)}, refused: true,
+		},
+		"tcp cluster, host with a port": {
+			mode:    "tcp",
+			target:  hostTarget{id: "cluster.example", targetType: "cluster", host: hostOf(secret + ".example:8443"), direct: directOf(true)},
+			refused: true,
+		},
+		// What the server takes is sent.
+		"http subnet, host": {
+			mode: "http", target: hostTarget{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5")},
+		},
+		"tcp subnet, loopback and direct_upstream": {
+			mode: "tcp", target: hostTarget{id: "res1", targetType: "subnet", host: hostOf("127.0.0.1"), direct: directOf(true)},
+		},
+		"http peer, host left out": {
+			mode: "http", target: hostTarget{id: "peer1", targetType: "peer", unknownHost: true},
+		},
+		"http peer, loopback without direct_upstream": {
+			mode: "http", target: hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1")},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			requests := map[string]int{}
+			port := ""
+			if tc.mode != "http" {
+				port = `"listen_port":15439,`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests[r.Method]++
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"id":"s1","name":"old","domain":"svc.example","enabled":true,"mode":%q,%s`+
+					`"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`, tc.mode, port))
+			}))
+			defer srv.Close()
+			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
+			state := p.service(tc.mode, true, hostTarget{id: tc.target.id, targetType: tc.target.targetType, host: hostOf("192.168.10.5")})
+			plan := p.service(tc.mode, true, tc.target)
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+			r.Update(ctx, resource.UpdateRequest{
+				Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
+				Config: tfsdk.Config{Schema: p.schema, Raw: plan},
+				State:  tfsdk.State{Schema: p.schema, Raw: state},
+			}, &resp)
+			var hostErrors []diag.Diagnostic
+			for _, d := range resp.Diagnostics.Errors() {
+				if d.Summary() == "Host not usable" {
+					hostErrors = append(hostErrors, d)
 				}
-				if got != tc.want[i] {
-					t.Errorf("target %d: expected %d (0 none, 1 warning, 2 error), found %d in %v", i, tc.want[i], got, diags)
+			}
+			if !tc.refused {
+				if len(hostErrors) > 0 || requests[http.MethodPut] != 1 {
+					t.Errorf("expected the update sent once, found %v and %v", requests, resp.Diagnostics)
+				}
+				return
+			}
+			if len(hostErrors) != 1 || len(resp.Diagnostics.Errors()) != 1 {
+				t.Fatalf("expected one error, about the host, found %v", resp.Diagnostics)
+			}
+			at, ok := hostErrors[0].(diag.DiagnosticWithPath)
+			if !ok || at.Path().String() != "targets[0].host" {
+				t.Errorf("expected the error at targets[0].host, found %v", hostErrors[0])
+			}
+			if requests[http.MethodPut] != 0 || requests[http.MethodPost] != 0 || requests[http.MethodDelete] != 0 {
+				t.Errorf("expected no write, found %v", requests)
+			}
+			if requests[http.MethodGet] != 1 {
+				t.Errorf("expected the live service read once, found %v", requests)
+			}
+			for _, d := range resp.Diagnostics {
+				if text := d.Summary() + d.Detail(); strings.Contains(text, secret) || tc.target.host != nil && strings.Contains(text, *tc.target.host) {
+					t.Errorf("the refused host must not be repeated: %s", text)
 				}
 			}
 		})
