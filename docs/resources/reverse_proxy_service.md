@@ -150,7 +150,7 @@ resource "netbird_reverse_proxy_service" "tls_backend" {
 - `auth` (Attributes) Authentication configuration (see [below for nested schema](#nestedatt--auth))
 - `domain` (String) Domain for the service
 - `name` (String) Service name
-- `targets` (Attributes List) List of target backends for this service (see [below for nested schema](#nestedatt--targets))
+- `targets` (Attributes List) List of target backends for this service, at least one (see [below for nested schema](#nestedatt--targets))
 
 ### Optional
 
@@ -242,7 +242,7 @@ Required:
 
 - `port` (Number) Backend port for this target (0 for scheme default)
 - `protocol` (String) Protocol to use when connecting to the backend (http, https for HTTP mode; tcp, udp for L4 mode)
-- `target_id` (String) Target ID (resource or peer ID)
+- `target_id` (String) Target ID (resource or peer ID), not empty
 - `target_type` (String) Target type (peer, host, domain, subnet)
 
 Optional:

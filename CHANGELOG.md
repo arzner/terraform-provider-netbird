@@ -114,6 +114,15 @@ it is based on.
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: `targets = []` and a target with `target_id = ""` are refused
+  when the configuration is validated. The server refuses both in every mode, so such a
+  configuration used to plan and fail at apply (an empty list on a service whose configuration
+  sets a TCP, UDP or TLS mode was already refused at the create plan), and a replacement that
+  destroys before it creates deleted the current service before the create failed. A list or
+  an ID known only at apply still plans. Terraform validates these values before it applies
+  `ignore_changes`, including during destroy and refresh-only plans: a configuration that kept
+  such a placeholder for an existing service under `ignore_changes` must give a valid target
+  instead, and a literal `targets = []` is refused in a resource with `count = 0` too (#131).
 - `netbird_policy`: a new rule that sets neither `sources` nor `source_resource`, or neither
   `destinations` nor `destination_resource`, fails at plan. The server refuses a rule without a
   source or a destination, so such a configuration used to plan and fail at apply. A selector
@@ -347,7 +356,9 @@ it is based on.
   of at most 255 bytes, and at least one distribution group. Whether the new domain is free and
   the groups exist is checked only by the server; `lifecycle { create_before_destroy = true }`
   creates the new zone first, so a refused create leaves the old one in place (#57; upstream
-  [#188](https://github.com/netbirdio/terraform-provider-netbird/issues/188)).
+  [#188](https://github.com/netbirdio/terraform-provider-netbird/issues/188)). The replacement is
+  also planned while the domain is unknown at plan time, even if it resolves to the same domain;
+  the `domain` description says what that deletes (#114).
 - `netbird_nameserver_group`: `domains` accepts single-label match domains such as `lan` or
   `consul`, and mixed-case names such as EKS endpoints; the plan checks them the way the server
   does (no wildcards, an optional trailing dot, labels of at most 63 characters), and a null element

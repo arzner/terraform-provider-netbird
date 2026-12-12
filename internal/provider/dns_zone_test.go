@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -92,6 +94,40 @@ func Test_zoneDomain(t *testing.T) {
 		zoneDomain{}.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("domain"), ConfigValue: types.StringValue(d)}, &resp)
 		if resp.Diagnostics.HasError() == ok {
 			t.Errorf("%q: expected valid %v, found %v", d, ok, resp.Diagnostics)
+		}
+	}
+}
+
+// Test_dnsZone_nameLength: the server refuses a zone name longer than 255
+// bytes (Zone.Validate measures len(name)), so the plan counts bytes too. A
+// 255-byte name tells the limit from 254, and 128 two-byte characters tell
+// bytes from characters.
+func Test_dnsZone_nameLength(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&DNSZone{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	name, ok := sch.Schema.Attributes["name"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("name is not a string attribute")
+	}
+	for _, c := range []struct {
+		desc  string
+		name  string
+		valid bool
+	}{
+		{"1 byte", "n", true},
+		{"255 bytes", strings.Repeat("n", 255), true},
+		{"255 bytes in 128 characters", strings.Repeat("é", 127) + "n", true},
+		{"empty", "", false},
+		{"256 bytes", strings.Repeat("n", 256), false},
+		{"256 bytes in 128 characters", strings.Repeat("é", 128), false},
+	} {
+		var resp validator.StringResponse
+		for _, v := range name.Validators {
+			v.ValidateString(ctx, validator.StringRequest{Path: path.Root("name"), ConfigValue: types.StringValue(c.name)}, &resp)
+		}
+		if resp.Diagnostics.HasError() == c.valid {
+			t.Errorf("%s: expected valid %v, found %v", c.desc, c.valid, resp.Diagnostics)
 		}
 	}
 }
