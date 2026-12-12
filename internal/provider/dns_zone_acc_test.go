@@ -9,11 +9,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 func Test_DNSZone_Create(t *testing.T) {
@@ -289,6 +292,200 @@ resource "netbird_group" "zone" {
 				},
 			},
 			{ResourceName: zoneFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_DNSZone_UnknownDomainReplaces: a domain not known at plan time plans the
+// replacement of the zone, also when it resolves to the domain the zone has.
+// With the default order the zone is deleted with every record it holds; with
+// create_before_destroy the create fails, as the old zone still holds the
+// domain, and nothing is deleted.
+//
+// terraform_data stands in for any value read during the apply:
+// triggers_replace replaces it, so its output is unknown while planning and
+// the same domain afterwards.
+func Test_DNSZone_UnknownDomainReplaces(t *testing.T) {
+	testE2E(t)
+	rName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_dns_zone." + rName
+	domain := strings.ToLower(rName) + ".local"
+	config := func(trigger, lifecycle string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "domain" {
+  input            = %[2]q
+  triggers_replace = %[3]q
+}
+
+resource "netbird_dns_zone" %[1]q {
+  name                = %[1]q
+  domain              = terraform_data.domain.output
+  distribution_groups = [%[4]q]
+%[5]s}
+`, rName, domain, trigger, e2eGroupAllID(), lifecycle)
+	}
+	var firstZone, outsideRecord, zoneID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().DNSZones.GetZone, &zoneID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("first", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &firstZone),
+					testRecordID(rNameFull, &zoneID),
+					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
+					// A record this configuration does not manage.
+					func(*terraform.State) error {
+						record, err := testClient().DNSZones.CreateRecord(context.Background(), firstZone, api.DNSRecordRequest{
+							Name:    "outside." + domain,
+							Type:    api.DNSRecordTypeA,
+							Content: "192.0.2.1",
+							Ttl:     300,
+						})
+						if err != nil {
+							return fmt.Errorf("create a record outside Terraform: %w", err)
+						}
+						outsideRecord = record.Id
+						return nil
+					},
+				),
+			},
+			{
+				Config: config("second", "  lifecycle {\n    create_before_destroy = true\n  }\n"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("domain")),
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionCreateBeforeDestroy),
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Error creating DNS zone.*already\s+exists`),
+			},
+			{
+				// The zone and the record added outside Terraform are still
+				// there; the default order then deletes both.
+				PreConfig: func() {
+					zone, err := testClient().DNSZones.GetZone(context.Background(), firstZone)
+					if err != nil {
+						t.Fatalf("the zone is gone after the refused create: %v", err)
+					}
+					if zone.Domain != domain {
+						t.Fatalf("expected the zone's domain %s, found %s", domain, zone.Domain)
+					}
+					if _, err := testClient().DNSZones.GetRecord(context.Background(), firstZone, outsideRecord); err != nil {
+						t.Fatalf("the record added outside Terraform is gone after the refused create: %v", err)
+					}
+				},
+				Config: config("third", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("domain")),
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testIDChanged(rNameFull, &firstZone),
+					testRecordID(rNameFull, &zoneID),
+					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
+					testCheckGone(testClient().DNSZones.GetZone, &firstZone),
+					// The server looks a record up by zone and record ID
+					// without asking for the zone first, so a record left
+					// behind under the deleted zone would still be found.
+					testCheckGone(func(ctx context.Context, id string) (*api.DNSRecord, error) {
+						return testClient().DNSZones.GetRecord(ctx, firstZone, id)
+					}, &outsideRecord),
+					func(*terraform.State) error {
+						zone, err := testClient().DNSZones.GetZone(context.Background(), zoneID)
+						if err != nil {
+							return err
+						}
+						if zone.Domain != domain {
+							return fmt.Errorf("domain on the server: expected %s, found %s", domain, zone.Domain)
+						}
+						records, err := testClient().DNSZones.ListRecords(context.Background(), zoneID)
+						if err != nil {
+							return err
+						}
+						if len(records) != 0 {
+							return fmt.Errorf("expected the new zone without records, found %+v", records)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_DNSZone_NameByteLimit: the server measures a zone name in bytes and
+// refuses more than 255, so the plan does too. 256 bytes in 128 characters
+// would pass a count of characters, and 255 bytes would fail a lower limit.
+func Test_DNSZone_NameByteLimit(t *testing.T) {
+	testE2E(t)
+	rName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_dns_zone." + rName
+	domain := strings.ToLower(rName) + ".local"
+	longest := strings.Repeat("n", 255)
+	twoByte := strings.Repeat("é", 128)
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_dns_zone" %q {
+  name                = %q
+  domain              = %q
+  distribution_groups = [%q]
+}
+`, rName, name, domain, e2eGroupAllID())
+	}
+	var zoneID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().DNSZones.GetZone, &zoneID),
+		Steps: []resource.TestStep{
+			{
+				// The server refuses the 128 characters itself, which is what
+				// the plan check stands for.
+				PreConfig: func() {
+					zone, err := testClient().DNSZones.CreateZone(context.Background(), api.ZoneRequest{
+						Name:               twoByte,
+						Domain:             domain,
+						DistributionGroups: []string{e2eGroupAllID()},
+					})
+					if err == nil {
+						t.Cleanup(func() {
+							if err := testClient().DNSZones.DeleteZone(context.Background(), zone.Id); err != nil {
+								t.Errorf("delete zone %s, which the server accepted with the long name: %v", zone.Id, err)
+							}
+						})
+						t.Fatalf("the server accepted a zone name of %d bytes in %d characters", len(twoByte), utf8.RuneCountInString(twoByte))
+					}
+					if !strings.Contains(err.Error(), "exceeds maximum length") {
+						t.Fatalf("expected the server to refuse the name for its length, found: %v", err)
+					}
+				},
+				Config:      config(twoByte),
+				ExpectError: regexp.MustCompile(`(?s)Invalid Attribute Value Length.*got:\s+256`),
+			},
+			{
+				Config:      config(longest + "n"),
+				ExpectError: regexp.MustCompile(`(?s)Invalid Attribute Value Length.*got:\s+256`),
+			},
+			{
+				Config: config(longest),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &zoneID),
+					resource.TestCheckResourceAttr(rNameFull, "name", longest),
+					func(*terraform.State) error {
+						zone, err := testClient().DNSZones.GetZone(context.Background(), zoneID)
+						if err != nil {
+							return err
+						}
+						if zone.Name != longest {
+							return fmt.Errorf("name on the server: expected %d bytes, found %d: %q", len(longest), len(zone.Name), zone.Name)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
