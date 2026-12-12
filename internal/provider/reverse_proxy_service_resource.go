@@ -352,7 +352,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend IP or domain for this target. If omitted, the API resolves it from the target peer; a subnet target needs one. A host the server would refuse is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending anything.",
+							MarkdownDescription: "Backend IP or domain for this target. If omitted, the API resolves it from the target peer; a subnet target needs one. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -2072,7 +2072,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			// keeps on this plan only, when it is the first plan of a
 			// -replace: a host that fails whatever stands in its place stays
 			// an error, the others are warnings, and the update refuses them
-			// before it sends anything.
+			// before it sends its request.
 			hostProblems = storedTargetOnly(hostProblems, targetHostProblems(config.Targets, modeKnown, existing))
 		}
 		resp.Diagnostics.Append(hostProblems...)
@@ -2710,7 +2710,7 @@ func storedTargetOnly(diags, apart diag.Diagnostics) diag.Diagnostics {
 		}
 		out.AddAttributeWarning(wp.Path(), d.Summary(), d.Detail()+
 			" The problem depends on a target_type, host or direct_upstream that the current target has too, which ignore_changes"+
-			" may keep on this plan only. An in-place update stops at apply before anything is sent; a replacement checks the new"+
+			" may keep on this plan only. An in-place update stops at apply before sending the update; a replacement checks the new"+
 			" service's targets at its create plan.")
 	}
 	return out
@@ -2799,10 +2799,11 @@ func targetHostProblems(configured types.List, mode string, stored []ReverseProx
 }
 
 // hostNotUsable is the diagnostic for the host of target i. It names the
-// reason and never the host.
+// reason and never the host, and not who refuses: the server takes any host
+// for a cluster target of an L4 service, which the provider still refuses.
 func hostNotUsable(i int, problem string) diag.Diagnostic {
 	return diag.NewAttributeErrorDiagnostic(path.Root("targets").AtListIndex(i).AtName("host"), "Host not usable",
-		fmt.Sprintf("The server refuses this target's host: %s.", problem))
+		fmt.Sprintf("This target's host is refused: %s.", problem))
 }
 
 // requestHostProblems is the host check on the targets an update request

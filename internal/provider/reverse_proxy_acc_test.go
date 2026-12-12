@@ -3049,7 +3049,7 @@ resource "netbird_reverse_proxy_service" %[1]q {
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace
 // with ignore_changes. An in-place update then stops at apply before it sends
-// anything: an HTTP and a TCP service with a subnet target lose their host,
+// the update: an HTTP and a TCP service with a subnet target lose their host,
 // or get a URL as host, together with another port, the apply fails with the
 // provider's own error, and both keep host and port on the server. A last
 // step sends the requests without a host to NetBird itself, which refuses

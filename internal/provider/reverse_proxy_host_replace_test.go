@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -335,7 +336,7 @@ func Test_ReverseProxyService_replacePlansWithIgnoredTargetValue(t *testing.T) {
 					continue
 				}
 				if !strings.Contains(d.Detail, "a replacement checks") || !strings.Contains(d.Detail, "ignore_changes") ||
-					!strings.Contains(d.Detail, "stops at apply before anything is sent") {
+					!strings.Contains(d.Detail, "stops at apply before sending the update") {
 					t.Errorf("expected the warning to say what a replacement and an update do, found %q", d.Detail)
 				}
 			}
@@ -522,11 +523,24 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			if tc.mode != "http" {
 				port = `"listen_port":15439,`
 			}
+			// The live service on a GET; a PUT is answered as NetBird does,
+			// with the targets it was sent.
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests[r.Method]++
+				targets := json.RawMessage(`[]`)
+				if r.Method == http.MethodPut {
+					var sent struct {
+						Targets json.RawMessage `json:"targets"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&sent); err != nil || sent.Targets == nil {
+						t.Errorf("expected a request with targets, found %v", err)
+						return
+					}
+					targets = sent.Targets
+				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, fmt.Sprintf(`{"id":"s1","name":"old","domain":"svc.example","enabled":true,"mode":%q,%s`+
-					`"targets":[],"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`, tc.mode, port))
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":%q,%s`+
+					`"targets":%s,"auth":{},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`, tc.mode, port, targets))
 			}))
 			defer srv.Close()
 			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
@@ -545,8 +559,8 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 				}
 			}
 			if !tc.refused {
-				if len(hostErrors) > 0 || requests[http.MethodPut] != 1 {
-					t.Errorf("expected the update sent once, found %v and %v", requests, resp.Diagnostics)
+				if resp.Diagnostics.HasError() || requests[http.MethodPut] != 1 {
+					t.Errorf("expected the update sent once and applied, found %v and %v", requests, resp.Diagnostics)
 				}
 				return
 			}

@@ -131,7 +131,7 @@ it is based on.
   service as written. On that first plan a host problem is now a warning when it depends on a
   value that the current target at the same index has, and the new service's create plan
   refuses what still applies. An in-place update with such a problem gets the same warning
-  instead of the plan error, and its apply stops before sending anything; a host known only at
+  instead of the plan error, and its apply stops before sending the update; a host known only at
   apply is checked there too. A host that fails whatever stands in place of those values, a
   target the current service does not have, and every host problem of a new service stay plan
   errors (#132).
