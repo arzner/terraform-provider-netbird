@@ -15,6 +15,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -232,6 +233,7 @@ var pointerSettings = map[string]struct{}{
 	"metrics_push_enabled":             {},
 	"auto_update_always":               {},
 	"peer_hostname_collision_rejected": {},
+	"pq_mlkem_mode":                    {},
 	"agent_network_only":               {},
 	"dashboard_features":               {},
 }
@@ -563,6 +565,214 @@ data "netbird_account_settings" "test" {
 			{Config: config(""), Check: checkOff},
 		},
 	})
+}
+
+// Test_Account_PqMlkemMode covers pq_mlkem_mode on both supported server lines.
+// A v0.85 server stores the mode and reports it for every account; an older
+// one ignores it in a request and never reports it. Which of the two the
+// server under test is comes from its API spec rather than from its answer, so
+// a server that should report the mode and does not fails here instead of
+// passing as an older one.
+func Test_Account_PqMlkemMode(t *testing.T) {
+	env := testE2E(t)
+	rName := "acc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	rNameFull := "netbird_account_settings." + rName
+	dsName := "data.netbird_account_settings.test"
+
+	props, ok := loadSpec(t).properties("AccountSettings")
+	if !ok {
+		t.Fatal("the spec of the server under test has no AccountSettings schema")
+	}
+	_, known := props["pq_mlkem_mode"]
+	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	if _, reported := snapshot["pq_mlkem_mode"]; reported != known {
+		t.Fatalf("pq_mlkem_mode: in the spec of the server under test: %t, reported by the server: %t "+
+			"(NB_SPEC_VERSION names the spec when the images are not built from the pinned module)", known, reported)
+	}
+	keys := []string{"pq_mlkem_mode", "peer_login_expiration"}
+	t.Cleanup(func() {
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, keys); err != nil {
+			t.Errorf("could not restore the account settings: %v", err)
+		}
+	})
+
+	config := func(attrs string) string {
+		return fmt.Sprintf(`resource "netbird_account_settings" %q {
+  %s
+}
+data "netbird_account_settings" "test" {
+  depends_on = [netbird_account_settings.%s]
+}`, rName, attrs, rName)
+	}
+	before, err := testAccountSettings(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	// A second setting to change next to the mode: an update that does not
+	// configure the mode has to send something.
+	expiration := before.PeerLoginExpiration + 3600
+	withExpiration := fmt.Sprintf("peer_login_expiration = %d", expiration)
+	// checkAPI compares what the server holds: the mode, "" for none reported,
+	// and peer_login_expiration.
+	checkAPI := func(mode string, loginExpiration int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			settings, err := testAccountSettings(env.AccountID)
+			if err != nil {
+				return err
+			}
+			if got := string(valOr(settings.PqMlkemMode, "")); got != mode {
+				return fmt.Errorf("pq_mlkem_mode on the server: expected %q, found %q", mode, got)
+			}
+			if settings.PeerLoginExpiration != loginExpiration {
+				return fmt.Errorf("peer_login_expiration on the server: expected %d, found %d", loginExpiration, settings.PeerLoginExpiration)
+			}
+			return nil
+		}
+	}
+
+	if !known {
+		unreported := func(loginExpiration int) resource.TestCheckFunc {
+			return resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckNoResourceAttr(rNameFull, "pq_mlkem_mode"),
+				resource.TestCheckNoResourceAttr(dsName, "pq_mlkem_mode"),
+				resource.TestCheckResourceAttr(rNameFull, "peer_login_expiration", fmt.Sprint(loginExpiration)),
+				checkAPI("", loginExpiration),
+			)
+		}
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testEnsureManagementRunning(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			// Destroying the resource only drops it from the state: the account
+			// keeps what was applied last. The cleanup above restores the
+			// shared fixture afterwards.
+			CheckDestroy: checkAPI("", expiration),
+			Steps: []resource.TestStep{
+				{Config: config(""), Check: unreported(before.PeerLoginExpiration)},
+				{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+				// The server would drop the mode and answer without it, so the
+				// apply stops before it writes anything, the other setting of
+				// the same plan included.
+				{
+					Config:      config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
+					ExpectError: regexp.MustCompile(`pq_mlkem_mode\s+needs\s+NetBird\s+0\.85\s+or\s+newer`),
+				},
+				{Config: config(""), Check: unreported(before.PeerLoginExpiration)},
+				// Without the mode the same setting applies.
+				{Config: config(withExpiration), ConfigPlanChecks: updatesInPlace(rNameFull), Check: unreported(expiration)},
+			},
+		})
+		return
+	}
+
+	checkMode := func(mode string, loginExpiration int) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(rNameFull, "pq_mlkem_mode", mode),
+			resource.TestCheckResourceAttr(dsName, "pq_mlkem_mode", mode),
+			resource.TestCheckResourceAttr(rNameFull, "peer_login_expiration", fmt.Sprint(loginExpiration)),
+			checkAPI(mode, loginExpiration),
+		)
+	}
+	set := func(mode string) string { return config(fmt.Sprintf("pq_mlkem_mode = %q", mode)) }
+	// The plans below change peer_login_expiration back while the mode
+	// changes on the server; a refused apply leaves both as they were.
+	withBefore := fmt.Sprintf("peer_login_expiration = %d", before.PeerLoginExpiration)
+	changedOutside := func(mode api.AccountSettingsPqMlkemMode) resource.ConfigPlanChecks {
+		return resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+			testExpectUpdateInPlace(rNameFull), accountModeChangedOutside{accountID: env.AccountID, mode: mode}}}
+	}
+	changedAfterPlan := regexp.MustCompile(`Account settings changed after the plan`)
+	emptyPlan := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
+	// The mode the account starts with: "off" on a new one.
+	initial := compactJSONString(t, snapshot["pq_mlkem_mode"])
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// Destroying the resource only drops it from the state: the account
+		// keeps what it held last, a mode other than the default "off"
+		// included. The cleanup above restores the shared fixture afterwards.
+		CheckDestroy: checkAPI("permissive", expiration),
+		Steps: []resource.TestStep{
+			// Left out, the account's mode is adopted.
+			{Config: config(""), Check: checkMode(initial, before.PeerLoginExpiration)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", before.PeerLoginExpiration)},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{Config: set("strict"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("strict", before.PeerLoginExpiration)},
+			// An update that does not configure the mode leaves it out of the
+			// request, and the server keeps it.
+			{Config: config(withExpiration), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("strict", expiration)},
+			{Config: set("off"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("off", expiration)},
+			{Config: set("hybrid"), ExpectError: regexp.MustCompile(`Invalid Attribute Value Match`)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", expiration)},
+			// Changed outside Terraform: the next apply puts the configured
+			// mode back.
+			{
+				PreConfig: func() {
+					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PqMlkemMode: valPtr(api.AccountSettingsPqMlkemModeStrict)}); err != nil {
+						t.Fatalf("could not change the mode through the API: %v", err)
+					}
+				},
+				Config:           set("permissive"),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            checkMode("permissive", expiration),
+			},
+			// Raised to strict on the server between plan and apply, while
+			// the configuration leaves the mode out and the plan, which
+			// changes another setting, promises the prior permissive. The
+			// server would keep strict and the result contradict the plan, so
+			// the apply stops before it writes anything.
+			{
+				Config:           config(withBefore),
+				ConfigPlanChecks: changedOutside("strict"),
+				ExpectError:      changedAfterPlan,
+			},
+			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
+			{Config: set("permissive"), ConfigPlanChecks: updatesInPlace(rNameFull), Check: checkMode("permissive", expiration)},
+			// The same with ignore_changes keeping permissive in the plan,
+			// against a configuration that says off: the update would send
+			// permissive and weaken the account without the plan ever
+			// having shown a change of the mode. Without the lifecycle block
+			// the plan would change the mode to off, and a planned change is
+			// written.
+			{
+				Config:           config("pq_mlkem_mode = \"off\"\n  " + withBefore + "\n  lifecycle {\n    ignore_changes = [pq_mlkem_mode]\n  }"),
+				ConfigPlanChecks: changedOutside("strict"),
+				ExpectError:      changedAfterPlan,
+			},
+			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
+			// A mode the plan itself changes is written as the plan shows,
+			// whatever the server holds by then.
+			{
+				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
+				ConfigPlanChecks: changedOutside("off"),
+				Check:            checkMode("permissive", expiration),
+			},
+		},
+	})
+}
+
+// accountModeChangedOutside is a plan check that sets the account's ML-KEM
+// mode through the API after the plan and before the apply, the way someone
+// working outside Terraform would.
+type accountModeChangedOutside struct {
+	accountID string
+	mode      api.AccountSettingsPqMlkemMode
+}
+
+func (c accountModeChangedOutside) CheckPlan(_ context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	resp.Error = setAccountSettingsRaw(c.accountID, api.AccountSettings{PqMlkemMode: &c.mode})
+}
+
+// compactJSONString decodes a raw JSON string.
+func compactJSONString(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("not a JSON string: %s: %v", raw, err)
+	}
+	return s
 }
 
 // snapshotAccountSettingsRaw returns the account's settings as the server sent them.

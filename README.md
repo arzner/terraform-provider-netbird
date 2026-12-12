@@ -137,7 +137,7 @@ may work but are not promised.
 
 | Provider | Tested with NetBird | Supported NetBird |
 | --- | --- | --- |
-| Unreleased (`main`) | v0.84.1, v0.83.2 | 0.84, 0.83 |
+| Unreleased (`main`) | v0.85.0, v0.84.1 | 0.85, 0.84 |
 | 0.1.x | v0.83.2, v0.82.1 | 0.83, 0.82 |
 
 A new NetBird release is adopted by bumping the dependency, which runs the
@@ -153,8 +153,9 @@ existing configurations is released as a new minor version (0.x) or, from
 Manage an object either with Terraform or by hand, not both. When a setting
 that the plan shows unchanged changed after the plan was made, an in-place
 update stops before it writes anything and asks for a new plan, instead of
-reverting the change without having shown it (`netbird_peer`, and `private` and
-`access_groups` of `netbird_reverse_proxy_service`, so far; the rest follows in #74). A setting the plan changes gets the planned value,
+reverting the change without having shown it (`netbird_peer`, `private` and
+`access_groups` of `netbird_reverse_proxy_service`, and `pq_mlkem_mode` of
+`netbird_account_settings`, so far; the rest follows in #74). A setting the plan changes gets the planned value,
 as the plan shows. This protects in-place updates only: a saved plan that
 destroys or adopts an object acts on it as it is then. The NetBird API has no
 conditional updates, so a change made while an apply is writing is not

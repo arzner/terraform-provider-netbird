@@ -11,6 +11,9 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
+
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -161,9 +164,56 @@ func stateAccount(accounts []api.Account, id string) *api.Account {
 	return nil
 }
 
+// settingsBaseline is what an update was planned from: the state the plan was
+// made from, the plan as Terraform sent it (ignore_changes and adopted values
+// included) and the configuration.
+type settingsBaseline struct {
+	prior, planned, config AccountSettingsModel
+}
+
+// settingsChangedError names the settings that changed on the server after
+// the plan was made. Nothing was written when it is returned.
+type settingsChangedError struct {
+	names []string
+}
+
+func (e *settingsChangedError) Error() string {
+	return "changed on the server after the plan was made: " + strings.Join(e.names, ", ")
+}
+
+// settingsChangedSincePlan names the guarded settings that the plan shows
+// unchanged and that changed on the server after the plan was made. Writing
+// the planned value would revert a change the plan never showed, such as a
+// mode someone raised to strict; keeping the server's would end the apply with
+// a result that contradicts the plan, after the other settings were written.
+// A setting the plan changes to its configured value is written as the plan
+// shows, whatever the server holds. A setting the prior state does not hold (a
+// state from before the attribute existed, a server that did not report it)
+// has no baseline and is not checked.
+//
+// Only pq_mlkem_mode is guarded so far; #74 adds the other settings.
+func settingsChangedSincePlan(base settingsBaseline, live api.AccountSettings) []string {
+	var names []string
+	for _, f := range []struct {
+		name                         string
+		prior, planned, config, live attr.Value
+	}{
+		{"pq_mlkem_mode", base.prior.PqMlkemMode, base.planned.PqMlkemMode, base.config.PqMlkemMode, pqMlkemModeValue(live.PqMlkemMode)},
+	} {
+		changedByPlan := !f.planned.Equal(f.prior) && f.planned.Equal(f.config)
+		if changedByPlan || f.prior.IsNull() || f.prior.IsUnknown() || f.live.Equal(f.prior) || f.live.Equal(f.planned) {
+			continue
+		}
+		names = append(names, f.name)
+	}
+	return names
+}
+
 // updateAccountSettings applies the plan to the account's settings and returns
-// the account as the server stored it.
-func updateAccountSettings(ctx context.Context, client *netbird.Client, id string, data AccountSettingsModel) (*api.Account, error) {
+// the account as the server stored it. With a baseline (an update of settings
+// in state) it first checks the settings read for the write against it, and
+// returns a *settingsChangedError before anything is sent.
+func updateAccountSettings(ctx context.Context, client *netbird.Client, id string, data AccountSettingsModel, base *settingsBaseline) (*api.Account, error) {
 	accounts, err := listAccountsRaw(ctx, client)
 	if err != nil {
 		return nil, err
@@ -172,10 +222,19 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 	if err != nil {
 		return nil, err
 	}
+	if base != nil {
+		if names := settingsChangedSincePlan(*base, current.account.Settings); len(names) > 0 {
+			return nil, &settingsChangedError{names: names}
+		}
+	}
+	if err := checkSettingsKnown(current.settings, data); err != nil {
+		return nil, err
+	}
 	settings, err := mergeSettings(current.settings, accountTerraformToAPI(ctx, &current.account, data))
 	if err != nil {
 		return nil, err
 	}
+	dropUnsetPqMlkemMode(settings, data)
 	body, err := json.Marshal(map[string]any{"settings": settings})
 	if err != nil {
 		return nil, err
@@ -193,6 +252,33 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 		return nil, fmt.Errorf("decoding the updated account: %w", err)
 	}
 	return &updated, nil
+}
+
+// checkSettingsKnown refuses a plan that sets a setting the management server
+// does not know. A server before v0.85 ignores pq_mlkem_mode in a request and
+// never reports it, so the apply would write the other settings and then end
+// with a result that contradicts the plan; a server that knows the mode
+// reports it for every account. A mode the plan leaves out is never sent.
+func checkSettingsKnown(current map[string]json.RawMessage, data AccountSettingsModel) error {
+	if data.PqMlkemMode.IsNull() || data.PqMlkemMode.IsUnknown() {
+		return nil
+	}
+	if _, reported := current["pq_mlkem_mode"]; reported {
+		return nil
+	}
+	return fmt.Errorf("pq_mlkem_mode needs NetBird 0.85 or newer: the management server does not report the setting and would ignore it, so no setting was written")
+}
+
+// dropUnsetPqMlkemMode leaves pq_mlkem_mode out of the request when the plan
+// does not set it. Unlike the settings the server resets when a request omits
+// them, it keeps an omitted mode, inside the transaction that locks the
+// settings (UpdateAccountSettings in management/server/account.go, v0.85.0).
+// Sending back the mode read before the update could therefore only undo a
+// change made in between.
+func dropUnsetPqMlkemMode(settings map[string]json.RawMessage, data AccountSettingsModel) {
+	if data.PqMlkemMode.IsNull() || data.PqMlkemMode.IsUnknown() {
+		delete(settings, "pq_mlkem_mode")
+	}
 }
 
 func readBody(resp *http.Response) ([]byte, error) {
