@@ -86,75 +86,7 @@ func Test_SpecConformance(t *testing.T) {
 			claimsOf[sm.schema] = claimsOf[root]
 		}
 		for _, sm := range rm.schemas {
-			props, ok := spec.properties(sm.schema)
-			if !ok {
-				t.Errorf("%s: schema %s does not resolve: it is not in the spec, or uses a shape the check does not compare (several oneOf branches, two item schemas, a map with named members, nested collections of objects)", rm.typeName, sm.schema)
-				continue
-			}
-			if readOnlyChild[rm.typeName+"/"+sm.schema] {
-				for name, prop := range props {
-					prop.readOnly = true
-					props[name] = prop
-				}
-			}
-			for _, name := range sortedKeys(sm.flatten) {
-				if _, ok := props[name]; !ok {
-					t.Errorf("%s: flattened property %s.%s is not in the spec any more; update specResources", rm.typeName, sm.schema, name)
-				}
-			}
-			claims := claimsOf[sm.schema]
-			for _, name := range sortedKeys(props) {
-				prop := props[name]
-				key := sm.schema + "." + name
-				checked[key] = true
-				if _, listed := specUnmodelled[key]; listed {
-					seenAllowlist[key] = true
-					if a, modelled := lookupAttr(attrs, key, name); modelled {
-						t.Errorf("%s: %s is listed in specUnmodelled but modelled by %q; remove it from the list", rm.typeName, key, a.name)
-					}
-					continue
-				}
-				if child, flattened := sm.flatten[name]; flattened {
-					// The provider spreads this object's members over the
-					// resource; they are checked as the child schema, which must
-					// be what the property refers to and must itself be checked.
-					if prop.ref != child {
-						t.Errorf("%s: %s refers to schema %q, not the flattened %q; update specResources", rm.typeName, key, prop.ref, child)
-					}
-					if prop.inline != nil {
-						// Members beside the reference would be checked nowhere.
-						t.Errorf("%s: flattened %s has members beside its reference to %q; model them or update specResources", rm.typeName, key, child)
-					}
-					if !rm.checks(child) {
-						t.Errorf("%s: flattened schema %s is not checked; add it to specResources", rm.typeName, child)
-					}
-					if prop.readOnly {
-						// Its members are checked as the child schema, which
-						// does not know the parent is read-only.
-						childProps, _ := spec.properties(child)
-						for _, cn := range sortedKeys(childProps) {
-							if c, modelled := lookupAttr(attrs, child+"."+cn, cn); modelled && c.configurable {
-								t.Errorf("%s: %s is read-only in the spec, but its member %q is configurable", rm.typeName, key, c.name)
-							}
-						}
-					}
-					continue
-				}
-				a, modelled := lookupAttr(attrs, key, name)
-				if !modelled && prop.readOnly {
-					// Computed by the server and never sent; nothing to model.
-					continue
-				}
-				if !modelled {
-					t.Errorf("%s: %s (NetBird %s) is neither modelled nor listed in specUnmodelled", rm.typeName, key, spec.version)
-					continue
-				}
-				claimAttr(t, rm.typeName, claims, key, a.name)
-				if prop.readOnly && a.configurable {
-					t.Errorf("%s: %s is read-only in the spec but %q is configurable", rm.typeName, key, a.name)
-				}
-				walk.checkNested(rm.typeName, key, prop, a, 1)
-			}
+			walk.checkRequest(rm, sm, attrs, claimsOf[sm.schema], readOnlyChild[rm.typeName+"/"+sm.schema])
 		}
 	}
 
@@ -180,6 +112,76 @@ func Test_SpecConformance(t *testing.T) {
 		if !walk.projected[key] {
 			t.Errorf("specProjected lists %s, which no check applied; remove it or fix it", key)
 		}
+	}
+}
+
+// checkRequest compares one request schema of a resource with the resource's
+// attributes. claims are the attribute claims of the request the schema
+// belongs to; readOnly is set when the schema is flattened from a read-only
+// property, which makes every member read-only.
+func (w *specWalk) checkRequest(rm specResource, sm specSchema, attrs map[string]attrInfo, claims map[string]string, readOnly bool) {
+	w.t.Helper()
+	props, err := w.spec.request(sm.schema, readOnly)
+	if err != nil {
+		w.t.Errorf("%s: schema %s does not resolve: %v", rm.typeName, sm.schema, err)
+		return
+	}
+	for _, name := range sortedKeys(sm.flatten) {
+		if _, ok := props[name]; !ok {
+			w.t.Errorf("%s: flattened property %s.%s is not in the spec any more; update specResources", rm.typeName, sm.schema, name)
+		}
+	}
+	for _, name := range sortedKeys(props) {
+		prop := props[name]
+		key := sm.schema + "." + name
+		w.checked[key] = true
+		if _, listed := specUnmodelled[key]; listed {
+			w.seen[key] = true
+			if a, modelled := lookupAttr(attrs, key, name); modelled {
+				w.t.Errorf("%s: %s is listed in specUnmodelled but modelled by %q; remove it from the list", rm.typeName, key, a.name)
+			}
+			continue
+		}
+		if child, flattened := sm.flatten[name]; flattened {
+			// The provider spreads this object's members over the
+			// resource; they are checked as the child schema, which must
+			// be what the property refers to and must itself be checked.
+			if prop.ref != child {
+				w.t.Errorf("%s: %s refers to schema %q, not the flattened %q; update specResources", rm.typeName, key, prop.ref, child)
+			}
+			if prop.inline != nil {
+				// Members beside the reference would be checked nowhere.
+				w.t.Errorf("%s: flattened %s has members beside its reference to %q; model them or update specResources", rm.typeName, key, child)
+			}
+			if !rm.checks(child) {
+				w.t.Errorf("%s: flattened schema %s is not checked; add it to specResources", rm.typeName, child)
+			}
+			if prop.readOnly {
+				// Its members are checked as the child schema, which
+				// does not know the parent is read-only.
+				childProps, _ := w.spec.properties(child)
+				for _, cn := range sortedKeys(childProps) {
+					if c, modelled := lookupAttr(attrs, child+"."+cn, cn); modelled && c.configurable {
+						w.t.Errorf("%s: %s is read-only in the spec, but its member %q is configurable", rm.typeName, key, c.name)
+					}
+				}
+			}
+			continue
+		}
+		a, modelled := lookupAttr(attrs, key, name)
+		if !modelled && prop.readOnly {
+			// Computed by the server and never sent; nothing to model.
+			continue
+		}
+		if !modelled {
+			w.t.Errorf("%s: %s (NetBird %s) is neither modelled nor listed in specUnmodelled", rm.typeName, key, w.spec.version)
+			continue
+		}
+		claimAttr(w.t, rm.typeName, claims, key, a.name)
+		if prop.readOnly && a.configurable {
+			w.t.Errorf("%s: %s is read-only in the spec but %q is configurable", rm.typeName, key, a.name)
+		}
+		w.checkNested(rm.typeName, key, prop, a, 1)
 	}
 }
 
@@ -526,23 +528,46 @@ func refName(ref string) string {
 	return strings.TrimPrefix(ref, "#/components/schemas/")
 }
 
+// cannotFollow refuses a spec shape the comparison does not follow, so the
+// test fails instead of comparing less than it seems to. The caller that
+// knows them adds the schema and the member.
+func cannotFollow(format string, args ...any) error {
+	return fmt.Errorf("cannot follow "+format, args...)
+}
+
+var (
+	errTooDeep      = cannotFollow("references and compositions more than 16 deep")
+	errAlternatives = cannotFollow("a choice between several oneOf or anyOf branches")
+	errKeywords     = cannotFollow("if, then, else, not, patternProperties, dependentSchemas or unevaluatedProperties")
+	errTwoItems     = cannotFollow("two item schemas for one property")
+	errMapNamed     = cannotFollow("a map with named members")
+)
+
+// undefinedRef is the failure of a reference to a component the spec lacks.
+func undefinedRef(ref string) error {
+	return fmt.Errorf("refers to %s, which is not in the spec", refName(ref))
+}
+
 // property resolves a property's read-only flag through its own $ref and
 // allOf parts: it is read-only when any part says so. ref is the component it
 // refers to, directly or as its only allOf part.
-func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
+func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	if depth > 16 {
-		return specProperty{}, false
+		return specProperty{}, errTooDeep
 	}
 	d, ok := alternativesAsParts(d)
-	if !ok || d.unmodeled() {
-		return specProperty{}, false
+	if !ok {
+		return specProperty{}, errAlternatives
+	}
+	if d.unmodeled() {
+		return specProperty{}, errKeywords
 	}
 	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0}
 	if d.AdditionalProperties != nil || d.OpenMap {
 		if len(d.Properties) > 0 || d.Items != nil {
 			// Named members or items beside the map's values: one Terraform
 			// attribute cannot model both, and the comparison would see one.
-			return specProperty{}, false
+			return specProperty{}, cannotFollow("a map with named members or items beside its values")
 		}
 	}
 	if d.AdditionalProperties != nil {
@@ -551,14 +576,14 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		out.isMap = true
 	}
 	if d.Items != nil {
-		item, ok := s.property(*d.Items, depth+1)
-		if !ok {
-			return specProperty{}, false
+		item, err := s.property(*d.Items, depth+1)
+		if err != nil {
+			return specProperty{}, fmt.Errorf("items: %w", err)
 		}
 		if item.array && (item.items != "" || item.inline != nil) {
 			// A collection of collections of objects: the comparison follows
 			// one level of items only.
-			return specProperty{}, false
+			return specProperty{}, cannotFollow("a collection of collections of objects")
 		}
 		out.items, out.inline, out.array = item.ref, item.inline, true
 		// Read-only items of items are read-only items too.
@@ -577,20 +602,25 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 	if d.Ref != "" {
 		inner, ok := s.schemas[refName(d.Ref)]
 		if !ok {
-			return specProperty{}, false
+			return specProperty{}, undefinedRef(d.Ref)
 		}
 		out.ref = refName(d.Ref)
 		// The referenced schema may itself be a reference or a composition.
-		resolved, ok := s.property(inner, depth+1)
-		if !ok {
-			return specProperty{}, false
+		resolved, err := s.property(inner, depth+1)
+		if err != nil {
+			return specProperty{}, fmt.Errorf("%s: %w", out.ref, err)
+		}
+		if d.AdditionalProperties != nil && s.declares(inner, 0) {
+			// The map's values are all the comparison would see of it: the
+			// component's named members would be compared with nothing.
+			return specProperty{}, cannotFollow("a map beside a reference to %s, which has named members", out.ref)
 		}
 		out.readOnly = out.readOnly || resolved.readOnly
 		out.object = out.object || resolved.object
 		switch {
 		case resolved.array && out.array:
 			// Items beside a named collection: two item schemas.
-			return specProperty{}, false
+			return specProperty{}, errTwoItems
 		case resolved.array:
 			// A named array: its items are what a nested attribute models.
 			out.items, out.inline, out.array = resolved.items, resolved.inline, true
@@ -601,7 +631,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 	// members beside the reference): one attribute cannot model both.
 	hasMap, hasNamed := out.isMap, len(d.Properties) > 0
 	if out.ref != "" && !out.array {
-		if props, ok := s.properties(out.ref); ok && len(props) > 0 {
+		if props, err := s.properties(out.ref); err == nil && len(props) > 0 {
 			hasNamed = true
 		}
 	}
@@ -609,19 +639,19 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		hasMap = true
 	}
 	for _, part := range d.AllOf {
-		p, ok := s.property(part, depth+1)
-		if !ok {
-			return specProperty{}, false
+		p, err := s.property(part, depth+1)
+		if err != nil {
+			return specProperty{}, err
 		}
 		if p.isMap {
 			hasMap = true
 		} else if m := p.members(); m != nil && !p.array {
-			if props, ok := s.propertiesOf(*m); ok && len(props) > 0 {
+			if props, err := s.propertiesOf(*m); err == nil && len(props) > 0 {
 				hasNamed = true
 			}
 		}
 		if hasMap && hasNamed {
-			return specProperty{}, false
+			return specProperty{}, errMapNamed
 		}
 		out.readOnly = out.readOnly || p.readOnly
 		out.object = out.object || p.object
@@ -631,7 +661,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		switch {
 		case p.array && out.array:
 			// Two parts with items: the comparison would see one of them.
-			return specProperty{}, false
+			return specProperty{}, errTwoItems
 		case p.array:
 			// An array in one part makes the property one; the composition's
 			// other parts only annotate it.
@@ -642,9 +672,30 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, bool) {
 		}
 	}
 	if hasMap && hasNamed {
-		return specProperty{}, false
+		return specProperty{}, errMapNamed
 	}
-	return out, true
+	if d.Type == "array" && !out.array {
+		// Nothing says what the array holds, so it would pass for one value.
+		return specProperty{}, cannotFollow("an array without items")
+	}
+	return out, nil
+}
+
+// declares reports whether a schema has named members, its own or through
+// references and composition, whether or not the comparison can follow them.
+func (s openAPISpec) declares(d schemaDoc, depth int) bool {
+	if depth > 16 || len(d.Properties) > 0 {
+		return true
+	}
+	for _, parts := range [][]schemaDoc{d.AllOf, d.OneOf, d.AnyOf} {
+		for _, part := range parts {
+			if s.declares(part, depth+1) {
+				return true
+			}
+		}
+	}
+	inner, ok := s.schemas[refName(d.Ref)]
+	return ok && s.declares(inner, depth+1)
 }
 
 // members returns a schema whose members are the property's own: its inline
@@ -674,13 +725,46 @@ func objectParts(parts []schemaDoc) bool {
 }
 
 // properties resolves a component schema's properties through $ref and allOf.
-func (s openAPISpec) properties(name string) (map[string]specProperty, bool) {
+func (s openAPISpec) properties(name string) (map[string]specProperty, error) {
 	name = s.canonical(name)
 	doc, ok := s.schemas[name]
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("%s is not in the spec", name)
 	}
 	return s.propertiesOwned(doc, name)
+}
+
+// request resolves the properties of a request schema, which the test
+// compares as a whole. The property a nested schema hangs on says whether it
+// is an array and carries its read-only flag to every member; a request schema
+// has no such property, so two shapes are refused here. An array: only named
+// members are walked, and the members of its items would be compared with
+// nothing. A read-only flag the walk does not put on every member: readOnly
+// beside the reference of a schema that only names another, which canonical
+// skips, or in an allOf branch other than the one that holds the member.
+// readOnly is set when the schema is flattened from a read-only property,
+// which makes every member read-only.
+func (s openAPISpec) request(name string, readOnly bool) (map[string]specProperty, error) {
+	root, err := s.property(schemaDoc{Ref: "#/components/schemas/" + name}, 0)
+	if err != nil {
+		return nil, err
+	}
+	if root.array {
+		return nil, fmt.Errorf("%s: %w", name, cannotFollow("a request schema that is an array or a map: the members of its items are not compared"))
+	}
+	props, err := s.properties(name)
+	if err != nil {
+		return nil, err
+	}
+	for _, member := range sortedKeys(props) {
+		prop := props[member]
+		prop.readOnly = prop.readOnly || readOnly
+		props[member] = prop
+		if root.readOnly && !prop.readOnly {
+			return nil, fmt.Errorf("%s.%s: %w", name, member, cannotFollow("readOnly beside a reference or in another allOf branch: it does not reach this member"))
+		}
+	}
+	return props, nil
 }
 
 // canonical follows a component that is only a reference to another to the
@@ -697,53 +781,80 @@ func (s openAPISpec) canonical(name string) string {
 }
 
 // propertiesOf resolves the properties of a schema, named or inline.
-func (s openAPISpec) propertiesOf(doc schemaDoc) (map[string]specProperty, bool) {
+func (s openAPISpec) propertiesOf(doc schemaDoc) (map[string]specProperty, error) {
 	return s.propertiesOwned(doc, "")
 }
 
 // propertiesOwned resolves the properties of a schema; owner is the
 // component it is, empty for an inline schema, whose members then take the
 // owner of the first component they are reached through.
-func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]specProperty, bool) {
+func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]specProperty, error) {
 	out := map[string]specProperty{}
-	// ro is set inside a read-only schema: every member of it is read-only.
-	var walk func(d schemaDoc, owner string, depth int, ro bool) bool
-	walk = func(d schemaDoc, owner string, depth int, ro bool) bool {
-		if depth > 16 {
-			return false
-		}
+	// in is the component being walked, which a failure names; empty inside an
+	// inline schema. ro is set inside a read-only schema: every member of it
+	// is read-only.
+	var walk func(d schemaDoc, owner, in string, depth int, ro bool) error
+	walk = func(d schemaDoc, owner, in string, depth int, ro bool) error {
+		// A schema whose members are a map's values, or that adds or restricts
+		// members in ways not followed here, is not compared.
+		var err error
 		d, ok := alternativesAsParts(d)
-		if !ok || d.unmodeled() || d.AdditionalProperties != nil || d.OpenMap {
-			// A schema whose members are a map's values, or that adds or
-			// restricts members in ways not followed here, is not compared.
-			return false
+		switch {
+		case depth > 16:
+			err = errTooDeep
+		case !ok:
+			err = errAlternatives
+		case d.unmodeled():
+			err = errKeywords
+		case d.AdditionalProperties != nil || d.OpenMap:
+			err = cannotFollow("a map where named members are compared")
+		}
+		if err != nil && in != "" {
+			return fmt.Errorf("%s: %w", in, err)
+		}
+		if err != nil {
+			return err
 		}
 		ro = ro || d.ReadOnly
 		if d.Ref != "" {
 			inner, ok := s.schemas[refName(d.Ref)]
+			if !ok {
+				return undefinedRef(d.Ref)
+			}
 			o := owner
 			if o == "" {
 				o = s.canonical(refName(d.Ref))
 			}
-			if !ok || !walk(inner, o, depth+1, ro) {
-				return false
+			if err := walk(inner, o, refName(d.Ref), depth+1, ro); err != nil {
+				return err
 			}
 			// Members beside the reference count too.
 		}
 		for _, part := range d.AllOf {
-			if !walk(part, owner, depth+1, ro) {
-				return false
+			if err := walk(part, owner, in, depth+1, ro); err != nil {
+				return err
 			}
 		}
-		for p, v := range d.Properties {
-			prop, ok := s.property(v, depth+1)
-			if !ok {
-				return false
+		// In order, so that of several failures the same one is reported.
+		for _, p := range sortedKeys(d.Properties) {
+			member := p
+			if owner != "" {
+				member = owner + "." + p
+			}
+			prop, err := s.property(d.Properties[p], depth+1)
+			if err != nil {
+				return fmt.Errorf("%s: %w", member, err)
 			}
 			prop.readOnly = prop.readOnly || ro
 			prop.owner = owner
 			// A property repeated across allOf parts keeps every restriction.
 			if prev, seen := out[p]; seen {
+				a, b := prev.members(), prop.members()
+				if prev.array && prop.array && a != nil && b != nil && !reflect.DeepEqual(a, b) {
+					// The union of both items' members would take the read-only
+					// flag of either for all of them.
+					return fmt.Errorf("%s: %w", member, cannotFollow("a property declared twice with different item schemas"))
+				}
 				prop.readOnly = prop.readOnly || prev.readOnly
 				if prop.ref == "" {
 					prop.ref = prev.ref
@@ -753,7 +864,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				}
 				// Both parts may define members (inline or by reference): keep
 				// the union of the two.
-				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a, b) {
+				if a != nil && b != nil && !reflect.DeepEqual(a, b) {
 					prop.inline = &schemaDoc{AllOf: []schemaDoc{*a, *b}}
 				} else if prop.inline == nil {
 					prop.inline = prev.inline
@@ -768,12 +879,12 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 			}
 			out[p] = prop
 		}
-		return true
+		return nil
 	}
-	if !walk(doc, owner, 0, false) {
-		return nil, false
+	if err := walk(doc, owner, owner, 0, false); err != nil {
+		return nil, err
 	}
-	return out, true
+	return out, nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -919,9 +1030,9 @@ schemas:
 		t.Fatal(err)
 	}
 	s := openAPISpec{schemas: doc.Schemas}
-	props, ok := s.properties("Request")
-	if !ok {
-		t.Fatal("Request did not resolve")
+	props, err := s.properties("Request")
+	if err != nil {
+		t.Fatalf("Request did not resolve: %v", err)
 	}
 	want := map[string]specProperty{
 		"shared":           {readOnly: true},
@@ -968,8 +1079,8 @@ schemas:
 			t.Errorf("%s: expected an inline schema, found %+v", name, got)
 			continue
 		}
-		members, ok := s.propertiesOf(*got.inline)
-		if !ok || !slices.Equal(sortedKeys(members), w.members) {
+		members, err := s.propertiesOf(*got.inline)
+		if err != nil || !slices.Equal(sortedKeys(members), w.members) {
 			t.Errorf("%s: expected the members %v, found %v", name, w.members, members)
 		}
 		want[name] = specProperty{inline: got.inline, array: w.array, ref: got.ref, items: got.items}
@@ -981,7 +1092,7 @@ schemas:
 		}
 	}
 	// An inline composition's members keep the component they come from.
-	if members, ok := s.propertiesOf(*props["mixedItems"].inline); !ok || members["a"].owner != "Child" || members["d"].owner != "" {
+	if members, err := s.propertiesOf(*props["mixedItems"].inline); err != nil || members["a"].owner != "Child" || members["d"].owner != "" {
 		t.Errorf("mixedItems: expected a owned by Child and d inline, found %+v", members)
 	}
 	// Objects are known as such, with or without members of their own.
@@ -1000,7 +1111,7 @@ schemas:
 	if len(props) != len(want) {
 		t.Errorf("expected %d properties, found %d: %v", len(want), len(props), props)
 	}
-	if _, ok := s.properties("Missing"); ok {
+	if _, err := s.properties("Missing"); err == nil {
 		t.Error("an unknown schema must not resolve")
 	}
 }
@@ -1032,9 +1143,9 @@ func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrIn
 	members := prop.members()
 	var props map[string]specProperty
 	if members != nil {
-		var ok bool
-		if props, ok = w.spec.propertiesOf(*members); !ok {
-			w.t.Errorf("%s: the members of %s do not resolve in the spec", typeName, key)
+		var err error
+		if props, err = w.spec.propertiesOf(*members); err != nil {
+			w.t.Errorf("%s: the members of %s do not resolve in the spec: %v", typeName, key, err)
 			return
 		}
 	}
@@ -1052,6 +1163,12 @@ func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrIn
 		return
 	}
 	w.projected[key] = true
+	if prop.isMap {
+		// A projection says which member of each object the attribute holds,
+		// and nothing about the names the map gives its objects.
+		w.t.Errorf("%s: cannot follow the projection of %s: it is a map of objects in the spec, and specProjected names only the member %q holds", typeName, key, a.name)
+		return
+	}
 	if lp, ok := props[leaf]; !ok {
 		w.t.Errorf("%s: specProjected maps %s to its member %q, which the spec does not have", typeName, key, leaf)
 	} else if (lp.readOnly || prop.readOnly || (prop.array && prop.itemReadOnly)) && a.configurable {
@@ -1101,14 +1218,14 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 	}
 	parentKey, label := key, key
 	var props map[string]specProperty
-	var ok bool
+	var err error
 	switch {
 	case prop.array && prop.inline != nil:
 		// Inline items, or items composed of a reference and more members.
-		props, ok = w.spec.propertiesOf(*prop.inline)
+		props, err = w.spec.propertiesOf(*prop.inline)
 	case prop.array && prop.items != "":
 		label = w.spec.canonical(prop.items)
-		props, ok = w.spec.properties(prop.items)
+		props, err = w.spec.properties(prop.items)
 	case prop.array:
 		// An array of scalars: only its items' read-only flag to check.
 		if prop.itemReadOnly && a.configurable {
@@ -1118,17 +1235,28 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 	case prop.inline != nil && (len(prop.inline.AllOf) > 0 || prop.inline.Ref != ""):
 		// A composition, or a reference with members of its own beside it:
 		// the union of every part, keyed by the parent.
-		props, ok = w.spec.propertiesOf(*prop.inline)
+		props, err = w.spec.propertiesOf(*prop.inline)
 	case prop.ref != "":
 		label = w.spec.canonical(prop.ref)
-		props, ok = w.spec.properties(prop.ref)
+		props, err = w.spec.properties(prop.ref)
 	case prop.inline != nil:
-		props, ok = w.spec.propertiesOf(*prop.inline)
+		props, err = w.spec.propertiesOf(*prop.inline)
 	default:
 		return
 	}
-	if !ok {
-		w.t.Errorf("%s: nested schema %s of %q does not resolve in the spec", typeName, label, a.name)
+	if err != nil {
+		w.t.Errorf("%s: nested schema %s of %q does not resolve in the spec: %v", typeName, label, a.name, err)
+		return
+	}
+	if prop.array && prop.itemReadOnly && len(props) == 0 {
+		// Items that refer to a read-only component without members: there is
+		// no member to carry the flag to, and the attribute's own members are
+		// compared with nothing.
+		items := "its items are"
+		if prop.items != "" {
+			items = "its items refer to " + prop.items + ", which is"
+		}
+		w.t.Errorf("%s: cannot follow %s: %s read-only and without members in the spec, but %q has members", typeName, key, items, a.name)
 		return
 	}
 	if depth > specMaxDepth {
@@ -1195,20 +1323,20 @@ func (w *specWalk) singleValue(p specProperty) bool {
 	if m == nil {
 		return true
 	}
-	props, ok := w.spec.propertiesOf(*m)
-	return ok && len(props) == 0
+	props, err := w.spec.propertiesOf(*m)
+	return err == nil && len(props) == 0
 }
 
 // objectItems reports whether an array property's items have members.
 func (w *specWalk) objectItems(p specProperty) bool {
 	var props map[string]specProperty
-	ok := false
+	var err error
 	if p.inline != nil {
-		props, ok = w.spec.propertiesOf(*p.inline)
+		props, err = w.spec.propertiesOf(*p.inline)
 	} else {
-		props, ok = w.spec.properties(p.items)
+		props, err = w.spec.properties(p.items)
 	}
-	return ok && len(props) > 0
+	return err == nil && len(props) > 0
 }
 
 // specRecorder collects what the walk reports, for the walker's own tests.
@@ -1410,9 +1538,9 @@ schemas:
 	run := func(schema, key string, a attrInfo) []string {
 		rec := &specRecorder{}
 		walk := &specWalk{t: rec, spec: spec, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}}
-		props, ok := spec.properties(schema)
-		if !ok {
-			t.Fatalf("%s did not resolve", schema)
+		props, err := spec.properties(schema)
+		if err != nil {
+			t.Fatalf("%s did not resolve: %v", schema, err)
 		}
 		walk.checkNested("test", schema+"."+key, props[key], a, 1)
 		return rec.errs
@@ -1492,8 +1620,8 @@ schemas:
 	// Shapes the comparison cannot follow do not resolve, so the test fails
 	// instead of checking less than it seems to.
 	for _, name := range []string{"TwoArrayParts", "NamedArrayWithItems", "MapOfObjectLists", "MapWithNamed"} {
-		if _, ok := spec.properties(name); ok {
-			t.Errorf("%s: expected an unsupported shape to fail to resolve", name)
+		if _, err := spec.properties(name); err == nil || !strings.Contains(err.Error(), name+".") || !strings.Contains(err.Error(), "cannot follow") {
+			t.Errorf("%s: expected an unsupported shape refused by the name of its member, found %v", name, err)
 		}
 	}
 
@@ -1593,23 +1721,512 @@ schemas:
 	}
 	s := openAPISpec{schemas: doc.Schemas}
 	for _, name := range []string{"Conditional", "MapRoot"} {
-		if _, ok := s.properties(name); ok {
-			t.Errorf("%s: expected the schema refused", name)
+		if _, err := s.properties(name); err == nil || !strings.Contains(err.Error(), name+": cannot follow") {
+			t.Errorf("%s: expected the schema refused by name, found %v", name, err)
 		}
 	}
-	if props, ok := s.properties("Update"); !ok || !props["name"].readOnly {
-		t.Errorf("Update: expected name read-only through its read-only part, found %+v (%v)", props["name"], ok)
+	if props, err := s.properties("Update"); err != nil || !props["name"].readOnly {
+		t.Errorf("Update: expected name read-only through its read-only part, found %+v (%v)", props["name"], err)
 	}
 	holder := s.schemas["Holder"]
 	for _, name := range []string{"conditional", "composedMap", "refMapWithMember"} {
-		if _, ok := s.property(holder.Properties[name], 0); ok {
-			t.Errorf("%s: expected the property refused", name)
+		if _, err := s.property(holder.Properties[name], 0); err == nil || !strings.Contains(err.Error(), "cannot follow") {
+			t.Errorf("%s: expected the property refused, found %v", name, err)
 		}
 	}
-	if p, ok := s.property(holder.Properties["aliased"], 0); !ok || !p.isMap || p.inline == nil {
-		t.Errorf("aliased: expected a map of the aliased object, found %+v (%v)", p, ok)
+	if p, err := s.property(holder.Properties["aliased"], 0); err != nil || !p.isMap || p.inline == nil {
+		t.Errorf("aliased: expected a map of the aliased object, found %+v (%v)", p, err)
 	}
-	if p, ok := s.property(holder.Properties["groups"], 0); !ok || !p.itemReadOnly {
-		t.Errorf("groups: expected read-only items of items, found %+v (%v)", p, ok)
+	if p, err := s.property(holder.Properties["groups"], 0); err != nil || !p.itemReadOnly {
+		t.Errorf("groups: expected read-only items of items, found %+v (%v)", p, err)
+	}
+}
+
+// specFixtureCheck runs the comparison of one request schema of a fixture
+// spec, the way Test_SpecConformance runs it for every schema of a resource,
+// and returns its findings.
+func specFixtureCheck(t *testing.T, fixture, schema string, attrs map[string]attrInfo, readOnly bool) []string {
+	t.Helper()
+	var doc struct {
+		Schemas map[string]schemaDoc `yaml:"schemas"`
+	}
+	if err := yaml.Unmarshal([]byte(fixture), &doc); err != nil {
+		t.Fatal(err)
+	}
+	rec := &specRecorder{}
+	walk := &specWalk{t: rec, spec: openAPISpec{schemas: doc.Schemas}, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}}
+	rm := specResource{typeName: "test", schemas: []specSchema{{schema: schema}}}
+	walk.checkRequest(rm, rm.schemas[0], attrs, map[string]string{}, readOnly)
+	return rec.errs
+}
+
+// specFixtureAttrs builds the attributes of a fixture resource by name.
+func specFixtureAttrs(attrs ...attrInfo) map[string]attrInfo {
+	out := map[string]attrInfo{}
+	for _, a := range attrs {
+		out[a.name] = a
+	}
+	return out
+}
+
+// Test_specCheck_cannotFollow: each spec shape the comparison does not follow
+// fails with a finding that says so and names the schema and the member. Every
+// fixture hides a request member or a read-only flag: a comparison that passed
+// it would report nothing.
+func Test_specCheck_cannotFollow(t *testing.T) {
+	leaf := func(name string) attrInfo { return attrInfo{name: name, configurable: true} }
+	block := func(name string, members ...attrInfo) attrInfo {
+		return attrInfo{name: name, configurable: true, children: specFixtureAttrs(members...)}
+	}
+	const body = `
+  Body:
+    type: object
+    properties:
+      name: {type: string}
+`
+	tests := []struct {
+		name      string
+		fixture   string
+		attrs     map[string]attrInfo
+		projected map[string]string
+		// want are parts of the one finding expected, beside "cannot follow".
+		want []string
+	}{
+		{
+			// Body.name is modelled nowhere.
+			name: "a root array",
+			fixture: `
+schemas:
+  Request:
+    type: array
+    items: {$ref: '#/components/schemas/Body'}` + body,
+			want: []string{"schema Request ", "an array"},
+		},
+		{
+			name: "a root array behind a reference",
+			fixture: `
+schemas:
+  Request:
+    $ref: '#/components/schemas/Bodies'
+  Bodies:
+    type: array
+    items: {$ref: '#/components/schemas/Body'}` + body,
+			want: []string{"schema Request ", "an array"},
+		},
+		{
+			name: "a root array in a composition",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: array
+        items: {$ref: '#/components/schemas/Body'}
+      - description: the bodies` + body,
+			want: []string{"schema Request ", "an array"},
+		},
+		{
+			// Body.name is a member of every labels object and modelled nowhere.
+			name: "a map with named members from a reference",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      labels:
+        $ref: '#/components/schemas/Body'
+        additionalProperties: {type: string}` + body,
+			attrs: specFixtureAttrs(leaf("labels")),
+			want:  []string{"Request.labels", "Body", "named members"},
+		},
+		{
+			// Range.start is writable and modelled nowhere: the read-only items of
+			// the first declaration make every member of the union read-only.
+			name: "a property declared twice across allOf with different item schemas",
+			fixture: `
+schemas:
+  Base:
+    type: object
+    properties:
+      ranges:
+        type: array
+        items: {$ref: '#/components/schemas/Frozen'}
+  Request:
+    allOf:
+      - $ref: '#/components/schemas/Base'
+      - type: object
+        properties:
+          ranges:
+            type: array
+            items: {$ref: '#/components/schemas/Range'}
+  Frozen:
+    type: object
+    readOnly: true
+    properties:
+      id: {type: string}
+  Range:
+    type: object
+    properties:
+      start: {type: integer}
+`,
+			attrs: specFixtureAttrs(block("ranges", attrInfo{name: "id"})),
+			want:  []string{"Request.ranges", "item schemas"},
+		},
+		{
+			// name is read-only and configurable.
+			name: "a root reference with readOnly beside it",
+			fixture: `
+schemas:
+  Request:
+    $ref: '#/components/schemas/Body'
+    readOnly: true` + body,
+			attrs: specFixtureAttrs(leaf("name")),
+			want:  []string{"Request.name", "readOnly"},
+		},
+		{
+			// extra is modelled nowhere.
+			name: "a root reference with if and then beside it",
+			fixture: `
+schemas:
+  Request:
+    $ref: '#/components/schemas/Body'
+    if: {properties: {name: {const: x}}}
+    then: {properties: {extra: {type: string}}}` + body,
+			attrs: specFixtureAttrs(leaf("name")),
+			want:  []string{"schema Request ", "if"},
+		},
+		{
+			// name is read-only and configurable.
+			name: "readOnly in its own allOf branch",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - $ref: '#/components/schemas/Body'
+      - readOnly: true` + body,
+			attrs: specFixtureAttrs(leaf("name")),
+			want:  []string{"Request.name", "readOnly"},
+		},
+		{
+			// The attribute would send a list of names where the API takes a map.
+			name: "a projection of a map of objects",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      resources:
+        type: object
+        additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+			attrs:     specFixtureAttrs(leaf("resources")),
+			projected: map[string]string{"Request.resources": "name"},
+			want:      []string{"Request.resources", "a map"},
+		},
+		{
+			// The items are read-only and tokens is configurable.
+			name: "a referenced read-only scalar item",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      tokens:
+        type: array
+        items: {$ref: '#/components/schemas/Token'}
+  Token:
+    type: string
+    readOnly: true
+`,
+			attrs: specFixtureAttrs(block("tokens", leaf("value"))),
+			want:  []string{"Request.tokens", "Token", "read-only"},
+		},
+		{
+			name: "a read-only scalar item composed with a description",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      tokens:
+        type: array
+        items:
+          allOf:
+            - $ref: '#/components/schemas/Token'
+            - description: a token
+  Token:
+    type: string
+    readOnly: true
+`,
+			attrs: specFixtureAttrs(block("tokens", leaf("value"))),
+			want:  []string{"Request.tokens", "read-only"},
+		},
+		{
+			// min_version is a list and version holds one value.
+			name: "an array without items",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      version:
+        type: object
+        properties:
+          min_version: {type: array}
+`,
+			attrs:     specFixtureAttrs(leaf("version")),
+			projected: map[string]string{"Request.version": "min_version"},
+			want:      []string{"Request.version", "min_version", "without items"},
+		},
+		{
+			name: "an array without items as a request member",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      tags: {type: array}
+`,
+			attrs: specFixtureAttrs(leaf("tags")),
+			want:  []string{"Request.tags", "without items"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for key, member := range tt.projected {
+				specProjected[key] = member
+				defer delete(specProjected, key)
+			}
+			errs := specFixtureCheck(t, tt.fixture, "Request", tt.attrs, false)
+			if len(errs) != 1 {
+				t.Fatalf("expected one finding, found %d: %v", len(errs), errs)
+			}
+			for _, want := range append([]string{"cannot follow"}, tt.want...) {
+				if !strings.Contains(errs[0], want) {
+					t.Errorf("expected the finding to contain %q, found %q", want, errs[0])
+				}
+			}
+		})
+	}
+}
+
+// Test_specCheck_followsNeighbours: the shapes next to the refused ones, which
+// the comparison follows, are still compared and not refused.
+func Test_specCheck_followsNeighbours(t *testing.T) {
+	leaf := func(name string) attrInfo { return attrInfo{name: name, configurable: true} }
+	computed := func(name string, members ...attrInfo) attrInfo {
+		a := attrInfo{name: name}
+		if len(members) > 0 {
+			a.children = specFixtureAttrs(members...)
+		}
+		return a
+	}
+	block := func(name string, members ...attrInfo) attrInfo {
+		return attrInfo{name: name, configurable: true, children: specFixtureAttrs(members...)}
+	}
+	const body = `
+  Body:
+    type: object
+    properties:
+      name: {type: string}
+`
+	tests := []struct {
+		name      string
+		fixture   string
+		schema    string
+		readOnly  bool
+		attrs     map[string]attrInfo
+		projected map[string]string
+		// want is part of the one finding expected; empty when there is none.
+		want string
+	}{
+		{
+			name: "a map beside a reference without named members",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      labels:
+        $ref: '#/components/schemas/Free'
+        additionalProperties: {type: string}
+  Free:
+    type: object
+    description: any labels
+`,
+			attrs: specFixtureAttrs(leaf("labels")),
+		},
+		{
+			// The open object's named members are compared through the reference.
+			name: "an open object beside a reference with named members",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      labels:
+        $ref: '#/components/schemas/Body'
+        additionalProperties: true` + body,
+			attrs: specFixtureAttrs(leaf("labels")),
+			want:  "Request.labels is an object in the spec but \"labels\" holds a single value",
+		},
+		{
+			name: "a property declared twice with the same item schema",
+			fixture: `
+schemas:
+  Base:
+    type: object
+    properties:
+      bodies:
+        type: array
+        items: {$ref: '#/components/schemas/Body'}
+  Request:
+    allOf:
+      - $ref: '#/components/schemas/Base'
+      - type: object
+        properties:
+          bodies:
+            type: array
+            description: the bodies
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  "Body.name (NetBird , inside \"bodies\") is neither modelled",
+		},
+		{
+			name: "a read-only root whose members sit in the read-only part",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - $ref: '#/components/schemas/Frozen'
+  Frozen:
+    type: object
+    readOnly: true
+    properties:
+      name: {type: string}
+`,
+			attrs: specFixtureAttrs(leaf("name")),
+			want:  "Request.name is read-only in the spec but \"name\" is configurable",
+		},
+		{
+			name: "a nested reference to a component with readOnly beside its reference",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      owner: {$ref: '#/components/schemas/Owner'}
+  Owner:
+    $ref: '#/components/schemas/Body'
+    readOnly: true` + body,
+			attrs: specFixtureAttrs(computed("owner", leaf("name"))),
+			want:  "Body.name is read-only in the spec but \"name\" is configurable",
+		},
+		{
+			name: "a nested object with readOnly in its own allOf branch",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      owner:
+        allOf:
+          - $ref: '#/components/schemas/Body'
+          - readOnly: true` + body,
+			attrs: specFixtureAttrs(computed("owner", leaf("name"))),
+			want:  "Body.name is read-only in the spec but \"name\" is configurable",
+		},
+		{
+			name: "a flattened schema with readOnly beside its reference, under a read-only property",
+			fixture: `
+schemas:
+  Extra:
+    $ref: '#/components/schemas/Body'
+    readOnly: true` + body,
+			schema:   "Extra",
+			readOnly: true,
+			attrs:    specFixtureAttrs(leaf("name")),
+			want:     "Extra.name is read-only in the spec but \"name\" is configurable",
+		},
+		{
+			name: "read-only scalar items under a plain attribute",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      tokens:
+        type: array
+        items: {$ref: '#/components/schemas/Token'}
+  Token:
+    type: string
+    readOnly: true
+`,
+			attrs: specFixtureAttrs(leaf("tokens")),
+			want:  "the items of Request.tokens are read-only in the spec but \"tokens\" is configurable",
+		},
+		{
+			name: "scalar items of a component under an attribute with members",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      tokens:
+        type: array
+        items: {$ref: '#/components/schemas/Token'}
+  Token:
+    type: string
+`,
+			attrs: specFixtureAttrs(block("tokens", leaf("value"))),
+		},
+		{
+			name: "a projection of an array of objects",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      resources:
+        type: array
+        items: {$ref: '#/components/schemas/Body'}` + body,
+			attrs:     specFixtureAttrs(leaf("resources")),
+			projected: map[string]string{"Request.resources": "name"},
+		},
+		{
+			name: "an array of arrays of scalars",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      matrix:
+        type: array
+        items: {$ref: '#/components/schemas/Row'}
+  Row:
+    type: array
+    items: {type: string}
+`,
+			attrs: specFixtureAttrs(leaf("matrix")),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for key, member := range tt.projected {
+				specProjected[key] = member
+				defer delete(specProjected, key)
+			}
+			schema := tt.schema
+			if schema == "" {
+				schema = "Request"
+			}
+			errs := specFixtureCheck(t, tt.fixture, schema, tt.attrs, tt.readOnly)
+			switch {
+			case tt.want == "" && len(errs) != 0:
+				t.Errorf("expected no finding, found %v", errs)
+			case tt.want != "" && (len(errs) != 1 || !strings.Contains(errs[0], tt.want)):
+				t.Errorf("expected the one finding %q, found %v", tt.want, errs)
+			}
+		})
 	}
 }
