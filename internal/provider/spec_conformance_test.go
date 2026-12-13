@@ -821,7 +821,10 @@ func (s openAPISpec) standsFor(written any) (string, bool) {
 // stand for the same component, or the spec writes them alike, key for key.
 // Schemas that mean the same and are written otherwise count as different, on
 // purpose: a difference that is none stops the check where it can be seen,
-// and an equivalence that is none hides a member.
+// and an equivalence that is none hides a member. Two such spellings are
+// known, tracked in #149: a composition of one part against the part alone,
+// when the part is no reference or is wrapped twice, and parts with members
+// of their own written in another order.
 func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
 	if a.written == nil || b.written == nil {
 		return false
@@ -3276,9 +3279,21 @@ func Test_specCheck_followsNeighbours(t *testing.T) {
 		b.WriteString("  Dict:\n    type: object\n    additionalProperties: {$ref: '#/components/schemas/Body'}\n")
 		return b.String() + body
 	}
+	// bodiesItems is a fixture whose Request declares the list bodies twice,
+	// with the items written one way and then another.
+	bodiesItems := func(first, second string) string {
+		var b strings.Builder
+		b.WriteString("\nschemas:\n  Request:\n    allOf:\n")
+		for _, items := range []string{first, second} {
+			b.WriteString("      - type: object\n        properties:\n          bodies:\n            type: array\n            items: " + items + "\n")
+		}
+		b.WriteString("  More:\n    type: object\n    properties:\n      more: {type: string}\n")
+		return b.String() + body
+	}
 	// Three spellings of the same items, which the comparison of item schemas
 	// takes for one schema.
 	const (
+		more       = "{$ref: '#/components/schemas/More'}"
 		ref        = "{$ref: '#/components/schemas/Body'}"
 		oneAndAny  = "{oneOf: [" + ref + "], anyOf: [" + ref + "]}"
 		allAndOne  = "{allOf: [" + ref + "], oneOf: [" + ref + "]}"
@@ -4021,6 +4036,59 @@ schemas:
             type: array
             items: {allOf: [{type: object, properties: {name: {type: string}}}]}`,
 			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			// The one branch of a oneOf and of an anyOf are parts of the allOf in the
+			// order the resolver reads them: the oneOf first, each after the parts
+			// the allOf has. Body and More differ, so another order is another schema.
+			name:    "a property declared twice with its items as a oneOf and an anyOf of different schemas, then as an allOf of the two",
+			fixture: bodiesItems("{oneOf: ["+ref+"], anyOf: ["+more+"]}", "{allOf: ["+ref+", "+more+"]}"),
+			attrs:   specFixtureAttrs(block("bodies", leaf("name"), leaf("more"))),
+		},
+		{
+			name:    "a property declared twice with its items as an allOf beside a oneOf of another schema, then as an allOf of the two",
+			fixture: bodiesItems("{allOf: ["+ref+"], oneOf: ["+more+"]}", "{allOf: ["+ref+", "+more+"]}"),
+			attrs:   specFixtureAttrs(block("bodies", leaf("name"), leaf("more"))),
+		},
+		{
+			name:    "a property declared twice with its items as an allOf beside an anyOf of another schema, then as an allOf of the two",
+			fixture: bodiesItems("{allOf: ["+ref+"], anyOf: ["+more+"]}", "{allOf: ["+ref+", "+more+"]}"),
+			attrs:   specFixtureAttrs(block("bodies", leaf("name"), leaf("more"))),
+		},
+		{
+			// One branch is no choice inside the item schema either: in a member, in
+			// the items of a member, in the values of a map, in a part of an allOf
+			// and in the one branch of a oneOf or an anyOf.
+			name:    "a property declared twice whose items spell a member as a oneOf of one branch and as an allOf",
+			fixture: bodiesItems("{type: object, properties: {inner: {oneOf: ["+ref+"]}}}", "{type: object, properties: {inner: {allOf: ["+ref+"]}}}"),
+			attrs:   specFixtureAttrs(block("bodies", block("inner", leaf("name")))),
+		},
+		{
+			name: "a property declared twice whose items spell the items of a member as a oneOf of one branch and as an allOf",
+			fixture: bodiesItems("{type: object, properties: {inner: {type: array, items: {oneOf: ["+ref+"]}}}}",
+				"{type: object, properties: {inner: {type: array, items: {allOf: ["+ref+"]}}}}"),
+			attrs: specFixtureAttrs(block("bodies", block("inner", leaf("name")))),
+		},
+		{
+			name: "a property declared twice whose items spell the values of a map as a oneOf of one branch and as an allOf",
+			fixture: bodiesItems("{type: object, properties: {inner: {type: object, additionalProperties: {oneOf: ["+ref+"]}}}}",
+				"{type: object, properties: {inner: {type: object, additionalProperties: {allOf: ["+ref+"]}}}}"),
+			attrs: specFixtureAttrs(block("bodies", block("inner", leaf("name")))),
+		},
+		{
+			name:    "a property declared twice whose items spell a part of their allOf as a oneOf of one branch and as an allOf",
+			fixture: bodiesItems("{allOf: [{oneOf: ["+ref+"]}, "+more+"]}", "{allOf: [{allOf: ["+ref+"]}, "+more+"]}"),
+			attrs:   specFixtureAttrs(block("bodies", leaf("name"), leaf("more"))),
+		},
+		{
+			name:    "a property declared twice whose items spell the branch of their oneOf as an anyOf of one branch and as an allOf",
+			fixture: bodiesItems("{oneOf: [{anyOf: ["+ref+"]}]}", "{oneOf: [{allOf: ["+ref+"]}]}"),
+			attrs:   specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			name:    "a property declared twice whose items spell the branch of their anyOf as a oneOf of one branch and as an allOf",
+			fixture: bodiesItems("{anyOf: [{oneOf: ["+ref+"]}]}", "{anyOf: [{allOf: ["+ref+"]}]}"),
+			attrs:   specFixtureAttrs(block("bodies", leaf("name"))),
 		},
 		{
 			// Two declarations that are the same are one: x keeps its reference and
