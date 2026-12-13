@@ -872,12 +872,12 @@ func Test_hostProblem(t *testing.T) {
 	}
 	// The diagnostic names the reason, not the value.
 	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{directTarget("https://user:secret@db.lan:5432", types.BoolValue(true))})
-	for _, d := range targetHostProblems(list, "http") {
+	for _, d := range targetHostProblems(list, "http", nil) {
 		if strings.Contains(d.Detail(), "secret") || strings.Contains(d.Summary(), "secret") {
 			t.Errorf("the rejected host must not be repeated: %s", d.Detail())
 		}
 	}
-	if !targetHostProblems(list, "http").HasError() {
+	if !targetHostProblems(list, "http", nil).HasError() {
 		t.Error("a URL as host must be refused")
 	}
 	// A target type not known yet: an HTTP direct upstream host is checked
@@ -891,13 +891,13 @@ func Test_hostProblem(t *testing.T) {
 		attrs["target_type"] = types.StringUnknown()
 		return types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(obj.AttributeTypes(context.Background()), attrs)})
 	}
-	if !targetHostProblems(unknownType("127.0.0.1"), "http").HasError() {
+	if !targetHostProblems(unknownType("127.0.0.1"), "http", nil).HasError() {
 		t.Error("loopback with direct_upstream fails for every target type of an HTTP service")
 	}
-	if targetHostProblems(unknownType(""), "http").HasError() {
+	if targetHostProblems(unknownType(""), "http", nil).HasError() {
 		t.Error("an empty host depends on the target type")
 	}
-	if targetHostProblems(unknownType("127.0.0.1"), "tcp").HasError() {
+	if targetHostProblems(unknownType("127.0.0.1"), "tcp", nil).HasError() {
 		t.Error("an L4 subnet target accepts any host, so an unknown type waits")
 	}
 }
@@ -1343,7 +1343,9 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 }
 
 // A target problem an HTTP service has too stays an error with the mode left
-// out: a replacement would fail on it as well.
+// out: a replacement would fail on it as well. The current target is a peer
+// with a host, so the subnet type and the empty host are the configuration's
+// own and not values ignore_changes may keep.
 func Test_reverseProxyService_storedModeKeepsSharedErrors(t *testing.T) {
 	ctx := context.Background()
 	r := &ReverseProxyService{}
@@ -1364,7 +1366,12 @@ func Test_reverseProxyService_storedModeKeepsSharedErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := func(mode tftypes.Value, name string) tftypes.Value {
+	current, err := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(),
+		[]attr.Value{directTarget("100.64.0.5", types.BoolNull())}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string, targets tftypes.Value) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range typ.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
@@ -1378,9 +1385,9 @@ func Test_reverseProxyService_storedModeKeepsSharedErrors(t *testing.T) {
 	}
 	tcp := tftypes.NewValue(tftypes.String, "tcp")
 	req := resource.ModifyPlanRequest{
-		Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tftypes.NewValue(tftypes.String, nil), "new")},
-		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new")},
-		State:  tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")},
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tftypes.NewValue(tftypes.String, nil), "new", targets)},
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(tcp, "new", targets)},
+		State:  tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old", current)},
 	}
 	resp := resource.ModifyPlanResponse{Plan: req.Plan}
 	r.ModifyPlan(ctx, req, &resp)
