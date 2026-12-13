@@ -386,6 +386,9 @@ type specProperty struct {
 	array bool
 	// itemReadOnly is set when an array's item schema is read-only.
 	itemReadOnly bool
+	// itemSchema is the schema of an array's items or a map's values as the
+	// spec writes it, by which two declarations of one property are told apart.
+	itemSchema *schemaDoc
 	// isMap is set when the collection is a map rather than an array.
 	isMap bool
 	// object is set when the property is an object, also one without
@@ -570,6 +573,9 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			return specProperty{}, cannotFollow("a map with named members or items beside its values")
 		}
 	}
+	// listed is set once the property has items of its own, in any part: a
+	// map's values stand in for items below, and are not an array's.
+	listed := d.Items != nil
 	if d.AdditionalProperties != nil {
 		// A map: its values are what a nested attribute models.
 		d.Items = d.AdditionalProperties
@@ -586,6 +592,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			return specProperty{}, cannotFollow("a collection of collections of objects")
 		}
 		out.items, out.inline, out.array = item.ref, item.inline, true
+		out.itemSchema = d.Items
 		// Read-only items of items are read-only items too.
 		out.itemReadOnly = item.readOnly || item.itemReadOnly
 	}
@@ -599,6 +606,11 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			out.inline = &inline
 		}
 	}
+	// A map and named members in different parts (or a referenced map with
+	// members beside the reference): one attribute cannot model both. Whether a
+	// part has named members is read from its structure, never from resolving
+	// them: a member that does not resolve is still a member.
+	hasNamed := len(d.Properties) > 0
 	if d.Ref != "" {
 		inner, ok := s.schemas[refName(d.Ref)]
 		if !ok {
@@ -610,7 +622,8 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		if err != nil {
 			return specProperty{}, fmt.Errorf("%s: %w", out.ref, err)
 		}
-		if d.AdditionalProperties != nil && s.declares(inner, 0) {
+		hasNamed = hasNamed || s.declares(inner, 0)
+		if d.AdditionalProperties != nil && hasNamed {
 			// The map's values are all the comparison would see of it: the
 			// component's named members would be compared with nothing.
 			return specProperty{}, cannotFollow("a map beside a reference to %s, which has named members", out.ref)
@@ -625,19 +638,11 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			// A named array: its items are what a nested attribute models.
 			out.items, out.inline, out.array = resolved.items, resolved.inline, true
 			out.itemReadOnly, out.isMap = resolved.itemReadOnly, resolved.isMap
+			out.itemSchema = resolved.itemSchema
+			listed = listed || !resolved.isMap
 		}
 	}
-	// A map and named members in different parts (or a referenced map with
-	// members beside the reference): one attribute cannot model both.
-	hasMap, hasNamed := out.isMap, len(d.Properties) > 0
-	if out.ref != "" && !out.array {
-		if props, err := s.properties(out.ref); err == nil && len(props) > 0 {
-			hasNamed = true
-		}
-	}
-	if out.ref != "" && out.isMap {
-		hasMap = true
-	}
+	hasMap := out.isMap
 	for _, part := range d.AllOf {
 		p, err := s.property(part, depth+1)
 		if err != nil {
@@ -645,10 +650,8 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		}
 		if p.isMap {
 			hasMap = true
-		} else if m := p.members(); m != nil && !p.array {
-			if props, err := s.propertiesOf(*m); err == nil && len(props) > 0 {
-				hasNamed = true
-			}
+		} else if !p.array && s.declares(part, 0) {
+			hasNamed = true
 		}
 		if hasMap && hasNamed {
 			return specProperty{}, errMapNamed
@@ -667,6 +670,8 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			// other parts only annotate it.
 			out.items, out.inline, out.array = p.items, p.inline, true
 			out.itemReadOnly, out.isMap = p.itemReadOnly, p.isMap
+			out.itemSchema = p.itemSchema
+			listed = listed || !p.isMap
 		case len(d.AllOf) == 1 && out.inline == nil:
 			out.inline = p.inline
 		}
@@ -674,8 +679,9 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	if hasMap && hasNamed {
 		return specProperty{}, errMapNamed
 	}
-	if d.Type == "array" && !out.array {
-		// Nothing says what the array holds, so it would pass for one value.
+	if d.Type == "array" && !listed {
+		// Nothing says what the array holds, so it would pass for one value,
+		// or for a map when only additionalProperties describes it.
 		return specProperty{}, cannotFollow("an array without items")
 	}
 	return out, nil
@@ -696,6 +702,57 @@ func (s openAPISpec) declares(d schemaDoc, depth int) bool {
 	}
 	inner, ok := s.schemas[refName(d.Ref)]
 	return ok && s.declares(inner, depth+1)
+}
+
+// plain strips from a schema what does not change what it describes, so that
+// two spellings of one schema compare equal: a reference to a component that
+// only refers to another names that one, allOf parts that only annotate are
+// dropped, and a composition of nothing but one part is that part.
+func (s openAPISpec) plain(d schemaDoc) schemaDoc {
+	if folded, ok := alternativesAsParts(d); ok {
+		d = folded
+	}
+	var parts []schemaDoc
+	for _, part := range d.AllOf {
+		if part = s.plain(part); !reflect.DeepEqual(part, schemaDoc{}) {
+			parts = append(parts, part)
+		}
+	}
+	d.AllOf = parts
+	if len(parts) == 1 && reflect.DeepEqual(d, schemaDoc{AllOf: parts}) {
+		return parts[0]
+	}
+	if d.Ref != "" {
+		d.Ref = "#/components/schemas/" + s.canonical(refName(d.Ref))
+	}
+	return d
+}
+
+// redeclared refuses two declarations of one property that merging would not
+// keep apart. Different item schemas: the union of their members would take
+// the read-only flag of either for all of them, also when one of the two has
+// no members at all. A map or an array in one and named members in the other:
+// the members would be compared as item members, under the items' read-only
+// flag, or with nothing. Items without members on both sides merge as before:
+// there is nothing for the flag to hide.
+func (s openAPISpec) redeclared(prev, prop specProperty) error {
+	if a, b := prev.itemSchema, prop.itemSchema; a != nil && b != nil &&
+		(s.declares(*a, 0) || s.declares(*b, 0)) && !reflect.DeepEqual(s.plain(*a), s.plain(*b)) {
+		return cannotFollow("a property declared twice with different item schemas")
+	}
+	named := func(p specProperty) bool {
+		m := p.members()
+		return !p.array && m != nil && s.declares(*m, 0)
+	}
+	for _, pair := range [][2]specProperty{{prev, prop}, {prop, prev}} {
+		switch collection, other := pair[0], pair[1]; {
+		case collection.isMap && named(other):
+			return errMapNamed
+		case collection.array && named(other):
+			return cannotFollow("a property declared as an array and again with named members")
+		}
+	}
+	return nil
 }
 
 // members returns a schema whose members are the property's own: its inline
@@ -745,9 +802,13 @@ func (s openAPISpec) properties(name string) (map[string]specProperty, error) {
 // readOnly is set when the schema is flattened from a read-only property,
 // which makes every member read-only.
 func (s openAPISpec) request(name string, readOnly bool) (map[string]specProperty, error) {
-	root, err := s.property(schemaDoc{Ref: "#/components/schemas/" + name}, 0)
+	doc, ok := s.schemas[name]
+	if !ok {
+		return nil, fmt.Errorf("%s is not in the spec", name)
+	}
+	root, err := s.property(doc, 0)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if root.array {
 		return nil, fmt.Errorf("%s: %w", name, cannotFollow("a request schema that is an array or a map: the members of its items are not compared"))
@@ -849,11 +910,8 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 			prop.owner = owner
 			// A property repeated across allOf parts keeps every restriction.
 			if prev, seen := out[p]; seen {
-				a, b := prev.members(), prop.members()
-				if prev.array && prop.array && a != nil && b != nil && !reflect.DeepEqual(a, b) {
-					// The union of both items' members would take the read-only
-					// flag of either for all of them.
-					return fmt.Errorf("%s: %w", member, cannotFollow("a property declared twice with different item schemas"))
+				if err := s.redeclared(prev, prop); err != nil {
+					return fmt.Errorf("%s: %w", member, err)
 				}
 				prop.readOnly = prop.readOnly || prev.readOnly
 				if prop.ref == "" {
@@ -862,9 +920,12 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				if prop.items == "" {
 					prop.items = prev.items
 				}
+				if prop.itemSchema == nil {
+					prop.itemSchema = prev.itemSchema
+				}
 				// Both parts may define members (inline or by reference): keep
 				// the union of the two.
-				if a != nil && b != nil && !reflect.DeepEqual(a, b) {
+				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a, b) {
 					prop.inline = &schemaDoc{AllOf: []schemaDoc{*a, *b}}
 				} else if prop.inline == nil {
 					prop.inline = prev.inline
@@ -1103,7 +1164,7 @@ schemas:
 	}
 	for name, w := range want {
 		got := props[name]
-		got.owner, got.object = "", false
+		got.owner, got.object, got.itemSchema = "", false, nil
 		if got != w {
 			t.Errorf("%s: expected %+v, found %+v", name, w, got)
 		}
@@ -1760,6 +1821,22 @@ func specFixtureCheck(t *testing.T, fixture, schema string, attrs map[string]att
 	return rec.errs
 }
 
+// specFixtureChain is a fixture whose Request reaches Body through n
+// components that only refer to the next one.
+func specFixtureChain(n int) string {
+	var b strings.Builder
+	b.WriteString("\nschemas:\n")
+	name := "Request"
+	for i := 1; i < n; i++ {
+		next := fmt.Sprintf("Link%d", i)
+		fmt.Fprintf(&b, "  %s:\n    $ref: '#/components/schemas/%s'\n", name, next)
+		name = next
+	}
+	fmt.Fprintf(&b, "  %s:\n    $ref: '#/components/schemas/Body'\n", name)
+	b.WriteString("  Body:\n    type: object\n    properties:\n      name: {type: string}\n")
+	return b.String()
+}
+
 // specFixtureAttrs builds the attributes of a fixture resource by name.
 func specFixtureAttrs(attrs ...attrInfo) map[string]attrInfo {
 	out := map[string]attrInfo{}
@@ -1783,6 +1860,13 @@ func Test_specCheck_cannotFollow(t *testing.T) {
     type: object
     properties:
       name: {type: string}
+`
+	const named = `
+  Named:
+    type: object
+    properties:
+      name: {type: string}
+      tags: {type: array}
 `
 	tests := []struct {
 		name      string
@@ -1988,6 +2072,230 @@ schemas:
 			attrs: specFixtureAttrs(leaf("tags")),
 			want:  []string{"Request.tags", "without items"},
 		},
+		{
+			// Named.name is modelled nowhere. Named.tags does not resolve, which
+			// must not make Named look like it has no members.
+			name: "a map composed with a reference whose members do not all resolve",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      labels:
+        allOf:
+          - type: object
+            additionalProperties: {type: string}
+          - $ref: '#/components/schemas/Named'` + named,
+			attrs: specFixtureAttrs(leaf("labels")),
+			want:  []string{"Request.labels", "a map with named members"},
+		},
+		{
+			name: "a composed map beside a reference whose members do not all resolve",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      labels:
+        $ref: '#/components/schemas/Named'
+        allOf:
+          - type: object
+            additionalProperties: {type: string}` + named,
+			attrs: specFixtureAttrs(leaf("labels")),
+			want:  []string{"Request.labels", "a map with named members"},
+		},
+		{
+			// Body.name is writable and modelled nowhere: the read-only items of
+			// the first declaration have no members to tell them apart by.
+			name: "a property declared twice, once with read-only items without members",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {type: object, readOnly: true}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			name: "a property declared twice, the second time with read-only items without members",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {type: object, readOnly: true}` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// Body.name is a member of every x object and modelled nowhere.
+			name: "a property declared as an object and again as a map",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          x:
+            type: object
+            additionalProperties: {type: string}` + body,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "a map with named members"},
+		},
+		{
+			name: "a property declared as a map and again as an object",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x:
+            type: object
+            additionalProperties: {type: string}
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "a map with named members"},
+		},
+		{
+			// Range.start is writable and modelled nowhere: the read-only items
+			// of the array make every member of the object read-only.
+			name: "a property declared as an array and again as an object",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          ranges:
+            type: array
+            items: {$ref: '#/components/schemas/Frozen'}
+      - type: object
+        properties:
+          ranges: {$ref: '#/components/schemas/Range'}
+  Frozen:
+    type: object
+    readOnly: true
+    properties:
+      id: {type: string}
+  Range:
+    type: object
+    properties:
+      start: {type: integer}
+`,
+			attrs: specFixtureAttrs(block("ranges", attrInfo{name: "id"})),
+			want:  []string{"Request.ranges", "an array and again with named members"},
+		},
+		{
+			// Body.name is modelled nowhere: a list of strings holds no members.
+			name: "a property declared as an object and again as an array of strings",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          x:
+            type: array
+            items: {type: string}` + body,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "an array and again with named members"},
+		},
+		{
+			// A map's values are not an array's items.
+			name: "an array with map values in place of items",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      x:
+        type: array
+        additionalProperties: {type: string}
+`,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "without items"},
+		},
+		{
+			name: "an array with map values in place of items, behind a reference",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      x: {$ref: '#/components/schemas/Typed'}
+  Typed:
+    type: array
+    additionalProperties: {type: string}
+`,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "Typed", "without items"},
+		},
+		{
+			name: "an array that refers to a map",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      x:
+        type: array
+        $ref: '#/components/schemas/Strings'
+  Strings:
+    type: object
+    additionalProperties: {type: string}
+`,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "without items"},
+		},
+		{
+			name: "an array composed with a map",
+			fixture: `
+schemas:
+  Request:
+    type: object
+    properties:
+      x:
+        type: array
+        allOf:
+          - type: object
+            additionalProperties: {type: string}
+`,
+			attrs: specFixtureAttrs(leaf("x")),
+			want:  []string{"Request.x", "without items"},
+		},
+		{
+			// One reference more than the resolver follows.
+			name:    "a request schema behind 17 references",
+			fixture: specFixtureChain(17),
+			attrs:   specFixtureAttrs(leaf("name")),
+			want:    []string{"schema Request ", "more than 16 deep"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2166,7 +2474,7 @@ schemas:
 			want:  "the items of Request.tokens are read-only in the spec but \"tokens\" is configurable",
 		},
 		{
-			name: "scalar items of a component under an attribute with members",
+			name: "scalar items of a component under a plain attribute",
 			fixture: `
 schemas:
   Request:
@@ -2178,7 +2486,7 @@ schemas:
   Token:
     type: string
 `,
-			attrs: specFixtureAttrs(block("tokens", leaf("value"))),
+			attrs: specFixtureAttrs(leaf("tokens")),
 		},
 		{
 			name: "a projection of an array of objects",
@@ -2208,6 +2516,99 @@ schemas:
     items: {type: string}
 `,
 			attrs: specFixtureAttrs(leaf("matrix")),
+		},
+		{
+			// A reference with items beside it, declared again: the members of
+			// the reference and of the items are both compared.
+			name: "a reference with items beside it, declared again",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x:
+            $ref: '#/components/schemas/Named'
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          x: {description: declared again}
+  Named:
+    type: object
+    properties:
+      hidden: {type: string}` + body,
+			attrs: specFixtureAttrs(block("x", leaf("name"))),
+			want:  "Named.hidden (NetBird , inside \"x\") is neither modelled",
+		},
+		{
+			name: "a property declared twice, the second time with items of an alias",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Alias'}
+  Alias:
+    $ref: '#/components/schemas/Body'` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			name: "a property declared twice, the second time with the items in an annotated allOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+                - description: a body` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			name: "a property declared twice with different scalar items",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          tokens:
+            type: array
+            items: {$ref: '#/components/schemas/Token'}
+      - type: object
+        properties:
+          tokens:
+            type: array
+            items: {type: string}
+  Token:
+    type: string
+    readOnly: true
+`,
+			attrs: specFixtureAttrs(leaf("tokens")),
+			want:  "the items of Request.tokens are read-only in the spec but \"tokens\" is configurable",
+		},
+		{
+			// As many references as the resolver follows.
+			name:    "a request schema behind 16 references",
+			fixture: specFixtureChain(16),
+			attrs:   specFixtureAttrs(leaf("name")),
 		},
 	}
 	for _, tt := range tests {
