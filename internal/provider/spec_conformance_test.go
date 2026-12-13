@@ -3205,3 +3205,83 @@ schemas:
 		})
 	}
 }
+
+// Test_specCheck_annotations pins specAnnotations key by key. The items of a
+// property declared twice are a reference the first time and a wrapper of the
+// same reference the second: the two are one schema when the wrapper adds
+// nothing but annotations, and different item schemas with any other key. A
+// wrapper holds a key in one of two places, a part of the allOf or beside it,
+// and both are tried.
+func Test_specCheck_annotations(t *testing.T) {
+	keys := []struct {
+		key, value string
+		annotation bool
+	}{
+		{"description", "a body", true},
+		{"title", "Body", true},
+		{"example", "{name: a}", true},
+		{"examples", "[{name: a}]", true},
+		{"deprecated", "true", true},
+		{"externalDocs", "{url: 'https://example.com'}", true},
+		// Each of these says what may be written, or by whom; the last may
+		// say anything.
+		{"const", "{name: a}", false},
+		{"enum", "[{name: a}]", false},
+		{"required", "[hidden]", false},
+		{"readOnly", "true", false},
+		{"nullable", "true", false},
+		{"type", "object", false},
+		{"x-netbird-internal", "true", false},
+	}
+	var annotations []string
+	for _, k := range keys {
+		if k.annotation {
+			annotations = append(annotations, k.key)
+		}
+	}
+	slices.Sort(annotations)
+	if listed := slices.Sorted(slices.Values(specAnnotations)); !slices.Equal(listed, annotations) {
+		t.Errorf("specAnnotations is %v and this test covers %v: a key belongs in both, with the reason it asserts nothing", listed, annotations)
+	}
+
+	const fixture = `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+%s
+  Body:
+    type: object
+    properties:
+      name: {type: string}
+`
+	places := []struct{ name, indent string }{
+		{"in a part of the allOf", "                - "},
+		{"beside the allOf", "              "},
+	}
+	attrs := specFixtureAttrs(attrInfo{name: "bodies", configurable: true, children: specFixtureAttrs(attrInfo{name: "name", configurable: true})})
+	for _, k := range keys {
+		for _, place := range places {
+			t.Run(k.key+" "+place.name, func(t *testing.T) {
+				errs := specFixtureCheck(t, fmt.Sprintf(fixture, place.indent+k.key+": "+k.value), "Request", attrs, false)
+				switch {
+				case k.annotation && len(errs) != 0:
+					t.Errorf("%s is an annotation: expected no finding, found %v", k.key, errs)
+				case !k.annotation && (len(errs) != 1 || !strings.Contains(errs[0], "Request.bodies") || !strings.Contains(errs[0], "item schemas")):
+					t.Errorf("%s is no annotation: expected the one finding that Request.bodies has different item schemas, found %v", k.key, errs)
+				}
+			})
+		}
+	}
+}
