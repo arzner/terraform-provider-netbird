@@ -471,6 +471,10 @@ type schemaDoc struct {
 	PatternProperties     any `yaml:"patternProperties"`
 	DependentSchemas      any `yaml:"dependentSchemas"`
 	UnevaluatedProperties any `yaml:"unevaluatedProperties"`
+	// written is the schema as the spec writes it, every key of it: the
+	// fields above leave out what the comparison does not model (required,
+	// nullable, ...), so whether two schemas are the same is decided here.
+	written any
 }
 
 // unmodeled reports whether the schema uses a keyword the comparison does
@@ -492,6 +496,9 @@ func (d *schemaDoc) UnmarshalYAML(n *yaml.Node) error {
 		return err
 	}
 	*d = schemaDoc(out.plain)
+	if err := n.Decode(&d.written); err != nil {
+		return err
+	}
 	ap := &out.AdditionalProperties
 	// A YAML alias stands for the node it names.
 	for ap.Kind == yaml.AliasNode && ap.Alias != nil {
@@ -704,40 +711,122 @@ func (s openAPISpec) declares(d schemaDoc, depth int) bool {
 	return ok && s.declares(inner, depth+1)
 }
 
-// plain strips from a schema what does not change what it describes, so that
-// two spellings of one schema compare equal: a reference to a component that
-// only refers to another names that one, allOf parts that only annotate are
-// dropped, and a composition of nothing but one part is that part.
-func (s openAPISpec) plain(d schemaDoc) schemaDoc {
-	if folded, ok := alternativesAsParts(d); ok {
-		d = folded
-	}
-	var parts []schemaDoc
-	for _, part := range d.AllOf {
-		if part = s.plain(part); !reflect.DeepEqual(part, schemaDoc{}) {
-			parts = append(parts, part)
+// specAnnotations are the keys that say nothing about a schema's members or
+// about what may be written to them, so a part made of them alone leaves the
+// schema it annotates as it is. Add a key only with a reason: an assertion
+// taken for an annotation hides what it asserts.
+var specAnnotations = []string{"description", "title", "example", "examples", "deprecated", "externalDocs"}
+
+// pureRef returns the reference of a schema the spec writes as a reference
+// and nothing else. Any key beside $ref (readOnly, nullable, required, even a
+// description) makes it a schema of its own.
+func pureRef(written any) (string, bool) {
+	m, ok := written.(map[string]any)
+	ref, isRef := m["$ref"].(string)
+	return ref, ok && isRef && len(m) == 1
+}
+
+// annotates reports whether a schema is written with annotations alone,
+// apart from the keys in but.
+func annotates(written any, but ...string) bool {
+	m, ok := written.(map[string]any)
+	for key := range m {
+		if !slices.Contains(but, key) && !slices.Contains(specAnnotations, key) {
+			return false
 		}
 	}
-	d.AllOf = parts
-	if len(parts) == 1 && reflect.DeepEqual(d, schemaDoc{AllOf: parts}) {
-		return parts[0]
+	return ok
+}
+
+// standsFor returns the component a schema is another spelling of: a pure
+// reference, or an allOf of exactly one pure reference among parts that only
+// annotate. The reference is followed through components that are pure
+// references themselves, and through nothing else. It reads the schema as
+// written: the decoded fields leave keys out, and a part that is no schema
+// altogether.
+func (s openAPISpec) standsFor(written any) (string, bool) {
+	ref, found := pureRef(written)
+	if !found {
+		m, _ := written.(map[string]any)
+		parts, composed := m["allOf"].([]any)
+		if !composed || !annotates(written, "allOf") {
+			return "", false
+		}
+		for _, part := range parts {
+			if r, ok := pureRef(part); ok && !found {
+				ref, found = r, true
+			} else if !annotates(part) {
+				return "", false
+			}
+		}
+		if !found {
+			return "", false
+		}
 	}
-	if d.Ref != "" {
-		d.Ref = "#/components/schemas/" + s.canonical(refName(d.Ref))
+	name := refName(ref)
+	for range 16 {
+		next, ok := pureRef(s.schemas[name].written)
+		if !ok {
+			break
+		}
+		name = refName(next)
+	}
+	return name, true
+}
+
+// sameSchema reports whether two schemas are certainly one: both stand for
+// the same component, or the spec writes them alike, key for key. Schemas
+// that mean the same and are written otherwise count as different, on
+// purpose: a difference that is none stops the check where it can be seen,
+// and an equivalence that is none hides a member.
+func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
+	if component, ok := s.standsFor(a.written); ok {
+		other, ok := s.standsFor(b.written)
+		return ok && component == other
+	}
+	return a.written != nil && reflect.DeepEqual(a.written, b.written)
+}
+
+// decoded returns the schema without what the spec writes beyond the decoded
+// fields, for comparisons that are about the fields alone.
+func (d schemaDoc) decoded() schemaDoc {
+	d.written = nil
+	for _, parts := range []*[]schemaDoc{&d.AllOf, &d.OneOf, &d.AnyOf} {
+		if *parts == nil {
+			continue
+		}
+		out := make([]schemaDoc, len(*parts))
+		for i, part := range *parts {
+			out[i] = part.decoded()
+		}
+		*parts = out
+	}
+	if d.Properties != nil {
+		out := make(map[string]schemaDoc, len(d.Properties))
+		for name, member := range d.Properties {
+			out[name] = member.decoded()
+		}
+		d.Properties = out
+	}
+	for _, sub := range []**schemaDoc{&d.Items, &d.AdditionalProperties} {
+		if *sub != nil {
+			v := (*sub).decoded()
+			*sub = &v
+		}
 	}
 	return d
 }
 
 // redeclared refuses two declarations of one property that merging would not
-// keep apart. Different item schemas: the union of their members would take
-// the read-only flag of either for all of them, also when one of the two has
-// no members at all. A map or an array in one and named members in the other:
-// the members would be compared as item members, under the items' read-only
-// flag, or with nothing. Items without members on both sides merge as before:
-// there is nothing for the flag to hide.
+// keep apart. Different item schemas (see sameSchema): the union of their
+// members would take the read-only flag of either for all of them, also when
+// one of the two has no members at all. A map or an array in one and named
+// members in the other: the members would be compared as item members, under
+// the items' read-only flag, or with nothing. Items without members on both
+// sides merge as before: there is nothing for the flag to hide.
 func (s openAPISpec) redeclared(prev, prop specProperty) error {
 	if a, b := prev.itemSchema, prop.itemSchema; a != nil && b != nil &&
-		(s.declares(*a, 0) || s.declares(*b, 0)) && !reflect.DeepEqual(s.plain(*a), s.plain(*b)) {
+		(s.declares(*a, 0) || s.declares(*b, 0)) && !s.sameSchema(*a, *b) {
 		return cannotFollow("a property declared twice with different item schemas")
 	}
 	named := func(p specProperty) bool {
@@ -925,7 +1014,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				}
 				// Both parts may define members (inline or by reference): keep
 				// the union of the two.
-				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a, b) {
+				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a.decoded(), b.decoded()) {
 					prop.inline = &schemaDoc{AllOf: []schemaDoc{*a, *b}}
 				} else if prop.inline == nil {
 					prop.inline = prev.inline
@@ -1868,6 +1957,17 @@ func Test_specCheck_cannotFollow(t *testing.T) {
       name: {type: string}
       tags: {type: array}
 `
+	const frozenRange = `
+  Frozen:
+    type: object
+    readOnly: true
+    properties:
+      id: {type: string}
+  Range:
+    type: object
+    properties:
+      start: {type: integer}
+`
 	tests := []struct {
 		name      string
 		fixture   string
@@ -2290,6 +2390,373 @@ schemas:
 			want:  []string{"Request.x", "without items"},
 		},
 		{
+			// Body.name is writable in the first declaration and modelled nowhere:
+			// Frozen refers to Body, but with readOnly beside the reference it is
+			// not the same schema.
+			name: "a property declared twice, the second time with items of a read-only alias",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Frozen'}
+
+  Frozen:
+    $ref: '#/components/schemas/Body'
+    readOnly: true` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			name: "a property declared twice, the first time with items of a read-only alias",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Frozen'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+
+  Frozen:
+    $ref: '#/components/schemas/Body'
+    readOnly: true` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			name: "a property declared twice, the second time with items of an alias of a read-only alias",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Thawed'}
+
+  Frozen:
+    $ref: '#/components/schemas/Body'
+    readOnly: true
+  Thawed:
+    $ref: '#/components/schemas/Frozen'` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// The second declaration requires hidden, which is modelled nowhere: a
+			// part with a key that is not an annotation is not left out.
+			name: "a property declared twice, the second time with items that require another member",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+                - required: [hidden]` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			name: "a property declared twice, the first time with items that require another member",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+                - required: [hidden]
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// Not a schema, and gone from the decoded parts: only what the spec
+			// writes shows that the allOf has a second part.
+			name: "a property declared twice, the second time with a null part beside the items' reference",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+                - null` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// Body.name is writable in the first declaration and modelled nowhere:
+			// readOnly is no annotation, so the part with it is not left out.
+			name: "a property declared twice, the second time with a read-only part beside the items' reference",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+                - readOnly: true` + body,
+			attrs: specFixtureAttrs(block("bodies")),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// Two references in one allOf stand for neither of them.
+			name: "a property declared twice, the second time with two references in the items' allOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Other'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+                - $ref: '#/components/schemas/Other'
+  Other:
+    type: object
+    properties:
+      o: {type: string}` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"), leaf("o"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			name: "a property declared twice, the second time with a requirement beside the items' allOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+              required: [hidden]` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// The decoded fields of the two item schemas are the same; required
+			// is not one of them.
+			name: "a property declared twice with inline items that differ in a requirement",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              type: object
+              properties:
+                name: {type: string}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              type: object
+              required: [hidden]
+              properties:
+                name: {type: string}
+`,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// The same items in fact, refused on purpose: the comparison does not
+			// look for an alias inside the members of an item schema.
+			name: "a property declared twice with an alias inside the items' members",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              type: object
+              properties:
+                child: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              type: object
+              properties:
+                child: {$ref: '#/components/schemas/Alias'}
+
+  Alias:
+    $ref: '#/components/schemas/Body'` + body,
+			attrs: specFixtureAttrs(block("bodies", block("child", leaf("name")))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// The same items in fact, refused on purpose: a named component that
+			// only annotates another is not followed like a pure reference.
+			name: "a property declared twice, the second time with items of an annotating component",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Annotated'}
+
+  Annotated:
+    allOf:
+      - $ref: '#/components/schemas/Body'
+      - description: a body` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// Range.start is writable and modelled nowhere; the first declaration's
+			// items come through a named array.
+			name: "a property declared twice, the first time as a named array",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          ranges: {$ref: '#/components/schemas/FrozenList'}
+      - type: object
+        properties:
+          ranges:
+            type: array
+            items: {$ref: '#/components/schemas/Range'}
+  FrozenList:
+    type: array
+    items: {$ref: '#/components/schemas/Frozen'}` + frozenRange,
+			attrs: specFixtureAttrs(block("ranges", attrInfo{name: "id"})),
+			want:  []string{"Request.ranges", "item schemas"},
+		},
+		{
+			name: "a property declared twice, the first time as an array in an allOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          ranges:
+            allOf:
+              - type: array
+                items: {$ref: '#/components/schemas/Frozen'}
+              - description: the ranges
+      - type: object
+        properties:
+          ranges:
+            type: array
+            items: {$ref: '#/components/schemas/Range'}` + frozenRange,
+			attrs: specFixtureAttrs(block("ranges", attrInfo{name: "id"})),
+			want:  []string{"Request.ranges", "item schemas"},
+		},
+		{
+			name: "a property declared three times, with a description between the two item schemas",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          ranges:
+            type: array
+            items: {$ref: '#/components/schemas/Frozen'}
+      - type: object
+        properties:
+          ranges: {description: the ranges}
+      - type: object
+        properties:
+          ranges:
+            type: array
+            items: {$ref: '#/components/schemas/Range'}` + frozenRange,
+			attrs: specFixtureAttrs(block("ranges", attrInfo{name: "id"})),
+			want:  []string{"Request.ranges", "item schemas"},
+		},
+		{
 			// One reference more than the resolver follows.
 			name:    "a request schema behind 17 references",
 			fixture: specFixtureChain(17),
@@ -2603,6 +3070,113 @@ schemas:
 `,
 			attrs: specFixtureAttrs(leaf("tokens")),
 			want:  "the items of Request.tokens are read-only in the spec but \"tokens\" is configurable",
+		},
+		{
+			name: "a property declared twice, the second time with items of an alias of an alias",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Second'}
+
+  Second:
+    $ref: '#/components/schemas/First'
+  First:
+    $ref: '#/components/schemas/Body'` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			name: "a property declared twice, the second time with the items in an allOf with a description beside it",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - $ref: '#/components/schemas/Body'
+              description: a body` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			// Written the same way twice, required member and all: one schema.
+			name: "a property declared twice with the same inline items",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string}`,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			// Two declarations of an object merge on their decoded fields, as
+			// they did before schemas kept what the spec writes: the list is one
+			// member, not one declared twice with different items.
+			name: "an object declared twice, alike but for a description inside its items",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            type: object
+            properties:
+              list:
+                type: array
+                items:
+                  type: object
+                  description: one
+                  properties:
+                    name: {type: string}
+      - type: object
+        properties:
+          holder:
+            type: object
+            properties:
+              list:
+                type: array
+                items:
+                  type: object
+                  description: another
+                  properties:
+                    name: {type: string}
+`,
+			attrs: specFixtureAttrs(block("holder", block("list", leaf("name")))),
 		},
 		{
 			// As many references as the resolver follows.
