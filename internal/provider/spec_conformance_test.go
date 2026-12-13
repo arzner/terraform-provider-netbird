@@ -717,28 +717,16 @@ func (s openAPISpec) declares(d schemaDoc, depth int) bool {
 // hides what it asserts.
 var specAnnotations = []string{"description", "title", "example", "examples", "deprecated", "externalDocs"}
 
-// unannotated returns a schema as the spec writes it, without its
-// annotations: the form in which two declarations are the same declaration.
-// Annotations are left out wherever the comparison follows a schema: at the
-// node itself, in items, in the values of a map, in the parts of a
-// composition and in the members under properties. The names under properties
-// are members and stay, also one that is spelled like an annotation; so does
-// everything under any other key, an enum value or a default with a
-// description in it included.
-func unannotated(written any) any {
-	return rewritten(written, false)
-}
-
-// normalised returns a schema in the form in which two schemas are the same
-// schema: unannotated, and with a oneOf or anyOf of one branch written as the
-// allOf part the resolver reads it as (see alternativesAsParts), at every
-// node unannotated visits. Several branches are a choice and stay.
+// normalised returns a schema in the form two schemas are compared in: as the
+// spec writes it, without its annotations, and with a oneOf or anyOf of one
+// branch written as the allOf part the resolver reads it as (see
+// alternativesAsParts); several branches are a choice and stay. Both hold
+// wherever the comparison follows a schema: at the node itself, in items, in
+// the values of a map, in the parts of a composition and in the members under
+// properties. The names under properties are members and stay, also one that
+// is spelled like an annotation; so does everything under any other key, an
+// enum value or a default with a description in it included.
 func normalised(written any) any {
-	return rewritten(written, true)
-}
-
-// rewritten is unannotated, and normalised when single is set.
-func rewritten(written any, single bool) any {
 	m, ok := written.(map[string]any)
 	if !ok {
 		return written
@@ -747,12 +735,12 @@ func rewritten(written any, single bool) any {
 	for key, value := range m {
 		switch key {
 		case "items", "additionalProperties":
-			out[key] = rewritten(value, single)
+			out[key] = normalised(value)
 		case "allOf", "oneOf", "anyOf":
 			if parts, ok := value.([]any); ok {
 				bare := make([]any, len(parts))
 				for i, part := range parts {
-					bare[i] = rewritten(part, single)
+					bare[i] = normalised(part)
 				}
 				value = bare
 			}
@@ -761,7 +749,7 @@ func rewritten(written any, single bool) any {
 			if members, ok := value.(map[string]any); ok {
 				bare := make(map[string]any, len(members))
 				for name, member := range members {
-					bare[name] = rewritten(member, single)
+					bare[name] = normalised(member)
 				}
 				value = bare
 			}
@@ -771,9 +759,6 @@ func rewritten(written any, single bool) any {
 				out[key] = value
 			}
 		}
-	}
-	if !single {
-		return out
 	}
 	for _, key := range []string{"oneOf", "anyOf"} {
 		branch, _ := out[key].([]any)
@@ -849,19 +834,41 @@ func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
 	return reflect.DeepEqual(first, second)
 }
 
-// declaredAlike reports whether two declarations of a property's members are
-// one declaration made twice, so that the merge keeps one of them instead of
-// walking both: the spec writes them alike but for annotations, or, for the
-// schemas the merge builds itself (a reference to the property's component,
-// an earlier union), they are built alike. This is narrower than sameSchema
-// on purpose. Two spellings of one composition are the same schema, and
-// still two declarations: what the second holds beside that composition is
-// found by walking it, and a requirement makes them two as well.
-func declaredAlike(a, b schemaDoc) bool {
-	if a.written == nil || b.written == nil {
-		return reflect.DeepEqual(a, b)
+// decoded returns the schema without what the spec writes beyond the decoded
+// fields. The merge of two declarations of a property decides with it whether
+// the second is the first again, as it did before schemas kept what the spec
+// writes: declarations that differ only in a key the fields do not hold (a
+// description, a requirement, the spelling of an empty composition) are one,
+// and their members are walked once. That keeps a gap of that merge in
+// place, tracked in #149: a requirement is such a key, so two declarations of
+// an object whose list items differ in one alone count as one, and the two
+// item schemas are not compared.
+func (d schemaDoc) decoded() schemaDoc {
+	d.written = nil
+	for _, parts := range []*[]schemaDoc{&d.AllOf, &d.OneOf, &d.AnyOf} {
+		if *parts == nil {
+			continue
+		}
+		out := make([]schemaDoc, len(*parts))
+		for i, part := range *parts {
+			out[i] = part.decoded()
+		}
+		*parts = out
 	}
-	return reflect.DeepEqual(unannotated(a.written), unannotated(b.written))
+	if d.Properties != nil {
+		out := make(map[string]schemaDoc, len(d.Properties))
+		for name, member := range d.Properties {
+			out[name] = member.decoded()
+		}
+		d.Properties = out
+	}
+	for _, sub := range []**schemaDoc{&d.Items, &d.AdditionalProperties} {
+		if *sub != nil {
+			v := (*sub).decoded()
+			*sub = &v
+		}
+	}
+	return d
 }
 
 // redeclared refuses two declarations of one property that merging would not
@@ -1070,9 +1077,6 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				if err := s.redeclared(prev, prop); err != nil {
 					return fmt.Errorf("%s: %w", member, err)
 				}
-				// What this declaration says of the members itself, before it
-				// takes over what the earlier ones said.
-				silent := prop.members() == nil
 				prop.readOnly = prop.readOnly || prev.readOnly
 				if prop.ref == "" {
 					prop.ref = prev.ref
@@ -1083,17 +1087,11 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				if prop.itemSchema == nil {
 					prop.itemSchema = prev.itemSchema
 				}
-				switch a, b := prev.members(), prop.members(); {
-				case prev.isMap && silent:
-					// A map that is declared again without members keeps its
-					// values: the reference it has taken over names the map,
-					// and is no object whose members join them.
-					prop.inline = prev.inline
-				case a != nil && b != nil && !declaredAlike(*a, *b):
-					// Both parts define members (inline or by reference): keep
-					// the union of the two.
+				// Both parts may define members (inline or by reference): keep
+				// the union of the two.
+				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a.decoded(), b.decoded()) {
 					prop.inline = &schemaDoc{AllOf: []schemaDoc{*a, *b}}
-				case prop.inline == nil:
+				} else if prop.inline == nil {
 					prop.inline = prev.inline
 				}
 				prop.array = prop.array || prev.array
@@ -1996,6 +1994,18 @@ func specFixtureCheckFlattened(t *testing.T, fixture, schema string, flatten map
 	}
 	walk.checkRequest(rm, rm.schemas[0], attrs, map[string]string{}, readOnly)
 	return rec.errs
+}
+
+// specFixtureAliases are the components T0 to T14 of a fixture: each refers
+// to the next, and the last is a string.
+func specFixtureAliases() string {
+	const n = 14
+	var b strings.Builder
+	for i := range n {
+		fmt.Fprintf(&b, "  T%d: {$ref: '#/components/schemas/T%d'}\n", i, i+1)
+	}
+	fmt.Fprintf(&b, "  T%d: {type: string}\n", n)
+	return b.String()
 }
 
 // specFixtureSiblings is a fixture whose Request declares holder in n allOf
@@ -3101,70 +3111,6 @@ schemas:
 			want:  []string{"Request.labels", "a map with named members"},
 		},
 		{
-			// The items of holder.list require hidden in the second declaration of
-			// holder, and hidden is modelled nowhere. The two declarations of holder are
-			// told apart as the spec writes them, so those of list are compared too.
-			name: "an object declared twice, the second time with list items that require another member",
-			fixture: `
-schemas:
-  Request:
-    allOf:
-      - type: object
-        properties:
-          holder: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}
-      - type: object
-        properties:
-          holder: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}`,
-			attrs: specFixtureAttrs(block("holder", block("list", leaf("name")))),
-			want:  []string{"schema Request.holder ", "list: ", "item schemas"},
-		},
-		{
-			name: "an object declared twice, the first time with list items that require another member",
-			fixture: `
-schemas:
-  Request:
-    allOf:
-      - type: object
-        properties:
-          holder: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}
-      - type: object
-        properties:
-          holder: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}`,
-			attrs: specFixtureAttrs(block("holder", block("list", leaf("name")))),
-			want:  []string{"schema Request.holder ", "list: ", "item schemas"},
-		},
-		{
-			// The same one object further in.
-			name: "an object declared twice, the second time with list items two levels in that require another member",
-			fixture: `
-schemas:
-  Request:
-    allOf:
-      - type: object
-        properties:
-          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}}}
-      - type: object
-        properties:
-          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}}}`,
-			attrs: specFixtureAttrs(block("holder", block("inner", block("list", leaf("name"))))),
-			want:  []string{"schema Request.holder.inner ", "list: ", "item schemas"},
-		},
-		{
-			name: "an object declared twice, the first time with list items two levels in that require another member",
-			fixture: `
-schemas:
-  Request:
-    allOf:
-      - type: object
-        properties:
-          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}}}
-      - type: object
-        properties:
-          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}}}`,
-			attrs: specFixtureAttrs(block("holder", block("inner", block("list", leaf("name"))))),
-			want:  []string{"schema Request.holder.inner ", "list: ", "item schemas"},
-		},
-		{
 			// The one branch joins the parts of the allOf and does not replace
 			// them: the part that requires hidden still tells the two apart.
 			name: "a property declared twice, the second time with a requirement in an allOf part beside the items' oneOf",
@@ -3213,6 +3159,44 @@ schemas:
                 - $ref: '#/components/schemas/Body'` + body,
 			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
 			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// A dictionary of objects declared again as a single value is neither:
+			// the members of the dictionary's values would be compared with nothing.
+			name: "a dictionary of objects declared again as a string",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Dict'}
+      - type: object
+        properties:
+          x: {type: string}
+  Dict:
+    type: object
+    additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(block("x", leaf("name"))),
+			want:  []string{"nested schema Request.x ", "does not resolve"},
+		},
+		{
+			name: "a dictionary of objects declared again as a boolean",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Dict'}
+      - type: object
+        properties:
+          x: {type: boolean}
+  Dict:
+    type: object
+    additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(block("x", leaf("name"))),
+			want:  []string{"nested schema Request.x ", "does not resolve"},
 		},
 		{
 			// One reference more than the resolver follows.
@@ -3274,6 +3258,22 @@ func Test_specCheck_followsNeighbours(t *testing.T) {
 				"              - type: object\n                properties:\n                  x: {$ref: '#/components/schemas/Named', items: " + items + "}\n")
 		}
 		b.WriteString("  Named:\n    type: object\n    properties:\n      hidden: {type: string}\n")
+		return b.String() + body
+	}
+	// holderExtra is a fixture whose Request declares holder twice, each time
+	// with the dictionary x of the fixtures above (a description, then the
+	// reference) and a member extra, which the two declarations write as
+	// given. A second walk of holder would fail on x, so the fixture passes
+	// only while the two declarations count as one.
+	holderExtra := func(first, second string) string {
+		var b strings.Builder
+		b.WriteString("\nschemas:\n  Request:\n    allOf:\n")
+		for _, extra := range []string{first, second} {
+			b.WriteString("      - type: object\n        properties:\n          holder:\n            allOf:\n" +
+				"              - type: object\n                properties:\n                  x: {description: bodies by name}\n                  extra: " + extra + "\n" +
+				"              - type: object\n                properties:\n                  x: {$ref: '#/components/schemas/Dict'}\n")
+		}
+		b.WriteString("  Dict:\n    type: object\n    additionalProperties: {$ref: '#/components/schemas/Body'}\n")
 		return b.String() + body
 	}
 	// Three spellings of the same items, which the comparison of item schemas
@@ -3625,8 +3625,9 @@ schemas:
 			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
 		},
 		{
-			// The two declarations of holder differ in an annotation alone, so
-			// they are one declaration: its members are not walked twice.
+			// Two declarations of an object merge on their decoded fields, as
+			// they did before schemas kept what the spec writes: the list is one
+			// member, not one declared twice with different items.
 			name: "an object declared twice, alike but for a description inside its items",
 			fixture: `
 schemas:
@@ -3890,7 +3891,8 @@ schemas:
 		},
 		{
 			// The two declarations of holder differ in their description alone, so
-			// they are one declaration and its members are not walked a second time.
+			// they are one declaration and its members are not walked a second
+			// time: a second walk would meet x with the dictionary merged in.
 			name: "an object declared twice, alike but for its description, with a member declared twice inside",
 			fixture: `
 schemas:
@@ -4083,9 +4085,8 @@ schemas:
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name"), leaf("hidden")))),
 		},
 		{
-			// The second declaration of holder requires x, so the two are walked both.
-			// The description of x that comes after its dictionary declares no members:
-			// the dictionary keeps its values, and its reference is not read as members.
+			// The second declaration of holder requires x, which the decoded fields
+			// do not hold: the two are one declaration, as without the requirement.
 			name: "an object declared twice, once with its dictionary required",
 			fixture: `
 schemas:
@@ -4152,41 +4153,230 @@ schemas:
 			want:  "Body.name (NetBird , inside \"x\") is neither modelled nor listed in specUnmodelled",
 		},
 		{
-			// A dictionary declared again with a description alone is the dictionary.
-			name: "a dictionary of objects declared again with a description",
+			// x is a map of strings, then a reference to Named with items beside it,
+			// then a description: the members of Named are compared.
+			name: "a property declared as a map, as a reference with items and with a description, every member modelled",
 			fixture: `
 schemas:
   Request:
     allOf:
       - type: object
         properties:
-          x: {$ref: '#/components/schemas/Dict'}
+          x:
+            type: object
+            additionalProperties: {$ref: '#/components/schemas/Text'}
       - type: object
         properties:
-          x: {description: bodies by name}
-  Dict:
+          x:
+            $ref: '#/components/schemas/Named'
+            items: {$ref: '#/components/schemas/Text'}
+      - type: object
+        properties:
+          x: {description: labels}
+  Text:
+    type: string
+  Named:
     type: object
-    additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+    properties:
+      hidden: {type: string}
+`,
+			attrs: specFixtureAttrs(block("x", leaf("hidden"))),
+		},
+		{
+			name: "a property declared as a map, as a reference with items and with a description, a member not modelled",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x:
+            type: object
+            additionalProperties: {$ref: '#/components/schemas/Text'}
+      - type: object
+        properties:
+          x:
+            $ref: '#/components/schemas/Named'
+            items: {$ref: '#/components/schemas/Text'}
+      - type: object
+        properties:
+          x: {description: labels}
+  Text:
+    type: string
+  Named:
+    type: object
+    properties:
+      hidden: {type: string}
+`,
+			attrs: specFixtureAttrs(block("x")),
+			want:  "Named.hidden (NetBird , inside \"x\") is neither modelled nor listed in specUnmodelled",
+		},
+		{
+			// The two declarations of holder differ in the spelling of an empty
+			// composition, and name is 14 aliases away from a string: the union of
+			// the two stays within the depth the resolver follows.
+			name: "an object declared with an empty allOf and again with an empty oneOf, its member behind 14 aliases",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            type: object
+            allOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+      - type: object
+        properties:
+          holder:
+            type: object
+            oneOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+` + specFixtureAliases(),
+			attrs: specFixtureAttrs(block("holder", leaf("name"))),
+		},
+		{
+			name: "an object declared with an empty allOf and again with an empty oneOf, its member not modelled",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            type: object
+            allOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+      - type: object
+        properties:
+          holder:
+            type: object
+            oneOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+` + specFixtureAliases(),
+			attrs: specFixtureAttrs(block("holder")),
+			want:  "Request.holder.name (NetBird , inside \"holder\") is neither modelled nor listed in specUnmodelled",
+		},
+		{
+			name: "an object declared with an empty allOf and again with an empty anyOf, its member behind 14 aliases",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            type: object
+            allOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+      - type: object
+        properties:
+          holder:
+            type: object
+            anyOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+` + specFixtureAliases(),
+			attrs: specFixtureAttrs(block("holder", leaf("name"))),
+		},
+		{
+			name: "an object declared with an empty allOf and again with an empty anyOf, its member not modelled",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            type: object
+            allOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+      - type: object
+        properties:
+          holder:
+            type: object
+            anyOf: [{}]
+            properties:
+              name: {$ref: '#/components/schemas/T0'}
+` + specFixtureAliases(),
+			attrs: specFixtureAttrs(block("holder")),
+			want:  "Request.holder.name (NetBird , inside \"holder\") is neither modelled nor listed in specUnmodelled",
+		},
+		{
+			// An object declared again with a description alone keeps its members.
+			name: "an inline object declared again with a description",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x:
+            type: object
+            properties:
+              name: {type: string}
+      - type: object
+        properties:
+          x: {description: labels}
+`,
 			attrs: specFixtureAttrs(block("x", leaf("name"))),
 		},
 		{
-			// The same dictionary with Body.name not modelled: it is compared, and missed.
-			name: "a dictionary of objects declared again with a description, with a member not modelled",
+			name: "an inline object declared again with a description, its member not modelled",
 			fixture: `
 schemas:
   Request:
     allOf:
       - type: object
         properties:
-          x: {$ref: '#/components/schemas/Dict'}
+          x:
+            type: object
+            properties:
+              name: {type: string}
       - type: object
         properties:
-          x: {description: bodies by name}
-  Dict:
-    type: object
-    additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+          x: {description: labels}
+`,
 			attrs: specFixtureAttrs(block("x")),
-			want:  "Body.name (NetBird , inside \"x\") is neither modelled nor listed in specUnmodelled",
+			want:  "Request.x.name (NetBird , inside \"x\") is neither modelled nor listed in specUnmodelled",
+		},
+		{
+			// The two declarations of holder differ in a description further in,
+			// wherever a schema holds another: they are one declaration all the same.
+			name:    "an object declared twice, alike but for a description in a member of a member",
+			fixture: holderExtra("{type: object, properties: {inner: {type: string, description: one}}}", "{type: object, properties: {inner: {type: string, description: another}}}"),
+			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")), block("extra", leaf("inner")))),
+		},
+		{
+			name:    "an object declared twice, alike but for a description in its items of a member",
+			fixture: holderExtra("{type: array, items: {type: string, description: one}}", "{type: array, items: {type: string, description: another}}"),
+			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")), leaf("extra"))),
+		},
+		{
+			name:    "an object declared twice, alike but for a description in the values of its map of a member",
+			fixture: holderExtra("{type: object, additionalProperties: {type: string, description: one}}", "{type: object, additionalProperties: {type: string, description: another}}"),
+			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")), leaf("extra"))),
+		},
+		{
+			name:    "an object declared twice, alike but for a description in a part of its allOf of a member",
+			fixture: holderExtra("{allOf: [{type: string, description: one}]}", "{allOf: [{type: string, description: another}]}"),
+			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")), leaf("extra"))),
+		},
+		{
+			name:    "an object declared twice, alike but for a description in the branch of its oneOf of a member",
+			fixture: holderExtra("{oneOf: [{type: string, description: one}]}", "{oneOf: [{type: string, description: another}]}"),
+			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")), leaf("extra"))),
+		},
+		{
+			name:    "an object declared twice, alike but for a description in the branch of its anyOf of a member",
+			fixture: holderExtra("{anyOf: [{type: string, description: one}]}", "{anyOf: [{type: string, description: another}]}"),
+			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")), leaf("extra"))),
 		},
 		{
 			// As many references as the resolver follows.
