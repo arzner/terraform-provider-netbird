@@ -717,13 +717,16 @@ func (s openAPISpec) declares(d schemaDoc, depth int) bool {
 // hides what it asserts.
 var specAnnotations = []string{"description", "title", "example", "examples", "deprecated", "externalDocs"}
 
-// unannotated returns a schema as the spec writes it, without its
-// annotations. A schema is found where the comparison follows one: in items,
-// in the values of a map, in the parts of a composition and in the members
-// under properties. The names under properties are members and stay, also
-// one that is spelled like an annotation; so does everything under any other
-// key, an enum value or a default with a description in it included.
-func unannotated(written any) any {
+// normalised returns a schema in the form two schemas are compared in: as the
+// spec writes it, without its annotations, and with a oneOf or anyOf of one
+// branch written as the allOf part the resolver reads it as (see
+// alternativesAsParts); several branches are a choice and stay. Both hold
+// wherever the comparison follows a schema: at the node itself, in items, in
+// the values of a map, in the parts of a composition and in the members under
+// properties. The names under properties are members and stay, also one that
+// is spelled like an annotation; so does everything under any other key, an
+// enum value or a default with a description in it included.
+func normalised(written any) any {
 	m, ok := written.(map[string]any)
 	if !ok {
 		return written
@@ -732,12 +735,12 @@ func unannotated(written any) any {
 	for key, value := range m {
 		switch key {
 		case "items", "additionalProperties":
-			out[key] = unannotated(value)
+			out[key] = normalised(value)
 		case "allOf", "oneOf", "anyOf":
 			if parts, ok := value.([]any); ok {
 				bare := make([]any, len(parts))
 				for i, part := range parts {
-					bare[i] = unannotated(part)
+					bare[i] = normalised(part)
 				}
 				value = bare
 			}
@@ -746,7 +749,7 @@ func unannotated(written any) any {
 			if members, ok := value.(map[string]any); ok {
 				bare := make(map[string]any, len(members))
 				for name, member := range members {
-					bare[name] = unannotated(member)
+					bare[name] = normalised(member)
 				}
 				value = bare
 			}
@@ -756,6 +759,15 @@ func unannotated(written any) any {
 				out[key] = value
 			}
 		}
+	}
+	for _, key := range []string{"oneOf", "anyOf"} {
+		branch, _ := out[key].([]any)
+		parts, isList := out["allOf"].([]any)
+		if _, composed := out["allOf"]; len(branch) != 1 || composed && !isList {
+			continue
+		}
+		out["allOf"] = append(parts, branch[0])
+		delete(out, key)
 	}
 	return out
 }
@@ -769,29 +781,19 @@ func pureRef(written any) (string, bool) {
 	return ref, ok && isRef && len(m) == 1
 }
 
-// standsFor returns the component a schema without its annotations is
-// another spelling of: a pure reference, or a composition of exactly one pure
-// reference among parts that are empty, with nothing beside the composition.
-// The parts are those of allOf and, as in alternativesAsParts, the one branch
-// of a oneOf or anyOf; several branches are a choice and stand for nothing.
-// The reference is followed through components that are pure references as
-// the spec writes them, and through nothing else. All of it is read from what
-// the spec writes: the decoded fields leave keys out, and a part that is no
-// schema altogether.
+// standsFor returns the component a normalised schema is another spelling
+// of: a pure reference, or an allOf of exactly one pure reference among parts
+// that are empty, with nothing beside the allOf. The reference is followed
+// through components that are pure references as the spec writes them, and
+// through nothing else. All of it is read from what the spec writes: the
+// decoded fields leave keys out, and a part that is no schema altogether.
 func (s openAPISpec) standsFor(written any) (string, bool) {
 	ref, found := pureRef(written)
 	if !found {
-		m, ok := written.(map[string]any)
-		if !ok || len(m) == 0 {
+		m, _ := written.(map[string]any)
+		parts, composed := m["allOf"].([]any)
+		if !composed || len(m) != 1 {
 			return "", false
-		}
-		var parts []any
-		for key, value := range m {
-			list, isList := value.([]any)
-			if !isList || key != "allOf" && (key != "oneOf" && key != "anyOf" || len(list) != 1) {
-				return "", false
-			}
-			parts = append(parts, list...)
 		}
 		for _, part := range parts {
 			if r, ok := pureRef(part); ok && !found {
@@ -815,21 +817,35 @@ func (s openAPISpec) standsFor(written any) (string, bool) {
 	return name, true
 }
 
-// sameSchema reports whether two schemas are certainly one: without their
-// annotations, both stand for the same component, or the spec writes them
-// alike, key for key. Schemas that mean the same and are written otherwise
-// count as different, on purpose: a difference that is none stops the check
-// where it can be seen, and an equivalence that is none hides a member.
+// sameSchema reports whether two schemas are certainly one: normalised, both
+// stand for the same component, or the spec writes them alike, key for key.
+// Schemas that mean the same and are written otherwise count as different, on
+// purpose: a difference that is none stops the check where it can be seen,
+// and an equivalence that is none hides a member.
 func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
 	if a.written == nil || b.written == nil {
 		return false
 	}
-	first, second := unannotated(a.written), unannotated(b.written)
+	first, second := normalised(a.written), normalised(b.written)
 	if component, ok := s.standsFor(first); ok {
 		other, ok := s.standsFor(second)
 		return ok && component == other
 	}
 	return reflect.DeepEqual(first, second)
+}
+
+// declaredAlike reports whether two declarations of a property's members are
+// one declaration made twice, so that the merge keeps one of them instead of
+// walking both: the spec writes them alike once normalised, or, for the
+// schemas the merge builds itself (a reference to the property's component,
+// an earlier union), they are built alike. Declarations that differ in an
+// annotation alone are alike; any other difference, a requirement included,
+// makes them two, and the members of both are compared.
+func declaredAlike(a, b schemaDoc) bool {
+	if a.written == nil || b.written == nil {
+		return reflect.DeepEqual(a, b)
+	}
+	return reflect.DeepEqual(normalised(a.written), normalised(b.written))
 }
 
 // redeclared refuses two declarations of one property that merging would not
@@ -1050,7 +1066,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				}
 				// Both parts may define members (inline or by reference): keep
 				// the union of the two.
-				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a, b) {
+				if a, b := prev.members(), prop.members(); a != nil && b != nil && !declaredAlike(*a, *b) {
 					prop.inline = &schemaDoc{AllOf: []schemaDoc{*a, *b}}
 				} else if prop.inline == nil {
 					prop.inline = prev.inline
@@ -1933,6 +1949,14 @@ schemas:
 // and returns its findings.
 func specFixtureCheck(t *testing.T, fixture, schema string, attrs map[string]attrInfo, readOnly bool) []string {
 	t.Helper()
+	return specFixtureCheckFlattened(t, fixture, schema, nil, attrs, readOnly)
+}
+
+// specFixtureCheckFlattened is specFixtureCheck for a request schema with
+// flattened properties: flatten maps each to the schema it refers to, which
+// the fixture resource lists as checked too.
+func specFixtureCheckFlattened(t *testing.T, fixture, schema string, flatten map[string]string, attrs map[string]attrInfo, readOnly bool) []string {
+	t.Helper()
 	var doc struct {
 		Schemas map[string]schemaDoc `yaml:"schemas"`
 	}
@@ -1941,9 +1965,23 @@ func specFixtureCheck(t *testing.T, fixture, schema string, attrs map[string]att
 	}
 	rec := &specRecorder{}
 	walk := &specWalk{t: rec, spec: openAPISpec{schemas: doc.Schemas}, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}}
-	rm := specResource{typeName: "test", schemas: []specSchema{{schema: schema}}}
+	rm := specResource{typeName: "test", schemas: []specSchema{{schema: schema, flatten: flatten}}}
+	for _, child := range flatten {
+		rm.schemas = append(rm.schemas, specSchema{schema: child})
+	}
 	walk.checkRequest(rm, rm.schemas[0], attrs, map[string]string{}, readOnly)
 	return rec.errs
+}
+
+// specFixtureSiblings is a fixture whose Request declares holder in n allOf
+// parts, alike but for the description.
+func specFixtureSiblings(n int) string {
+	var b strings.Builder
+	b.WriteString("\nschemas:\n  Request:\n    allOf:\n")
+	for i := range n {
+		fmt.Fprintf(&b, "      - type: object\n        properties:\n          holder: {type: object, description: declaration %d, properties: {name: {type: string}}}\n", i+1)
+	}
+	return b.String()
 }
 
 // specFixtureChain is a fixture whose Request reaches Body through n
@@ -3102,6 +3140,56 @@ schemas:
 			want:  []string{"schema Request.holder.inner ", "list: ", "item schemas"},
 		},
 		{
+			// The one branch joins the parts of the allOf and does not replace
+			// them: the part that requires hidden still tells the two apart.
+			name: "a property declared twice, the second time with a requirement in an allOf part beside the items' oneOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - required: [hidden]
+              oneOf:
+                - $ref: '#/components/schemas/Body'` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
+			// The one branch joins the parts of the allOf and does not replace
+			// them: the part that requires hidden still tells the two apart.
+			name: "a property declared twice, the second time with a requirement in an allOf part beside the items' anyOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items:
+              allOf:
+                - required: [hidden]
+              anyOf:
+                - $ref: '#/components/schemas/Body'` + body,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+			want:  []string{"Request.bodies", "item schemas"},
+		},
+		{
 			// One reference more than the resolver follows.
 			name:    "a request schema behind 17 references",
 			fixture: specFixtureChain(17),
@@ -3153,6 +3241,7 @@ func Test_specCheck_followsNeighbours(t *testing.T) {
 		fixture   string
 		schema    string
 		readOnly  bool
+		flatten   map[string]string
 		attrs     map[string]attrInfo
 		projected map[string]string
 		// want is part of the one finding expected; empty when there is none.
@@ -3488,9 +3577,8 @@ schemas:
 			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
 		},
 		{
-			// The two declarations of holder are written differently, so their
-			// members are the union of both and list is declared twice; its item
-			// schemas differ in an annotation alone and are one.
+			// The two declarations of holder differ in an annotation alone, so
+			// they are one declaration: its members are not walked twice.
 			name: "an object declared twice, alike but for a description inside its items",
 			fixture: `
 schemas:
@@ -3753,6 +3841,155 @@ schemas:
 			want:  "Holder.child: refers to Missing, which is not in the spec",
 		},
 		{
+			// The two declarations of holder differ in their description alone, so
+			// they are one declaration and its members are not walked a second time.
+			name: "an object declared twice, alike but for its description, with a member declared twice inside",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            description: a holder
+            allOf:
+              - type: object
+                properties:
+                  x: {description: bodies by name}
+              - type: object
+                properties:
+                  x: {$ref: '#/components/schemas/Dict'}
+      - type: object
+        properties:
+          holder:
+            description: the same holder
+            allOf:
+              - type: object
+                properties:
+                  x: {description: bodies by name}
+              - type: object
+                properties:
+                  x: {$ref: '#/components/schemas/Dict'}
+  Dict:
+    type: object
+    additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(block("holder", block("x", leaf("name")))),
+		},
+		{
+			// The same object with Body.name not modelled: it is compared, and missed.
+			name: "an object declared twice, alike but for its description, with a member of its dictionary not modelled",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder:
+            description: a holder
+            allOf:
+              - type: object
+                properties:
+                  x: {description: bodies by name}
+              - type: object
+                properties:
+                  x: {$ref: '#/components/schemas/Dict'}
+      - type: object
+        properties:
+          holder:
+            description: the same holder
+            allOf:
+              - type: object
+                properties:
+                  x: {description: bodies by name}
+              - type: object
+                properties:
+                  x: {$ref: '#/components/schemas/Dict'}
+  Dict:
+    type: object
+    additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
+			attrs: specFixtureAttrs(block("holder", block("x"))),
+			want:  "Body.name (NetBird , inside \"x\") is neither modelled nor listed in specUnmodelled",
+		},
+		{
+			// However often it is declared, an object that differs in its description
+			// alone is no deeper than one declared once.
+			name:    "an object declared 17 times, alike but for its description",
+			fixture: specFixtureSiblings(17),
+			attrs:   specFixtureAttrs(block("holder", leaf("name"))),
+		},
+		{
+			// One branch is no choice, around an inline object as around a reference.
+			name: "a property declared twice with the same inline items in the only part of allOf and of oneOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {allOf: [{type: object, properties: {name: {type: string}}}]}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {oneOf: [{type: object, properties: {name: {type: string}}}]}`,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			name: "a property declared twice with the same inline items in the only part of oneOf and of anyOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {oneOf: [{type: object, properties: {name: {type: string}}}]}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {anyOf: [{type: object, properties: {name: {type: string}}}]}`,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			name: "a property declared twice with the same inline items in the only part of anyOf and of allOf",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {anyOf: [{type: object, properties: {name: {type: string}}}]}
+      - type: object
+        properties:
+          bodies:
+            type: array
+            items: {allOf: [{type: object, properties: {name: {type: string}}}]}`,
+			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
+		},
+		{
+			// Two declarations that are the same are one: x keeps its reference and
+			// gets no members of its own beside it.
+			name: "a flattened property declared twice with the same reference",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Body'}
+      - type: object
+        properties:
+          x: {$ref: '#/components/schemas/Body'}` + body,
+			flatten: map[string]string{"x": "Body"},
+			attrs:   specFixtureAttrs(leaf("name")),
+		},
+		{
 			// As many references as the resolver follows.
 			name:    "a request schema behind 16 references",
 			fixture: specFixtureChain(16),
@@ -3769,7 +4006,7 @@ schemas:
 			if schema == "" {
 				schema = "Request"
 			}
-			errs := specFixtureCheck(t, tt.fixture, schema, tt.attrs, tt.readOnly)
+			errs := specFixtureCheckFlattened(t, tt.fixture, schema, tt.flatten, tt.attrs, tt.readOnly)
 			switch {
 			case tt.want == "" && len(errs) != 0:
 				t.Errorf("expected no finding, found %v", errs)
@@ -3919,9 +4156,10 @@ schemas:
 
 // Test_specSameSchema holds the cases of sameSchema that no fixture reaches,
 // because the resolver refuses the schema before two declarations of it are
-// compared: a oneOf or anyOf of several branches stands for nothing, also
-// when all but one of them only annotate, and schemas that were not read
-// from a spec are never the same.
+// compared: a oneOf or anyOf of several branches is a choice and no allOf,
+// also when all but one of the branches only annotate, and schemas that were
+// not read from a spec are never the same. The spellings of one branch are
+// here as their controls.
 func Test_specSameSchema(t *testing.T) {
 	const fixture = `
 schemas:
@@ -3934,6 +4172,12 @@ schemas:
   AnyOf: {anyOf: [{$ref: '#/components/schemas/Body'}]}
   OneOfTwo: {oneOf: [{$ref: '#/components/schemas/Body'}, {description: a body}]}
   AnyOfTwo: {anyOf: [{$ref: '#/components/schemas/Body'}, {description: a body}]}
+  InlineAllOf: {allOf: [{properties: {name: {type: string}}}]}
+  InlineOneOf: {oneOf: [{properties: {name: {type: string}}}]}
+  InlineAnyOf: {anyOf: [{properties: {name: {type: string}}}]}
+  InlineAllOfTwo: {allOf: [{properties: {name: {type: string}}}, {properties: {more: {type: string}}}]}
+  InlineOneOfTwo: {oneOf: [{properties: {name: {type: string}}}, {properties: {more: {type: string}}}]}
+  InlineAnyOfTwo: {anyOf: [{properties: {name: {type: string}}}, {properties: {more: {type: string}}}]}
 `
 	var doc struct {
 		Schemas map[string]schemaDoc `yaml:"schemas"`
@@ -3942,10 +4186,26 @@ schemas:
 		t.Fatal(err)
 	}
 	s := openAPISpec{schemas: doc.Schemas}
-	for name, want := range map[string]bool{"Ref": true, "OneOf": true, "AnyOf": true, "OneOfTwo": false, "AnyOfTwo": false} {
-		for _, pair := range [][2]string{{"Ref", name}, {name, "Ref"}} {
-			if got := s.sameSchema(s.schemas[pair[0]], s.schemas[pair[1]]); got != want {
-				t.Errorf("%s and %s: expected the same schema: %t, found %t", pair[0], pair[1], want, got)
+	for _, tt := range []struct {
+		a, b string
+		want bool
+	}{
+		{"Ref", "Ref", true},
+		{"Ref", "OneOf", true},
+		{"Ref", "AnyOf", true},
+		{"OneOf", "AnyOf", true},
+		{"Ref", "OneOfTwo", false},
+		{"Ref", "AnyOfTwo", false},
+		{"InlineAllOf", "InlineOneOf", true},
+		{"InlineAllOf", "InlineAnyOf", true},
+		{"InlineOneOf", "InlineAnyOf", true},
+		{"InlineAllOfTwo", "InlineOneOfTwo", false},
+		{"InlineAllOfTwo", "InlineAnyOfTwo", false},
+		{"InlineOneOfTwo", "InlineAnyOfTwo", false},
+	} {
+		for _, pair := range [][2]string{{tt.a, tt.b}, {tt.b, tt.a}} {
+			if got := s.sameSchema(s.schemas[pair[0]], s.schemas[pair[1]]); got != tt.want {
+				t.Errorf("%s and %s: expected the same schema: %t, found %t", pair[0], pair[1], tt.want, got)
 			}
 		}
 	}
