@@ -832,36 +832,6 @@ func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
 	return reflect.DeepEqual(first, second)
 }
 
-// decoded returns the schema without what the spec writes beyond the decoded
-// fields, for comparisons that are about the fields alone.
-func (d schemaDoc) decoded() schemaDoc {
-	d.written = nil
-	for _, parts := range []*[]schemaDoc{&d.AllOf, &d.OneOf, &d.AnyOf} {
-		if *parts == nil {
-			continue
-		}
-		out := make([]schemaDoc, len(*parts))
-		for i, part := range *parts {
-			out[i] = part.decoded()
-		}
-		*parts = out
-	}
-	if d.Properties != nil {
-		out := make(map[string]schemaDoc, len(d.Properties))
-		for name, member := range d.Properties {
-			out[name] = member.decoded()
-		}
-		d.Properties = out
-	}
-	for _, sub := range []**schemaDoc{&d.Items, &d.AdditionalProperties} {
-		if *sub != nil {
-			v := (*sub).decoded()
-			*sub = &v
-		}
-	}
-	return d
-}
-
 // redeclared refuses two declarations of one property that merging would not
 // keep apart. Different item schemas (see sameSchema): the union of their
 // members would take the read-only flag of either for all of them, also when
@@ -1080,7 +1050,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				}
 				// Both parts may define members (inline or by reference): keep
 				// the union of the two.
-				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a.decoded(), b.decoded()) {
+				if a, b := prev.members(), prop.members(); a != nil && b != nil && !reflect.DeepEqual(a, b) {
 					prop.inline = &schemaDoc{AllOf: []schemaDoc{*a, *b}}
 				} else if prop.inline == nil {
 					prop.inline = prev.inline
@@ -3068,6 +3038,70 @@ schemas:
 			want:  []string{"Request.labels", "a map with named members"},
 		},
 		{
+			// The items of holder.list require hidden in the second declaration of
+			// holder, and hidden is modelled nowhere. The two declarations of holder are
+			// told apart as the spec writes them, so those of list are compared too.
+			name: "an object declared twice, the second time with list items that require another member",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}
+      - type: object
+        properties:
+          holder: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}`,
+			attrs: specFixtureAttrs(block("holder", block("list", leaf("name")))),
+			want:  []string{"schema Request.holder ", "list: ", "item schemas"},
+		},
+		{
+			name: "an object declared twice, the first time with list items that require another member",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}
+      - type: object
+        properties:
+          holder: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}`,
+			attrs: specFixtureAttrs(block("holder", block("list", leaf("name")))),
+			want:  []string{"schema Request.holder ", "list: ", "item schemas"},
+		},
+		{
+			// The same one object further in.
+			name: "an object declared twice, the second time with list items two levels in that require another member",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}}}
+      - type: object
+        properties:
+          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}}}`,
+			attrs: specFixtureAttrs(block("holder", block("inner", block("list", leaf("name"))))),
+			want:  []string{"schema Request.holder.inner ", "list: ", "item schemas"},
+		},
+		{
+			name: "an object declared twice, the first time with list items two levels in that require another member",
+			fixture: `
+schemas:
+  Request:
+    allOf:
+      - type: object
+        properties:
+          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, required: [hidden], properties: {name: {type: string}}}}}}}}
+      - type: object
+        properties:
+          holder: {type: object, properties: {inner: {type: object, properties: {list: {type: array, items: {type: object, properties: {name: {type: string}}}}}}}}`,
+			attrs: specFixtureAttrs(block("holder", block("inner", block("list", leaf("name"))))),
+			want:  []string{"schema Request.holder.inner ", "list: ", "item schemas"},
+		},
+		{
 			// One reference more than the resolver follows.
 			name:    "a request schema behind 17 references",
 			fixture: specFixtureChain(17),
@@ -3454,9 +3488,9 @@ schemas:
 			attrs: specFixtureAttrs(block("bodies", leaf("name"))),
 		},
 		{
-			// Two declarations of an object merge on their decoded fields, as
-			// they did before schemas kept what the spec writes: the list is one
-			// member, not one declared twice with different items.
+			// The two declarations of holder are written differently, so their
+			// members are the union of both and list is declared twice; its item
+			// schemas differ in an annotation alone and are one.
 			name: "an object declared twice, alike but for a description inside its items",
 			fixture: `
 schemas:
