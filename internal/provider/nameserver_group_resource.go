@@ -127,7 +127,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 					},
 				},
 				Required:   true,
-				Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeBetween(1, 3)},
+				Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Nameserver group status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
