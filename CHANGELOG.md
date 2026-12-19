@@ -8,6 +8,12 @@ it is based on.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+Based on upstream `4aa1f36` (v0.0.11 plus [#263](https://github.com/netbirdio/terraform-provider-netbird/pull/263)),
+built against NetBird v0.85.0 (tested against NetBird v0.85.0 and v0.84.1) and tested with
+Terraform 1.14 to 1.17 and OpenTofu 1.12 to 1.13.
+
 ### Added
 
 - Provider: when it is configured, the provider asks the Management API for the token's account
@@ -437,5 +443,6 @@ to 1.13.
   `resources` keeps the attached ones instead of detaching them (#5; upstream [#104](https://github.com/netbirdio/terraform-provider-netbird/issues/104), [#150](https://github.com/netbirdio/terraform-provider-netbird/issues/150),
   fix [#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) by Andreas Wapf).
 
-[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/arzner/terraform-provider-netbird/releases/tag/v0.1.0

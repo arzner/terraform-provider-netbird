@@ -83,7 +83,7 @@ terraform {
   required_providers {
     netbird = {
       source  = "arzner/netbird"
-      version = "~> 0.1"
+      version = "~> 0.2"
     }
   }
 }
@@ -103,7 +103,7 @@ and [`netbird_users`](./docs/data-sources/users.md) data sources.
   through a filesystem mirror. Verify the release first (below), then put the
   archive for your platform, unchanged, into
   `<mirror>/registry.terraform.io/arzner/netbird/` (for example
-  `terraform-provider-netbird_0.1.0_linux_amd64.zip`) and point the CLI at it in
+  `terraform-provider-netbird_0.2.0_linux_amd64.zip`) and point the CLI at it in
   `~/.terraformrc`:
 
   ```hcl
@@ -137,7 +137,7 @@ may work but are not promised.
 
 | Provider | Tested with NetBird | Supported NetBird |
 | --- | --- | --- |
-| Unreleased (`main`) | v0.85.0, v0.84.1 | 0.85, 0.84 |
+| 0.2.x | v0.85.0, v0.84.1 | 0.85, 0.84 |
 | 0.1.x | v0.83.2, v0.82.1 | 0.83, 0.82 |
 
 A new NetBird release is adopted by bumping the dependency, which runs the
