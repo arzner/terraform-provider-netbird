@@ -8,7 +8,7 @@ it is based on.
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-18
+## [0.2.0] - 2026-12-19
 
 Based on upstream `4aa1f36` (v0.0.11 plus [#263](https://github.com/netbirdio/terraform-provider-netbird/pull/263)),
 built against NetBird v0.85.0 (tested against NetBird v0.85.0 and v0.84.1) and tested with
