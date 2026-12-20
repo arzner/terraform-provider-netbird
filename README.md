@@ -198,8 +198,8 @@ attribute, and its documentation says which of three it is:
   proxy targets, which are matched by position): the plan shows the default,
   and the apply writes it, also over a value set outside Terraform.
 - **Cleared** (optional only): the plan shows it empty, and the apply sends
-  it empty, so a value set outside Terraform is removed (a route's
-  `access_control_groups`, say).
+  it empty, so a value set outside Terraform is removed (a policy rule's
+  `description`, say).
 
 A few left-out attributes are the server's to decide and plan as known
 after apply on an update (for example the settings of `netbird_scim`, a
