@@ -225,11 +225,19 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 	first, second, third, fourth := newRPSecrets("one"), newRPSecrets("two"), newRPSecrets("three"), newRPSecrets("four")
 	every := append(append(append(first.all(), second.all()...), third.all()...), fourth.all()...)
 	hashes := map[string]string{}
-	var id, replacedID string
+	var id, firstID, replacedID string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		// By ID: the service is renamed, and the replacement has another ID.
+		CheckDestroy: func(s *terraform.State) error {
+			for _, gone := range []*string{&firstID, &replacedID} {
+				if err := testCheckGone(testClient().ReverseProxyServices.Get, gone)(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 		Steps: []resource.TestStep{
 			{
 				Config:           base.String(),
@@ -237,6 +245,7 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{testPlanLacks(first.all()...)}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(address, &id),
+					testRecordID(address, &firstID),
 					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password"),
 					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password_wo"),
 					resource.TestCheckResourceAttr(address, "auth.password_auth.password_wo_version", "1"),
@@ -441,7 +450,7 @@ resource "netbird_reverse_proxy_service" %q {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
 		Steps: []resource.TestStep{
 			{
 				Config: stored,
