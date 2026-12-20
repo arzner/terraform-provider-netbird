@@ -96,7 +96,7 @@ An import takes ` + "`expires_in`" + ` from the token's creation and expiry time
 			"last_used": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Last usage time",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"token": schema.StringAttribute{
 				Computed:            true,
