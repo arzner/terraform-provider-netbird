@@ -6,7 +6,11 @@ resource "netbird_agent_network_provider" "openai" {
   provider_id  = "openai_api"
   name         = "OpenAI Production"
   upstream_url = "https://api.openai.com"
-  api_key      = var.openai_api_key
+
+  # Write-only: sent to NetBird, never stored in the state. Change the version
+  # to send a new key; changing the key alone plans nothing.
+  api_key_wo         = var.openai_api_key
+  api_key_wo_version = 1
 
   depends_on = [netbird_agent_network_settings.main]
 

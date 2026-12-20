@@ -16,6 +16,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Write-only secrets: `netbird_identity_provider.client_secret_wo` and
+  `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
+  plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
+  when its `*_wo_version` changes, since the provider cannot see a changed value. One of the
+  stored attribute (`client_secret`, `api_key`, now optional) and its write-only variant is
+  required, not both. To migrate, replace the stored attribute with the write-only one and set
+  the version: the next apply updates in place, sends the secret and removes the old value from
+  the state (#67).
 - `netbird_reverse_proxy_token`: create and revoke the account-scoped access tokens that
   self-hosted proxies register with. The API cannot change a token, so `name` and `expires_in`
   replace it and destroy revokes it; a token revoked elsewhere is planned anew. `token` is
