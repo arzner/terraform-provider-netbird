@@ -394,9 +394,14 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 		Private:            match.Private,
 		AccessGroups:       match.AccessGroups,
 		Targets:            match.Targets,
-		Auth:               match.Auth,
 		AccessRestrictions: match.AccessRestrictions,
 		Terminated:         match.Terminated,
+	}
+	// The resource's auth has write-only attributes the data source lacks.
+	auth, authDiags := withoutWriteOnlyAttrs(match.Auth)
+	resp.Diagnostics.Append(authDiags...)
+	if obj, ok := auth.(types.Object); ok {
+		result.Auth = obj
 	}
 	// The full meta, read now: status and certificate_issued_at change as
 	// the proxy reports, so the resource leaves them out.

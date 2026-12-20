@@ -39,17 +39,34 @@ func (p hostPlanner) headerAuth(header, value string) tftypes.Value {
 	listType, _ := p.authType.AttributeTypes["header_auths"].(tftypes.List)
 	objType, _ := listType.ElementType.(tftypes.Object)
 	return tftypes.NewValue(listType, []tftypes.Value{tftypes.NewValue(objType, map[string]tftypes.Value{
-		"enabled": tftypes.NewValue(tftypes.Bool, true),
-		"header":  tftypes.NewValue(tftypes.String, header),
-		"value":   tftypes.NewValue(tftypes.String, value),
+		"enabled":          tftypes.NewValue(tftypes.Bool, true),
+		"header":           tftypes.NewValue(tftypes.String, header),
+		"value":            tftypes.NewValue(tftypes.String, value),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
+	})})
+}
+
+// headerAuthWo is headerAuth with a write-only value.
+func (p hostPlanner) headerAuthWo(header, value string) tftypes.Value {
+	listType, _ := p.authType.AttributeTypes["header_auths"].(tftypes.List)
+	objType, _ := listType.ElementType.(tftypes.Object)
+	return tftypes.NewValue(listType, []tftypes.Value{tftypes.NewValue(objType, map[string]tftypes.Value{
+		"enabled":          tftypes.NewValue(tftypes.Bool, true),
+		"header":           tftypes.NewValue(tftypes.String, header),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, value),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
 	})})
 }
 
 func (p hostPlanner) passwordAuth() tftypes.Value {
 	objType, _ := p.authType.AttributeTypes["password_auth"].(tftypes.Object)
 	return tftypes.NewValue(objType, map[string]tftypes.Value{
-		"enabled":  tftypes.NewValue(tftypes.Bool, true),
-		"password": tftypes.NewValue(tftypes.String, "s3cr3t-pass"),
+		"enabled":             tftypes.NewValue(tftypes.Bool, true),
+		"password":            tftypes.NewValue(tftypes.String, "s3cr3t-pass"),
+		"password_wo":         tftypes.NewValue(tftypes.String, nil),
+		"password_wo_version": tftypes.NewValue(tftypes.Number, nil),
 	})
 }
 
@@ -113,6 +130,10 @@ func serverRules() []serverRule {
 		{rule: "header auth value at most 4096 bytes", source: "service.go:1316", check: "ValidateConfig: headerAuthProblems",
 			probe: func(p hostPlanner) tftypes.Value {
 				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuth("X-Token", strings.Repeat("v", 4097)))
+			}},
+		{rule: "header auth value_wo at most 4096 bytes", source: "service.go:1316", check: "ValidateConfig: headerAuthProblems",
+			probe: func(p hostPlanner) tftypes.Value {
+				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuthWo("X-Token", strings.Repeat("v", 4097)))
 			}},
 		{rule: "header auth value required on create", source: "manager/manager.go:311", check: "ModifyPlan: headerAuthValueMissing",
 			probe: func(p hostPlanner) tftypes.Value {
@@ -358,4 +379,24 @@ func Test_reverseProxyService_serverRulesRefusedAtPlan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withoutWriteOnly nulls every attribute whose name ends in _wo, as
+// Terraform does in a proposed state.
+func withoutWriteOnly(t *testing.T, v tftypes.Value) tftypes.Value {
+	t.Helper()
+	out, err := tftypes.Transform(v, func(p *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+		steps := p.Steps()
+		if len(steps) == 0 {
+			return v, nil
+		}
+		if name, ok := steps[len(steps)-1].(tftypes.AttributeName); ok && strings.HasSuffix(string(name), "_wo") {
+			return tftypes.NewValue(v.Type(), nil), nil
+		}
+		return v, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

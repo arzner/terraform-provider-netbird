@@ -182,9 +182,11 @@ func headerAuthProblems(auth types.Object) diag.Diagnostics {
 					fmt.Sprintf("NetBird refuses this header auth: %s.", problem))
 			}
 		}
-		if value, ok := attrs["value"].(types.String); ok && !value.IsNull() && !value.IsUnknown() && len(value.ValueString()) > maxCustomHeaderValLen {
-			diags.AddAttributeError(at.AtName("value"), "Header auth not usable",
-				fmt.Sprintf("NetBird refuses a header auth value longer than %d bytes.", maxCustomHeaderValLen))
+		for _, name := range []string{"value", "value_wo"} {
+			if value, ok := attrs[name].(types.String); ok && !value.IsNull() && !value.IsUnknown() && len(value.ValueString()) > maxCustomHeaderValLen {
+				diags.AddAttributeError(at.AtName(name), "Header auth not usable",
+					fmt.Sprintf("NetBird refuses a header auth value longer than %d bytes.", maxCustomHeaderValLen))
+			}
 		}
 	}
 	return diags

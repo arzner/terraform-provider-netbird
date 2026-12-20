@@ -292,9 +292,10 @@ func (p hostPlanner) plan(prior, config tftypes.Value) []*tfprotov6.Diagnostic {
 		return &d
 	}
 	resp, err := p.server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
-		TypeName:         "netbird_reverse_proxy_service",
-		PriorState:       dynamic(prior),
-		ProposedNewState: dynamic(p.proposed(prior, config)),
+		TypeName:   "netbird_reverse_proxy_service",
+		PriorState: dynamic(prior),
+		// Terraform proposes write-only attributes as null.
+		ProposedNewState: dynamic(withoutWriteOnly(p.t, p.proposed(prior, config))),
 		Config:           dynamic(config),
 	})
 	if err != nil {

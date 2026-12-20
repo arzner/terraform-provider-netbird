@@ -19,12 +19,54 @@ import (
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
-// writeOnlySecrets lists every write-only attribute of a resource with the
-// stored attribute it is the write-only variant of. Both send the same
-// request member, the stored attribute's, which Test_SpecConformance checks.
+// writeOnlySecrets lists every write-only attribute of a resource, by its
+// path of attribute names (a nested one as "auth.password_auth.password_wo"),
+// with the stored attribute next to it that it is the write-only variant of.
+// Both send the same request member, the stored attribute's, which
+// Test_SpecConformance checks.
 var writeOnlySecrets = map[string]map[string]string{
 	"netbird_identity_provider":      {"client_secret_wo": "client_secret"},
 	"netbird_agent_network_provider": {"api_key_wo": "api_key"},
+	"netbird_reverse_proxy_service": {
+		"auth.password_auth.password_wo": "password",
+		"auth.pin_auth.pin_wo":           "pin",
+		"auth.header_auths.value_wo":     "value",
+	},
+}
+
+// storedAllowsBlank lists stored attributes that predate their write-only
+// variant and keep accepting "": left out or "", the reverse proxy
+// service's password and pin keep the one NetBird has, as documented, and
+// refusing "" now would break configurations that use it.
+var storedAllowsBlank = map[string]bool{
+	"netbird_reverse_proxy_service.auth.password_auth.password": true,
+	"netbird_reverse_proxy_service.auth.pin_auth.pin":           true,
+	"netbird_reverse_proxy_service.auth.header_auths.value":     true,
+}
+
+// schemaAttributes returns every attribute of a resource schema by its path
+// of attribute names, nested ones included, with the attributes next to it.
+func schemaAttributes(attrs map[string]rschema.Attribute, prefix string, out map[string]attributeAt) {
+	for name, a := range attrs {
+		p := prefix + name
+		out[p] = attributeAt{attr: a, siblings: attrs, prefix: prefix}
+		switch n := a.(type) {
+		case rschema.SingleNestedAttribute:
+			schemaAttributes(n.Attributes, p+".", out)
+		case rschema.ListNestedAttribute:
+			schemaAttributes(n.NestedObject.Attributes, p+".", out)
+		case rschema.SetNestedAttribute:
+			schemaAttributes(n.NestedObject.Attributes, p+".", out)
+		case rschema.MapNestedAttribute:
+			schemaAttributes(n.NestedObject.Attributes, p+".", out)
+		}
+	}
+}
+
+type attributeAt struct {
+	attr     rschema.Attribute
+	siblings map[string]rschema.Attribute
+	prefix   string
 }
 
 // Test_writeOnlySecrets checks the write-only attributes against
@@ -42,7 +84,10 @@ func Test_writeOnlySecrets(t *testing.T) {
 		r.Metadata(ctx, resource.MetadataRequest{ProviderTypeName: "netbird"}, &meta)
 		var sch resource.SchemaResponse
 		r.Schema(ctx, resource.SchemaRequest{}, &sch)
-		for name, a := range sch.Schema.Attributes {
+		all := map[string]attributeAt{}
+		schemaAttributes(sch.Schema.Attributes, "", all)
+		for name, at := range all {
+			a := at.attr
 			if !a.IsWriteOnly() {
 				continue
 			}
@@ -52,29 +97,38 @@ func Test_writeOnlySecrets(t *testing.T) {
 				t.Errorf("%s.%s is write-only but not in writeOnlySecrets", meta.TypeName, name)
 				continue
 			}
+			leaf := strings.TrimPrefix(name, at.prefix)
 			if !a.IsOptional() || !a.IsSensitive() {
 				t.Errorf("%s.%s: expected an optional, sensitive attribute", meta.TypeName, name)
 			}
-			s, ok := sch.Schema.Attributes[stored]
+			s, ok := at.siblings[stored]
 			if !ok || s.IsWriteOnly() || !s.IsOptional() || !s.IsSensitive() {
 				t.Errorf("%s.%s: expected an optional, sensitive, stored %s", meta.TypeName, name, stored)
 			}
 			// An empty secret would be sent as "keep the one NetBird has", a
 			// blank one fails only at apply: both are refused at plan, for the
 			// write-only value too, which validation sees.
-			for _, attr := range []string{name, stored} {
+			for _, attr := range []string{leaf, stored} {
+				if attr == stored && storedAllowsBlank[meta.TypeName+"."+at.prefix+stored] {
+					continue
+				}
 				for _, blank := range []string{"", " \t\u00a0"} {
-					if !refusesString(ctx, sch.Schema.Attributes[attr], blank) {
-						t.Errorf("%s.%s: expected %q to be refused", meta.TypeName, attr, blank)
+					if !refusesString(ctx, at.siblings[attr], blank) {
+						t.Errorf("%s.%s%s: expected %q to be refused", meta.TypeName, at.prefix, attr, blank)
 					}
 				}
-				if refusesString(ctx, sch.Schema.Attributes[attr], "secret") {
-					t.Errorf("%s.%s: expected a secret to be accepted", meta.TypeName, attr)
+				if refusesString(ctx, at.siblings[attr], "secret") {
+					t.Errorf("%s.%s%s: expected a secret to be accepted", meta.TypeName, at.prefix, attr)
 				}
 			}
-			v, ok := sch.Schema.Attributes[name+"_version"].(rschema.Int64Attribute)
+			v, ok := at.siblings[leaf+"_version"].(rschema.Int64Attribute)
 			if !ok || !v.IsOptional() || v.IsComputed() || v.IsWriteOnly() {
-				t.Errorf("%s.%s: expected an optional number %s_version", meta.TypeName, name, name)
+				t.Errorf("%s.%s: expected an optional number %s_version", meta.TypeName, name, leaf)
+			}
+			if at.prefix != "" {
+				// The spec's request members are matched by top-level
+				// attribute name; a nested one is in its parent's member.
+				continue
 			}
 			var members map[string]bool
 			for _, rm := range specResources {

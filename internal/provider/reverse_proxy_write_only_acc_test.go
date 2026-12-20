@@ -1,0 +1,534 @@
+// Copyright (c) HashiCorp, Inc.
+
+//go:build e2e
+
+package provider
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-testing/config"
+	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/netbirdio/netbird/shared/hash/argon2id"
+)
+
+// rpSecrets are the secrets of a reverse proxy service, passed in ephemeral
+// variables.
+type rpSecrets struct {
+	password, pin, key, other string
+}
+
+func newRPSecrets(round string) rpSecrets {
+	return rpSecrets{
+		password: "pw-" + round + "-" + acctest.RandString(12),
+		pin:      acctest.RandStringFromCharSet(6, "0123456789"),
+		key:      "key-" + round + "-" + acctest.RandString(12),
+		other:    "other-" + round + "-" + acctest.RandString(12),
+	}
+}
+
+func (s rpSecrets) variables() config.Variables {
+	return config.Variables{
+		"password": config.StringVariable(s.password),
+		"pin":      config.StringVariable(s.pin),
+		"key":      config.StringVariable(s.key),
+		"other":    config.StringVariable(s.other),
+	}
+}
+
+func (s rpSecrets) all() []string {
+	return []string{s.password, s.pin, s.key, s.other}
+}
+
+// rpWriteOnly is a configuration of a service whose password, pin and two
+// header auth values are write-only.
+type rpWriteOnly struct {
+	rName, name, domain, peerID string
+	passwordVersion, keyVersion int
+	pinEnabled                  bool
+	reversed                    bool // X-Other before X-Key
+}
+
+func (c rpWriteOnly) String() string {
+	var vars strings.Builder
+	for _, name := range []string{"password", "pin", "key", "other"} {
+		fmt.Fprintf(&vars, "variable %q {\n  type      = string\n  sensitive = true\n  ephemeral = true\n}\n", name)
+	}
+	key := fmt.Sprintf(`{
+        enabled          = true
+        header           = "X-Key"
+        value_wo         = var.key
+        value_wo_version = %d
+      }`, c.keyVersion)
+	other := `{
+        enabled          = true
+        header           = "x-other"
+        value_wo         = var.other
+        value_wo_version = 1
+      }`
+	headers := key + ", " + other
+	if c.reversed {
+		headers = other + ", " + key
+	}
+	return fmt.Sprintf(`%s
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = {
+      enabled             = true
+      password_wo         = var.password
+      password_wo_version = %d
+    }
+    pin_auth = {
+      enabled        = %t
+      pin_wo         = var.pin
+      pin_wo_version = 1
+    }
+    header_auths = [%s]
+  }
+}
+`, vars.String(), c.rName, c.name, c.domain, c.peerID, c.passwordVersion, c.pinEnabled, headers)
+}
+
+// testStoredServiceAuth reads a reverse proxy service's stored auth from a
+// copy of the management store; the API returns none of its secrets.
+func testStoredServiceAuth(t *testing.T, env *e2eStack, id string) (storedAuth, error) {
+	var auth storedAuth
+	path, err := env.srv.SnapshotStoreDB(t.TempDir())
+	if err != nil {
+		return auth, err
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return auth, err
+	}
+	defer func() { _ = db.Close() }()
+	var raw string
+	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
+		return auth, fmt.Errorf("read the stored auth of %s: %w", id, err)
+	}
+	if err := json.Unmarshal([]byte(raw), &auth); err != nil {
+		return auth, fmt.Errorf("decode the stored auth of %s: %w", id, err)
+	}
+	return auth, nil
+}
+
+type storedAuth struct {
+	PasswordAuth *struct {
+		Password string `json:"password"`
+	} `json:"password_auth"`
+	PinAuth *struct {
+		Pin string `json:"pin"`
+	} `json:"pin_auth"`
+	HeaderAuths []struct {
+		Header string `json:"header"`
+		Value  string `json:"value"`
+	} `json:"header_auths"`
+}
+
+// hash returns the stored hash of the secret named by what: "password",
+// "pin" or a header name.
+func (a storedAuth) hash(what string) string {
+	switch what {
+	case "password":
+		if a.PasswordAuth != nil {
+			return a.PasswordAuth.Password
+		}
+	case "pin":
+		if a.PinAuth != nil {
+			return a.PinAuth.Pin
+		}
+	default:
+		for _, h := range a.HeaderAuths {
+			if http.CanonicalHeaderKey(h.Header) == http.CanonicalHeaderKey(what) {
+				return h.Value
+			}
+		}
+	}
+	return ""
+}
+
+// testStoredSecrets checks the stored secrets of a service: each one in want
+// (by "password", "pin" or a header name) must verify against its plain
+// value, the way the proxy checks it, and each one in kept must still have
+// the hash recorded in hashes. Every hash checked is recorded in hashes.
+func testStoredSecrets(t *testing.T, env *e2eStack, id *string, want map[string]string, kept []string, hashes map[string]string) resource.TestCheckFunc {
+	return testStoredRetry(func() error {
+		auth, err := testStoredServiceAuth(t, env, *id)
+		if err != nil {
+			return err
+		}
+		for what, plain := range want {
+			got := auth.hash(what)
+			if got == "" {
+				return fmt.Errorf("no stored %s for %s", what, *id)
+			}
+			// The values stay out of the message: they are secrets, even here.
+			if err := argon2id.Verify(plain, got); err != nil {
+				return fmt.Errorf("the stored %s of %s is not the expected one", what, *id)
+			}
+			hashes[what] = got
+		}
+		for _, what := range kept {
+			if got := auth.hash(what); got == "" || got != hashes[what] {
+				return fmt.Errorf("the stored %s of %s changed", what, *id)
+			}
+		}
+		return nil
+	})
+}
+
+// Test_ReverseProxyService_WriteOnlySecrets creates a service whose password,
+// pin and header auth values are write-only, from ephemeral variables, and
+// checks what NetBird stores and that neither the saved plan nor the state
+// holds a secret. Changed secrets alone plan nothing; an update for another
+// attribute keeps every stored secret; a version bump sends that secret
+// only, also with the header list reordered; a method enabled again sends
+// its secret with the version unchanged, since NetBird holds none to keep;
+// a replacement sends every secret from the configuration.
+func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	base := rpWriteOnly{
+		rName: rName, name: rName, domain: rName + "." + cluster.Address, peerID: testPeerID(t, "peer1"),
+		passwordVersion: 1, keyVersion: 1, pinEnabled: true,
+	}
+	renamed := base
+	renamed.name = rName + "-renamed"
+	bumped := renamed
+	bumped.passwordVersion, bumped.keyVersion, bumped.reversed = 2, 2, true
+	pinOff := bumped
+	pinOff.pinEnabled = false
+	first, second, third, fourth := newRPSecrets("one"), newRPSecrets("two"), newRPSecrets("three"), newRPSecrets("four")
+	every := append(append(append(first.all(), second.all()...), third.all()...), fourth.all()...)
+	hashes := map[string]string{}
+	var id, replacedID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		Steps: []resource.TestStep{
+			{
+				Config:           base.String(),
+				ConfigVariables:  first.variables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{testPlanLacks(first.all()...)}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password"),
+					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password_wo"),
+					resource.TestCheckResourceAttr(address, "auth.password_auth.password_wo_version", "1"),
+					resource.TestCheckNoResourceAttr(address, "auth.pin_auth.pin"),
+					resource.TestCheckNoResourceAttr(address, "auth.header_auths.0.value"),
+					resource.TestCheckNoResourceAttr(address, "auth.header_auths.0.value_wo"),
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.value_wo_version", "1"),
+					testStateLacks(first.all()...),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": first.password, "pin": first.pin, "X-Key": first.key, "X-Other": first.other,
+					}, nil, hashes),
+				),
+			},
+			{
+				// The provider cannot see new values: no change.
+				Config:          base.String(),
+				ConfigVariables: second.variables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(), testPlanLacks(every...),
+				}},
+				Check: testStoredSecrets(t, env, &id, nil, []string{"password", "pin", "X-Key", "X-Other"}, hashes),
+			},
+			{
+				// A rename is a real update; with the versions unchanged it
+				// sends no secret, and NetBird keeps every one.
+				Config:          renamed.String(),
+				ConfigVariables: second.variables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(every...),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(address, "id", &id),
+					testStoredSecrets(t, env, &id, nil, []string{"password", "pin", "X-Key", "X-Other"}, hashes),
+				),
+			},
+			{
+				// The password's and X-Key's versions change, and the headers
+				// swap places: X-Other keeps its version, so its value stays.
+				Config:          bumped.String(),
+				ConfigVariables: second.variables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(every...),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(address, "id", &id),
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "x-other"),
+					testStateLacks(every...),
+					testStoredSecrets(t, env, &id, map[string]string{"password": second.password, "X-Key": second.key},
+						[]string{"pin", "X-Other"}, hashes),
+				),
+			},
+			{
+				Config:          pinOff.String(),
+				ConfigVariables: second.variables(),
+				Check:           resource.TestCheckResourceAttr(address, "auth.pin_auth.enabled", "false"),
+			},
+			{
+				// Enabled again with the version unchanged: NetBird holds no
+				// pin to keep, so the configured one is sent.
+				Config:          bumped.String(),
+				ConfigVariables: third.variables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(every...),
+				}},
+				Check: testStoredSecrets(t, env, &id, map[string]string{"pin": third.pin},
+					[]string{"password", "X-Key", "X-Other"}, hashes),
+			},
+			{
+				// A replacement creates the service anew from the
+				// configuration, with every secret.
+				Config:          bumped.String(),
+				ConfigVariables: fourth.variables(),
+				Taint:           []string{address},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace), testPlanLacks(every...),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &replacedID),
+					func(*terraform.State) error {
+						if replacedID == id {
+							return fmt.Errorf("expected a new service, found the same ID %s", id)
+						}
+						id = replacedID
+						return nil
+					},
+					testStateLacks(every...),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": fourth.password, "pin": fourth.pin, "X-Key": fourth.key, "X-Other": fourth.other,
+					}, nil, hashes),
+				),
+			},
+			{
+				// An import has no secret and no version.
+				ConfigVariables:   fourth.variables(),
+				ResourceName:      address,
+				ImportState:       true,
+				ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{
+					"auth.password_auth.password_wo_version", "auth.pin_auth.pin_wo_version",
+					"auth.header_auths.0.value", "auth.header_auths.0.value_wo_version",
+					"auth.header_auths.1.value", "auth.header_auths.1.value_wo_version",
+				},
+				ImportStateCheck: func(is []*terraform.InstanceState) error {
+					for _, key := range []string{
+						"auth.password_auth.password", "auth.password_auth.password_wo", "auth.password_auth.password_wo_version",
+						"auth.pin_auth.pin", "auth.pin_auth.pin_wo_version", "auth.header_auths.0.value_wo_version",
+					} {
+						if err := testImportedAttrAbsent(key)(is); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_WriteOnlyMigration moves a service's password and
+// header value to their write-only variants: ignore_changes on the stored
+// password, which would keep it in the state, is refused; without it the
+// update sends the new secrets and the stored ones leave the state.
+func Test_ReverseProxyService_WriteOnlyMigration(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	storedPassword, storedKey := "stored-pw-"+acctest.RandString(12), "stored-key-"+acctest.RandString(12)
+	wo := newRPSecrets("wo")
+	stored := fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = {
+      enabled  = true
+      password = %q
+    }
+    header_auths = [{
+      enabled = true
+      header  = "X-Key"
+      value   = %q
+    }]
+  }
+}
+`, rName, rName, domain, peerID, storedPassword, storedKey)
+	migrated := func(lifecycle string) string {
+		return fmt.Sprintf(`
+variable "password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = {
+      enabled             = true
+      password_wo         = var.password
+      password_wo_version = 1
+    }
+    header_auths = [{
+      enabled          = true
+      header           = "X-Key"
+      value_wo         = var.key
+      value_wo_version = 1
+    }]
+  }
+%s
+}
+`, rName, rName, domain, peerID, lifecycle)
+	}
+	vars := config.Variables{"password": config.StringVariable(wo.password), "key": config.StringVariable(wo.key)}
+	hashes := map[string]string{}
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		Steps: []resource.TestStep{
+			{
+				Config: stored,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testStoredSecrets(t, env, &id, map[string]string{"password": storedPassword, "X-Key": storedKey}, nil, hashes),
+				),
+			},
+			{
+				Config:          migrated("  lifecycle {\n    ignore_changes = [auth.password_auth.password]\n  }"),
+				ConfigVariables: vars,
+				PlanOnly:        true,
+				ExpectError:     regexp.MustCompile(`Stored secret kept`),
+			},
+			{
+				Config:          migrated(""),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(wo.password, wo.key),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(address, "id", &id),
+					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password"),
+					resource.TestCheckNoResourceAttr(address, "auth.header_auths.0.value"),
+					testStateLacks(storedPassword, storedKey, wo.password, wo.key),
+					testStoredSecrets(t, env, &id, map[string]string{"password": wo.password, "X-Key": wo.key}, nil, hashes),
+				),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_WriteOnlyValidation: a blank write-only secret,
+// a stored and a write-only secret together, and a header auth with neither
+// value are refused before anything is created.
+func Test_ReverseProxyService_WriteOnlyValidation(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	service := func(auth string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+%s
+  }
+}
+`, rName, rName, rName+"."+cluster.Address, testPeerID(t, "peer1"), auth)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      service(`    password_auth = { enabled = true, password_wo = "   " }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)password_wo.*blank`),
+			},
+			{
+				Config:      service(`    pin_auth = { enabled = true, pin = "123456", pin_wo = "654321" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+			{
+				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key", value = "a-value", value_wo = "b-value" }]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+			{
+				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key" }]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+			{
+				Config:      service(`    password_auth = { enabled = true, password_wo_version = 1 }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+		},
+	})
+}
