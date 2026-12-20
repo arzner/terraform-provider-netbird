@@ -200,13 +200,35 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", with(func(t *hostTarget) { t.action = "block" }), hostTarget{id: "peer2", targetType: "peer"})
 			}},
-		{rule: "direct upstream host refused", source: "service.go:1078 validateDirectUpstreamHost", check: "modeChecks.hosts",
+		// It applies to peer, host and domain targets only, which take no
+		// configured host at all (#51).
+		{rule: "direct upstream host refused", source: "service.go:1078 validateDirectUpstreamHost",
+			check: "ValidateConfig: lookedUpHostProblems",
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "tcp", with(func(t *hostTarget) { t.host, t.direct = hostOf("127.0.0.1"), directOf(true) }))
+			}},
+		{rule: "HTTP subnet target: no loopback direct upstream", source: "service.go:1051 validateSubnetTarget", check: "modeChecks.hosts",
+			probe: func(p hostPlanner) tftypes.Value {
+				return svc(p, "http", hostTarget{id: "res1", targetType: "subnet", host: hostOf("127.0.0.1"), direct: directOf(true)})
 			}},
 		{rule: "subnet target host refused", source: "service.go:1030 validateSubnetTarget", check: "modeChecks.hosts",
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")})
+			}},
+		// Not a refusal: NetBird replaces the host with the address it looks
+		// up and never uses a configured one, so the configuration cannot
+		// set one (#51).
+		{rule: "no host on a peer, host or domain target", source: "manager/manager.go:187 replaceHostByLookup",
+			check: "ValidateConfig: lookedUpHostProblems",
+			probe: func(p hostPlanner) tftypes.Value {
+				return svc(p, "http", with(func(t *hostTarget) { t.host = hostOf("10.0.0.5") }))
+			}},
+		// A subnet target needs a host and the other types take none, so a
+		// type known only at apply cannot make "" work.
+		{rule: "host no target type takes, type not known yet", source: "service.go:1031 validateSubnetTarget, manager/manager.go:187",
+			check: "modeChecks.hosts (a host on an unknown type is a subnet target's)",
+			probe: func(p hostPlanner) tftypes.Value {
+				return svc(p, "http", hostTarget{id: "res1", unknownType: true, host: hostOf("")})
 			}},
 		{rule: "target type known", source: "service.go:1018, service.go:1142", check: "schema: target_type OneOf",
 			probe: func(p hostPlanner) tftypes.Value {
