@@ -739,3 +739,60 @@ func Test_policyAPIToTerraform_emptyGroupLists(t *testing.T) {
 		}
 	}
 }
+
+// The server stores ports = [] and port_ranges = [] as no ports and leaves
+// them out of the response: a planned or stored empty list stays empty, a
+// null one stays null, and without one (an import) the read is null.
+func Test_policyAPIToTerraform_emptyPorts(t *testing.T) {
+	ctx := context.Background()
+	rangeType := PolicyRulePortRangeModel{}.TFType()
+	emptyPorts := types.ListValueMust(types.StringType, []attr.Value{})
+	emptyRanges := types.ListValueMust(rangeType, []attr.Value{})
+	nullPorts, nullRanges := types.ListNull(types.StringType), types.ListNull(rangeType)
+	priorRule := func(ports, ranges types.List) types.List {
+		attrs := map[string]attr.Value{}
+		for n, at := range (PolicyRuleModel{}).TFType().AttrTypes {
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["ports"], attrs["port_ranges"] = ports, ranges
+		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
+	}
+	livePorts := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("443")})
+	liveRanges := types.ListValueMust(rangeType, []attr.Value{types.ObjectValueMust(rangeType.AttrTypes, map[string]attr.Value{
+		"start": types.Int32Value(8000), "end": types.Int32Value(8080),
+	})})
+	for name, tc := range map[string]struct {
+		prior         types.List
+		live          api.PolicyRule
+		ports, ranges types.List
+	}{
+		"import":             {types.ListNull(PolicyRuleModel{}.TFType()), api.PolicyRule{}, nullPorts, nullRanges},
+		"empty ports kept":   {priorRule(emptyPorts, nullRanges), api.PolicyRule{}, emptyPorts, nullRanges},
+		"empty ranges kept":  {priorRule(nullPorts, emptyRanges), api.PolicyRule{}, nullPorts, emptyRanges},
+		"null kept":          {priorRule(nullPorts, nullRanges), api.PolicyRule{}, nullPorts, nullRanges},
+		"unknown reads null": {priorRule(types.ListUnknown(types.StringType), types.ListUnknown(rangeType)), api.PolicyRule{}, nullPorts, nullRanges},
+		// A port set outside Terraform is read, not hidden by the stored [].
+		"live ports over empty":  {priorRule(emptyPorts, nullRanges), api.PolicyRule{Ports: &[]string{"443"}}, livePorts, nullRanges},
+		"live range over empty":  {priorRule(nullPorts, emptyRanges), api.PolicyRule{PortRanges: &[]api.RulePortRange{{Start: 8000, End: 8080}}}, nullPorts, liveRanges},
+		"live range, ports kept": {priorRule(emptyPorts, nullRanges), api.PolicyRule{PortRanges: &[]api.RulePortRange{{Start: 8000, End: 8080}}}, emptyPorts, liveRanges},
+	} {
+		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
+		live := tc.live
+		live.Id, live.Name, live.Action, live.Protocol, live.Enabled = valPtr("r1"), "r", api.PolicyRuleActionAccept, api.PolicyRuleProtocolTcp, true
+		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{live}}
+		if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var rules []PolicyRuleModel
+		if d := data.Rules.ElementsAs(ctx, &rules, false); d.HasError() || len(rules) != 1 {
+			t.Fatalf("%s: %v %v", name, d, rules)
+		}
+		if !rules[0].Ports.Equal(tc.ports) || !rules[0].PortRanges.Equal(tc.ranges) {
+			t.Errorf("%s: expected ports %v and port_ranges %v, found %v and %v", name, tc.ports, tc.ranges, rules[0].Ports, rules[0].PortRanges)
+		}
+	}
+}

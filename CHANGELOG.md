@@ -62,6 +62,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: a rule with `ports = []` or `port_ranges = []` no longer fails the apply
+  with an inconsistent result. The server stores an empty list as no ports and leaves it out of
+  the response; an empty value now keeps the planned or stored spelling (`[]` or none), as empty
+  descriptions do. Without one, on import and in the data source, it reads as none, so a
+  configuration with `[]` plans one update in place after an import, as one with an empty
+  `description` does (#59).
 - `netbird_account_settings` resource and data source: reading an account when the Management API
   response omits `extra` no longer panics. The extra settings read as off and
   `user_email_mapping_enabled` as null (#124; upstream
