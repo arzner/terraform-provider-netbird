@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -74,4 +75,20 @@ func (uniqueModelIDs) ValidateList(_ context.Context, req validator.ListRequest,
 		}
 		first[c] = i
 	}
+}
+
+// uniqueModelIDsIn reports whether no two models share an id (in NFC, as the
+// state holds them). Models sharing one, created outside Terraform, are not
+// alike: NetBird uses the first, so their order is kept as the server has it
+// rather than sorted by content.
+func uniqueModelIDsIn(models []api.AgentNetworkProviderModel) bool {
+	seen := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		c := norm.NFC.String(m.Id)
+		if _, ok := seen[c]; ok {
+			return false
+		}
+		seen[c] = struct{}{}
+	}
+	return true
 }

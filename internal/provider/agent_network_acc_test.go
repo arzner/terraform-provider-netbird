@@ -1169,7 +1169,7 @@ func Test_AgentNetworkProvider_ExtraValuesNFCCollisionRefusedOnRead(t *testing.T
 	}
 	t.Cleanup(func() { _ = c.DeleteProvider(context.Background(), p.Id) })
 	if p.ExtraValues == nil || len(*p.ExtraValues) != 2 {
-		t.Skipf("server does not keep both keys, found %v", p.ExtraValues)
+		t.Fatalf("expected the server to keep both keys as written, found %v", p.ExtraValues)
 	}
 
 	resource.Test(t, resource.TestCase{
@@ -1187,6 +1187,72 @@ func Test_AgentNetworkProvider_ExtraValuesNFCCollisionRefusedOnRead(t *testing.T
 				ImportState:   true,
 				ImportStateId: p.Id,
 				ExpectError:   regexp.MustCompile(`(?s)Ambiguous extra_values keys`),
+			},
+		},
+	})
+}
+
+// models left out of the configuration keep what the server has on an
+// unrelated update: NetBird reads an omitted list as empty, so the update has
+// to send the live list. Duplicates seeded outside Terraform stay as they
+// are, in their order (the first is the one NetBird uses).
+func Test_AgentNetworkProvider_OmittedModelsKeptOnUpdate(t *testing.T) {
+	testE2E(t)
+	rName := "anpkeep" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_agent_network_provider." + rName
+	var id string
+	seeded := []api.AgentNetworkProviderModel{
+		{Id: "gpt-4o-mini", InputPer1k: 0.002, OutputPer1k: 0.002},
+		{Id: "gpt-4o-mini", InputPer1k: 0.001, OutputPer1k: 0.001},
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
+		Steps: []resource.TestStep{
+			{
+				Config: testAgentNetworkProviderResource(rName, rName, `{ "x-portkey-config" = "pc-acc" }`, "false"),
+				Check:  testRecordID(address, &id),
+			},
+			{
+				PreConfig: func() {
+					if err := testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) { r.Models = &seeded }); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: testAgentNetworkProviderResource(rName, rName+"-renamed", `{ "x-portkey-config" = "pc-acc" }`, "false"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "name", rName+"-renamed"),
+					resource.TestCheckResourceAttr(address, "models.#", "2"),
+					resource.TestCheckResourceAttr(address, "models.0.input_per_1k", "0.002"),
+					resource.TestCheckResourceAttr(address, "models.1.input_per_1k", "0.001"),
+					func(*terraform.State) error {
+						p, err := testGetProvider(id)
+						if err != nil {
+							return err
+						}
+						if len(p.Models) != 2 || p.Models[0].InputPer1k != 0.002 || p.Models[1].InputPer1k != 0.001 {
+							return fmt.Errorf("expected the seeded models kept in their order, found %+v", p.Models)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// The guard compares the first model per id, the one NetBird
+				// uses; a change after the plan to the second, which the
+				// update would send back as read, still stops it, as the
+				// result would differ from the plan.
+				Config: testAgentNetworkProviderResource(rName, rName+"-again", `{ "x-portkey-config" = "pc-acc" }`, "false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					afterPlan(func() error {
+						return testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
+							r.Models = &[]api.AgentNetworkProviderModel{seeded[0], {Id: "gpt-4o-mini", InputPer1k: 0.005, OutputPer1k: 0.005}}
+						})
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
 			},
 		},
 	})

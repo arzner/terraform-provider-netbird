@@ -286,8 +286,9 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 				m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{"k": types.StringValue("v"), "secret-key": types.StringValue("v")})
 			},
 			want: []string{"extra"}},
-		// Two rules with one id are compared by index, so a change to the
-		// first is not hidden behind the second.
+		// Of elements sharing an id the first is the effective one (NetBird
+		// keeps the first model with an id): a change to it is reported at
+		// its index.
 		"duplicate ids": {
 			prior: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r1", "two", "true", "1"})
@@ -301,7 +302,30 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "one", "false", "1"}, [4]string{"r1", "two", "true", "1"})
 			},
-			want: []string{"rules"}},
+			want: []string{"rules[0].enabled"}},
+		// The server swapped the two: the second, now first, became the
+		// effective one, which the plan (made when the other was) would
+		// overwrite unseen.
+		"duplicate ids swapped after the plan": {
+			prior: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})
+			},
+			plan:   func(m *testLeafModel) { m.Rules = testRules([4]string{"r1", "three", "true", "1"}) },
+			config: func(m *testLeafModel) { m.Rules = testRules([4]string{"", "three", "true", "0"}) },
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r1", "two", "true", "1"})
+			},
+			want: []string{"rules[0].name"}},
+		// Only the later, ineffective duplicate changed.
+		"duplicate ids, the shadowed one changed": {
+			prior: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})
+			},
+			plan:   func(m *testLeafModel) { m.Rules = testRules([4]string{"r1", "three", "true", "1"}) },
+			config: func(m *testLeafModel) { m.Rules = testRules([4]string{"", "three", "true", "0"}) },
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "two", "true", "1"}, [4]string{"r1", "four", "false", "1"})
+			}},
 		// Maps compare key by key: the server holds the planned x and the
 		// prior y, which the write loses nothing of.
 		"map, each key prior or planned": {
@@ -322,9 +346,9 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 				m.Rules = testRules([4]string{"", "one", "true", "0"})
 			},
 			live: func(m *testLeafModel) { m.Rules = testRules([4]string{"cafe\u0301", "one", "true", "1"}) }},
-		// With ids shared, the list is compared whole, as a multiset: the
-		// planned elements, read back in another order, are no change.
-		"duplicate ids, planned list applied in another order": {
+		// The planned first element applied, the plan's second one behind it:
+		// the effective element is the planned one.
+		"duplicate ids, planned first element applied": {
 			prior: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "b", "true", "1"})
 			},
@@ -335,9 +359,9 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 				m.Rules = testRules([4]string{"", "b", "false", "0"}, [4]string{"", "a", "true", "0"})
 			},
 			live: func(m *testLeafModel) {
-				m.Rules = testRules([4]string{"r1", "a", "true", "7"}, [4]string{"r1", "b", "false", "7"})
+				m.Rules = testRules([4]string{"r1", "b", "false", "7"}, [4]string{"r1", "a", "true", "7"})
 			}},
-		"duplicate ids, a third list": {
+		"duplicate ids, first element at a third value": {
 			prior: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "b", "true", "1"})
 			},
@@ -348,9 +372,9 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 				m.Rules = testRules([4]string{"", "b", "false", "0"}, [4]string{"", "a", "true", "0"})
 			},
 			live: func(m *testLeafModel) {
-				m.Rules = testRules([4]string{"r1", "a", "false", "1"}, [4]string{"r1", "b", "true", "1"})
+				m.Rules = testRules([4]string{"r1", "c", "true", "1"}, [4]string{"r1", "b", "false", "1"})
 			},
-			want: []string{"rules"}},
+			want: []string{"rules[0].name"}},
 		"rules listed in another order by the server": {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r2", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})
@@ -482,24 +506,5 @@ func Test_changedAfterPlan_ambiguous(t *testing.T) {
 	}
 	if strings.Contains(diags.Errors()[0].Detail(), "caf") {
 		t.Errorf("the keys must not be shown: %v", diags)
-	}
-}
-
-// Test_sameObjectElements_unknownLast: an unknown planned member matches any
-// value, but only after the known elements found their match, so it cannot
-// take the element a known one needs.
-func Test_sameObjectElements_unknownLast(t *testing.T) {
-	ctx := context.Background()
-	typ := map[string]attr.Type{"v": types.Int64Type}
-	elem := func(v types.Int64) attr.Value {
-		return types.ObjectValueMust(typ, map[string]attr.Value{"v": v})
-	}
-	live := []attr.Value{elem(types.Int64Value(1)), elem(types.Int64Value(2))}
-	planned := []attr.Value{elem(types.Int64Unknown()), elem(types.Int64Value(1))}
-	if !sameObjectElements(ctx, live, planned, []string{"v"}) || !sameObjectElements(ctx, planned, live, []string{"v"}) {
-		t.Error("expected [1, 2] to match [unknown, 1]")
-	}
-	if sameObjectElements(ctx, live, []attr.Value{elem(types.Int64Unknown()), elem(types.Int64Value(3))}, []string{"v"}) {
-		t.Error("expected [1, 2] not to match [unknown, 3]")
 	}
 }

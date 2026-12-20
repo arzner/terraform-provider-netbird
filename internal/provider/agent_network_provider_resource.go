@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -181,7 +182,11 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 						},
 					},
 				},
-				Validators: []validator.List{listvalidator.NoNullValues(), uniqueModelIDs{}},
+				// Left out of the configuration, models keep what the server
+				// has: planned from the state, and sent as read before the
+				// update (Update).
+				PlanModifiers: []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.List{listvalidator.NoNullValues(), uniqueModelIDs{}},
 			},
 		},
 	}
@@ -234,8 +239,10 @@ func agentNetworkProviderAPIToTerraform(ctx context.Context, p *api.AgentNetwork
 	}
 	list, d := types.ListValueFrom(ctx, AgentNetworkProviderModelItem{}.TFType(), modelObjs)
 	ret.Append(d...)
-	list, d = sortedList(ctx, data.Models, list)
-	ret.Append(d...)
+	if uniqueModelIDsIn(p.Models) {
+		list, d = sortedList(ctx, data.Models, list)
+		ret.Append(d...)
+	}
 	data.Models = list
 	return ret
 }
@@ -382,12 +389,17 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	var liveModels []api.AgentNetworkProviderModel
+	var liveList types.List
 	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkProviderModel) (diag.Diagnostics, error) {
 		p, err := r.client.GetProvider(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
 		}
-		return agentNetworkProviderAPIToTerraform(ctx, p, live), nil
+		liveModels = p.Models
+		d := agentNetworkProviderAPIToTerraform(ctx, p, live)
+		liveList = live.Models
+		return d, nil
 	}) {
 		return
 	}
@@ -395,6 +407,25 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// NetBird reads an omitted models list as empty. Left out of the
+	// configuration, models keep what the server has, as read just now: the
+	// whole list, as stored. The plan took them from the state; the guard
+	// compares only the first model per id (the one NetBird uses), so a
+	// change to a later one sharing its id also stops here, or the result
+	// would contradict the plan.
+	var configured types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("models"), &configured)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if configured.IsNull() {
+		if !data.Models.IsUnknown() && !sameCanonical(ctx, liveList, data.Models) {
+			resp.Diagnostics.AddError(changedAfterPlanSummary("Agent Network provider"),
+				changedAfterPlanDetail("Agent Network provider", []staleAttribute{{path: "models"}}))
+			return
+		}
+		apiReq.Models = &liveModels
 	}
 	p, err := r.client.UpdateProvider(ctx, data.Id.ValueString(), apiReq)
 	if err != nil {

@@ -111,3 +111,38 @@ func Test_agentNetworkProviderModelsUniqueIDs(t *testing.T) {
 		}
 	}
 }
+
+// Of models sharing an id NetBird uses the first, so the mapping keeps the
+// server's order for them instead of sorting by content, whatever the state
+// held before (an import, or a refresh after the server swapped them).
+func Test_agentNetworkProviderAPIToTerraform_duplicateModelsKeepServerOrder(t *testing.T) {
+	ctx := context.Background()
+	res := &api.AgentNetworkProvider{Id: "p1", ProviderId: "custom", Name: "n", UpstreamUrl: "u",
+		Models: []api.AgentNetworkProviderModel{
+			{Id: "m", InputPer1k: 2, OutputPer1k: 2},
+			{Id: "m", InputPer1k: 1, OutputPer1k: 1},
+		}}
+	rates := func(l types.List) []float64 {
+		var items []AgentNetworkProviderModelItem
+		l.ElementsAs(ctx, &items, false)
+		var out []float64
+		for _, i := range items {
+			out = append(out, i.InputPer1k.ValueFloat64())
+		}
+		return out
+	}
+	var out AgentNetworkProviderModel
+	if d := agentNetworkProviderAPIToTerraform(ctx, res, &out); d.HasError() {
+		t.Fatal(d)
+	}
+	if got := rates(out.Models); len(got) != 2 || got[0] != 2 || got[1] != 1 {
+		t.Errorf("import: expected the server order [2 1], found %v", got)
+	}
+	res.Models[0], res.Models[1] = res.Models[1], res.Models[0]
+	if d := agentNetworkProviderAPIToTerraform(ctx, res, &out); d.HasError() {
+		t.Fatal(d)
+	}
+	if got := rates(out.Models); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Errorf("refresh after a swap: expected the server order [1 2], found %v", got)
+	}
+}

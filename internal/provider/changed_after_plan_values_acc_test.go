@@ -113,19 +113,20 @@ func Test_ChangedAfterPlan_MapKeysInTwoForms(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: testProviderConfig(rName, `{ "caf\u00e9" = "1" }`, "null"), Check: testRecordID(address, &id)},
 			{
-				PreConfig: func() {
-					if err := testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
-						r.ExtraValues = &map[string]string{"caf\u00e9": "1", "cafe\u0301": "2"}
-					}); err != nil {
-						t.Fatal(err)
-					}
-				},
-				Config:      testProviderConfig(rName, `{ "caf\u00e9" = "1", other = "x" }`, "null"),
-				ExpectError: regexp.MustCompile(`differ\s+only\s+in\s+Unicode\s+form`),
+				// Added after the plan: a refresh would already refuse the
+				// two keys, so only the read before the write sees them.
+				Config: testProviderConfig(rName, `{ "caf\u00e9" = "1", other = "x" }`, "null"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					afterPlan(func() error {
+						return testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
+							r.ExtraValues = &map[string]string{"caf\u00e9": "1", "cafe\u0301": "2"}
+						})
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Ambiguous\s+extra_values\s+keys|differ\s+only\s+in\s+Unicode\s+form`),
 			},
-			// Terraform keeps no two keys that differ only in Unicode form
-			// in the state (cty normalizes strings), so only the read before
-			// the write sees both; the server keeps them.
+			// The update stopped before writing: the server keeps both keys.
+			// They are repaired in NetBird, after which the state reads again.
 			{
 				PreConfig: func() {
 					got, err := testExtraValues(id)
@@ -144,42 +145,62 @@ func Test_ChangedAfterPlan_MapKeysInTwoForms(t *testing.T) {
 	})
 }
 
-// Test_ChangedAfterPlan_DuplicateModelIDs: two models with one ID name no
-// model, and the server may list them in another order. The list is compared
-// as a multiset: the server holding exactly the planned rates, in another
-// order, applies.
+// Test_ChangedAfterPlan_DuplicateModelIDs: two models with one ID, seeded
+// outside Terraform (the configuration cannot repeat an id). NetBird uses the
+// first, so the guard compares the first per id: the server swapping them
+// after the plan makes the other one effective and stops the update; a change
+// to the second, which has no effect, does not.
 func Test_ChangedAfterPlan_DuplicateModelIDs(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_agent_network_provider." + rName
 	var id string
-	models := func(a, b string) string {
-		return fmt.Sprintf(`[
-    { id = "gpt-4o-mini", input_per_1k = %s, output_per_1k = 0.0006 },
-    { id = "gpt-4o-mini", input_per_1k = %s, output_per_1k = 0.0006 },
-  ]`, a, b)
+	setModels := func(rates ...float64) func() error {
+		return func() error {
+			return testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
+				models := []api.AgentNetworkProviderModel{}
+				for _, rate := range rates {
+					models = append(models, api.AgentNetworkProviderModel{Id: "gpt-4o-mini", InputPer1k: rate, OutputPer1k: 0.0006})
+				}
+				r.Models = &models
+			})
+		}
 	}
+	single := `[{ id = "gpt-4o-mini", input_per_1k = 0.003, output_per_1k = 0.0006 }]`
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
 		Steps: []resource.TestStep{
-			{Config: testProviderConfig(rName, "null", models("0.002", "0.003")), Check: testRecordID(address, &id)},
+			{Config: testProviderConfig(rName, "null", `[{ id = "gpt-4o-mini", input_per_1k = 0.002, output_per_1k = 0.0006 }]`), Check: testRecordID(address, &id)},
 			{
-				// In the order the provider reads duplicate models back; the
-				// server is given them the other way round.
-				Config: testProviderConfig(rName, "null", models("0.001", "0.004")),
+				PreConfig: func() {
+					if err := setModels(0.002, 0.001)(); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: testProviderConfig(rName, "null", single),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					testExpectUpdateInPlace(address),
-					afterPlan(func() error {
-						return testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
-							r.Models = &[]api.AgentNetworkProviderModel{
-								{Id: "gpt-4o-mini", InputPer1k: 0.004, OutputPer1k: 0.0006},
-								{Id: "gpt-4o-mini", InputPer1k: 0.001, OutputPer1k: 0.0006},
-							}
-						})
-					}),
+					afterPlan(setModels(0.001, 0.002)),
 				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+			},
+			{
+				Config: testProviderConfig(rName, "null", single),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					afterPlan(setModels(0.001, 0.005)),
+				}},
+				Check: func(*terraform.State) error {
+					p, err := testAgentNetworkClient().GetProvider(context.Background(), id)
+					if err != nil {
+						return err
+					}
+					if len(p.Models) != 1 || p.Models[0].InputPer1k != 0.003 {
+						return fmt.Errorf("expected the planned model only, found %+v", p.Models)
+					}
+					return nil
+				},
 			},
 		},
 	})
