@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -3511,6 +3512,190 @@ resource "netbird_reverse_proxy_service" %[1]q {
 				),
 			},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_PrivateUpdateRefusesBlankGroup: the plan of a
+// private service only warns about what private = true causes, since
+// ignore_changes may keep it for a public replacement, so Update checks the
+// private service it would send. A blank group ID that the server holds and
+// that ignore_changes = [access_groups[0]] keeps in a configured list is
+// refused with another port, and the server keeps both.
+func Test_ReverseProxyService_PrivateUpdateRefusesBlankGroup(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	groupID := e2eGroupAllID()
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(port int) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name          = %[1]q
+  domain        = "%[1]s.%[2]s"
+  private       = true
+  access_groups = [%[3]q]
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = "peer"
+    port        = %[5]d
+    protocol    = "http"
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes = [access_groups[0]]
+  }
+}`, rName, cluster.Address, groupID, peerID, port)
+	}
+	onServer := func(port int, groups []string) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if len(svc.Targets) != 1 || svc.Targets[0].Port != port || svc.AccessGroups == nil || !slices.Equal(*svc.AccessGroups, groups) {
+			return fmt.Errorf("expected port %d and groups %q on the server, found targets %+v groups %v", port, groups, svc.Targets, svc.AccessGroups)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(8080),
+				Check:  testRecordID(rNameFull, &createdID),
+			},
+			{
+				PreConfig: func() {
+					if err := changeServiceOutside(context.Background(), createdID, func(req *api.ServiceRequest) {
+						req.AccessGroups = &[]string{" ", groupID}
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(8081),
+				// The plan refuses it before this change, the update after.
+				ExpectError: regexp.MustCompile(`Blank group ID|Private service not usable`),
+			},
+			{
+				PreConfig: func() {
+					if err := onServer(8080, []string{" ", groupID}); err != nil {
+						t.Fatal(err)
+					}
+					if err := changeServiceOutside(context.Background(), createdID, func(req *api.ServiceRequest) {
+						req.AccessGroups = &[]string{groupID}
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(8080),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(),
+				}},
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_ReplaceUnknownModeNoModeAccepts: a private
+// service with ignore_changes = [private, mode] is replaced through
+// replace_triggered_by by a public one whose mode comes from terraform_data
+// and is not known at plan time. Its subnet target has a zoned host, which
+// HTTP refuses, and access_action = "block", which every L4 mode refuses.
+// The first plan only warns (the kept private and mode say nothing about the
+// new service), but no mode accepts the new one, so its create plan fails
+// and the current service stays.
+func Test_ReverseProxyService_ReplaceUnknownModeNoModeAccepts(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	groupID := e2eGroupAllID()
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	current := fmt.Sprintf(`private = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]`, peerID)
+	replacement := fmt.Sprintf(`private = false
+
+  targets = [{
+    target_id     = %q
+    target_type   = "subnet"
+    host          = "fe80::1%%eth0"
+    port          = 8080
+    protocol      = "http"
+    access_action = "block"
+  }]`, e2eResourceSubnetID())
+	config := func(trigger, body string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "mode" {
+  input            = "http"
+  triggers_replace = [%[2]q]
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name          = %[1]q
+  domain        = %[3]q
+  mode          = terraform_data.mode.output
+  access_groups = [%[4]q]
+  %[5]s
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [private, mode]
+    replace_triggered_by = [terraform_data.mode]
+  }
+}`, rName, trigger, domain, groupID, body)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("a", current),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "private", "true"),
+				),
+			},
+			{
+				Config:      config("b", replacement),
+				ExpectError: regexp.MustCompile(`No mode accepts this service`),
+			},
+			{
+				// Nothing was applied: the current service is still there.
+				Config: config("a", current),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &firstID),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), firstID)
+						if err != nil {
+							return fmt.Errorf("expected the current service to stay: %w", err)
+						}
+						if svc.Private == nil || !*svc.Private || len(svc.Targets) != 1 || svc.Targets[0].TargetId != peerID {
+							return fmt.Errorf("expected the private service with its peer target, found private %v targets %+v",
+								svc.Private, svc.Targets)
+						}
+						return nil
+					},
+				),
+			},
 		},
 	})
 }

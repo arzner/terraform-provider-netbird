@@ -272,7 +272,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"mode": schema.StringAttribute{
-				MarkdownDescription: "Service mode: \"http\" for L7 reverse proxy, \"tcp\"/\"udp\"/\"tls\" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a host or access action problem of a target that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; the apply of an in-place update then stops before sending the update. A private service is HTTP only, so `private = true` configured rules out another mode: no such warning comes from the mode, and a mode not known at plan time is checked as HTTP. Problems that depend on a target value the current target has (see `access_action` and `host`) are still warnings. Otherwise, a mode not known at plan time (taken from another resource, for example) defers the target checks that depend on it to apply, so a replacement can delete the current service before the new one is refused. `lifecycle { create_before_destroy = true }` avoids that, but only when the new service has another domain, since NetBird refuses a domain that the current service still holds; a TCP or UDP service in the current service's mode and on its cluster also needs another listen port (TLS services share a port by domain).",
+				MarkdownDescription: "Service mode: \"http\" for L7 reverse proxy, \"tcp\"/\"udp\"/\"tls\" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a host or access action problem of a target that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; the apply of an in-place update then stops before sending the update. A private service is HTTP only, so `private = true` set on a new service, or on one that is not private yet, rules out another mode: no such warning comes from the mode, and a mode not known at plan time is checked as HTTP. On a service that is private already, `ignore_changes` may keep `private = true` for a public replacement, and the warnings apply. Problems that depend on a target value the current target has (see `access_action` and `host`) are still warnings. Otherwise, a mode not known at plan time (taken from another resource, for example) defers the target checks that depend on it to apply, as long as one mode accepts the known settings (if none does, the plan fails), so a replacement can delete the current service before the new one is refused. `lifecycle { create_before_destroy = true }` avoids that, but only when the new service has another domain, since NetBird refuses a domain that the current service still holds; a TCP or UDP service in the current service's mode and on its cluster also needs another listen port (TLS services share a port by domain).",
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.String{stringvalidator.OneOf("http", "tcp", "udp", "tls")},
@@ -1809,8 +1809,18 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 	keepLiveUnknownAccess(&serviceReq, data, live)
-	if err := privateRequestProblem(serviceReq, live.Private != nil && *live.Private); err != nil {
-		resp.Diagnostics.AddError("Private service without usable access groups", err.Error())
+	// Everything a private service cannot have, whatever the plan warned
+	// about (ignore_changes = [private] makes these warnings there). Only a
+	// list the configuration leaves out keeps a blank ID of an already
+	// private service, as the plan does.
+	var configGroups types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("access_groups"), &configGroups)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	blankKept := configGroups.IsNull() && live.Private != nil && *live.Private
+	if err := privateRequestProblem(serviceReq, blankKept); err != nil {
+		resp.Diagnostics.AddError("Private service not usable", err.Error())
 		return
 	}
 	resp.Diagnostics.Append(requestActionProblems(ctx, serviceReq, live)...)
@@ -2149,6 +2159,9 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 				}
 			}
 		}
+		if create && modeKnown == "" {
+			resp.Diagnostics.Append(noModeAccepts(config, plan, actions)...)
+		}
 	}
 	if !private {
 		resp.Diagnostics.Append(targetProblems...)
@@ -2193,6 +2206,55 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 				"public; that is also needed for -replace, which plans against the existing service first.")
 	}
 	resp.Diagnostics.Append(problems...)
+}
+
+// noModeAccepts refuses a new service whose mode is not known at plan time
+// when every mode refuses its known settings. The mode-dependent checks wait
+// for the mode otherwise, so the create would fail whatever the mode turns
+// out to be, and for a replacement only after the current service is
+// deleted. While one mode accepts them they are left to apply. A private
+// service is planned as HTTP and does not get here.
+func noModeAccepts(config, plan ReverseProxyServiceModel, actions targetAccessActions) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var refused []string
+	for _, mode := range []string{"http", "tcp", "udp", "tls"} {
+		var d diag.Diagnostics
+		switch {
+		case config.ListenPort.IsUnknown():
+		case mode == "tls" && (config.ListenPort.IsNull() || config.ListenPort.ValueInt64() == 0):
+			d.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port", "")
+		case mode == "http" && !config.ListenPort.IsNull() && config.ListenPort.ValueInt64() != 0:
+			d.AddAttributeError(path.Root("listen_port"), "HTTP services have no listen port", "")
+		}
+		d.Append(modeSettingProblems(config.Auth, config.Targets, mode)...)
+		if mode != "http" {
+			d.Append(l4DisabledTargetProblems(config.Targets)...)
+		} else if !plan.Enabled.IsUnknown() && plan.Enabled.ValueBool() {
+			d.Append(httpTargetProtocolProblems(config.Targets, mode)...)
+		}
+		d.Append(targetHostProblems(config.Targets, mode, nil)...)
+		privacy, problems, _ := actions.problems(!plan.Private.IsUnknown() && plan.Private.ValueBool(), mode)
+		d.Append(privacy...)
+		d.Append(problems...)
+		if !d.HasError() {
+			return diags
+		}
+		var found []string
+		for _, e := range d.Errors() {
+			at := ""
+			if wp, ok := e.(diag.DiagnosticWithPath); ok {
+				at = " (" + wp.Path().String() + ")"
+			}
+			if item := e.Summary() + at; !slices.Contains(found, item) {
+				found = append(found, item)
+			}
+		}
+		refused = append(refused, fmt.Sprintf("%s: %s", mode, strings.Join(found, "; ")))
+	}
+	diags.AddAttributeError(path.Root("mode"), "No mode accepts this service",
+		"mode is not known at plan time, and every mode refuses the known settings, so the create would fail whatever "+
+			"the mode turns out to be; a replacement would delete the current service first.\n\n"+strings.Join(refused, "\n"))
+	return diags
 }
 
 // privateFromConfigOnly turns errors that private = true causes into
@@ -3155,19 +3217,29 @@ func targetLocation(p types.String) string {
 	return p.ValueString()
 }
 
-// privateRequestProblem checks the access groups the update would send for a
-// private service once the live values of unknown settings are merged in;
-// the plan could not see those.
-func privateRequestProblem(req api.ServiceRequest, wasPrivate bool) error {
+// privateRequestProblem checks the private service an update would send,
+// once the live values of unknown settings are merged in: the plan could not
+// see those, and only warns about what a private = true that ignore_changes
+// may keep causes. blankKept lets a blank group ID through, for a list the
+// configuration leaves out of a service that is private already.
+func privateRequestProblem(req api.ServiceRequest, blankKept bool) error {
 	if req.Private == nil || !*req.Private {
 		return nil
+	}
+	// validatePrivateRequirements (v0.85.2) refuses these before it stores
+	// anything; the update does not send them either.
+	if req.Mode != nil && *req.Mode != "" && *req.Mode != "http" {
+		return fmt.Errorf("the service would be private in mode %q, and private services are HTTP only. Nothing was changed", string(*req.Mode))
+	}
+	if req.Auth != nil && req.Auth.BearerAuth != nil && req.Auth.BearerAuth.Enabled {
+		return fmt.Errorf("the service would be private with bearer auth (SSO) enabled, which NetBird-only access excludes. Nothing was changed")
 	}
 	// The server omits an empty list, so nil from a live read means none.
 	if req.AccessGroups == nil || len(*req.AccessGroups) == 0 {
 		return fmt.Errorf("the service would be private with no access groups. Nothing was changed; set access_groups")
 	}
 	for _, id := range *req.AccessGroups {
-		if !wasPrivate && strings.TrimSpace(id) == "" {
+		if !blankKept && strings.TrimSpace(id) == "" {
 			return fmt.Errorf("the service's access groups on the server include the blank ID %q, which no peer matches. Nothing was changed; set access_groups", id)
 		}
 	}

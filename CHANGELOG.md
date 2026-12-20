@@ -71,7 +71,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   required". On the first plan, against the current service, what only a private service
   refuses is now a warning when the current service is private too, and a private replacement's
   create plan refuses it before anything is deleted. A `private = true` the current service
-  does not have, and every problem of a new private service, stay plan errors (#160).
+  does not have, and every problem of a new private service, stay plan errors. An in-place
+  update checks the private service it would send before sending it: HTTP mode, access groups
+  (a blank ID too, unless `access_groups` is left out of an already private service), and no
+  bearer auth (#160).
+- `netbird_reverse_proxy_service`: a new service whose `mode` is not known at plan time fails the
+  plan with "No mode accepts this service" when every mode refuses its known settings, for
+  example a subnet host with an IPv6 zone (refused by HTTP) together with `access_action =
+  "block"` (refused by TCP, UDP and TLS). Such a create used to fail at apply, after a replacement
+  had deleted the current service (#160).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target
