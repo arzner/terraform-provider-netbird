@@ -357,3 +357,13 @@ func objectStringAttr(obj types.Object, name string) types.String {
 	}
 	return types.StringNull()
 }
+
+// emptyListAsPrior maps a list the server reports empty or leaves out, as
+// emptyAsPrior maps a string: a planned or stored empty list stays empty,
+// otherwise the list is null.
+func emptyListAsPrior(prior types.List, elemType attr.Type) types.List {
+	if !prior.IsNull() && !prior.IsUnknown() && len(prior.Elements()) == 0 {
+		return types.ListValueMust(elemType, []attr.Value{})
+	}
+	return types.ListNull(elemType)
+}

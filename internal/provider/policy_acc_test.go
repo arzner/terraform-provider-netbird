@@ -1500,6 +1500,177 @@ data "netbird_policy" "read" {
 	}
 }
 
+// Test_Policy_EmptyPorts: a rule with ports = [] or port_ranges = [] keeps the
+// empty list. The server stores no ports for either and leaves them out of the
+// response, so the read used to turn the planned [] into null and fail the
+// apply.
+func Test_Policy_EmptyPorts(t *testing.T) {
+	testE2E(t)
+	for _, attribute := range []string{"ports", "port_ranges"} {
+		t.Run(attribute, func(t *testing.T) {
+			rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			rNameFull := "netbird_policy." + rName
+			var createdID string
+			set := `ports = ["443"]`
+			if attribute == "port_ranges" {
+				set = `port_ranges = [{ start = 8000, end = 8080 }]`
+			}
+			// portsLine is the ports line of the rule, or nothing to leave
+			// both lists out.
+			config := func(portsLine string) string {
+				return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name         = %q
+    action       = "accept"
+    protocol     = "tcp"
+    sources      = [%q]
+    destinations = [%q]
+    %s
+  }
+}`, rName, rName, rName, e2eGroupAllID(), e2eGroupNotAllID(), portsLine)
+			}
+			empty := config(attribute + " = []")
+			emptyInState := statecheck.ExpectKnownValue(rNameFull,
+				tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(attribute), knownvalue.ListExact([]knownvalue.Check{}))
+			// onServer checks the ports of the rule on the server, as the
+			// ports and the ranges the request sends for set.
+			onServer := func(want bool) resource.TestCheckFunc {
+				return func(*terraform.State) error {
+					policy, err := testClient().Policies.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if len(policy.Rules) != 1 {
+						return fmt.Errorf("expected one rule, found %d", len(policy.Rules))
+					}
+					r := policy.Rules[0]
+					var ports []string
+					var ranges []api.RulePortRange
+					if r.Ports != nil {
+						ports = *r.Ports
+					}
+					if r.PortRanges != nil {
+						ranges = *r.PortRanges
+					}
+					switch {
+					case !want && (len(ports) > 0 || len(ranges) > 0):
+						return fmt.Errorf("expected no ports on the server, found %v and %v", ports, ranges)
+					case want && attribute == "ports" && (!slices.Equal(ports, []string{"443"}) || len(ranges) > 0):
+						return fmt.Errorf("expected port 443 on the server, found %v and %v", ports, ranges)
+					case want && attribute == "port_ranges" &&
+						(len(ports) > 0 || !slices.Equal(ranges, []api.RulePortRange{{Start: 8000, End: 8080}})):
+						return fmt.Errorf("expected the range 8000-8080 on the server, found %v and %v", ports, ranges)
+					}
+					return nil
+				}
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+				Steps: []resource.TestStep{
+					{
+						Config:            empty,
+						ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+						Check:             resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), onServer(false)),
+					},
+					{
+						Config:           config(set),
+						ConfigPlanChecks: updatesInPlace(rNameFull),
+						Check:            onServer(true),
+					},
+					{
+						Config:            empty,
+						ConfigPlanChecks:  updatesInPlace(rNameFull),
+						ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+						Check:             onServer(false),
+					},
+					{
+						// Refreshed, the empty list stays.
+						Config:            empty,
+						ConfigPlanChecks:  resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+						ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+					},
+					{
+						// The data source reads null as well.
+						Config: empty + fmt.Sprintf(`
+data "netbird_policy" "read" {
+  id = netbird_policy.%s.id
+}
+`, rName),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop)}},
+						ConfigStateChecks: []statecheck.StateCheck{
+							statecheck.ExpectKnownValue("data.netbird_policy.read", tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(attribute), knownvalue.Null()),
+						},
+					},
+				},
+			})
+
+			// An import has no planned spelling and reads null: with the list
+			// left out, the configuration plans no change, and with [] it
+			// plans one update in place, after which nothing more is planned.
+			createdID = ""
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+				Steps: []resource.TestStep{
+					{
+						// A rule with an empty list, created outside Terraform.
+						PreConfig: func() {
+							rule := api.PolicyRuleUpdate{
+								Name: rName, Action: api.PolicyRuleUpdateActionAccept, Enabled: true, Bidirectional: true,
+								Protocol:     api.PolicyRuleUpdateProtocolTcp,
+								Sources:      &[]string{e2eGroupAllID()},
+								Destinations: &[]string{e2eGroupNotAllID()},
+							}
+							if attribute == "ports" {
+								rule.Ports = &[]string{}
+							} else {
+								rule.PortRanges = &[]api.RulePortRange{}
+							}
+							policy, err := testClient().Policies.Create(context.Background(), api.PostApiPoliciesJSONRequestBody{
+								Name: rName, Enabled: true, Rules: []api.PolicyRuleUpdate{rule},
+							})
+							if err != nil {
+								t.Fatalf("could not create the policy to import: %v", err)
+							}
+							createdID = *policy.Id
+						},
+						Config:             config(""),
+						ResourceName:       rNameFull,
+						ImportState:        true,
+						ImportStatePersist: true,
+						ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+						ImportStateCheck:   testImportedAttrAbsent("rule.0." + attribute + ".#"),
+					},
+					{
+						Config:           config(""),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+					},
+					{
+						Config: empty,
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							testExpectUpdateInPlace(rNameFull),
+							plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey(attribute), knownvalue.ListExact([]knownvalue.Check{})),
+						}},
+						ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+						Check:             onServer(false),
+					},
+					{
+						Config:            empty,
+						ConfigPlanChecks:  resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+						ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+					},
+				},
+			})
+		})
+	}
+}
+
 // Test_Policy_EmptyRuleDescription: description = "" on a policy and a rule
 // reads back as "" (it used to read as null and fail the apply), and a
 // description left out stays null.
@@ -1562,6 +1733,78 @@ func Test_Policy_EmptyRuleDescription(t *testing.T) {
 			},
 			{
 				Config: config(`description = ""`, `description = ""`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "description", ""),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.description", ""),
+				),
+			},
+			{
+				// Refreshed, both stay "".
+				Config:           config(`description = ""`, `description = ""`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+		},
+	})
+
+	// An import has no planned spelling and reads null: with both
+	// descriptions left out, the configuration plans no change, and with ""
+	// it plans one update in place, after which nothing more is planned.
+	createdID = ""
+	empty := config(`description = ""`, `description = ""`)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				// A policy with empty descriptions, created outside Terraform.
+				PreConfig: func() {
+					policy, err := testClient().Policies.Create(context.Background(), api.PostApiPoliciesJSONRequestBody{
+						Name: rName, Description: valPtr(""), Enabled: true,
+						Rules: []api.PolicyRuleUpdate{{
+							Name: rName, Description: valPtr(""), Action: api.PolicyRuleUpdateActionAccept,
+							Bidirectional: true, Enabled: true, Protocol: api.PolicyRuleUpdateProtocolAll,
+							Sources:      &[]string{e2eGroupAllID()},
+							Destinations: &[]string{e2eGroupAllID()},
+						}},
+					})
+					if err != nil {
+						t.Fatalf("could not create the policy to import: %v", err)
+					}
+					createdID = *policy.Id
+				},
+				Config:             config("", ""),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+				ImportStateCheck: func(is []*terraform.InstanceState) error {
+					if err := testImportedAttrAbsent("description")(is); err != nil {
+						return err
+					}
+					return testImportedAttrAbsent("rule.0.description")(is)
+				},
+			},
+			{
+				Config:           config("", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+			{
+				Config: empty,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("description"), knownvalue.StringExact("")),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("description"), knownvalue.StringExact("")),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "description", ""),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.description", ""),
+				),
+			},
+			{
+				Config:           empty,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "description", ""),
 					resource.TestCheckResourceAttr(rNameFull, "rule.0.description", ""),
