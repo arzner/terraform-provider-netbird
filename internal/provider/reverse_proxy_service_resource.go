@@ -1823,18 +1823,23 @@ func normalizeTargetDurations(v attr.Value) attr.Value {
 }
 
 // targetsChangedAfterPlan compares a service's targets the way NetBird and
-// the resource identify them, and lists the stale ones:
-//   - each target by its endpoint (target, type, protocol, port, path), as
-//     the resource pairs its targets with the server's; targets that share
-//     an endpoint are compared as a group of their own, in any order;
-//   - the access action by path, as NetBird keeps it for a path (the first
-//     target there sets it, preserveTargetAccessActions);
-//   - which target serves each path: the last enabled one there
-//     (swapsServing), so an order among targets on one path counts, an order
-//     across paths does not.
+// the resource identify them, and lists the stale ones. Every comparison is
+// leaf by leaf: a live leaf must hold its prior or its planned value, and a
+// leaf the plan leaves unknown is the server's.
+//   - Each target by its endpoint (target, type, protocol, port, path), as
+//     the resource pairs its targets with the server's: enabled, host,
+//     access_action and each option. Targets that share an endpoint are a
+//     group of their own, compared whole, in any order.
+//   - The access action of each path of the prior state, the plan and the
+//     live service, as NetBird keeps it for a path (the first target there
+//     sets it, preserveTargetAccessActions): a path the plan drops counts.
+//   - For each path, the target that serves it (the last enabled one there,
+//     swapsServing), with all its leaves: an order among targets on one path
+//     counts, also among targets that share an endpoint; one across paths
+//     does not.
 //
 // The host of a peer, host or domain target is the address NetBird looks
-// up (#51) and is left out; a value the plan leaves unknown is the server's.
+// up (#51) and is left out.
 func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.Value) []string {
 	models := func(v attr.Value) ([]ReverseProxyServiceTargetModel, bool) {
 		l, ok := v.(types.List)
@@ -1862,15 +1867,6 @@ func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.V
 			stale = append(stale, s)
 		}
 	}
-	// The members of a target the guard compares, by name, by meaning; the
-	// host of a looked-up target is left out.
-	fields := func(t ReverseProxyServiceTargetModel) map[string]string {
-		f := map[string]string{"enabled": canonicalTargetValue(t.Enabled), "options": canonicalTargetOptions(t.Options)}
-		if !serverResolvesHost(t.TargetType.ValueString()) {
-			f["host"] = canonicalTargetValue(t.Host)
-		}
-		return f
-	}
 	key := func(t ReverseProxyServiceTargetModel) (string, bool) {
 		ep, ok := endpointOf(t)
 		if !ok {
@@ -1893,6 +1889,9 @@ func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.V
 	gb, _ := groups(b)
 	gn, _ := groups(n)
 	gp, plannedKeyed := groups(pl)
+	if !plannedKeyed {
+		return nil // which target the plan writes where is the server's
+	}
 	var keys []string
 	for _, g := range []map[string][]int{gb, gp, gn} {
 		for k := range g {
@@ -1904,102 +1903,82 @@ func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.V
 	slices.Sort(keys)
 	for _, k := range keys {
 		bi, pi, ni := gb[k], gp[k], gn[k]
-		if !plannedKeyed {
-			pi = nil
-		}
-		at := "targets"
-		switch {
-		case len(pi) > 0:
-			at = fmt.Sprintf("targets[%d]", pi[0])
-		case len(ni) > 0:
-			at = fmt.Sprintf("targets[%d]", ni[0])
-		}
 		if len(bi) <= 1 && len(pi) <= 1 && len(ni) <= 1 {
-			// One target per side: compared member by member.
 			pick := func(ts []ReverseProxyServiceTargetModel, idx []int) map[string]string {
 				if len(idx) == 0 {
 					return nil
 				}
-				return fields(ts[idx[0]])
+				return targetLeaves(ts[idx[0]])
 			}
-			fb, fp, fn := pick(b, bi), pick(pl, pi), pick(n, ni)
-			if !plannedKeyed {
-				continue
+			at := "targets"
+			switch {
+			case len(pi) > 0:
+				at = fmt.Sprintf("targets[%d]", pi[0])
+			case len(ni) > 0:
+				at = fmt.Sprintf("targets[%d]", ni[0])
 			}
-			for _, name := range []string{"enabled", "host", "options"} {
-				vp, inPlan := fp[name]
-				if fp != nil && !inPlan {
-					continue // not compared for this target (a looked-up host)
-				}
-				if vp == unknownTargetValue || strings.Contains(vp, unknownTargetValue) {
-					continue // the server's to decide
-				}
-				vb, inBefore := fb[name]
-				vn, inNow := fn[name]
-				if fp == nil {
-					vp = absentTarget // dropped by the update
-				}
-				if !inBefore {
-					vb = absentTarget
-				}
-				if !inNow {
-					vn = absentTarget
-				}
-				if vn != vb && vn != vp {
-					add(at + "." + name)
-				}
+			fp := pick(pl, pi)
+			for _, name := range staleLeaves(pick(b, bi), fp, pick(n, ni), func(name string) bool {
+				// A target the plan drops: its action is the path's (below).
+				return fp == nil && name == "access_action"
+			}) {
+				add(at + "." + name)
 			}
 			continue
 		}
 		// Targets that share an endpoint: as a group, in any order.
-		group := func(ts []ReverseProxyServiceTargetModel, idx []int) []string {
+		content := func(ts []ReverseProxyServiceTargetModel, idx []int) ([]string, bool) {
 			var out []string
 			for _, i := range idx {
-				f := fields(ts[i])
-				out = append(out, f["enabled"]+"\x00"+f["host"]+"\x00"+f["options"])
+				c := targetContent(ts[i])
+				if strings.Contains(c, unknownTargetValue) {
+					return nil, false
+				}
+				out = append(out, c)
 			}
 			slices.Sort(out)
-			return out
+			return out, true
 		}
-		gn := group(n, ni)
-		if !slices.Equal(gn, group(b, bi)) && (!plannedKeyed || !slices.Equal(gn, group(pl, pi))) {
+		cb, _ := content(b, bi)
+		cn, _ := content(n, ni)
+		cp, known := content(pl, pi)
+		if known && !slices.Equal(cn, cb) && !slices.Equal(cn, cp) {
 			add("targets")
 		}
 	}
 	// The access action of each path.
-	actions := func(ts []ReverseProxyServiceTargetModel) (map[string]attr.Value, bool) {
-		out := map[string]attr.Value{}
+	actions := func(ts []ReverseProxyServiceTargetModel) (map[string]string, bool) {
+		out := map[string]string{}
 		for _, t := range ts {
 			if t.Path.IsUnknown() {
 				return nil, false
 			}
 			loc := targetLocation(t.Path)
-			if _, set := out[loc]; set {
-				continue
+			if _, set := out[loc]; !set {
+				out[loc] = targetLeaves(t)["access_action"]
 			}
-			a := t.AccessAction
-			if !a.IsUnknown() && (a.IsNull() || a.ValueString() == "") {
-				a = types.StringValue("inherit")
-			}
-			out[loc] = a
 		}
 		return out, true
 	}
 	ab, _ := actions(b)
 	an, _ := actions(n)
 	if ap, ok := actions(pl); ok {
-		for loc, a := range ap {
-			if a.IsUnknown() {
+		for _, loc := range unionKeys(ab, ap, an) {
+			vp, inPlan := ap[loc]
+			if vp == unknownTargetValue {
 				continue
 			}
-			if isStale(ctx, ab[loc], a, nil, an[loc]) {
+			if !inPlan {
+				vp = absentTarget
+			}
+			if leafStale(ab, an, loc, vp) {
 				add("targets (the access action of a path)")
 			}
 		}
 	}
-	// The target that serves each path.
-	serving := func(ts []ReverseProxyServiceTargetModel) (map[string]string, bool) {
-		out := map[string]string{}
+	// The target that serves each path, with all its leaves.
+	serving := func(ts []ReverseProxyServiceTargetModel) (map[string]map[string]string, bool) {
+		out := map[string]map[string]string{}
 		for _, t := range ts {
 			if t.Enabled.IsUnknown() || t.Path.IsUnknown() {
 				return nil, false
@@ -2011,7 +1990,9 @@ func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.V
 			if !ok {
 				return nil, false
 			}
-			out[routePath(t.Path)] = k
+			leaves := targetLeaves(t)
+			leaves["endpoint"] = k
+			out[routePath(t.Path)] = leaves
 		}
 		return out, true
 	}
@@ -2019,7 +2000,7 @@ func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.V
 	sn, _ := serving(n)
 	if sp, ok := serving(pl); ok {
 		var paths []string
-		for _, m := range []map[string]string{sb, sp, sn} {
+		for _, m := range []map[string]map[string]string{sb, sp, sn} {
 			for loc := range m {
 				if !slices.Contains(paths, loc) {
 					paths = append(paths, loc)
@@ -2027,13 +2008,120 @@ func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.V
 			}
 		}
 		for _, loc := range paths {
-			if sn[loc] != sb[loc] && sn[loc] != sp[loc] {
+			if len(staleLeaves(sb[loc], sp[loc], sn[loc], nil)) > 0 {
 				add("targets (which target serves a path)")
 			}
 		}
 	}
 	slices.Sort(stale)
 	return stale
+}
+
+// targetLeaves are the leaves of a target the guard compares, by name and by
+// meaning (as sameOption compares options: a value left out as the server's
+// default; durations are normalized already, normalizeTargetDurations). The
+// host of a looked-up target is left out (#51).
+func targetLeaves(t ReverseProxyServiceTargetModel) map[string]string {
+	leaves := map[string]string{"enabled": canonicalTargetValue(t.Enabled)}
+	if !serverResolvesHost(t.TargetType.ValueString()) {
+		leaves["host"] = canonicalTargetValue(t.Host)
+	}
+	action := canonicalTargetValue(t.AccessAction)
+	if action == "" {
+		action = "inherit"
+	}
+	leaves["access_action"] = action
+	optionTypes := ReverseProxyTargetOptionsModel{}.TFType().AttrTypes
+	if t.Options.IsUnknown() {
+		for name := range optionTypes {
+			leaves["options."+name] = unknownTargetValue
+		}
+		return leaves
+	}
+	var opts map[string]attr.Value
+	if !t.Options.IsNull() {
+		opts = t.Options.Attributes()
+	}
+	for name := range optionTypes {
+		v := canonicalTargetValue(opts[name])
+		if v == "false" || durationOptions[name] && v == "0s" {
+			v = ""
+		}
+		leaves["options."+name] = v
+	}
+	return leaves
+}
+
+// targetContent is all leaves of a target, its endpoint included, as one
+// value.
+func targetContent(t ReverseProxyServiceTargetModel) string {
+	leaves := targetLeaves(t)
+	names := make([]string, 0, len(leaves))
+	for name := range leaves {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	parts := []string{t.TargetId.ValueString(), t.TargetType.ValueString(), t.Protocol.ValueString(), t.Port.String(), t.Path.String()}
+	for _, name := range names {
+		parts = append(parts, name+"="+leaves[name])
+	}
+	return strings.Join(parts, "\x00")
+}
+
+// staleLeaves lists the leaves of one target, by name, whose live value is
+// neither the prior nor the planned one; a nil map is a target that is not
+// there, a leaf the plan leaves unknown is the server's, and skip leaves a
+// leaf out.
+func staleLeaves(before, planned, now map[string]string, skip func(string) bool) []string {
+	var out []string
+	for _, name := range unionKeys(before, planned, now) {
+		if skip != nil && skip(name) {
+			continue
+		}
+		vp, inPlan := planned[name]
+		if planned != nil && !inPlan {
+			continue // not compared for this target (a looked-up host)
+		}
+		if vp == unknownTargetValue {
+			continue
+		}
+		if planned == nil {
+			vp = absentTarget
+		}
+		if leafStale(before, now, name, vp) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// leafStale reports whether the live value at name is neither the prior one
+// nor vp; a value not there is absentTarget.
+func leafStale(before, now map[string]string, name, vp string) bool {
+	vb, inBefore := before[name]
+	if !inBefore {
+		vb = absentTarget
+	}
+	vn, inNow := now[name]
+	if !inNow {
+		vn = absentTarget
+	}
+	return vn != vb && vn != vp
+}
+
+// unionKeys are the keys of the maps, sorted.
+func unionKeys[V any](maps ...map[string]V) []string {
+	var keys []string
+	for _, m := range maps {
+		for k := range m {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // Update modifies an existing reverse proxy service.
@@ -3923,36 +4011,4 @@ func canonicalTargetValue(v attr.Value) string {
 		return strings.Join(kv, "\x01")
 	}
 	return v.String()
-}
-
-// canonicalTargetOptions is a target's options by meaning, as sameOption
-// compares them: a null option as the server's default, so options left out
-// and the defaults NetBird answers with compare alike; durations are
-// normalized already (normalizeTargetDurations), and "0s" is none.
-func canonicalTargetOptions(o types.Object) string {
-	if o.IsUnknown() {
-		return unknownTargetValue
-	}
-	optionTypes := ReverseProxyTargetOptionsModel{}.TFType().AttrTypes
-	names := make([]string, 0, len(optionTypes))
-	for name := range optionTypes {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	var attrs map[string]attr.Value
-	if !o.IsNull() {
-		attrs = o.Attributes()
-	}
-	out := make([]string, 0, len(names))
-	for _, name := range names {
-		v := canonicalTargetValue(attrs[name])
-		if durationOptions[name] && v == "0s" {
-			v = ""
-		}
-		if v == "false" {
-			v = ""
-		}
-		out = append(out, name+"="+v)
-	}
-	return strings.Join(out, "\x02")
 }

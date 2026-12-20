@@ -163,7 +163,7 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 		values["options"] = tftypes.NewValue(p.optsType, opts)
 	}
 	if stored {
-		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, !tg.disabled)
 		values["access_action"] = tftypes.NewValue(tftypes.String, "inherit")
 	}
 	if tg.action != "" {
