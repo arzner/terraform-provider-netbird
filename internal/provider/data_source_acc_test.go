@@ -258,6 +258,7 @@ data "netbird_peer" "p" {
 				resource.TestCheckResourceAttr("data.netbird_peer.p", "ipv6", *p.Ipv6),
 				resource.TestCheckResourceAttr("data.netbird_peer.p", "created_at", p.CreatedAt.UTC().Format(time.RFC3339Nano)),
 				resource.TestCheckResourceAttr("data.netbird_peer.p", "ephemeral", strconv.FormatBool(p.Ephemeral)),
+				testPeerReportedOnServer("data.netbird_peer.p"),
 			)(s)
 		},
 	))

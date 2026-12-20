@@ -153,6 +153,9 @@ func (d *PeerDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 			},
 		},
 	}
+	for name, a := range peerReportedDataSourceAttributes() {
+		resp.Schema.Attributes[name] = a
+	}
 }
 
 func (d *PeerDataSource) Configure(ctx context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
