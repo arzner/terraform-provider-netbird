@@ -373,7 +373,9 @@ func Test_sameOrigin(t *testing.T) {
 	for target, want := range map[string]bool{
 		"https://netbird.example.com/other":     true,
 		"https://netbird.example.com:443/other": true,
-		"HTTPS://NETBIRD.EXAMPLE.COM./x":        true,
+		"HTTPS://NETBIRD.EXAMPLE.COM/x":         true,
+		"https://netbird.example.com./x":        false, // may resolve elsewhere under a search domain
+		"https://netbird.example.\u212Aom/x":    false, // a Kelvin sign is not a "k"
 		"https://netbird.example.com:8443/x":    false,
 		"http://netbird.example.com/x":          false,
 		"https://api.netbird.example.com/x":     false,
@@ -427,6 +429,8 @@ func Test_apiClient_Do(t *testing.T) {
 		"code as a string": {status: 404, body: `{"message":"not found","code":"404"}`,
 			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
 		// Redacted, the 404 still means not found.
+		"keys in other letter case": {status: 404, body: `{"Message":"Route unavailable","Code":404}`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
 		"404 repeating a secret": {status: 404, body: `{"message":"` + secret + ` not found","code":404}`,
 			wantMessage: "the management API answered HTTP 404 Not Found", wantNotFound: true, wantStatus: 404},
 	}

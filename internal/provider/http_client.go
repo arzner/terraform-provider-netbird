@@ -85,6 +85,10 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 		// do read the whole body into memory.
 		body, _ := io.ReadAll(resp.Body)
 		body, err = c.errorBody(resp.StatusCode, body)
+		var denial netbirdDenial
+		if errors.As(err, &denial) {
+			return nil, denial
+		}
 		if err == nil {
 			resp.Body = io.NopCloser(bytes.NewReader(body))
 			resp.ContentLength = int64(len(body))
@@ -342,32 +346,69 @@ func (c apiClient) describe(err error) string {
 const maxErrorMessage = 1000
 
 // errorBody is the answer to a failed request as the provider passes it on.
-// Only NetBird's own error form, a JSON object with a non-empty string
-// message and a numeric code equal to the status, stays an answer the client
-// library makes an *APIError of, keeping its status (a 404 means not found);
-// its message is replaced by a fixed text when it repeats a configured secret,
-// answers a rejected credential or is overlong. Anything else (null, another
-// object, a gateway's page, text) becomes an error without a status, so it is
-// never taken for not found, naming the status in a fixed text.
+// Only NetBird's own error form, a JSON object with the keys "message" (a
+// non-empty string) and "code" (the status, as a number) written exactly so,
+// stays an answer the client library makes an *APIError of, keeping its
+// status (a 404 means not found). Anything else (null, another object, keys
+// in other letter case, a gateway's page, text) becomes an error without a
+// status, so it is never taken for not found, naming the status in a fixed
+// text. Decisions on the message are made here, on the message as NetBird
+// sent it, and carried in the error's type: a 403 NetBird denies the request
+// with becomes a netbirdDenial. Only then is the message made printable
+// (printableMessage).
 func (c apiClient) errorBody(status int, body []byte) ([]byte, error) {
 	fixed := fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
-	var parsed struct {
-		Message *string         `json:"message"`
-		Code    json.RawMessage `json:"code"`
-	}
-	// The code is compared as written, so that "404" in quotes or 404.0 is
-	// not NetBird's.
-	if json.Unmarshal(body, &parsed) != nil || parsed.Message == nil || *parsed.Message == "" ||
-		string(parsed.Code) != strconv.Itoa(status) {
+	original, ok := netbirdErrorMessage(status, body)
+	if !ok {
 		return nil, safeError(fixed + ", in a form that is not NetBird's")
 	}
-	msg := *parsed.Message
-	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired ||
-		len(msg) > maxErrorMessage || c.repeatsSecret(msg) {
-		msg = fixed
+	msg := c.printableMessage(status, original, fixed)
+	if status == http.StatusForbidden && isNetBirdDenial(original) {
+		return nil, netbirdDenial{msg: msg}
 	}
 	return json.Marshal(map[string]any{"message": msg, "code": status})
 }
+
+// netbirdErrorMessage is the message of an answer in NetBird's error form.
+// The keys are looked up as written: Go's decoder matches struct fields in
+// any letter case, so {"Message":...,"Code":404} from a gateway would pass.
+func netbirdErrorMessage(status int, body []byte) (string, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return "", false
+	}
+	var msg string
+	raw, ok := fields["message"]
+	if !ok || len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &msg) != nil || msg == "" {
+		return "", false
+	}
+	// The code is compared as written, so that "404" in quotes or 404.0 is
+	// not NetBird's.
+	if string(fields["code"]) != strconv.Itoa(status) {
+		return "", false
+	}
+	return msg, true
+}
+
+// printableMessage is NetBird's message, or fixed when it repeats a
+// configured secret, answers a rejected credential or is overlong.
+func (c apiClient) printableMessage(status int, msg, fixed string) string {
+	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired ||
+		len(msg) > maxErrorMessage || c.repeatsSecret(msg) {
+		return fixed
+	}
+	return msg
+}
+
+// netbirdDenial is NetBird's refusal of a request the credential is valid
+// for: its role may not do it, or its user is blocked or pending approval
+// (isNetBirdDenial, decided on NetBird's message before it is made
+// printable). msg is the printable message.
+type netbirdDenial struct {
+	msg string
+}
+
+func (e netbirdDenial) Error() string { return e.msg }
 
 // minSecretLength is the length from which a configured value counts as a
 // secret a message must not repeat. A shorter one, such as a header "1",

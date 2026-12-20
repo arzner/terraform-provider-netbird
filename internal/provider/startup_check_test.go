@@ -206,6 +206,25 @@ func TestConfigure_startupCheck(t *testing.T) {
 			wantErr: "answered HTTP 403", wantCalls: 1,
 		},
 		{
+			// The denial is told on NetBird's message as sent; a header
+			// value it contains makes only the printed message a fixed text.
+			name: "role may not read the account, with a header value in the message", status: 403,
+			body: `{"message":"permission denied","code":403}`,
+			values: map[string]tftypes.Value{
+				"management_url": serverURL, "token": str("t"), "headers": headerMap(map[string]string{"X-Tag": "permission"}),
+			},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "role may not read the account, with account_id and a header value in the message", status: 403,
+			body: `{"message":"permission denied","code":403}`,
+			values: map[string]tftypes.Value{
+				"management_url": serverURL, "token": str("t"), "account_id": str("acc-1"),
+				"headers": headerMap(map[string]string{"X-Tag": "permission"}),
+			},
+			wantErr: "accepted the token but denied reading its account", wantCalls: 1,
+		},
+		{
 			name: "role may not read the account", status: 403, body: `{"message":"permission denied","code":403}`,
 			values:    map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
 			wantCalls: 1, wantClient: true,

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -121,21 +122,26 @@ func Test_networkResource_readGoneByStatus(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		status   int
+		code     int // the code in the answer; NetBird's form has the status
 		message  string
 		wantGone bool
 	}{
-		"token not found":    {http.StatusNotFound, "invalid token: pat: abc not found", true},
-		"resource not found": {http.StatusNotFound, "failed to get network resource: network resource: r1 not found", true},
-		"gateway error":      {http.StatusServiceUnavailable, "network resource: r1 not found", false},
+		"resource not found":  {http.StatusNotFound, 404, "failed to get network resource: network resource: r1 not found", true},
+		"token not found":     {http.StatusNotFound, 404, "invalid token: pat: abc not found", true},
+		"404 in another form": {http.StatusNotFound, 0, "network resource: r1 not found", false},
+		"gateway error":       {http.StatusServiceUnavailable, 503, "network resource: r1 not found", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, `{"message":"`+tc.message+`","code":0}`)
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"message":%q,"code":%d}`, tc.message, tc.code))
 			}))
 			defer srv.Close()
-			r := &NetworkResource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			// Through the provider's HTTP client, which decides what counts
+			// as NetBird's answer.
+			api := testAPIClient(http.DefaultClient, time.Second, 0)
+			r := &NetworkResource{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(api))}
 			var sch resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &sch)
 			typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)

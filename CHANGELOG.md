@@ -143,7 +143,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - Provider: errors of Management API requests no longer quote the request or the server's answer
   verbatim. A transport error names the failure (refused, timed out, untrusted certificate, ...)
   instead of Go's message with the URL, which can hold a password or a signed query. Only an answer
-  in NetBird's own error form (a non-empty `message` and a numeric `code` equal to the status) keeps
+  in NetBird's own error form (a non-empty `message` and a numeric `code` equal to the status,
+  under exactly these keys) keeps
   its status, so that a 404 means not found, and its message, unless the message repeats a
   configured secret (the token, a header value, a password in `management_url`; values from 8
   characters), answers a rejected credential (401, 407) or is longer than 1000 characters. Any other

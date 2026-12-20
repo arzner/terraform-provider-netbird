@@ -90,12 +90,35 @@ func (conn connection) httpClient() (*http.Client, error) {
 }
 
 // sameOrigin reports whether u is on the origin of base: the same scheme,
-// host (in any letter case) and port, a missing port being the scheme's
-// default.
+// host and port, a missing port being the scheme's default. The host is
+// compared as written apart from ASCII letter case; "host" and "host." can
+// resolve to different servers under a DNS search domain.
 func sameOrigin(base, u *url.URL) bool {
 	return strings.EqualFold(base.Scheme, u.Scheme) &&
-		strings.EqualFold(strings.TrimSuffix(base.Hostname(), "."), strings.TrimSuffix(u.Hostname(), ".")) &&
+		asciiEqualFold(base.Hostname(), u.Hostname()) &&
 		effectivePort(base) == effectivePort(u)
+}
+
+// asciiEqualFold compares a and b ignoring the case of ASCII letters only;
+// strings.EqualFold would also match other characters, such as the Kelvin
+// sign with "k".
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		x, y := a[i], b[i]
+		if 'A' <= x && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if 'A' <= y && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
 }
 
 func effectivePort(u *url.URL) string {

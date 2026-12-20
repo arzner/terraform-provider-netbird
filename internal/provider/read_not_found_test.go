@@ -41,6 +41,7 @@ func Test_readNotFound(t *testing.T) {
 		"404 in another form":  {http.StatusNotFound, `{"message":"not found","code":0}`, false},
 		"500 saying not found": {http.StatusInternalServerError, `{"message":"object not found","code":500}`, false},
 		"another 404 object":   {http.StatusNotFound, `{"error":"not found"}`, false},
+		"keys in other case":   {http.StatusNotFound, `{"Message":"Route unavailable","Code":404}`, false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
