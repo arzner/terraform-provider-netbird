@@ -4,7 +4,8 @@ resource "netbird_reverse_proxy_token" "example" {
 
   # Replacing the token revokes the old one in the same apply, which
   # disconnects the proxies that use it until they get the new token.
-  # create_before_destroy at least issues the new one before the revoke.
+  # create_before_destroy keeps the old token if creating the new one fails;
+  # to rotate without a gap, add a second token and move the proxies first.
   lifecycle {
     create_before_destroy = true
   }

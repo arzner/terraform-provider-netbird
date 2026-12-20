@@ -55,11 +55,13 @@ func (r *ReverseProxyToken) Schema(ctx context.Context, req resource.SchemaReque
 		Description: "Create and revoke account-scoped reverse proxy access tokens",
 		MarkdownDescription: `Create and revoke account-scoped reverse proxy access tokens. A self-hosted ` + "`netbird proxy`" + ` instance uses such a token to register with the management server.
 
-The management API has no way to change a token, so every change replaces it, and destroying the resource revokes the token. A revoked token stays in the API's list with ` + "`revoked`" + ` set; this resource treats it as gone and plans a new one. Revoking a token disconnects every proxy that authenticated with it. ` + "`create_before_destroy`" + ` only orders the two steps within one apply: the old token is revoked in the same apply that creates the new one, so the proxies stay disconnected until the new token reaches them by a separate rollout.
+The management API has no way to change a token, so every change replaces it, and destroying the resource revokes the token. A revoked token stays in the API's list with ` + "`revoked`" + ` set; this resource treats it as gone and plans a new one. Revoking a token disconnects every proxy that authenticated with it.
+
+A replacement revokes the old token first by default, so if creating the new one then fails, no usable token is left. With ` + "`create_before_destroy`" + ` the new token is created first and a failed create keeps the old one, but a successful apply still revokes the old token in the same apply, so the proxies stay disconnected until the new token reaches them. For proxies configured outside this apply, rotate in stages instead: add a second ` + "`netbird_reverse_proxy_token`" + `, move the proxies to its token, then remove the first resource, which revokes the old token.
 
 An expired token stays in state, as with ` + "`netbird_token`" + `; Terraform plans no replacement when it expires, so rotate it before ` + "`expires_at`" + `, for example by changing ` + "`name`" + ` or with ` + "`replace_triggered_by`" + `.
 
-An import takes ` + "`expires_in`" + ` from the token's creation and expiry times; ` + "`token`" + ` stays unset, since the API returns it only on create. A configuration whose ` + "`expires_in`" + ` differs from the imported token's, or leaves it out for a token that expires, plans a replacement.`,
+An import takes ` + "`expires_in`" + ` from the token's creation and expiry times; ` + "`token`" + ` stays unset, since the API returns it only on create. A configuration whose ` + "`expires_in`" + ` differs from the imported token's, or leaves it out for a token that expires, plans a replacement. A token created elsewhere with a lifetime above 2147483647 seconds, which the server accepts, imports with a value no configuration can set, so it can only be replaced.`,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
