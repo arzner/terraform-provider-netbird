@@ -334,7 +334,7 @@ func (c apiClient) describe(err error) string {
 		errors.Is(err, io.ErrUnexpectedEOF), http2Refused(err):
 		return "the connection to the management API closed before the answer was complete"
 	default:
-		return "the request did not reach the management API"
+		return "the request did not reach the management API, or was redirected where it could not follow"
 	}
 }
 
@@ -342,34 +342,40 @@ func (c apiClient) describe(err error) string {
 const maxErrorMessage = 1000
 
 // errorBody is the answer to a failed request as the provider passes it on.
-// An answer the client library reads as an error object (NetBird's message
-// and code) stays one, so that a 404 still means not found; its message is
-// passed on when it repeats no configured secret, is not the answer to a
-// rejected credential, and is not overlong, and is a fixed text otherwise.
-// Any other answer, such as a gateway's HTML page, becomes an error without
-// a status, as the client library makes of it, with a fixed text.
+// Only NetBird's own error form, a JSON object with a non-empty string
+// message and a numeric code equal to the status, stays an answer the client
+// library makes an *APIError of, keeping its status (a 404 means not found);
+// its message is replaced by a fixed text when it repeats a configured secret,
+// answers a rejected credential or is overlong. Anything else (null, another
+// object, a gateway's page, text) becomes an error without a status, so it is
+// never taken for not found, naming the status in a fixed text.
 func (c apiClient) errorBody(status int, body []byte) ([]byte, error) {
 	fixed := fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
 	var parsed struct {
-		Message string `json:"message"`
-		Code    int    `json:"code"`
+		Message *string         `json:"message"`
+		Code    json.RawMessage `json:"code"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	// The code is compared as written, so that "404" in quotes or 404.0 is
+	// not NetBird's.
+	if json.Unmarshal(body, &parsed) != nil || parsed.Message == nil || *parsed.Message == "" ||
+		string(parsed.Code) != strconv.Itoa(status) {
 		return nil, safeError(fixed + ", in a form that is not NetBird's")
 	}
-	msg := parsed.Message
-	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired || msg == "" ||
+	msg := *parsed.Message
+	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired ||
 		len(msg) > maxErrorMessage || c.repeatsSecret(msg) {
 		msg = fixed
 	}
-	return json.Marshal(map[string]any{"message": msg, "code": parsed.Code})
+	return json.Marshal(map[string]any{"message": msg, "code": status})
 }
 
 // minSecretLength is the length from which a configured value counts as a
 // secret a message must not repeat. A shorter one, such as a header "1",
 // would turn most of NetBird's messages into the fixed text, including the
 // denials the startup check tells apart; a personal access token or a JWT is
-// far longer.
+// far longer. A shorter header value a server echoes is passed on: an
+// accepted residual risk. The message never decides a refresh or a destroy,
+// which go by the status alone.
 const minSecretLength = 8
 
 // repeatsSecret reports whether s holds a configured secret value.

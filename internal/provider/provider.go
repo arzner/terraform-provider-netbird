@@ -110,10 +110,10 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 				MarkdownDescription: "**Unsafe.** Accept any certificate from the Management API, so that " +
 					"anyone on the network path can read and change the requests, including the token. Only " +
 					"for a test server; for a private CA use `ca_certificate`. The provider warns on every run " +
-					"while it is on. It applies to the Management API alone: an HTTPS proxy's certificate is " +
-					"still checked against the system's CAs, and where the two cannot be told apart by the " +
-					"name the provider connects to (the same host, or both IP addresses) the setting is " +
-					"refused. Cannot be `true` while a CA is set through `ca_certificate` or NB_CA_CERTIFICATE. " +
+					"while it is on. While it is on, the provider connects to the Management API directly and " +
+					"ignores HTTP_PROXY, HTTPS_PROXY and NO_PROXY, so that no proxy's certificate goes " +
+					"unchecked too. Cannot be `true` while a CA is set through `ca_certificate` or " +
+					"NB_CA_CERTIFICATE. " +
 					"Can be also set through the NB_INSECURE_SKIP_VERIFY environment variable (`true` or " +
 					"`false`); the value in the provider block takes precedence.",
 				Optional: true,
@@ -211,10 +211,9 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	requestTimeout := intSetting(data.RequestTimeout, "NB_REQUEST_TIMEOUT", int64(defaultRequestTimeout/time.Second), 1, maxRequestTimeoutSeconds, &resp.Diagnostics)
 	maxRetries := intSetting(data.MaxRetries, "NB_MAX_RETRIES", defaultMaxRetries, 0, maxMaxRetries, &resp.Diagnostics)
 	conn := connection{
-		managementURL: managementURL,
-		caPEM:         stringSetting(data.CACertificate, "NB_CA_CERTIFICATE"),
-		insecure:      boolSetting(data.InsecureSkipVerify, "NB_INSECURE_SKIP_VERIFY", &resp.Diagnostics),
-		headers:       requestHeaders(ctx, data.Headers, &resp.Diagnostics),
+		caPEM:    stringSetting(data.CACertificate, "NB_CA_CERTIFICATE"),
+		insecure: boolSetting(data.InsecureSkipVerify, "NB_INSECURE_SKIP_VERIFY", &resp.Diagnostics),
+		headers:  requestHeaders(ctx, data.Headers, &resp.Diagnostics),
 	}
 	conn.secrets = secretValues(secret, managementURL, conn.headers)
 	if conn.caPEM != "" && conn.insecure {

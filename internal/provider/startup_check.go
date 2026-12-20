@@ -102,11 +102,15 @@ func isNetBirdDenial(message string) bool {
 // failureKind describes a failed request without the error's text.
 func failureKind(err error) string {
 	var urlErr *url.Error
+	var reqErr requestError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &urlErr) && urlErr.Timeout():
 		return "the request timed out"
 	case untrustedCertificate(err):
 		return "the server's certificate is not trusted; for a server behind a private CA, set ca_certificate (or NB_CA_CERTIFICATE)"
+	case errors.As(err, &reqErr):
+		// The API client's own words, which quote nothing (apiClient.Do).
+		return reqErr.msg
 	case errors.As(err, &urlErr):
 		return "the request did not reach the server or was redirected where it could not follow"
 	default:

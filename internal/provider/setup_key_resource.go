@@ -6,7 +6,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -351,7 +350,7 @@ func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *res
 	setupKey, err := r.client.SetupKeys.Get(ctx, data.Id.ValueString())
 
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

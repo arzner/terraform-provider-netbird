@@ -414,6 +414,21 @@ func Test_apiClient_Do(t *testing.T) {
 			wantMessage: "the management API answered HTTP 500 Internal Server Error", wantStatus: 500},
 		"a gateway's page": {status: 404, body: `<html>SECRET not here</html>`,
 			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		"null": {status: 404, body: `null`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		"another object": {status: 404, body: `{"error":"not found"}`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		"zero code": {status: 404, body: `{"message":"not found","code":0}`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		"code of another status": {status: 404, body: `{"message":"not found","code":500}`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		"empty message": {status: 404, body: `{"message":"","code":404}`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		"code as a string": {status: 404, body: `{"message":"not found","code":"404"}`,
+			wantMessage: "the management API answered HTTP 404 Not Found, in a form that is not NetBird's"},
+		// Redacted, the 404 still means not found.
+		"404 repeating a secret": {status: 404, body: `{"message":"` + secret + ` not found","code":404}`,
+			wantMessage: "the management API answered HTTP 404 Not Found", wantNotFound: true, wantStatus: 404},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -499,63 +514,47 @@ func connectProxy(t *testing.T, tlsServer bool) (*httptest.Server, *atomic.Int32
 	return srv, &tunnels
 }
 
-// Test_connection_insecureOnlyForManagement: insecure_skip_verify accepts
-// the management server's certificate unchecked, also through a proxy's
-// tunnel, but an HTTPS proxy's certificate is still checked, so a proxy the
-// system does not trust is refused before anything is sent through it.
-// Where the two cannot be told apart, the setting is refused.
-func Test_connection_insecureOnlyForManagement(t *testing.T) {
+// Test_connection_insecureDirect: with insecure_skip_verify the provider
+// connects to the Management API directly, so no proxy, whose certificate
+// would go unchecked as well, is used; without it the configured proxy is.
+func Test_connection_insecureDirect(t *testing.T) {
 	management := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[]`))
 	}))
 	t.Cleanup(management.Close)
-	// By host name, so that its server name differs from the proxy's IP.
-	managementURL := strings.Replace(management.URL, "127.0.0.1", "localhost", 1)
 	get := func(conn connection) error {
 		c, err := newAPIClient(time.Second, 0, conn)
 		if err != nil {
 			return err
 		}
-		resp, err := send(t, c, http.MethodGet, managementURL+"/api/groups", "")
+		resp, err := send(t, c, http.MethodGet, management.URL+"/api/groups", "")
 		if err == nil {
 			_ = resp.Body.Close()
 		}
 		return err
 	}
-
-	t.Run("through a plain proxy", func(t *testing.T) {
+	for _, httpsProxy := range []bool{false, true} {
+		proxy, tunnels := connectProxy(t, httpsProxy)
+		proxyURL, _ := url.Parse(proxy.URL)
+		name := map[bool]string{false: "plain proxy", true: "HTTPS proxy"}[httpsProxy]
+		t.Run(name+" not used with insecure_skip_verify", func(t *testing.T) {
+			if err := get(connection{insecure: true, proxy: http.ProxyURL(proxyURL)}); err != nil {
+				t.Fatalf("expected the management server reached directly, found %v", err)
+			}
+			if n := tunnels.Load(); n != 0 {
+				t.Errorf("expected no tunnel through the proxy, found %d", n)
+			}
+		})
+	}
+	t.Run("proxy used without insecure_skip_verify", func(t *testing.T) {
 		proxy, tunnels := connectProxy(t, false)
 		proxyURL, _ := url.Parse(proxy.URL)
-		if err := get(connection{managementURL: managementURL, insecure: true, proxy: http.ProxyURL(proxyURL)}); err != nil {
-			t.Fatalf("expected the management server reached through the tunnel, found %v", err)
-		}
-		if tunnels.Load() != 1 {
-			t.Errorf("expected one tunnel, found %d", tunnels.Load())
-		}
-	})
-	t.Run("through an untrusted HTTPS proxy", func(t *testing.T) {
-		proxy, tunnels := connectProxy(t, true)
-		proxyURL, _ := url.Parse(proxy.URL)
-		err := get(connection{managementURL: managementURL, insecure: true, proxy: http.ProxyURL(proxyURL)})
-		if !untrustedCertificate(err) {
-			t.Fatalf("expected the proxy's certificate refused, found %v", err)
-		}
-		if tunnels.Load() != 0 {
-			t.Errorf("a tunnel was opened through the untrusted proxy")
-		}
-	})
-	t.Run("without insecure_skip_verify", func(t *testing.T) {
-		if err := get(connection{managementURL: managementURL}); !untrustedCertificate(err) {
+		// The management server's certificate is then checked, and refused.
+		if err := get(connection{proxy: http.ProxyURL(proxyURL)}); !untrustedCertificate(err) {
 			t.Fatalf("expected the management server's certificate refused, found %v", err)
 		}
-	})
-	t.Run("both by IP address", func(t *testing.T) {
-		proxyURL, _ := url.Parse("https://127.0.0.2:3128")
-		_, err := newAPIClient(time.Second, 0, connection{
-			managementURL: management.URL, insecure: true, proxy: http.ProxyURL(proxyURL),
-		})
-		if err == nil || !strings.Contains(err.Error(), "cannot be limited to the Management API") {
-			t.Fatalf("expected the setting refused, found %v", err)
+		if n := tunnels.Load(); n != 1 {
+			t.Errorf("expected one tunnel through the proxy, found %d", n)
 		}
 	})
 }

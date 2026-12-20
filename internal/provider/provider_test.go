@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -149,15 +148,7 @@ func TestConfigure_requestSettings(t *testing.T) {
 				_, _ = w.Write([]byte(`[{"id":"acc-1"}]`))
 			}))
 			t.Cleanup(srv.Close)
-			for _, name := range []string{"NB_ACCOUNT_ID", "NB_MAX_RETRIES", "NB_REQUEST_TIMEOUT"} {
-				t.Setenv(name, "")
-				if err := os.Unsetenv(name); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for k, v := range tt.env {
-				t.Setenv(k, v)
-			}
+			clearConnectionEnv(t, tt.env)
 			values := map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")}
 			for k, v := range tt.values {
 				values[k] = v

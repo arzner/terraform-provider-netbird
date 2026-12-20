@@ -32,8 +32,10 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 		"read failed":  {"503", false, false, true},
 		// The resource's text in another status is not NetBird's 404.
 		"gateway error": {"503 gone", false, false, true},
-		// A revoked token is a 404 too, but not about the resource.
-		"token not found": {"pat", false, false, true},
+		// A revoked token is a 404 too. Only the status is read, never the
+		// message, which the API client may replace; the startup check stops
+		// a revoked token before anything is deleted.
+		"token not found": {"pat", false, false, false},
 		"already gone":    {"gone", false, false, false},
 		"gone meanwhile":  {`[{"id":"g1","name":"a"}]`, true, true, false},
 	} {
@@ -111,17 +113,18 @@ func Test_networkResource_deleteRefusesDuplicateGroups(t *testing.T) {
 	}
 }
 
-// Read drops the resource from state only on NetBird's 404 for it: a
-// revoked token is a 404 too, and a gateway can repeat the text in another
-// status; both keep it.
-func Test_networkResource_readKeepsOnTokenNotFound(t *testing.T) {
+// Read drops the resource from state on a 404 and on nothing else: a
+// gateway can repeat the text in another status, which keeps it. The message
+// is not read, since the API client may replace it; a revoked token, a 404
+// too, is stopped by the startup check before anything is read.
+func Test_networkResource_readGoneByStatus(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
 		status   int
 		message  string
 		wantGone bool
 	}{
-		"token not found":    {http.StatusNotFound, "invalid token: pat: abc not found", false},
+		"token not found":    {http.StatusNotFound, "invalid token: pat: abc not found", true},
 		"resource not found": {http.StatusNotFound, "failed to get network resource: network resource: r1 not found", true},
 		"gateway error":      {http.StatusServiceUnavailable, "network resource: r1 not found", false},
 	} {

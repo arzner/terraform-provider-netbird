@@ -5,7 +5,6 @@ package provider
 import (
 	"context"
 	"errors"
-	"os"
 	"strings"
 	"testing"
 
@@ -159,12 +158,7 @@ func TestConfigure_unknownConfigDataSourceRead(t *testing.T) {
 
 func unsetProviderEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"NB_ACCOUNT_ID", "NB_ACCOUNT", "NB_PAT", "NB_MANAGEMENT_URL"} {
-		t.Setenv(name, "") // restores the variable after the test
-		if err := os.Unsetenv(name); err != nil {
-			t.Fatal(err)
-		}
-	}
+	clearConnectionEnv(t, nil)
 }
 
 // A refresh during such a plan keeps the object in state and reports why: an

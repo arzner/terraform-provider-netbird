@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,12 +15,11 @@ import (
 // connection holds how the provider reaches the management API besides the
 // credential.
 type connection struct {
-	managementURL string
 	// caPEM holds certificates the server's chain may end in, besides the
 	// system's.
 	caPEM string
 	// insecure turns off the verification of the management server's
-	// certificate, and of no other.
+	// certificate, and connects to it directly, without a proxy.
 	insecure bool
 	headers  http.Header
 	// secrets are the configured values an error message must not repeat:
@@ -81,81 +79,14 @@ func (conn connection) httpClient() (*http.Client, error) {
 		cfg.RootCAs = pool
 	}
 	if conn.insecure {
-		verify, err := conn.skipManagementVerification(t.Proxy)
-		if err != nil {
-			return nil, err
-		}
-		// Go verifies either every certificate or none, so its check is off
-		// and VerifyConnection does it for every server but the management
-		// one.
-		cfg.InsecureSkipVerify = true //nolint:gosec // opted into with insecure_skip_verify, documented as unsafe; see VerifyConnection
-		cfg.VerifyConnection = verify
+		// Only the connection to the Management API may skip the check, so
+		// it is the only one: no proxy, whose certificate would go unchecked
+		// as well, is used.
+		t.Proxy = nil
+		cfg.InsecureSkipVerify = true //nolint:gosec // opted into with insecure_skip_verify, documented as unsafe
 	}
 	t.TLSClientConfig = cfg
 	return &http.Client{Transport: t}, nil
-}
-
-// skipManagementVerification returns a VerifyConnection that accepts the
-// management server's certificate unchecked and checks any other, which can
-// only be an HTTPS proxy's.
-//
-// A connection is told apart by the server name the client sends, which is
-// the host name, or nothing for an IP address. The proxy is the one Go picks
-// for the management URL; Go reads the proxy environment once per process,
-// so it is the one requests use. Where the two cannot be told apart, both
-// IP addresses or the same host, the setting is refused.
-func (conn connection) skipManagementVerification(proxy func(*http.Request) (*url.URL, error)) (func(tls.ConnectionState) error, error) {
-	target, err := url.Parse(conn.managementURL)
-	if err != nil || target.Host == "" {
-		return nil, errors.New("insecure_skip_verify needs a management_url with a host")
-	}
-	managementName := sniName(target.Hostname())
-	var proxyURL *url.URL
-	if proxy != nil {
-		proxyURL, err = proxy(&http.Request{URL: target})
-		if err != nil {
-			return nil, errors.New("the proxy for the management_url could not be determined")
-		}
-	}
-	if proxyURL == nil || !strings.EqualFold(proxyURL.Scheme, "https") {
-		// Every TLS connection goes to the management server.
-		return func(tls.ConnectionState) error { return nil }, nil
-	}
-	proxyHost := proxyURL.Hostname()
-	if strings.EqualFold(sniName(proxyHost), managementName) {
-		return nil, errors.New("insecure_skip_verify cannot be limited to the Management API when it and the " +
-			"HTTPS proxy are the same host or are both reached by IP address, and the proxy's certificate " +
-			"must stay checked; reach one of them by host name, or use ca_certificate instead")
-	}
-	return func(cs tls.ConnectionState) error {
-		if strings.EqualFold(cs.ServerName, managementName) {
-			return nil
-		}
-		if len(cs.PeerCertificates) == 0 {
-			return errors.New("tls: the proxy sent no certificate")
-		}
-		intermediates := x509.NewCertPool()
-		for _, c := range cs.PeerCertificates[1:] {
-			intermediates.AddCert(c)
-		}
-		_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
-			DNSName:       proxyHost,
-			Intermediates: intermediates,
-		})
-		if err != nil {
-			return &tls.CertificateVerificationError{UnverifiedCertificates: cs.PeerCertificates, Err: err}
-		}
-		return nil
-	}, nil
-}
-
-// sniName is the server name a TLS client sends for host: none for an IP
-// address.
-func sniName(host string) string {
-	if net.ParseIP(host) != nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 // sameOrigin reports whether u is on the origin of base: the same scheme,

@@ -19,10 +19,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - Provider: connection settings for a self-hosted Management API behind a private CA or an
   authenticating proxy (#157). `ca_certificate` (or `NB_CA_CERTIFICATE`) takes PEM certificates the
   server's chain may end in, besides the system's. `insecure_skip_verify` (or
-  `NB_INSECURE_SKIP_VERIFY`) turns off the check of the Management API's certificate only: an HTTPS
-  proxy's is still checked, and where the two cannot be told apart (the same host, or both IP
-  addresses) the setting is refused; it is documented as unsafe, warns on every run, and cannot be
-  `true` while a CA is set. `headers`, a sensitive map, adds headers to every request; the provider
+  `NB_INSECURE_SKIP_VERIFY`) turns off the check of the Management API's certificate and connects to
+  it directly, ignoring `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, so that no proxy's certificate
+  goes unchecked as well; it is documented as unsafe, warns on every run, and cannot be `true`
+  while a CA is set. `headers`, a sensitive map, adds headers to every request; the provider
   neither logs them nor repeats them in an error, but like all sensitive values they are stored in
   a saved plan, and Go's HTTP/2 debug logging or a capture of the provider protocol records them.
   Headers the provider sets itself (`Authorization`, `Accept`, `Accept-Encoding`, `Content-Type`,
@@ -142,13 +142,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   and from HTTPS to plain HTTP (#157).
 - Provider: errors of Management API requests no longer quote the request or the server's answer
   verbatim. A transport error names the failure (refused, timed out, untrusted certificate, ...)
-  instead of Go's message with the URL, which can hold a password or a signed query. A failed answer
-  keeps its status, so a 404 still means not found, and passes on NetBird's message unless it
-  repeats a configured secret (the token, a header value, a password in `management_url`; values
-  from 8 characters), answers a rejected credential (401, 407) or is longer than 1000 characters;
-  otherwise, and for an answer that is not NetBird's error object, such as a gateway's page, a
-  fixed text names the status. A certificate the provider does not trust is now named as such when
-  the startup check fails (#157).
+  instead of Go's message with the URL, which can hold a password or a signed query. Only an answer
+  in NetBird's own error form (a non-empty `message` and a numeric `code` equal to the status) keeps
+  its status, so that a 404 means not found, and its message, unless the message repeats a
+  configured secret (the token, a header value, a password in `management_url`; values from 8
+  characters), answers a rejected credential (401, 407) or is longer than 1000 characters. Any other
+  answer, such as a gateway's page, is an error that names the status and never counts as not found.
+  A certificate the provider does not trust is now named as such when the startup check fails
+  (#157).
+- Provider: a refresh removes a group, network, network router, network resource, peer, policy,
+  posture check, route, setup key, token, DNS zone, DNS record, nameserver group or identity
+  provider from state only on NetBird's 404, no longer on any error whose text says "not found",
+  such as a 500 or a gateway's page (#157). A token NetBird no longer knows answers 404 too; the
+  startup check stops the provider on it before anything is read.
 
 ## [0.2.0] - 2026-12-19
 
