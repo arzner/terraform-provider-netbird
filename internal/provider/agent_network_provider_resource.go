@@ -146,7 +146,7 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				Validators:          []validator.Map{mapvalidator.NoNullValues()},
 			},
 			"models": schema.ListNestedAttribute{
-				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once. Order matters: NetBird prices a model by the first entry whose id matches after it strips provider-specific parts (a Bedrock ARN, geography prefix or version suffix, a Vertex `@version`), so list the entry that should win first. The list is kept and read in the order given.",
+				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once. Order matters: NetBird prices a model by the first entry whose id matches after it strips provider-specific parts (a Bedrock ARN, geography prefix or version suffix, a Vertex `@version`), so list the entry that should win first. The list is kept and read in the order given. Earlier provider versions sorted it in the state: after upgrading, a plan that reorders `models` changes which entry wins; to keep the current pricing, list `models` in the order NetBird holds them, or leave `models` out, before applying.",
 				Optional:            true,
 				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{

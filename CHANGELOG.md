@@ -183,6 +183,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   after the plan compares them by index, every element: models swapped or changed on the server
   after the plan, also under `ignore_changes`, stop the update instead of being written back
   (#200).
+
+  **Upgrading:** where the server holds the models in another order than the configuration (or
+  than the sorted state of earlier versions), the first plan after the upgrade proposes to
+  reorder them, and applying it can change which entry NetBird uses and so the effective rate.
+  Review that plan; to keep the current pricing, reorder `models` in the configuration to match
+  the server's order (the order the plan shows as prior), or leave `models` out, before applying.
 - `netbird_agent_network_provider`: `models` left out of the configuration keep what the server
   has. Before, every plan showed them as known after apply, and any update sent no list, which
   NetBird reads as empty, so it deleted all models, for instance after an import or a rename
