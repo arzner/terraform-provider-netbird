@@ -340,3 +340,42 @@ func Test_Destroy_AccountSettings_KeepsTheSettings(t *testing.T) {
 		},
 	})
 }
+
+// Test_ReverseProxyToken_ImportThenPlan is the same flow for the reverse proxy
+// token, whose lifetime the API does not report either: expires_in comes back
+// from the creation and expiry times, so the configuration that matches the
+// imported token plans nothing.
+func Test_ReverseProxyToken_ImportThenPlan(t *testing.T) {
+	testE2E(t)
+	rName := "pt" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_token." + rName
+	config := testReverseProxyTokenResource(rName, rName, "expires_in = 7776000")
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckReverseProxyTokenRevoked(&id),
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					lifetime := 7776000
+					token, err := testClient().ReverseProxyTokens.Create(context.Background(),
+						api.ProxyTokenRequest{Name: rName, ExpiresIn: &lifetime})
+					if err != nil {
+						t.Fatalf("could not create the token to import: %v", err)
+					}
+					id = token.Id
+				},
+				Config:             config,
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return id, nil },
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
+			},
+		},
+	})
+}

@@ -20,7 +20,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   the data source also has `meta.status` and `meta.certificate_issued_at`. The resource leaves
   those two out: NetBird answers a create with `pending`, and the proxy reports the actual status
   and certificate right after, so the resource would hold values that are out of date after
-  every apply (#101).
+  every apply. `created_at` is read back after a create, so it has the precision NetBird stores
+  (microseconds on PostgreSQL), and a state from an earlier version plans both as known after
+  apply (#101).
+- `netbird_reverse_proxy_token`: create and revoke the account-scoped access tokens that
+  self-hosted proxies register with. The API cannot change a token, so `name` and `expires_in`
+  replace it and destroy revokes it; a token revoked elsewhere is planned anew. `token` is
+  sensitive and set only on create; an import takes `expires_in` from the token's timestamps
+  (#70; upstream
+  [#297](https://github.com/netbirdio/terraform-provider-netbird/pull/297) by tioan).
 - Data sources `netbird_policies`, `netbird_networks`, `netbird_network_resources` and
   `netbird_routes` list the objects matching their filters, in the shape of `netbird_groups` and
   `netbird_users`: an empty result is not an error, the items are sorted by ID and have the
