@@ -88,7 +88,7 @@ func (r *UserInvite) Schema(ctx context.Context, req resource.SchemaRequest, res
 			"email exists, the resource stays in the state with `accepted = true` instead of being created again, and " +
 			"destroying it then deletes nothing. A new `name`, `role` or `auto_groups` for that email, or the same email in " +
 			"other case (NetBird compares emails case-insensitively), is refused at plan (manage the user with " +
-			"`netbird_user`); a different `email` starts a new invite. If that user is deleted, the next " +
+			"`netbird_user`); a different `email` starts a new invite, and it must be known at plan to tell. If that user is deleted, the next " +
 			"plan creates the invite again. A regeneration outside Terraform revokes the token in state: the next read sets " +
 			"`invite_token` to null, and a new `expires_in` regenerates it again. " +
 			"Import by the invite ID; the import cannot recover `invite_token` or `expires_in`.",
@@ -187,9 +187,18 @@ func (r *UserInvite) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// An email known only at apply may be the user's: replacing would delete
+	// the record and then get a 409.
+	if state.Accepted.ValueBool() && plan.Email.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("email"), "Invite already accepted",
+			"The invite was accepted, and its replacement needs an email known at plan, to tell whether it is the "+
+				"user's: NetBird refuses a new invite for an email a user has, and the replacement would delete the "+
+				"record of this invite first. Set an email known at plan, or manage the user with netbird_user.")
+		return
+	}
 	// NetBird compares emails case-insensitively (strings.EqualFold, without
 	// other normalization), so a new case is still the user's email.
-	sameEmail := !plan.Email.IsUnknown() && strings.EqualFold(plan.Email.ValueString(), state.Email.ValueString())
+	sameEmail := strings.EqualFold(plan.Email.ValueString(), state.Email.ValueString())
 	if state.Accepted.ValueBool() && sameEmail && (!plan.Email.Equal(state.Email) ||
 		!plan.Name.Equal(state.Name) || !plan.Role.Equal(state.Role) || !plan.AutoGroups.Equal(state.AutoGroups)) {
 		resp.Diagnostics.AddError("Invite already accepted",

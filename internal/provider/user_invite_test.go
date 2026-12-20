@@ -197,6 +197,13 @@ func Test_UserInvite_ModifyPlan_accepted(t *testing.T) {
 			m.Email = types.StringValue("b@example.com")
 			m.Name = types.StringValue("Other")
 		}},
+		// Unknown at plan, it may be the user's email: replacing would
+		// delete the record and then get a 409.
+		"email unknown": {change: func(m *UserInviteModel) { m.Email = types.StringUnknown() }, wantErr: true},
+		"email unknown, groups known": {change: func(m *UserInviteModel) {
+			m.Email = types.StringUnknown()
+			m.AutoGroups = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("g")})
+		}, wantErr: true},
 		// NetBird compares emails case-insensitively: still the user's.
 		"email case only": {change: func(m *UserInviteModel) { m.Email = types.StringValue("A@Example.com") }, wantErr: true},
 		"email case and name": {change: func(m *UserInviteModel) {
