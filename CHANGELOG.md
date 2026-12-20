@@ -21,8 +21,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `netbird_users`: an empty result is not an error, the items are sorted by ID and have the
   attributes of the singular data source (its schema and mapping are reused, lists sorted as
   there), and names match in Unicode normal form. `netbird_policies` filters by `name` and
-  `enabled`, `netbird_networks` by `name`, and `netbird_routes` by `network_id` and `enabled`,
-  each needing at least one; `netbird_network_resources` lists the resources of a `network_id`,
+  `enabled`, and `netbird_routes` by `network_id` and `enabled`, each needing at least one,
+  `netbird_networks` takes a required `name`; `netbird_network_resources` lists the resources of a `network_id`,
   optionally by `name`, `type` and `enabled`. NetBird 0.84 and 0.85 serve these lists without
   server-side filters, so the provider filters them (#69).
 - `netbird_peer`: `ip` can be set to move the peer to another IPv4 overlay address in the account's
@@ -131,6 +131,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- An ID that is empty or blank is no longer sent in a request path. Interpolated into a path such
+  as `/api/networks//resources`, it let NetBird's router redirect the request to another endpoint,
+  an account-wide list say, whose answer the provider then read as the object's. The API client
+  now refuses any request whose path has an empty or blank segment before sending it, for every
+  resource and data source (#69).
 - A list, set or map attribute with a null element, such as `auto_groups = ["g1", null]` or
   `extra_values = { review = null }`, is refused while planning in every resource (account
   settings, Agent Network guardrail, policy and provider, DNS settings, group, nameserver group,

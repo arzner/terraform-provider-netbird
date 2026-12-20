@@ -6,17 +6,15 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
-var _ datasource.DataSourceWithConfigValidators = &NetworksDataSource{}
+var _ datasource.DataSource = &NetworksDataSource{}
 
 // NewNetworksDataSource returns the netbird_networks data source.
 func NewNetworksDataSource() datasource.DataSource {
@@ -41,13 +39,13 @@ func (d *NetworksDataSource) Metadata(_ context.Context, req datasource.Metadata
 
 func (d *NetworksDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "List the networks matching the given filter. Unlike `netbird_network`, matching nothing is " +
+		MarkdownDescription: "List the networks with a name. Unlike `netbird_network`, matching nothing is " +
 			"not an error, and several networks with one name are all returned. Each network has the attributes of " +
 			"`netbird_network`. See [NetBird Docs](https://docs.netbird.io/how-to/networks) for more information.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Only return networks with this name",
-				Optional:            true,
+				Required:            true,
 			},
 			"ids": schema.ListAttribute{
 				MarkdownDescription: "IDs of the matching networks, sorted",
@@ -76,20 +74,10 @@ func (d *NetworksDataSource) Configure(_ context.Context, req datasource.Configu
 	d.client = client
 }
 
-// ConfigValidators refuses a block without a filter at plan time: it would
-// return every network of the account.
-func (d *NetworksDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
-	return []datasource.ConfigValidator{datasourcevalidator.AtLeastOneOf(path.MatchRoot("name"))}
-}
-
 func (d *NetworksDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data NetworksModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
-	}
-	if knownCount(data.Name) == 0 {
-		resp.Diagnostics.AddError("No selector", "Must add at least one of (name)")
 		return
 	}
 	networks, err := d.client.Networks.List(ctx)

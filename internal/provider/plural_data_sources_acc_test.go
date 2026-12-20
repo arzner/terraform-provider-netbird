@@ -4,6 +4,7 @@ package provider
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -18,8 +19,8 @@ import (
 // reads them back through the filters.
 
 // checkPluralIDs checks that ds lists exactly the IDs of the given resources,
-// sorted.
-func checkPluralIDs(ds string, resources ...string) resource.TestCheckFunc {
+// sorted, in ids and in the items under itemsAttr, item by item.
+func checkPluralIDs(ds, itemsAttr string, resources ...string) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		var want []string
 		for _, r := range resources {
@@ -31,12 +32,15 @@ func checkPluralIDs(ds string, resources ...string) resource.TestCheckFunc {
 		}
 		slices.SortFunc(want, compareIDs)
 		attrs := s.RootModule().Resources[ds].Primary.Attributes
-		if attrs["ids.#"] != fmt.Sprint(len(want)) {
-			return fmt.Errorf("%s lists %s IDs, want %d (%v)", ds, attrs["ids.#"], len(want), want)
+		if attrs["ids.#"] != fmt.Sprint(len(want)) || attrs[itemsAttr+".#"] != fmt.Sprint(len(want)) {
+			return fmt.Errorf("%s lists %s IDs and %s items, want %d (%v)", ds, attrs["ids.#"], attrs[itemsAttr+".#"], len(want), want)
 		}
 		for i, id := range want {
 			if got := attrs[fmt.Sprintf("ids.%d", i)]; got != id {
 				return fmt.Errorf("%s ids.%d is %s, want %s (sorted %v)", ds, i, got, id, want)
+			}
+			if got := attrs[fmt.Sprintf("%s.%d.id", itemsAttr, i)]; got != id {
+				return fmt.Errorf("%s %s.%d.id is %s, want %s, as ids.%d", ds, itemsAttr, i, got, id, i)
 			}
 		}
 		return nil
@@ -64,14 +68,16 @@ resource "netbird_policy" %[1]q {
 }
 `, rName, name, enabled, e2eGroupAllID(), e2eGroupNotAllID())
 	}
-	config := policy(rName, "a", true) + policy(rName, "b", true) + policy(rName+"-off", "c", false) + fmt.Sprintf(`
+	// One name for an enabled and a disabled policy, so that enabled has to
+	// tell them apart.
+	config := policy(rName, "a", true) + policy(rName, "b", true) + policy(rName, "c", false) + fmt.Sprintf(`
 data "netbird_policies" "by_name" {
   name       = %[1]q
   depends_on = [netbird_policy.a, netbird_policy.b, netbird_policy.c]
 }
 
 data "netbird_policies" "disabled" {
-  name       = "%[1]s-off"
+  name       = %[1]q
   enabled    = false
   depends_on = [netbird_policy.a, netbird_policy.b, netbird_policy.c]
 }
@@ -82,8 +88,8 @@ data "netbird_policies" "none" {
 }
 `, rName)
 	dsCase(t, config, resource.ComposeAggregateTestCheckFunc(
-		checkPluralIDs("data.netbird_policies.by_name", "netbird_policy.a", "netbird_policy.b"),
-		checkPluralIDs("data.netbird_policies.disabled", "netbird_policy.c"),
+		checkPluralIDs("data.netbird_policies.by_name", "policies", "netbird_policy.a", "netbird_policy.b", "netbird_policy.c"),
+		checkPluralIDs("data.netbird_policies.disabled", "policies", "netbird_policy.c"),
 		resource.TestCheckResourceAttr("data.netbird_policies.none", "ids.#", "0"),
 		resource.TestCheckResourceAttr("data.netbird_policies.none", "policies.#", "0"),
 		// An item is the policy as netbird_policy reads it.
@@ -118,7 +124,7 @@ data "netbird_networks" "none" {
 }
 `, rName)
 	dsCase(t, config, resource.ComposeAggregateTestCheckFunc(
-		checkPluralIDs("data.netbird_networks.by_name", "netbird_network.a", "netbird_network.b"),
+		checkPluralIDs("data.netbird_networks.by_name", "networks", "netbird_network.a", "netbird_network.b"),
 		resource.TestCheckResourceAttr("data.netbird_networks.by_name", "networks.#", "2"),
 		resource.TestCheckResourceAttr("data.netbird_networks.none", "ids.#", "0"),
 	))
@@ -164,8 +170,8 @@ data "netbird_network_resources" "none" {
 }
 `, rName, e2eGroupNotAllID())
 	dsCase(t, config, resource.ComposeAggregateTestCheckFunc(
-		checkPluralIDs("data.netbird_network_resources.all", "netbird_network_resource.host", "netbird_network_resource.domain"),
-		checkPluralIDs("data.netbird_network_resources.hosts", "netbird_network_resource.host"),
+		checkPluralIDs("data.netbird_network_resources.all", "resources", "netbird_network_resource.host", "netbird_network_resource.domain"),
+		checkPluralIDs("data.netbird_network_resources.hosts", "resources", "netbird_network_resource.host"),
 		resource.TestCheckResourceAttrPair("data.netbird_network_resources.hosts", "resources.0.network_id", "netbird_network.n", "id"),
 		resource.TestCheckResourceAttr("data.netbird_network_resources.hosts", "resources.0.address", "10.69.0.1/32"),
 		resource.TestCheckResourceAttr("data.netbird_network_resources.none", "ids.#", "0"),
@@ -209,10 +215,25 @@ data "netbird_routes" "none" {
 }
 `, rName)
 	dsCase(t, config, resource.ComposeAggregateTestCheckFunc(
-		checkPluralIDs("data.netbird_routes.by_network_id", "netbird_route.a", "netbird_route.b"),
-		checkPluralIDs("data.netbird_routes.enabled", "netbird_route.a"),
+		checkPluralIDs("data.netbird_routes.by_network_id", "routes", "netbird_route.a", "netbird_route.b"),
+		checkPluralIDs("data.netbird_routes.enabled", "routes", "netbird_route.a"),
 		resource.TestCheckResourceAttr("data.netbird_routes.enabled", "routes.0.groups.0", groups[0]),
 		resource.TestCheckResourceAttr("data.netbird_routes.enabled", "routes.0.groups.1", groups[1]),
 		resource.TestCheckResourceAttr("data.netbird_routes.none", "ids.#", "0"),
 	))
+}
+
+// A blank network_id is refused while planning: interpolated into
+// /api/networks//resources, it would reach the account-wide list.
+func Test_NetworkResources_DataSourceBlankNetworkID(t *testing.T) {
+	testE2E(t)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{{
+			Config:      `data "netbird_network_resources" "blank" { network_id = " " }`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`must not be blank`),
+		}},
+	})
 }

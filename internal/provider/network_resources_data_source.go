@@ -52,6 +52,7 @@ func (d *NetworkResourcesDataSource) Schema(_ context.Context, _ datasource.Sche
 			"network_id": schema.StringAttribute{
 				MarkdownDescription: "ID of the network whose resources are listed",
 				Required:            true,
+				Validators:          []validator.String{nonBlankString{}},
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Only return resources with this name",
