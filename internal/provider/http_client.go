@@ -176,6 +176,7 @@ func (emptyBody) Close() error             { return nil }
 // creates or changes something: the server may have acted on it already.
 func (c apiClient) httpClient() *http.Client {
 	cl := *c.client
+	cl.Transport = noMutationLocation{inner: cl.Transport}
 	inner := cl.CheckRedirect
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if !repeatable(via[0].Method) {
@@ -191,6 +192,26 @@ func (c apiClient) httpClient() *http.Client {
 		return nil
 	}
 	return &cl
+}
+
+// noMutationLocation drops the Location of a redirect answering a request
+// that creates or changes something, before http.Client parses it: a value
+// it cannot parse would otherwise end up in the error whole, signed query
+// and all. Without a Location, http.Client returns the answer as it is.
+type noMutationLocation struct {
+	inner http.RoundTripper
+}
+
+func (t noMutationLocation) RoundTrip(req *http.Request) (*http.Response, error) {
+	inner := t.inner
+	if inner == nil {
+		inner = http.DefaultTransport
+	}
+	resp, err := inner.RoundTrip(req)
+	if err == nil && !repeatable(req.Method) && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Header.Del("Location")
+	}
+	return resp, err
 }
 
 // attemptError names request_timeout when the attempt, not the caller, ran

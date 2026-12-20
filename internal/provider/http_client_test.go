@@ -370,30 +370,37 @@ func Test_apiClient_mutationRedirectNotFollowed(t *testing.T) {
 	}
 	refused := "http://" + l.Addr().String() + "/elsewhere?sig=SECRET-sig"
 	_ = l.Close()
-	for _, status := range []int{http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+	locations := map[string]string{
+		"to a refused address": refused,
+		"to the same server":   "/again?sig=SECRET-sig", // which would count a second request
+		// Go reports a Location it cannot parse with the whole value.
+		"to a malformed location": "/%zz?sig=SECRET-sig",
+	}
+	statuses := []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect}
+	for _, status := range statuses {
 		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
-			t.Run(fmt.Sprintf("%s %d", method, status), func(t *testing.T) {
-				srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
-					location := refused
-					if status != http.StatusSeeOther {
-						location = "/again?sig=SECRET-sig" // the same server, which would count a second request
+			for where, location := range locations {
+				t.Run(fmt.Sprintf("%s %d %s", method, status, where), func(t *testing.T) {
+					srv, n := countingServer(t, func(w http.ResponseWriter, _ *http.Request, _ int32) {
+						w.Header().Set("Location", location)
+						w.WriteHeader(status)
+					})
+					// management_url may carry credentials; neither it nor the
+					// Location may reach the error.
+					withPassword := strings.Replace(srv.URL, "http://", "http://user:SECRET-pw@", 1)
+					_, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), method, withPassword, `{}`)
+					if err == nil || !strings.Contains(err.Error(), "does not follow") {
+						t.Fatalf("expected the redirect to be refused, found %v", err)
 					}
-					http.Redirect(w, r, location, status)
+					if strings.Contains(err.Error(), "SECRET") {
+						t.Errorf("the error quotes a URL: %v", err)
+					}
+					if n.Load() != 1 {
+						t.Errorf("expected one request, found %d", n.Load())
+					}
 				})
-				// management_url may carry credentials; neither it nor the
-				// Location may reach the error.
-				withPassword := strings.Replace(srv.URL, "http://", "http://user:SECRET-pw@", 1)
-				_, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), method, withPassword, `{}`)
-				if err == nil || !strings.Contains(err.Error(), "does not follow") {
-					t.Fatalf("expected the redirect to be refused, found %v", err)
-				}
-				if strings.Contains(err.Error(), "SECRET") {
-					t.Errorf("the error quotes a URL: %v", err)
-				}
-				if n.Load() != 1 {
-					t.Errorf("expected one request, found %d", n.Load())
-				}
-			})
+			}
 		}
 	}
 	// A GET still follows a redirect.
@@ -515,6 +522,7 @@ func h2cClient(c *testing.T, maxRetries int) apiClient {
 	c.Helper()
 	transport := &http.Transport{Protocols: new(http.Protocols)}
 	transport.Protocols.SetUnencryptedHTTP2(true)
+	c.Cleanup(transport.CloseIdleConnections)
 	return testAPIClient(&http.Client{Transport: transport}, healthyTimeout, maxRetries)
 }
 
