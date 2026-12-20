@@ -89,10 +89,11 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"refused create leaves the object in NetBird and out of the state, a refused update or refresh " +
 			"leaves the state as it was. A read of a list stops only for the objects it returns, not for the " +
 			"others it skips. Have the identity provider issue IDs in NFC. To stop managing such an object, " +
-			"remove it from the state (`terraform state rm`) and clean it up in NetBird by hand: a state from " +
-			"before this check may hold its ID altered, and a destroy would then send the altered ID, which can " +
-			"name another object. Only when the object's own ID is ASCII and the error names another attribute " +
-			"(a group or user it refers to) does `terraform destroy -refresh=false` delete the right object.",
+			"remove it from the state (`terraform state rm`) and clean it up in NetBird by hand. A destroy is not " +
+			"safe in general: a state from before this check may hold the object's ID normalized, and even an " +
+			"ASCII ID there may be the normalized form of another (a Kelvin sign becomes the letter K), naming " +
+			"another object. Use `terraform destroy` only after checking in NetBird that the object's ID is, " +
+			"byte for byte, the one in the state.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
 				MarkdownDescription: "NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence",

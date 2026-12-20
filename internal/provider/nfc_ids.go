@@ -93,11 +93,12 @@ func (s *nfcIDServer) check(ctx context.Context, kind, typeName string, result *
 	}
 	typ, err := s.typeOf(ctx, kind, typeName)
 	if err != nil {
-		return []*tfprotov6.Diagnostic{uncheckedResult(kind, typeName, err)}
+		return []*tfprotov6.Diagnostic{uncheckedResult(kind, typeName, "the provider could not read its schema")}
 	}
 	value, err := result.Unmarshal(typ)
 	if err != nil {
-		return []*tfprotov6.Diagnostic{uncheckedResult(kind, typeName, err)}
+		// The decoder's error is not shown: it can quote a map key, an ID.
+		return []*tfprotov6.Diagnostic{uncheckedResult(kind, typeName, "the result does not decode against its schema")}
 	}
 	if value.IsNull() {
 		return nil
@@ -112,8 +113,8 @@ func (s *nfcIDServer) check(ctx context.Context, kind, typeName string, result *
 // isNull reports whether a state is absent or null, as the prior state of a
 // create is.
 func isNull(state *tfprotov6.DynamicValue, typ tftypes.Type) bool {
-	if state == nil || typ == nil {
-		return state == nil
+	if state == nil {
+		return true
 	}
 	v, err := state.Unmarshal(typ)
 	return err == nil && v.IsNull()
@@ -137,23 +138,18 @@ func (s *nfcIDServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.Ap
 		return resp, err
 	}
 	typ, _ := s.typeOf(ctx, "resource", req.TypeName)
-	created := isNull(req.PriorState, typ)
+	// Without a type, a prior state that is there cannot be read; only one
+	// that is absent is known to be a create.
+	created := req.PriorState == nil || typ != nil && isNull(req.PriorState, typ)
 	if diags := s.check(ctx, "resource", req.TypeName, resp.NewState, created); len(diags) > 0 {
 		// Terraform keeps the state of a failed apply: a created object would
 		// be kept under its altered ID, tainted, and its replacement would
 		// delete whatever that ID names. So a create leaves no state (the
 		// object is left for the user to remove in NetBird), and an update
 		// leaves the state it had.
-		if created {
-			null, nullErr := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, nil))
-			if nullErr != nil {
-				resp.NewState = nil
-			} else {
-				resp.NewState = &null
-			}
-		} else {
-			resp.NewState = req.PriorState
-		}
+		// The request's prior state is null for a create, or absent: it is
+		// handed back as it came, never encoded anew (the type may be unknown).
+		resp.NewState = req.PriorState
 		resp.Diagnostics = append(resp.Diagnostics, diags...)
 	}
 	return resp, err
@@ -196,13 +192,15 @@ func (s *nfcIDServer) OpenEphemeralResource(ctx context.Context, req *tfprotov6.
 	return resp, err
 }
 
-// uncheckedResult refuses a result whose IDs could not be checked.
-func uncheckedResult(kind, typeName string, err error) *tfprotov6.Diagnostic {
+// uncheckedResult refuses a result whose IDs could not be checked. reason is
+// one of a few fixed texts, never an error's: what failed to decode can hold
+// an ID.
+func uncheckedResult(kind, typeName, reason string) *tfprotov6.Diagnostic {
 	return &tfprotov6.Diagnostic{
 		Severity: tfprotov6.DiagnosticSeverityError,
 		Summary:  "Result not checked",
-		Detail: fmt.Sprintf("The provider could not check the IDs of the %s %s (%v), so it does not hand the result "+
-			"to Terraform. Please report this issue to the provider developers.", kind, typeName, err), // not an API error: the provider's own schema or the result's encoding
+		Detail: fmt.Sprintf("The provider could not check the IDs of the %s %s (%s), so it does not hand the result "+
+			"to Terraform. Please report this issue to the provider developers.", kind, typeName, reason),
 	}
 }
 
@@ -336,6 +334,13 @@ func attributePathText(path *tftypes.AttributePath) string {
 // sources and ephemeral resources alike: idValues for a string, or each
 // element of a list or set; idKeys for the keys of a map.
 var idAttributes = map[string]idDeclaration{
+	"netbird_users.users.idp_id":                                         idValues,
+	"netbird_user.idp_id":                                                idValues,
+	"netbird_scim.connector_id":                                          idValues,
+	"netbird_policies.policies.rule.destination_resource.id":             idValues,
+	"netbird_policies.policies.rule.source_resource.id":                  idValues,
+	"netbird_policy.rule.destination_resource.id":                        idValues,
+	"netbird_policy.rule.source_resource.id":                             idValues,
 	"netbird_account_settings.id":                                        idValues,
 	"netbird_account_settings.ipv6_enabled_groups":                       idValues,
 	"netbird_account_settings.network_traffic_logs_groups":               idValues,
@@ -463,9 +468,6 @@ var idExempt = map[string]string{
 	"netbird_route.network_id":                               "the route's network identifier, a label routes of one HA group share, not an object ID",
 	"netbird_routes.network_id":                              "a filter on the route network identifier, a label, not an object ID",
 	"netbird_routes.routes.network_id":                       "the route's network identifier, a label, not an object ID",
-	"netbird_scim.connector_id":                              "the identity provider's name for its connector, configured, not a NetBird ID",
 	"netbird_scim.group_prefixes":                            "prefixes of group names",
 	"netbird_scim.user_group_prefixes":                       "prefixes of group names",
-	"netbird_user.idp_id":                                    "the identity provider's own ID of the user, shown and never sent back",
-	"netbird_users.users.idp_id":                             "the identity provider's own ID of the user, shown and never sent back",
 }

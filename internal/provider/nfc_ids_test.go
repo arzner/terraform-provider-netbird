@@ -243,13 +243,12 @@ func Test_UserDataSource_refusesDecomposedID(t *testing.T) {
 	}
 }
 
-// Test_Group_nonNFCIDEscape: a group whose own ID is ASCII but whose answer
-// holds a peer ID not in NFC is refused on read, so a refresh stops.
-// Deleting it without a refresh (terraform destroy -refresh=false) still
-// works: the delete sends the group's own ID, which Terraform kept exactly,
-// and a deleted object has no state to check. With an own ID that is not
-// ASCII the state may hold another spelling, which only terraform state rm
-// leaves safe (see the provider documentation).
+// Test_Group_nonNFCIDEscape: a group whose answer holds a peer ID not in NFC
+// is refused on read, so a refresh stops. A delete has no state to check, so
+// one without a refresh still goes through; whether it deletes the right
+// object depends on the group's own ID in the state, which the provider
+// documentation says to check in NetBird first (terraform state rm and a
+// cleanup in NetBird are the safe way out).
 func Test_Group_nonNFCIDEscape(t *testing.T) {
 	var deleted bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -469,6 +468,28 @@ func Test_idAttributes_declared(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := map[string]tftypes.Type{}
+	// typed records an attribute and, through objects, lists, sets, maps and
+	// tuples at any depth, the members of the objects its type holds.
+	var typed func(path string, typ tftypes.Type)
+	typed = func(path string, typ tftypes.Type) {
+		found[path] = typ
+		switch v := typ.(type) {
+		case tftypes.Object:
+			for name, at := range v.AttributeTypes {
+				typed(path+"."+name, at)
+			}
+		case tftypes.List:
+			memberTypes(path, v.ElementType, typed)
+		case tftypes.Set:
+			memberTypes(path, v.ElementType, typed)
+		case tftypes.Map:
+			memberTypes(path, v.ElementType, typed)
+		case tftypes.Tuple:
+			for _, et := range v.ElementTypes {
+				memberTypes(path, et, typed)
+			}
+		}
+	}
 	var walk func(prefix string, attrs []*tfprotov6.SchemaAttribute, blocks []*tfprotov6.SchemaNestedBlock)
 	walk = func(prefix string, attrs []*tfprotov6.SchemaAttribute, blocks []*tfprotov6.SchemaNestedBlock) {
 		for _, a := range attrs {
@@ -476,7 +497,7 @@ func Test_idAttributes_declared(t *testing.T) {
 				walk(prefix+"."+a.Name, a.NestedType.Attributes, nil)
 				continue
 			}
-			found[prefix+"."+a.Name] = a.Type
+			typed(prefix+"."+a.Name, a.Type)
 		}
 		for _, b := range blocks {
 			walk(prefix+"."+b.TypeName, b.Block.Attributes, b.Block.BlockTypes)
@@ -528,6 +549,28 @@ func Test_idAttributes_declared(t *testing.T) {
 	}
 }
 
+// memberTypes descends into the element type of a collection: the members of
+// the objects it holds are named under the collection's own path, as a
+// value's path names them without indexes or keys.
+func memberTypes(path string, elem tftypes.Type, typed func(string, tftypes.Type)) {
+	switch v := elem.(type) {
+	case tftypes.Object:
+		for name, at := range v.AttributeTypes {
+			typed(path+"."+name, at)
+		}
+	case tftypes.List:
+		memberTypes(path, v.ElementType, typed)
+	case tftypes.Set:
+		memberTypes(path, v.ElementType, typed)
+	case tftypes.Map:
+		memberTypes(path, v.ElementType, typed)
+	case tftypes.Tuple:
+		for _, et := range v.ElementTypes {
+			memberTypes(path, et, typed)
+		}
+	}
+}
+
 func lastDot(s string) int {
 	for i := len(s) - 1; i >= 0; i-- {
 		if s[i] == '.' {
@@ -535,4 +578,57 @@ func lastDot(s string) int {
 		}
 	}
 	return -1
+}
+
+// Test_nonNFCIDs_objectAttributes: an ID in an object attribute (a policy
+// rule's source_resource and destination_resource) is checked like any
+// other, at any depth.
+func Test_nonNFCIDs_objectAttributes(t *testing.T) {
+	res := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"id": tftypes.String, "type": tftypes.String}}
+	rule := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"source_resource": res, "destination_resource": res}}
+	typ := tftypes.Object{AttributeTypes: map[string]tftypes.Type{"rule": tftypes.List{ElementType: rule}}}
+	resource := func(id string) tftypes.Value {
+		return tftypes.NewValue(res, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, id), "type": tftypes.NewValue(tftypes.String, "host")})
+	}
+	value := tftypes.NewValue(typ, map[string]tftypes.Value{"rule": tftypes.NewValue(tftypes.List{ElementType: rule}, []tftypes.Value{
+		tftypes.NewValue(rule, map[string]tftypes.Value{"source_resource": resource("r1"), "destination_resource": resource(decomposed)}),
+	})})
+	var got []string
+	for _, p := range nonNFCIDs("netbird_policy", value) {
+		got = append(got, attributePathText(p))
+	}
+	if strings.Join(got, ",") != "rule[0].destination_resource.id" {
+		t.Errorf("expected rule[0].destination_resource.id, found %v", got)
+	}
+}
+
+// Test_nfcIDServer_createWithoutSchema: a create whose result cannot be
+// checked, with no prior state at all, is refused without encoding a value
+// of an unknown type.
+func Test_nfcIDServer_createWithoutSchema(t *testing.T) {
+	typ := fakeSchema().ValueType()
+	server := &nfcIDServer{ProviderServer: &fakeServer{schemaFails: 2, result: protocolValue(t, typ, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, "a")})}}
+	resp, err := server.ApplyResourceChange(context.Background(), &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Summary != "Result not checked" || resp.NewState != nil {
+		t.Fatalf("expected the result refused and no state, found %+v and %v", resp.Diagnostics, resp.NewState)
+	}
+}
+
+// Test_nfcIDServer_undecodable: a result that does not decode is refused
+// with a fixed text: the decoder's error can quote a map key, an ID.
+func Test_nfcIDServer_undecodable(t *testing.T) {
+	server := &nfcIDServer{ProviderServer: &fakeServer{result: &tfprotov6.DynamicValue{JSON: []byte(`{"id":"a","name":null,"` + decomposed + `":"x"}`)}}}
+	resp, err := server.ReadDataSource(context.Background(), &tfprotov6.ReadDataSourceRequest{TypeName: "test_type"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Diagnostics) != 1 || resp.Diagnostics[0].Summary != "Result not checked" || resp.State != nil {
+		t.Fatalf("expected the result refused, found %+v", resp.Diagnostics)
+	}
+	if strings.Contains(resp.Diagnostics[0].Detail, "Jose") {
+		t.Errorf("the diagnostic quotes the decoder: %s", resp.Diagnostics[0].Detail)
+	}
 }
