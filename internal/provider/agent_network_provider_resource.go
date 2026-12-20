@@ -146,7 +146,7 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				Validators:          []validator.Map{mapvalidator.NoNullValues()},
 			},
 			"models": schema.ListNestedAttribute{
-				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once: NetBird uses only the first model with an id.",
+				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once. Order matters: NetBird prices a model by the first entry whose id matches after it strips provider-specific parts (a Bedrock ARN, geography prefix or version suffix, a Vertex `@version`), so list the entry that should win first. The list is kept and read in the order given.",
 				Optional:            true,
 				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{
@@ -239,10 +239,8 @@ func agentNetworkProviderAPIToTerraform(ctx context.Context, p *api.AgentNetwork
 	}
 	list, d := types.ListValueFrom(ctx, AgentNetworkProviderModelItem{}.TFType(), modelObjs)
 	ret.Append(d...)
-	if uniqueModelIDsIn(p.Models) {
-		list, d = sortedList(ctx, data.Models, list)
-		ret.Append(d...)
-	}
+	// In the server's order, which NetBird keeps as sent and uses: the
+	// first model per id, and per pricing key, wins.
 	data.Models = list
 	return ret
 }
@@ -390,16 +388,13 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 	var liveModels []api.AgentNetworkProviderModel
-	var liveList types.List
-	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkProviderModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{ordered: []string{"models"}}, func(live *AgentNetworkProviderModel) (diag.Diagnostics, error) {
 		p, err := r.client.GetProvider(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
 		}
 		liveModels = p.Models
-		d := agentNetworkProviderAPIToTerraform(ctx, p, live)
-		liveList = live.Models
-		return d, nil
+		return agentNetworkProviderAPIToTerraform(ctx, p, live), nil
 	}) {
 		return
 	}
@@ -410,21 +405,14 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	}
 	// NetBird reads an omitted models list as empty. Left out of the
 	// configuration, models keep what the server has, as read just now: the
-	// whole list, as stored. The plan took them from the state; the guard
-	// compares only the first model per id (the one NetBird uses), so a
-	// change to a later one sharing its id also stops here, or the result
-	// would contradict the plan.
+	// plan took them from the state, and the guard compared every element
+	// with it, by index.
 	var configured types.List
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("models"), &configured)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	if configured.IsNull() {
-		if !data.Models.IsUnknown() && !sameCanonical(ctx, liveList, data.Models) {
-			resp.Diagnostics.AddError(changedAfterPlanSummary("Agent Network provider"),
-				changedAfterPlanDetail("Agent Network provider", []staleAttribute{{path: "models"}}))
-			return
-		}
 		apiReq.Models = &liveModels
 	}
 	p, err := r.client.UpdateProvider(ctx, data.Id.ValueString(), apiReq)

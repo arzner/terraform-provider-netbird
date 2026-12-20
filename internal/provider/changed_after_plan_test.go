@@ -508,3 +508,47 @@ func Test_changedAfterPlan_ambiguous(t *testing.T) {
 		t.Errorf("the keys must not be shown: %v", diags)
 	}
 }
+
+// Test_changedAfterPlan_orderedList: a list whose order NetBird uses (models)
+// is compared by index, every element, ids or not: a swap after the plan, or
+// a change to any element the plan keeps (also under ignore_changes), stops.
+func Test_changedAfterPlan_orderedList(t *testing.T) {
+	ctx := context.Background()
+	opts := changedAfterPlanOptions{ordered: []string{"rules"}}
+	for name, tc := range map[string]struct {
+		prior, plan, live types.List
+		want              []string
+	}{
+		"swapped after the plan": {
+			prior: testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r2", "b", "true", "1"}),
+			plan:  testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r2", "b", "true", "1"}),
+			live:  testRules([4]string{"r2", "b", "true", "1"}, [4]string{"r1", "a", "true", "1"}),
+			want:  []string{"rules[0].name", "rules[1].name"}},
+		"second duplicate changed, list kept by the plan": {
+			prior: testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "b", "true", "1"}),
+			plan:  testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "b", "true", "1"}),
+			live:  testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "c", "true", "1"}),
+			want:  []string{"rules[1].name"}},
+		"unchanged": {
+			prior: testRules([4]string{"r2", "b", "true", "1"}, [4]string{"r1", "a", "true", "1"}),
+			plan:  testRules([4]string{"r2", "b", "true", "1"}, [4]string{"r1", "a", "true", "1"}),
+			live:  testRules([4]string{"r2", "b", "true", "1"}, [4]string{"r1", "a", "true", "1"})},
+		"planned order applied": {
+			prior: testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r2", "b", "true", "1"}),
+			plan:  testRules([4]string{"r2", "b", "true", "1"}, [4]string{"r1", "a", "true", "1"}),
+			live:  testRules([4]string{"r2", "b", "true", "1"}, [4]string{"r1", "a", "true", "1"})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior, plan, live := testLeafBase(), testLeafBase(), testLeafBase()
+			prior.Rules, plan.Rules, live.Rules = tc.prior, tc.plan, tc.live
+			stale, diags := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, plan)),
+				tfsdk.Config(testLeafState(t, plan)), testLeafState(t, live), opts)
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := strings.Join(staleNames(stale), ","); got != strings.Join(tc.want, ",") {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}

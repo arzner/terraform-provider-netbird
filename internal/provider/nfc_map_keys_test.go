@@ -146,3 +146,33 @@ func Test_agentNetworkProviderAPIToTerraform_duplicateModelsKeepServerOrder(t *t
 		t.Errorf("refresh after a swap: expected the server order [1 2], found %v", got)
 	}
 }
+
+// The order of models matters to NetBird (the first model per routing id and
+// per pricing key wins) and NetBird keeps the order it was sent, so the
+// mapping keeps the server's order for distinct ids too, whatever the state
+// held before.
+func Test_agentNetworkProviderAPIToTerraform_modelsInServerOrder(t *testing.T) {
+	ctx := context.Background()
+	objType := AgentNetworkProviderModelItem{}.TFType()
+	item := func(id string) attr.Value {
+		return types.ObjectValueMust(objType.AttrTypes, map[string]attr.Value{
+			"id": types.StringValue(id), "input_per_1k": types.Float64Value(1), "output_per_1k": types.Float64Value(1),
+			"cached_input_per_1k": types.Float64Null(), "cache_read_per_1k": types.Float64Null(), "cache_creation_per_1k": types.Float64Null(),
+		})
+	}
+	res := &api.AgentNetworkProvider{Id: "p1", ProviderId: "custom", Name: "n", UpstreamUrl: "u",
+		Models: []api.AgentNetworkProviderModel{{Id: "b", InputPer1k: 1, OutputPer1k: 1}, {Id: "a", InputPer1k: 1, OutputPer1k: 1}}}
+	for name, prior := range map[string]types.List{
+		"import":                 types.ListNull(objType),
+		"state in another order": types.ListValueMust(objType, []attr.Value{item("a"), item("b")}),
+	} {
+		out := AgentNetworkProviderModel{Models: prior}
+		if d := agentNetworkProviderAPIToTerraform(ctx, res, &out); d.HasError() {
+			t.Fatal(d)
+		}
+		want := types.ListValueMust(objType, []attr.Value{item("b"), item("a")})
+		if !out.Models.Equal(want) {
+			t.Errorf("%s: expected the server order [b a], found %v", name, out.Models)
+		}
+	}
+}

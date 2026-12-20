@@ -175,10 +175,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_agent_network_provider`: `models` refuses a repeated `id` at plan time (#200). NetBird
   accepts the list but routes and prices only the first model with an id, so the others had no
   effect, and a repeated id listed in an order the provider does not sort into ended the apply
-  with "Provider produced inconsistent result after apply". Models sharing an id that were
-  created outside Terraform keep the server's order in the state instead of being sorted, and
-  the check for changes after the plan compares the first of them, the one NetBird uses: the
-  server swapping them after the plan now stops the update.
+  with "Provider produced inconsistent result after apply".
+- `netbird_agent_network_provider`: `models` is an ordered list. NetBird keeps the order it is
+  sent and uses it: the first model per id, and per pricing key (ids compared after a Bedrock
+  ARN, geography prefix or version suffix, or a Vertex `@version`, is stripped), wins. The state
+  now holds the models in the server's order instead of sorting them, and the check for changes
+  after the plan compares them by index, every element: models swapped or changed on the server
+  after the plan, also under `ignore_changes`, stop the update instead of being written back
+  (#200).
 - `netbird_agent_network_provider`: `models` left out of the configuration keep what the server
   has. Before, every plan showed them as known after apply, and any update sent no list, which
   NetBird reads as empty, so it deleted all models, for instance after an import or a rename

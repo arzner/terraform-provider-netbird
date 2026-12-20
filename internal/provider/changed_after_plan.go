@@ -46,6 +46,10 @@ type changedAfterPlanOptions struct {
 	// unreported names top-level attributes the server may leave out of
 	// its answer: a null live value there is not a change.
 	unreported []string
+	// ordered names top-level lists of objects whose order the server keeps
+	// and uses (an agent network provider's models: the first model per id
+	// wins): they are compared by index, every element, ids or not.
+	ordered []string
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -72,7 +76,7 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 			names = append(names, name)
 		}
 	}
-	w := leafWalker{ctx: ctx, schema: prior}
+	w := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered}
 	for _, name := range names {
 		p := path.Root(name)
 		var before, planned, configured, now attr.Value
@@ -107,9 +111,10 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 }
 
 type leafWalker struct {
-	ctx    context.Context
-	schema tfsdk.State
-	stale  []staleAttribute
+	ctx     context.Context
+	schema  tfsdk.State
+	stale   []staleAttribute
+	ordered []string
 }
 
 // walk compares the values at p; a nil value stands for a missing element.
@@ -151,6 +156,9 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 // or where they are found.
 func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, planned, configured, now attr.Value) {
 	_, keyed := et.AttrTypes["id"]
+	if len(p.Steps()) == 1 && slices.Contains(w.ordered, p.String()) {
+		keyed = false
+	}
 	type slot struct {
 		index                            int
 		before, planned, configured, now attr.Value

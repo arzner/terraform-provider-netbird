@@ -146,10 +146,10 @@ func Test_ChangedAfterPlan_MapKeysInTwoForms(t *testing.T) {
 }
 
 // Test_ChangedAfterPlan_DuplicateModelIDs: two models with one ID, seeded
-// outside Terraform (the configuration cannot repeat an id). NetBird uses the
-// first, so the guard compares the first per id: the server swapping them
-// after the plan makes the other one effective and stops the update; a change
-// to the second, which has no effect, does not.
+// outside Terraform (the configuration cannot repeat an id). NetBird keeps
+// the order and uses the first, so models compare by index: the server
+// swapping them after the plan stops the update; with the server unchanged,
+// it applies.
 func Test_ChangedAfterPlan_DuplicateModelIDs(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -188,9 +188,6 @@ func Test_ChangedAfterPlan_DuplicateModelIDs(t *testing.T) {
 			},
 			{
 				Config: testProviderConfig(rName, "null", single),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					afterPlan(setModels(0.001, 0.005)),
-				}},
 				Check: func(*terraform.State) error {
 					p, err := testAgentNetworkClient().GetProvider(context.Background(), id)
 					if err != nil {
@@ -238,6 +235,108 @@ func Test_ChangedAfterPlan_DecomposedModelID(t *testing.T) {
 					}
 				},
 				Config: config(rName + "-b"),
+			},
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_ModelOrder: NetBird prices a model by the first entry
+// whose id matches after normalization (a Vertex @version is stripped), so
+// two models listed the other way round after the plan are a change.
+func Test_ChangedAfterPlan_ModelOrder(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_agent_network_provider." + rName
+	var id string
+	config := func(name string) string {
+		return fmt.Sprintf(`resource "netbird_agent_network_provider" %q {
+  provider_id  = "openai_api"
+  name         = %q
+  upstream_url = %q
+  api_key      = "sk-acc-test"
+  models = [
+    { id = "gemini-2.5-pro@001", input_per_1k = 0.002, output_per_1k = 0.0006 },
+    { id = "gemini-2.5-pro@002", input_per_1k = 0.001, output_per_1k = 0.0006 },
+  ]
+}`, rName, name, e2eUpstreamURL())
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					resource.TestCheckResourceAttr(address, "models.0.id", "gemini-2.5-pro@001"),
+				),
+			},
+			{
+				Config: config(rName + "-b"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					afterPlan(func() error {
+						return testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
+							m := *r.Models
+							r.Models = &[]api.AgentNetworkProviderModel{m[1], m[0]}
+						})
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+			},
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_IgnoredModels: models kept by ignore_changes are
+// planned from the state and written back; a change to any of them after the
+// plan, here the second of two sharing an id, stops the update.
+func Test_ChangedAfterPlan_IgnoredModels(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_agent_network_provider." + rName
+	var id string
+	config := func(name string) string {
+		return fmt.Sprintf(`resource "netbird_agent_network_provider" %q {
+  provider_id  = "openai_api"
+  name         = %q
+  upstream_url = %q
+  api_key      = "sk-acc-test"
+  models       = [{ id = "gpt-4o-mini", input_per_1k = 0.002, output_per_1k = 0.0006 }]
+  lifecycle {
+    ignore_changes = [models]
+  }
+}`, rName, name, e2eUpstreamURL())
+	}
+	setModels := func(rates ...float64) func() error {
+		return func() error {
+			return testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
+				models := []api.AgentNetworkProviderModel{}
+				for _, rate := range rates {
+					models = append(models, api.AgentNetworkProviderModel{Id: "gpt-4o-mini", InputPer1k: rate, OutputPer1k: 0.0006})
+				}
+				r.Models = &models
+			})
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
+		Steps: []resource.TestStep{
+			{Config: config(rName), Check: testRecordID(address, &id)},
+			{
+				PreConfig: func() {
+					if err := setModels(0.002, 0.001)(); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(rName + "-b"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(setModels(0.002, 0.005)),
+				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
 			},
 		},
 	})

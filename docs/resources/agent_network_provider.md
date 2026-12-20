@@ -58,7 +58,7 @@ resource "netbird_agent_network_provider" "openai" {
 - `identity_header_groups` (String) Wire header name the proxy stamps with the caller's NetBird groups as a comma-separated list
 - `identity_header_user_id` (String) Wire header name the proxy stamps with the caller's display identity
 - `metadata_disabled` (Boolean) Suppress identity-metadata injection for this provider (e.g. the AWS Bedrock request-metadata header). Omit to leave the stored value unchanged.
-- `models` (Attributes List) Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once: NetBird uses only the first model with an id. (see [below for nested schema](#nestedatt--models))
+- `models` (Attributes List) Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once. Order matters: NetBird prices a model by the first entry whose id matches after it strips provider-specific parts (a Bedrock ARN, geography prefix or version suffix, a Vertex `@version`), so list the entry that should win first. The list is kept and read in the order given. (see [below for nested schema](#nestedatt--models))
 - `skip_tls_verification` (Boolean) Skip upstream TLS certificate verification (for self-hosted gateways with private certificates)
 
 ### Read-Only
