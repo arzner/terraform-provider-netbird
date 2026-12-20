@@ -209,13 +209,13 @@ func (r *SetupKeyEphemeral) create(ctx context.Context, data *SetupKeyEphemeralM
 			// The key was created, but its answer could not be read.
 			r.revokeAndDelete(ctx, setupKeyPrivate{ID: key.Id}, diags)
 		default:
-			mayExistWarning(diags, "Setup Key", "setup key", createReq.Name, "setup keys", "expires_in")
+			mayExistWarning(diags, "Setup Key", "setup key", "setup keys", "expires_in")
 		}
 		return setupKeyPrivate{}, false
 	}
 	if key.Id == "" {
 		diags.AddError("Error creating Setup Key", "NetBird answered without the key's ID, so the provider cannot delete it at the end of the run.")
-		mayExistWarning(diags, "Setup Key", "setup key", createReq.Name, "setup keys", "expires_in")
+		mayExistWarning(diags, "Setup Key", "setup key", "setup keys", "expires_in")
 		return setupKeyPrivate{}, false
 	}
 	private := setupKeyPrivate{ID: key.Id}

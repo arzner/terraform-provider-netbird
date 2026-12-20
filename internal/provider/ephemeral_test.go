@@ -75,7 +75,7 @@ func callList(calls []ephemeralCall) []string {
 func Test_setupKeyEphemeralRequest(t *testing.T) {
 	ctx := context.Background()
 	data := SetupKeyEphemeralModel{
-		Name: types.StringValue("run"), ExpiresIn: types.Int64Value(600),
+		Name: types.StringValue("run-name-from-a-variable"), ExpiresIn: types.Int64Value(600),
 		UsageLimit: types.Int64Null(), Ephemeral: types.BoolNull(), AutoGroups: types.ListNull(types.StringType),
 		AllowExtraDnsLabels: types.BoolNull(),
 	}
@@ -83,7 +83,7 @@ func Test_setupKeyEphemeralRequest(t *testing.T) {
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	want := api.CreateSetupKeyRequest{Name: "run", Type: "reusable", ExpiresIn: 600, UsageLimit: 1, AutoGroups: []string{}}
+	want := api.CreateSetupKeyRequest{Name: "run-name-from-a-variable", Type: "reusable", ExpiresIn: 600, UsageLimit: 1, AutoGroups: []string{}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("defaults: expected %+v, found %+v", want, got)
 	}
@@ -95,7 +95,7 @@ func Test_setupKeyEphemeralRequest(t *testing.T) {
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
-	want = api.CreateSetupKeyRequest{Name: "run", Type: "reusable", ExpiresIn: 600, UsageLimit: 0, AutoGroups: []string{"g1", "g2"},
+	want = api.CreateSetupKeyRequest{Name: "run-name-from-a-variable", Type: "reusable", ExpiresIn: 600, UsageLimit: 0, AutoGroups: []string{"g1", "g2"},
 		Ephemeral: ptr(true), AllowExtraDnsLabels: ptr(false)}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("set: expected %+v, found %+v", want, got)
@@ -138,13 +138,13 @@ func Test_SetupKeyEphemeral_create(t *testing.T) {
 			wantCalls: cleanup, wantError: "Error creating Setup Key"},
 		// The create may have succeeded, and the ID is unknown: say so.
 		"server error": {create: answerFailed, wantCalls: []string{"POST /api/setup-keys"}, wantError: "Error creating Setup Key",
-			wantWarning: `setup key named "run" may exist`},
+			wantWarning: "setup key with the configured name may exist"},
 		"malformed answer": {create: answerMalformed, wantCalls: []string{"POST /api/setup-keys"}, wantError: "Error creating Setup Key",
-			wantWarning: `setup key named "run" may exist`},
+			wantWarning: "setup key with the configured name may exist"},
 		"gateway error": {create: answer{http.StatusBadGateway, `<html>bad gateway</html>`}, wantCalls: []string{"POST /api/setup-keys"},
-			wantError: "Error creating Setup Key", wantWarning: `setup key named "run" may exist`},
+			wantError: "Error creating Setup Key", wantWarning: "setup key with the configured name may exist"},
 		"no ID": {create: answer{http.StatusOK, `{"key":"` + secret + `"}`}, wantCalls: []string{"POST /api/setup-keys"}, wantError: "without the key's ID",
-			wantWarning: `setup key named "run" may exist`},
+			wantWarning: "setup key with the configured name may exist"},
 		// A key without its plaintext is of no use: it is revoked and deleted.
 		"no key": {create: answer{http.StatusOK, `{"id":"k1"}`}, wantCalls: cleanup, wantError: "without the plaintext key"},
 	} {
@@ -157,7 +157,7 @@ func Test_SetupKeyEphemeral_create(t *testing.T) {
 			})
 			r := &SetupKeyEphemeral{client: client}
 			data := SetupKeyEphemeralModel{
-				Name: types.StringValue("run"), ExpiresIn: types.Int64Value(600), UsageLimit: types.Int64Null(),
+				Name: types.StringValue("run-name-from-a-variable"), ExpiresIn: types.Int64Value(600), UsageLimit: types.Int64Null(),
 				Ephemeral: types.BoolNull(), AutoGroups: testStringList("g1"), AllowExtraDnsLabels: types.BoolNull(),
 			}
 			var diags diag.Diagnostics
@@ -165,6 +165,10 @@ func Test_SetupKeyEphemeral_create(t *testing.T) {
 			text := diagText(diags)
 			if strings.Contains(text, secret) {
 				t.Fatal("a diagnostic holds the key")
+			}
+			// The name may come from a sensitive variable.
+			if strings.Contains(text, "run-name-from-a-variable") {
+				t.Errorf("a diagnostic holds the configured name: %s", text)
 			}
 			if ok != tc.wantOK {
 				t.Fatalf("expected ok %v, found %v (%s)", tc.wantOK, ok, text)
@@ -276,13 +280,13 @@ func Test_TokenEphemeral_create(t *testing.T) {
 		"malformed answer with an ID": {create: answer{http.StatusOK, `{"plain_token":"` + secret + `","personal_access_token":{"id":"t1","expiration_date":"not a time"}}`},
 			wantCalls: cleanup, wantError: "Error creating Token"},
 		"server error": {create: answerFailed, wantCalls: []string{"POST /api/users/u1/tokens"}, wantError: "Error creating Token",
-			wantWarning: `token named "run" may exist`},
+			wantWarning: "token with the configured name may exist"},
 		"malformed answer": {create: answerMalformed, wantCalls: []string{"POST /api/users/u1/tokens"}, wantError: "Error creating Token",
-			wantWarning: `token named "run" may exist`},
+			wantWarning: "token with the configured name may exist"},
 		"denied": {create: answer{http.StatusForbidden, `{"message":"user is blocked","code":403}`}, wantCalls: []string{"POST /api/users/u1/tokens"},
 			wantError: "Error creating Token"},
 		"no ID": {create: answer{http.StatusOK, `{"plain_token":"` + secret + `","personal_access_token":{}}`},
-			wantCalls: []string{"POST /api/users/u1/tokens"}, wantError: "without the token's ID", wantWarning: `token named "run" may exist`},
+			wantCalls: []string{"POST /api/users/u1/tokens"}, wantError: "without the token's ID", wantWarning: "token with the configured name may exist"},
 		"no token": {create: answer{http.StatusOK, `{"personal_access_token":{"id":"t1"}}`}, wantCalls: cleanup, wantError: "without the plaintext token"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -291,12 +295,15 @@ func Test_TokenEphemeral_create(t *testing.T) {
 				"DELETE /api/users/u1/tokens/t1": answerOK,
 			})
 			r := &TokenEphemeral{client: client}
-			data := TokenEphemeralModel{UserID: types.StringValue("u1"), Name: types.StringValue("run"), ExpirationDays: types.Int64Value(1)}
+			data := TokenEphemeralModel{UserID: types.StringValue("u1"), Name: types.StringValue("run-name-from-a-variable"), ExpirationDays: types.Int64Value(1)}
 			var diags diag.Diagnostics
 			private, ok := r.create(context.Background(), &data, &diags)
 			text := diagText(diags)
 			if strings.Contains(text, secret) {
 				t.Fatal("a diagnostic holds the token")
+			}
+			if strings.Contains(text, "run-name-from-a-variable") {
+				t.Errorf("a diagnostic holds the configured name: %s", text)
 			}
 			if ok != tc.wantOK {
 				t.Fatalf("expected ok %v, found %v (%s)", tc.wantOK, ok, text)
@@ -316,7 +323,7 @@ func Test_TokenEphemeral_create(t *testing.T) {
 			if !ok {
 				return
 			}
-			if (*calls)[0].body["name"] != "run" || (*calls)[0].body["expires_in"] != float64(1) {
+			if (*calls)[0].body["name"] != "run-name-from-a-variable" || (*calls)[0].body["expires_in"] != float64(1) {
 				t.Errorf("unexpected request %v", (*calls)[0].body)
 			}
 			if private != (tokenPrivate{UserID: "u1", ID: "t1"}) {

@@ -149,14 +149,14 @@ func (r *TokenEphemeral) create(ctx context.Context, data *TokenEphemeralModel, 
 			// The token was created, but its answer could not be read.
 			r.delete(ctx, tokenPrivate{UserID: data.UserID.ValueString(), ID: token.PersonalAccessToken.Id}, diags)
 		default:
-			mayExistWarning(diags, "Token", "token", data.Name.ValueString(), "the user's tokens", "expiration_days")
+			mayExistWarning(diags, "Token", "token", "the user's tokens", "expiration_days")
 		}
 		return tokenPrivate{}, false
 	}
 	private := tokenPrivate{UserID: data.UserID.ValueString(), ID: token.PersonalAccessToken.Id}
 	if private.ID == "" {
 		diags.AddError("Error creating Token", "NetBird answered without the token's ID, so the provider cannot delete it at the end of the run.")
-		mayExistWarning(diags, "Token", "token", data.Name.ValueString(), "the user's tokens", "expiration_days")
+		mayExistWarning(diags, "Token", "token", "the user's tokens", "expiration_days")
 		return tokenPrivate{}, false
 	}
 	if token.PlainToken == "" {

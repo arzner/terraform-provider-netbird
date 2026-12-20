@@ -22,12 +22,13 @@ func createRefused(err error) bool {
 }
 
 // mayExistWarning says that a create whose credential the provider cannot
-// identify may have left one behind, and how to find it: by name, since the
-// ID is unknown.
-func mayExistWarning(diags *diag.Diagnostics, kind, noun, name, list, expiry string) {
+// identify may have left one behind, and how to find it: by the configured
+// name, since the ID is unknown. The name itself is not shown: it may come
+// from a sensitive variable.
+func mayExistWarning(diags *diag.Diagnostics, kind, noun, list, expiry string) {
 	diags.AddWarning(kind+" may exist",
-		fmt.Sprintf("The create may have succeeded without the provider learning the ID, so a %s named %q may exist until it expires after %s. "+
-			"Check %s and delete it.", noun, name, expiry, list))
+		fmt.Sprintf("The create may have succeeded without the provider learning the ID, so a %s with the configured name may exist until it expires after %s. "+
+			"Check %s for one with that name and delete it.", noun, expiry, list))
 }
 
 // errorOutcome describes a failed cleanup call for a warning: the HTTP status
