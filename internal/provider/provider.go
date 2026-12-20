@@ -202,9 +202,9 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 			resp.Deferred = &provider.Deferred{Reason: provider.DeferredReasonProviderConfigUnknown}
 			return
 		}
-		client := netbird.NewWithOptions(netbird.WithHttpClient(unknownConfigClient{}))
-		resp.DataSourceData = client
-		resp.ResourceData = client
+		pd := &providerData{client: netbird.NewWithOptions(netbird.WithHttpClient(unknownConfigClient{}))}
+		resp.DataSourceData = pd
+		resp.ResourceData = pd
 		return
 	}
 	auth, secret := credential(data, &resp.Diagnostics)
@@ -232,7 +232,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	}
 	httpClient, err := newAPIClient(time.Duration(requestTimeout)*time.Second, int(maxRetries), conn)
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid TLS settings", err.Error())
+		resp.Diagnostics.AddError("Invalid TLS settings", err.Error()) // not an API error: the provider's own TLS setup
 		return
 	}
 	client := netbird.NewWithOptions(
@@ -249,8 +249,10 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.DataSourceData = client
-	resp.ResourceData = client
+	// Only once the token is known to be good.
+	pd := &providerData{client: client, redactor: redactor{secrets: conn.secrets}}
+	resp.DataSourceData = pd
+	resp.ResourceData = pd
 }
 
 // The upper bounds only refuse values that are surely mistakes: a day per

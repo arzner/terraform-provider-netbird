@@ -147,12 +147,12 @@ func (r *NameserverGroup) Configure(ctx context.Context, req resource.ConfigureR
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -274,7 +274,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	nameserverGroup, err := r.client.DNS.CreateNameserverGroup(ctx, nameserverGroupReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating nameserverGroup", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating nameserverGroup", err)
 		return
 	}
 
@@ -304,7 +304,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting NameserverGroup", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting NameserverGroup", err)
 		}
 		return
 	}
@@ -342,7 +342,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	nameserverGroup, err := r.client.DNS.UpdateNameserverGroup(ctx, data.Id.ValueString(), nameserverGroupReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating NameserverGroup", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating NameserverGroup", err)
 		return
 	}
 
@@ -367,7 +367,7 @@ func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest
 
 	err := r.client.DNS.DeleteNameserverGroup(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting NameserverGroup", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting NameserverGroup", err)
 	}
 }
 
@@ -406,7 +406,7 @@ func nameserverDomainProblem(d string) string {
 		return "Wildcards are not allowed in nameserver match domains."
 	}
 	if _, err := nbdomain.ValidateDomains([]string{strings.TrimSuffix(d, ".")}); err != nil {
-		return fmt.Sprintf("%q is not a valid domain: %s.", d, err)
+		return fmt.Sprintf("%q is not a valid domain: %s.", d, err) // not an API error: parsing a configured domain
 	}
 	return ""
 }

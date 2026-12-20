@@ -48,12 +48,12 @@ func (d *DNSSettingsDataSource) Configure(ctx context.Context, req datasource.Co
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Data Source Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -75,7 +75,7 @@ func (d *DNSSettingsDataSource) Read(ctx context.Context, req datasource.ReadReq
 	dnsSettings, err := d.client.DNS.GetSettings(ctx)
 
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting DNSSettings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting DNSSettings", err)
 		return
 	}
 

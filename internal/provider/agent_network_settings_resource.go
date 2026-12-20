@@ -177,10 +177,10 @@ func (r *AgentNetworkSettings) Configure(_ context.Context, req resource.Configu
 	if req.ProviderData == nil {
 		return
 	}
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 	if !ok {
 		resp.Diagnostics.AddError("Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T.", req.ProviderData))
+			fmt.Sprintf("Expected *providerData, got: %T.", req.ProviderData))
 		return
 	}
 	r.client = client.AgentNetwork
@@ -295,7 +295,7 @@ func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNet
 
 		updated, err := r.client.UpdateSettings(ctx, settingsUpdateRequest(data, current))
 		if err != nil {
-			diags.AddError("Error applying Agent Network Settings", err.Error())
+			addAPIError(diags, "Error applying Agent Network Settings", err)
 			return
 		}
 		agentNetworkSettingsAPIToTerraform(updated, data)
@@ -314,13 +314,13 @@ func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNet
 
 		created, err := r.client.CreateSettings(ctx, settingsCreateRequest(data))
 		if err != nil {
-			diags.AddError("Error bootstrapping Agent Network Settings", err.Error())
+			addAPIError(diags, "Error bootstrapping Agent Network Settings", err)
 			return
 		}
 		agentNetworkSettingsAPIToTerraform(created, data)
 
 	default:
-		diags.AddError("Error reading Agent Network Settings", err.Error())
+		addAPIError(diags, "Error reading Agent Network Settings", err)
 	}
 }
 
@@ -351,7 +351,7 @@ func (r *AgentNetworkSettings) Read(ctx context.Context, req resource.ReadReques
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error reading Agent Network Settings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading Agent Network Settings", err)
 		return
 	}
 	// An empty endpoint is the server's not-bootstrapped signal: the gateway this
@@ -389,6 +389,6 @@ func (r *AgentNetworkSettings) Update(ctx context.Context, req resource.UpdateRe
 // not something to delete quietly. An already-released gateway is not an error.
 func (r *AgentNetworkSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	if err := r.client.DeleteSettings(ctx); err != nil && !netbird.IsNotFound(err) {
-		resp.Diagnostics.AddError("Error deleting Agent Network Settings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Agent Network Settings", err)
 	}
 }

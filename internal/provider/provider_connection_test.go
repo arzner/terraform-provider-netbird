@@ -279,7 +279,7 @@ func TestConfigure_headers(t *testing.T) {
 				t.Fatalf("Configure failed: %s", got)
 			}
 			// The startup check and a request after it both carry them.
-			client, ok := resp.ResourceData.(*netbird.Client)
+			client, ok := providerClient(resp.ResourceData)
 			if !ok {
 				t.Fatal("no client")
 			}
@@ -643,7 +643,7 @@ func TestConfigure_unknownConnectionSettings(t *testing.T) {
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("Configure failed: %s", diagText(resp.Diagnostics))
 			}
-			client, ok := resp.ResourceData.(*netbird.Client)
+			client, ok := providerClient(resp.ResourceData)
 			if !ok {
 				t.Fatal("no client")
 			}

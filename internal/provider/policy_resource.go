@@ -646,12 +646,12 @@ func (r *Policy) Configure(ctx context.Context, req resource.ConfigureRequest, r
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -982,7 +982,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 
 	policy, err := r.client.Policies.Create(ctx, policyReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating policy", err)
 		return
 	}
 
@@ -1017,7 +1017,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting Policy", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting Policy", err)
 		}
 		return
 	}
@@ -1070,7 +1070,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 		}
 		live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
 		if getErr != nil {
-			resp.Diagnostics.AddError("Error reading Policy", getErr.Error())
+			addAPIError(&resp.Diagnostics, "Error reading Policy", getErr)
 			return
 		}
 		resp.Diagnostics.Append(checkStoredRuleValues(ctx, data, prior, live)...)
@@ -1084,7 +1084,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Policy", err)
 		return
 	}
 
@@ -1288,7 +1288,7 @@ func (r *Policy) Delete(ctx context.Context, req resource.DeleteRequest, resp *r
 
 	err := r.client.Policies.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting Policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Policy", err)
 	}
 }
 

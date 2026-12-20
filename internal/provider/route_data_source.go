@@ -111,12 +111,12 @@ func (d *RouteDataSource) Configure(ctx context.Context, req datasource.Configur
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Data Source Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -142,7 +142,7 @@ func (d *RouteDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 
 	routes, err := d.client.Routes.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Routes", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Routes", err)
 		return
 	}
 

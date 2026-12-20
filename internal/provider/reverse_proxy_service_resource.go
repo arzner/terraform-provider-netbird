@@ -553,11 +553,11 @@ func (r *ReverseProxyService) Configure(ctx context.Context, req resource.Config
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 		return
 	}
@@ -1621,7 +1621,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 
 	svc, err := r.client.ReverseProxyServices.Create(ctx, serviceReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating reverse proxy service", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
 		return
 	}
 
@@ -1671,7 +1671,7 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error getting reverse proxy service", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting reverse proxy service", err)
 		return
 	}
 
@@ -1723,7 +1723,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	live, err := r.client.ReverseProxyServices.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading reverse proxy service", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading reverse proxy service", err)
 		return
 	}
 	// Against the live mode: a state from before the attribute holds none.
@@ -1810,7 +1810,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	keepLiveUnknownAccess(&serviceReq, data, live)
 	if err := privateRequestProblem(serviceReq, live.Private != nil && *live.Private); err != nil {
-		resp.Diagnostics.AddError("Private service without usable access groups", err.Error())
+		addAPIError(&resp.Diagnostics, "Private service without usable access groups", err)
 		return
 	}
 	resp.Diagnostics.Append(requestActionProblems(ctx, serviceReq, live)...)
@@ -1820,7 +1820,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 
 	svc, err := r.client.ReverseProxyServices.Update(ctx, data.Id.ValueString(), serviceReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating reverse proxy service", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
 		return
 	}
 
@@ -1867,7 +1867,7 @@ func (r *ReverseProxyService) Delete(ctx context.Context, req resource.DeleteReq
 	}
 
 	if err := deleteError(r.client.ReverseProxyServices.Delete(ctx, data.Id.ValueString())); err != nil {
-		resp.Diagnostics.AddError("Error deleting reverse proxy service", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting reverse proxy service", err)
 	}
 }
 
@@ -3127,11 +3127,11 @@ func privateRequestProblem(req api.ServiceRequest, wasPrivate bool) error {
 	}
 	// The server omits an empty list, so nil from a live read means none.
 	if req.AccessGroups == nil || len(*req.AccessGroups) == 0 {
-		return fmt.Errorf("the service would be private with no access groups. Nothing was changed; set access_groups")
+		return providerErrorf("the service would be private with no access groups. Nothing was changed; set access_groups")
 	}
 	for _, id := range *req.AccessGroups {
 		if !wasPrivate && strings.TrimSpace(id) == "" {
-			return fmt.Errorf("the service's access groups on the server include the blank ID %q, which no peer matches. Nothing was changed; set access_groups", id)
+			return providerErrorf("the service's access groups on the server include the blank ID %q, which no peer matches. Nothing was changed; set access_groups", id)
 		}
 	}
 	return nil

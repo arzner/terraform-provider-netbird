@@ -177,12 +177,12 @@ func (d *UsersDataSource) Configure(ctx context.Context, req datasource.Configur
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Data Source Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -303,7 +303,7 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	}
 	users, err := listUsers(ctx, d.client, serviceUser)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing users", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing users", err)
 		return
 	}
 
@@ -369,7 +369,7 @@ func listUsers(ctx context.Context, client *netbird.Client, serviceUser types.Bo
 		return nil, err
 	}
 	if resp.Body == nil {
-		return nil, fmt.Errorf("empty response, HTTP status %d", resp.StatusCode)
+		return nil, providerErrorf("empty response, HTTP status %d", resp.StatusCode)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUsersResponse+1))
@@ -377,11 +377,11 @@ func listUsers(ctx context.Context, client *netbird.Client, serviceUser types.Bo
 		return nil, err
 	}
 	if len(body) > maxUsersResponse {
-		return nil, fmt.Errorf("users response larger than %d bytes", maxUsersResponse)
+		return nil, providerErrorf("users response larger than %d bytes", maxUsersResponse)
 	}
 	var users []api.User
 	if err := json.Unmarshal(body, &users); err != nil {
-		return nil, fmt.Errorf("decoding the users list: %w", err)
+		return nil, withPrefix("decoding the users list", err)
 	}
 	return users, nil
 }
