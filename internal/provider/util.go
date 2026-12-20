@@ -154,6 +154,32 @@ func sortedStringListPointer(ctx context.Context, prior types.List, values *[]st
 	return sortedStringList(ctx, prior, *values)
 }
 
+// apiOrderStringList maps a list the server stores and returns in the order
+// it was given, such as a route's groups: prior when it holds the same
+// elements in any order, which keeps a state written before (sorted, by
+// older versions) or a configured order, and the server's order otherwise.
+// An import, which has no prior list, then reads the order the list was
+// written in, and a configuration in that order plans nothing.
+func apiOrderStringList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
+	l, d := types.ListValueFrom(ctx, types.StringType, values)
+	if d.HasError() || l.IsNull() {
+		return l, d
+	}
+	if sameElements(prior, l) {
+		return prior, nil
+	}
+	return l, nil
+}
+
+// apiOrderStringListPointer is apiOrderStringList for optional API slices; a
+// nil pointer maps the same way types.ListValueFrom maps it.
+func apiOrderStringListPointer(ctx context.Context, prior types.List, values *[]string) (types.List, diag.Diagnostics) {
+	if values == nil {
+		return types.ListValueFrom(ctx, types.StringType, values)
+	}
+	return apiOrderStringList(ctx, prior, *values)
+}
+
 // sortedList returns current with its elements sorted, so that the order the API happens to
 // return does not leak into state. When prior holds the same elements in any order it is
 // returned unchanged, which keeps a configured order stable and avoids inconsistent results.
