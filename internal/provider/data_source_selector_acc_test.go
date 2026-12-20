@@ -240,7 +240,7 @@ func Test_DataSource_RejectsNoSelector(t *testing.T) {
 	for _, kind := range []string{
 		"group", "network", "setup_key", "user", "posture_check", "route",
 		"nameserver_group", "policy", "peers", "groups", "users", "identity_provider", "scim",
-		"policies", "routes",
+		"policies", "routes", "setup_keys", "posture_checks", "nameserver_groups", "dns_zones",
 		"agent_network_provider", "agent_network_policy", "agent_network_guardrail", "agent_network_budget_rule",
 	} {
 		t.Run(kind, func(t *testing.T) {
