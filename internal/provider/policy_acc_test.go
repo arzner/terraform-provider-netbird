@@ -2388,6 +2388,17 @@ func Test_Policy_MissingIDs(t *testing.T) {
 			ErrorCheck:               diagnosticsCheck(&want),
 			Steps: []resource.TestStep{
 				{
+					// A null posture check or port is refused at plan time,
+					// instead of being sent as a list without its elements.
+					Config:      config(rName, ids(all), ids(notAll), fmt.Sprintf("[null, %q]", missingCheck)),
+					ExpectError: regexp.MustCompile(`Null List Value`),
+				},
+				{
+					Config: strings.Replace(config(rName, ids(all), ids(notAll), ""), `protocol     = "all"`,
+						"protocol = \"tcp\"\n    ports    = [null, \"443\"]", 1),
+					ExpectError: regexp.MustCompile(`Null List Value`),
+				},
+				{
 					PreConfig: func() {
 						want = []wantDiag{{"sources", "group", missingSource}, {"source_posture_checks", "posture check", missingCheck}}
 					},

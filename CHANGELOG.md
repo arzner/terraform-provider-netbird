@@ -65,10 +65,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- `netbird_policy`: a group or posture check ID that names no object fails the apply with an
-  error that names it, instead of "Provider produced inconsistent result after apply". The server
-  stores the policy without such IDs; the state takes what it stored, so a failed create is
+- `netbird_policy`: an ID in a rule's `sources` or `destinations`, or in `source_posture_checks`,
+  that names no group or posture check fails the apply with an error on that attribute that names
+  it, instead of "Provider produced inconsistent result after apply". The server stores the policy
+  without such IDs; the state takes what it stored, in the configured order, so a failed create is
   tracked (tainted) and a failed update plans the change again (#171).
+- `netbird_policy`: a null element in `source_posture_checks` or a rule's `ports` is refused at plan
+  time. It used to reach the request, which then left out the list's other elements (#171).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target
