@@ -29,6 +29,7 @@ import (
 
 var _ resource.Resource = &AgentNetworkProvider{}
 var _ resource.ResourceWithImportState = &AgentNetworkProvider{}
+var _ resource.ResourceWithModifyPlan = &AgentNetworkProvider{}
 
 func NewAgentNetworkProvider() resource.Resource {
 	return &AgentNetworkProvider{}
@@ -90,7 +91,7 @@ func (r *AgentNetworkProvider) Metadata(_ context.Context, req resource.Metadata
 
 func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manage Agent Network providers (upstream AI API endpoints), see [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.\n\n**Keeping the API key out of the state.** `api_key_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `api_key`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `api_key_wo_version` changes: changing `api_key_wo` alone plans nothing and NetBird keeps the API key it has. To move an existing resource, replace `api_key` with `api_key_wo` and set `api_key_wo_version` (any number, for example 1): the next apply updates the resource in place, sends the API key and removes `api_key` from the state. To rotate the API key later, change `api_key_wo` and increase `api_key_wo_version`. An import sets neither.",
+		MarkdownDescription: "Manage Agent Network providers (upstream AI API endpoints), see [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.\n\n**Keeping the API key out of the state.** `api_key_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `api_key`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `api_key_wo_version` changes: changing `api_key_wo` alone plans nothing and NetBird keeps the API key it has. Pass the API key in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `api_key` with `api_key_wo` and set `api_key_wo_version` (any number, for example 1), and remove `api_key` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the API key and removes `api_key` from the state. A plan that keeps `api_key` in the state through `ignore_changes` while `api_key_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the API key later, change `api_key_wo` and increase `api_key_wo_version`. An import sets neither.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Provider ID",
@@ -216,6 +217,12 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 			},
 		},
 	}
+}
+
+// ModifyPlan refuses a plan that keeps api_key while api_key_wo is set
+// (refuseStoredKept).
+func (r *AgentNetworkProvider) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	refuseStoredKept(ctx, req.Config, req.Plan, path.Root("api_key"), path.Root("api_key_wo"), &resp.Diagnostics)
 }
 
 func (r *AgentNetworkProvider) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {

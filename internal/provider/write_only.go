@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -29,4 +30,26 @@ func writeOnlySecret(ctx context.Context, config tfsdk.Config, wo path.Path, sto
 	var secret types.String
 	diags := config.GetAttribute(ctx, wo, &secret)
 	return secret, diags
+}
+
+// refuseStoredKept refuses a plan that keeps the stored secret (stored)
+// while the configuration sets its write-only variant (wo). The
+// configuration cannot set both, so only ignore_changes on the stored
+// attribute keeps it: the old secret would then stay in the state, and
+// writeOnlySecret would send it, not the write-only one, on the next
+// version bump.
+func refuseStoredKept(ctx context.Context, config tfsdk.Config, plan tfsdk.Plan, stored, wo path.Path, diags *diag.Diagnostics) {
+	if plan.Raw.IsNull() {
+		return
+	}
+	var woValue, planned types.String
+	diags.Append(config.GetAttribute(ctx, wo, &woValue)...)
+	diags.Append(plan.GetAttribute(ctx, stored, &planned)...)
+	if diags.HasError() || woValue.IsNull() || planned.IsNull() {
+		return
+	}
+	diags.AddAttributeError(stored, "Stored secret kept",
+		fmt.Sprintf("%[2]s is set, but the plan keeps %[1]s in the state, which only ignore_changes on %[1]s does. "+
+			"The old value would stay in the state and be sent again on the next version bump. "+
+			"Remove %[1]s from ignore_changes, so that the update removes it from the state.", stored, wo))
 }

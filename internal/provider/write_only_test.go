@@ -327,3 +327,66 @@ func Test_AgentNetworkProvider_writeOnlySecret(t *testing.T) {
 		})
 	}
 }
+
+// Test_writeOnlyStoredKept: a configuration with the write-only secret
+// whose plan keeps the stored one, which only ignore_changes on the stored
+// attribute does, is refused at plan: the old secret would stay in the state
+// and be sent again on the next version bump.
+func Test_writeOnlyStoredKept(t *testing.T) {
+	ctx := context.Background()
+	idp := func(stored, wo types.String) IdentityProviderModel {
+		return IdentityProviderModel{
+			Id: types.StringValue("idp1"), Name: types.StringValue("n"), Type: types.StringValue("oidc"),
+			ClientId: types.StringValue("c"), Issuer: types.StringValue("https://issuer.example.com"),
+			ClientSecret: stored, ClientSecretWo: wo, ClientSecretWoVersion: types.Int64Value(1),
+		}
+	}
+	anp := func(stored, wo types.String) agentNetworkProviderResourceModel {
+		return agentNetworkProviderResourceModel{
+			AgentNetworkProviderModel: AgentNetworkProviderModel{
+				Id: types.StringValue("p1"), ProviderId: types.StringValue("openai_api"), Name: types.StringValue("n"),
+				UpstreamUrl: types.StringValue("https://api.example.com"), ApiKey: stored,
+				Enabled: types.BoolValue(true), SkipTlsVerification: types.BoolValue(false),
+				IdentityHeaderUserId: types.StringValue(""), IdentityHeaderGroups: types.StringValue(""),
+				MetadataDisabled: types.BoolValue(false), ExtraValues: types.MapNull(types.StringType),
+				Models: types.ListNull(AgentNetworkProviderModelItem{}.TFType()),
+			},
+			ApiKeyWo: wo, ApiKeyWoVersion: types.Int64Value(1),
+		}
+	}
+	old, wo, null := types.StringValue("old-secret"), types.StringValue("new-secret"), types.StringNull()
+	for name, tc := range map[string]struct {
+		r               resource.ResourceWithModifyPlan
+		planned, config any
+		wantError       bool
+	}{
+		"identity provider, stored kept":      {r: &IdentityProvider{}, planned: idp(old, null), config: idp(null, wo), wantError: true},
+		"identity provider, migrated":         {r: &IdentityProvider{}, planned: idp(null, null), config: idp(null, wo)},
+		"identity provider, stored":           {r: &IdentityProvider{}, planned: idp(old, null), config: idp(old, null)},
+		"agent network provider, stored kept": {r: &AgentNetworkProvider{}, planned: anp(old, null), config: anp(null, wo), wantError: true},
+		"agent network provider, migrated":    {r: &AgentNetworkProvider{}, planned: anp(null, null), config: anp(null, wo)},
+		"agent network provider, stored":      {r: &AgentNetworkProvider{}, planned: anp(old, null), config: anp(old, null)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sch resource.SchemaResponse
+			tc.r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			set := func(v any) tfsdk.State {
+				s := tfsdk.State{Schema: sch.Schema}
+				if err := diagErr(s.Set(ctx, v)); err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			plan := tfsdk.Plan(set(tc.planned))
+			resp := resource.ModifyPlanResponse{Plan: plan}
+			tc.r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan, Config: tfsdk.Config(set(tc.config)), State: set(tc.planned)}, &resp)
+			text := diagText(resp.Diagnostics)
+			if resp.Diagnostics.HasError() != tc.wantError {
+				t.Fatalf("expected an error: %v, found %s", tc.wantError, text)
+			}
+			if tc.wantError && (!strings.Contains(text, "ignore_changes") || strings.Contains(text, "old-secret") || strings.Contains(text, "new-secret")) {
+				t.Errorf("expected an error naming ignore_changes without the secrets, found %s", text)
+			}
+		})
+	}
+}

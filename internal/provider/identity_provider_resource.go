@@ -24,6 +24,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &IdentityProvider{}
 var _ resource.ResourceWithImportState = &IdentityProvider{}
+var _ resource.ResourceWithModifyPlan = &IdentityProvider{}
 
 func NewIdentityProvider() resource.Resource {
 	return &IdentityProvider{}
@@ -55,7 +56,7 @@ func (r *IdentityProvider) Metadata(ctx context.Context, req resource.MetadataRe
 func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description:         "Create and manage Identity Providers",
-		MarkdownDescription: "Create and manage Identity Providers, see [NetBird Docs](https://docs.netbird.io/selfhosted/identity-providers) for more information.\n\n**Keeping the client secret out of the state.** `client_secret_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `client_secret`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `client_secret_wo_version` changes: changing `client_secret_wo` alone plans nothing and NetBird keeps the client secret it has. To move an existing resource, replace `client_secret` with `client_secret_wo` and set `client_secret_wo_version` (any number, for example 1): the next apply updates the resource in place, sends the client secret and removes `client_secret` from the state. To rotate the client secret later, change `client_secret_wo` and increase `client_secret_wo_version`. An import sets neither.",
+		MarkdownDescription: "Create and manage Identity Providers, see [NetBird Docs](https://docs.netbird.io/selfhosted/identity-providers) for more information.\n\n**Keeping the client secret out of the state.** `client_secret_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `client_secret`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `client_secret_wo_version` changes: changing `client_secret_wo` alone plans nothing and NetBird keeps the client secret it has. Pass the client secret in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `client_secret` with `client_secret_wo` and set `client_secret_wo_version` (any number, for example 1), and remove `client_secret` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the client secret and removes `client_secret` from the state. A plan that keeps `client_secret` in the state through `ignore_changes` while `client_secret_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the client secret later, change `client_secret_wo` and increase `client_secret_wo_version`. An import sets neither.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -105,6 +106,12 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 			},
 		},
 	}
+}
+
+// ModifyPlan refuses a plan that keeps client_secret while client_secret_wo is set
+// (refuseStoredKept).
+func (r *IdentityProvider) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	refuseStoredKept(ctx, req.Config, req.Plan, path.Root("client_secret"), path.Root("client_secret_wo"), &resp.Diagnostics)
 }
 
 func (r *IdentityProvider) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
