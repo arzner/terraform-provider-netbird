@@ -73,8 +73,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
     `network_addresses` (the interfaces the agent last reported, each with `net_ip` and `mac`).
     They change with what the agent reports, so an update plans them as known after apply.
     `created_at` and `ephemeral`, which do not change for a peer, are now planned from the state
-    while the `id` stays the same instead of as known after apply. `netbird_peers` returns IDs only
-    and is unchanged.
+    while the `id` stays the same (and the state has them) instead of as known after apply. When
+    `ignore_changes` keeps a value of one of these five that the peer no longer has, the apply
+    refuses before it changes anything. `netbird_peers` returns IDs only and is unchanged.
 
 ### Changed
 

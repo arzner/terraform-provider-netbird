@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"reflect"
@@ -139,19 +140,31 @@ func testPeerReportedOnServer(name string) resource.TestCheckFunc {
 			}
 			return nil
 		}
-		boolText := func(b *bool) *string {
-			if b == nil {
-				return nil
-			}
-			return ptr(strconv.FormatBool(*b))
-		}
 		pairs := map[string][]any{
 			"disapproval_reason":  {value("disapproval_reason"), peer.DisapprovalReason},
 			"network_addresses.#": {attrs["network_addresses.#"], strconv.Itoa(len(*peer.NetworkAddresses))},
 		}
-		for _, f := range peerLocalFlags {
-			key := "local_flags." + f.name
-			pairs[key] = []any{value(key), boolText(f.value(peer.LocalFlags))}
+		// The flags as the API object encodes them, independent of the
+		// provider's own list: each one the server reports must be in
+		// state with its value, and state may hold no other flag.
+		raw, err := json.Marshal(peer.LocalFlags)
+		if err != nil {
+			return err
+		}
+		var flags map[string]bool
+		if err := json.Unmarshal(raw, &flags); err != nil {
+			return err
+		}
+		for flag, v := range flags {
+			key := "local_flags." + flag
+			pairs[key] = []any{value(key), strconv.FormatBool(v)}
+		}
+		for key, v := range attrs {
+			if flag, ok := strings.CutPrefix(key, "local_flags."); ok && flag != "%" && v != "" {
+				if _, reported := flags[flag]; !reported {
+					return fmt.Errorf("%s is %s in state, but the server does not report it", key, v)
+				}
+			}
 		}
 		for i, a := range *peer.NetworkAddresses {
 			pairs[fmt.Sprintf("network_addresses.%d.net_ip", i)] = []any{attrs[fmt.Sprintf("network_addresses.%d.net_ip", i)], a.NetIp}
@@ -606,8 +619,9 @@ func testUnusedPeerIPv6(t *testing.T, addr string, except ...string) string {
 // Test_Peer_Retarget adopts peer8, then changes only the id to peer9 with every
 // optional attribute left out: the peers differ in name and IPv6 address, and
 // the new peer's values are adopted (planned as known after apply) instead of
-// keeping the old peer's. With ignore_changes on name, the plan keeps peer8's
-// name, so the apply refuses before it writes anything. The destroy deletes
+// keeping the old peer's. With ignore_changes on name, or on the interfaces and
+// created_at the server decides, the plan keeps peer8's values, so the apply
+// refuses before it writes anything. The destroy deletes
 // peer9; peer8 stays registered as it was.
 func Test_Peer_Retarget(t *testing.T) {
 	testE2E(t)
@@ -685,6 +699,13 @@ func Test_Peer_Retarget(t *testing.T) {
 			{
 				Config:      config(ids[1], "  lifecycle {\n    ignore_changes = [name]\n  }\n"),
 				ExpectError: regexp.MustCompile(`Adopting the peer would carry over the previous peer's values`),
+			},
+			// ignore_changes keeps a read-only attribute the server decides
+			// too: peer8's interfaces and created_at are refused for peer9
+			// before anything is written.
+			{
+				Config:      config(ids[1], "  lifecycle {\n    ignore_changes = [network_addresses, created_at]\n  }\n"),
+				ExpectError: regexp.MustCompile(`Plan holds values the server decides`),
 			},
 			{
 				PreConfig: func() {

@@ -11,7 +11,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -88,7 +90,7 @@ func Test_applyPeer_oneRequest(t *testing.T) {
 			if tc.setupKeyPeer {
 				live.UserId = ""
 			}
-			plan := PeerModel{Name: types.StringValue("new"), Ipv6: types.StringValue("fd00::9"), LoginExpirationEnabled: types.BoolValue(tc.loginExpiry)}
+			plan := testPlannedUpdate(PeerModel{Name: types.StringValue("new"), Ipv6: types.StringValue("fd00::9"), LoginExpirationEnabled: types.BoolValue(tc.loginExpiry)})
 			config := plan
 			if !tc.loginExpiry {
 				config.LoginExpirationEnabled = types.BoolNull()
@@ -214,7 +216,7 @@ func Test_Peer_Update_savesPartialUpdate(t *testing.T) {
 	config := tfsdk.Config{Schema: sch.Schema}
 	for _, d := range []diag.Diagnostics{
 		state.Set(ctx, model("old", "fd00::7")),
-		plan.Set(ctx, model("new", "fd00::9")),
+		plan.Set(ctx, testPlannedUpdate(model("new", "fd00::9"))),
 	} {
 		if d.HasError() {
 			t.Fatal(d)
@@ -281,7 +283,7 @@ func Test_applyPeer_approval(t *testing.T) {
 			defer srv.Close()
 			r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
 			live := &api.Peer{Id: "p", Name: "old", ApprovalRequired: tc.live, UserId: "u"}
-			plan := PeerModel{Name: types.StringValue("new"), ApprovalRequired: types.BoolValue(tc.want)}
+			plan := testPlannedUpdate(PeerModel{Name: types.StringValue("new"), ApprovalRequired: types.BoolValue(tc.want)})
 			if tc.noRename {
 				plan.Name = types.StringValue("old")
 			}
@@ -383,7 +385,7 @@ func Test_Peer_Update_approval(t *testing.T) {
 		// The rename applies, and the server reports the peer as pending:
 		// the state holds the peer as reported, not the plan.
 		resp, puts := testPeerUpdate(t, testPeerModel("p", "old", types.BoolValue(false)),
-			testPeerModel("p", "new", types.BoolValue(false)), false, func(_ string, written bool) bool { return written })
+			testPlannedUpdate(testPeerModel("p", "new", types.BoolValue(false))), false, func(_ string, written bool) bool { return written })
 		if len(puts) != 1 || !resp.Diagnostics.HasError() {
 			t.Fatalf("expected one request and an error, found %d, %v", len(puts), resp.Diagnostics)
 		}
@@ -397,7 +399,7 @@ func Test_Peer_Update_approval(t *testing.T) {
 	})
 	t.Run("true on an approved peer sends nothing", func(t *testing.T) {
 		resp, puts := testPeerUpdate(t, testPeerModel("p", "old", types.BoolValue(false)),
-			testPeerModel("p", "new", types.BoolValue(true)), false, func(string, bool) bool { return false })
+			testPlannedUpdate(testPeerModel("p", "new", types.BoolValue(true))), false, func(string, bool) bool { return false })
 		if len(puts) != 0 || !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "Community") {
 			t.Fatalf("expected no request and an error naming the Community server, found %v, %v", puts, resp.Diagnostics)
 		}
@@ -414,7 +416,7 @@ func Test_Peer_Update_approval(t *testing.T) {
 		// out, so the plan keeps the old peer's false. No request is needed,
 		// and the state keeps managing the old peer.
 		prior := testPeerModel("p", "other", types.BoolValue(false))
-		resp, puts := testPeerUpdate(t, prior, testPeerModel("q", "other", types.BoolValue(false)), true,
+		resp, puts := testPeerUpdate(t, prior, testPlannedUpdate(testPeerModel("q", "other", types.BoolValue(false))), true,
 			func(id string, _ bool) bool { return id == "q" })
 		if len(puts) != 0 || !resp.Diagnostics.HasError() {
 			t.Fatalf("expected no request and an error, found %v, %v", puts, resp.Diagnostics)
@@ -487,7 +489,7 @@ func Test_applyPeer_disapprovalReasonChecked(t *testing.T) {
 					t.Fatal(cr.Diagnostics)
 				}
 				live := &api.Peer{Id: "p", Name: "old", ApprovalRequired: true, UserId: "u"}
-				plan := PeerModel{Name: types.StringValue("new"), ApprovalRequired: types.BoolValue(false)}
+				plan := testPlannedUpdate(PeerModel{Name: types.StringValue("new"), ApprovalRequired: types.BoolValue(false)})
 				_, _, err := r.applyPeer(context.Background(), live, plan, plan)
 				// What Create and Update put into the diagnostic.
 				got := apiErrorDetail(err)
@@ -625,5 +627,112 @@ func Test_peerRetargetKeepsPrior(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// testPlannedUpdate plans the attributes the server decides as an update
+// does: unknown, with created_at and ephemeral left to samePeerUseState.
+func testPlannedUpdate(m PeerModel) PeerModel {
+	m.CreatedAt, m.Ephemeral = types.StringUnknown(), types.BoolUnknown()
+	m.DisapprovalReason = types.StringUnknown()
+	m.LocalFlags = types.ObjectUnknown(peerLocalFlagsAttrTypes())
+	m.NetworkAddresses = types.ListUnknown(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes})
+	return m
+}
+
+// Test_Peer_Update_serverDecidedHeld adopts, through a new id, a peer that
+// reports no interfaces while ignore_changes keeps the previous peer's one in
+// the plan: refused before any request, and the state keeps the previous peer.
+func Test_Peer_Update_serverDecidedHeld(t *testing.T) {
+	ctx := context.Background()
+	one := types.ListValueMust(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes}, []attr.Value{
+		types.ObjectValueMust(peerNetworkAddressAttrTypes, map[string]attr.Value{
+			"net_ip": types.StringValue("10.0.0.2/24"), "mac": types.StringValue("aa:bb")}),
+	})
+	prior := testPeerModel("p", "other", types.BoolValue(false))
+	prior.NetworkAddresses = one
+	planned := testPlannedUpdate(testPeerModel("q", "other", types.BoolValue(false)))
+	planned.Name, planned.Ipv6 = types.StringUnknown(), types.StringUnknown()
+	planned.ApprovalRequired = types.BoolUnknown()
+	planned.NetworkAddresses = one
+	resp, puts := testPeerUpdate(t, prior, planned, true, func(string, bool) bool { return false })
+	if len(puts) != 0 || !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "network_addresses") {
+		t.Fatalf("expected no request and an error naming network_addresses, found %v, %v", puts, resp.Diagnostics)
+	}
+	var saved PeerModel
+	if d := resp.State.Get(ctx, &saved); d.HasError() {
+		t.Fatal(d)
+	}
+	if saved.Id.ValueString() != "p" {
+		t.Errorf("expected the state to keep peer p, found %s", saved.Id)
+	}
+}
+
+// Test_peerServerDecidedHeld lists the read-only attributes whose known
+// planned value the peer contradicts; unknown is what a plan normally holds.
+func Test_peerServerDecidedHeld(t *testing.T) {
+	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	yes := true
+	reason := "pending"
+	peer := &api.Peer{CreatedAt: created, LocalFlags: &api.PeerLocalFlags{BlockInbound: &yes}, DisapprovalReason: &reason}
+	var reported PeerModel
+	if d := peerReportedAPIToTerraform(peer, &reported); d.HasError() {
+		t.Fatal(d)
+	}
+	for name, tc := range map[string]struct {
+		plan func(*PeerModel)
+		want []string
+	}{
+		"all unknown": {},
+		"same values": {plan: func(m *PeerModel) {
+			m.CreatedAt = types.StringValue(created.Format(time.RFC3339Nano))
+			m.LocalFlags = reported.LocalFlags
+		}},
+		"created_at of another": {plan: func(m *PeerModel) { m.CreatedAt = types.StringValue("2025-01-01T00:00:00Z") }, want: []string{"created_at"}},
+		"flags kept":            {plan: func(m *PeerModel) { m.LocalFlags = types.ObjectNull(peerLocalFlagsAttrTypes()) }, want: []string{"local_flags"}},
+		"null reason kept":      {plan: func(m *PeerModel) { m.DisapprovalReason = types.StringNull() }, want: []string{"disapproval_reason"}},
+		"interfaces kept": {plan: func(m *PeerModel) {
+			m.Ephemeral = types.BoolValue(true)
+			m.NetworkAddresses = types.ListNull(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes})
+		}, want: []string{"ephemeral", "network_addresses"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan := testPlannedUpdate(PeerModel{})
+			if tc.plan != nil {
+				tc.plan(&plan)
+			}
+			if got := peerServerDecidedHeld(plan, peer); strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_samePeerUseState_nonNull plans created_at from a state written before
+// the attribute existed (null): unknown, so the apply records the server's
+// value instead of a null it cannot keep; a known value is kept.
+func Test_samePeerUseState_nonNull(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Peer{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	m := testPeerModel("p", "n", types.BoolValue(false))
+	state := tfsdk.State{Schema: sch.Schema}
+	plan := tfsdk.Plan{Schema: sch.Schema}
+	for _, d := range []diag.Diagnostics{state.Set(ctx, m), plan.Set(ctx, m)} {
+		if d.HasError() {
+			t.Fatal(d)
+		}
+	}
+	for _, stateValue := range []types.String{types.StringNull(), types.StringValue("2026-01-02T03:04:05Z")} {
+		resp := planmodifier.StringResponse{PlanValue: types.StringUnknown()}
+		samePeerUseState{nonNull: true}.PlanModifyString(ctx, planmodifier.StringRequest{Plan: plan, State: state,
+			StateValue: stateValue, PlanValue: types.StringUnknown(), ConfigValue: types.StringNull()}, &resp)
+		want := stateValue
+		if stateValue.IsNull() {
+			want = types.StringUnknown()
+		}
+		if !resp.PlanValue.Equal(want) {
+			t.Errorf("state %s: expected %s, found %s", stateValue, want, resp.PlanValue)
+		}
 	}
 }

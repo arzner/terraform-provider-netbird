@@ -4,6 +4,9 @@
 package provider
 
 import (
+	"strings"
+	"time"
+
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	dschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -127,4 +130,37 @@ func peerReportedAPIToTerraform(peer *api.Peer, data *PeerModel) diag.Diagnostic
 	diags.Append(d...)
 	data.NetworkAddresses = list
 	return diags
+}
+
+// peerServerDecidedHeld lists the read-only attributes the server decides
+// whose planned value is known and differs from the peer. The plan leaves
+// them unknown on every update (or, for created_at and ephemeral, keeps them
+// only for the same peer), so a known value that differs comes from
+// ignore_changes, which keeps the state's value: recording the peer's instead
+// would contradict the plan, and recording the plan's would be stale.
+func peerServerDecidedHeld(plan PeerModel, peer *api.Peer) []string {
+	var reported PeerModel
+	if d := peerReportedAPIToTerraform(peer, &reported); d.HasError() {
+		return []string{"disapproval_reason", "local_flags", "network_addresses"}
+	}
+	var held []string
+	check := func(name string, planned, actual attr.Value) {
+		if !planned.IsUnknown() && !planned.Equal(actual) {
+			held = append(held, name)
+		}
+	}
+	check("created_at", plan.CreatedAt, types.StringValue(peer.CreatedAt.UTC().Format(time.RFC3339Nano)))
+	check("ephemeral", plan.Ephemeral, types.BoolValue(peer.Ephemeral))
+	check("disapproval_reason", plan.DisapprovalReason, reported.DisapprovalReason)
+	check("local_flags", plan.LocalFlags, reported.LocalFlags)
+	check("network_addresses", plan.NetworkAddresses, reported.NetworkAddresses)
+	return held
+}
+
+// peerServerDecidedDetail explains peerServerDecidedHeld; it names the
+// attributes only, since their values are the server's.
+func peerServerDecidedDetail(held []string) string {
+	return "The plan holds a value for " + strings.Join(held, ", ") + " that the peer does not have. NetBird " +
+		"decides these attributes, so the plan leaves them unknown; a known value comes from ignore_changes, " +
+		"which keeps the value in the state. Remove them from ignore_changes."
 }

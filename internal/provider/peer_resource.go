@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -81,7 +82,7 @@ func (r *Peer) Metadata(ctx context.Context, req resource.MetadataRequest, resp 
 func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description:         "Manage NetBird Peers",
-		MarkdownDescription: "NetBird peer is a machine that runs the NetBird agent and is connected to the network. This resource doesn't create the Peer itself but manages it: creating the resource adopts the existing peer with the given `id` and applies the configured settings. A new `id` adopts another peer in place (the previous one stays registered, with the settings it has): the attributes set in the configuration are applied to the new peer, and those left out take its values, which the plan shows as known after apply. An attribute in `ignore_changes` keeps the previous peer's value in the plan; when that value differs from the configured one or, if the attribute is left out, from the new peer's, the apply refuses before it changes anything (remove the attribute from `ignore_changes` for that apply, or set it in the configuration). Destroying the resource deletes the peer from NetBird, which removes the device from the network until it registers again (and, where peer approval is enabled and enforced, as on NetBird Cloud and self-hosted Enterprise, until the new peer is approved; the Community server does not enforce it), takes it out of every group, and deletes every policy with a rule that names the peer itself as a source or destination resource. The device can register again only with a setup key that is still usable (a one-off key is spent by its first use) or through its user's login, and then joins as a new peer with a new ID: the groups of that key or user take it back in (a temporary browser-access peer gets none of its user's groups), but groups it was added to by hand and the deleted policies are not restored, and a `netbird_route` whose `peer` named it keeps the old ID. NetBird refuses the delete while a network router or a reverse proxy service names the peer directly; detach it from those first. To stop managing a peer without deleting it, replace the resource block with a `removed` block (`from = netbird_peer.example` and `lifecycle { destroy = false }`), or remove the block and run `terraform state rm` with the resource address (for example `terraform state rm netbird_peer.example`), then check that the plan deletes nothing. Both release every instance of the resource. To release one `for_each` instance, remove its key from the configuration and run `terraform state rm` with its instance address (for example `terraform state rm 'netbird_peer.example[\"east\"]'`) before applying; with `count`, removing a middle element shifts the later ones to lower indices, so release it in the state first: for index 1 of 4, run `terraform state rm 'netbird_peer.example[1]'`, then `terraform state mv 'netbird_peer.example[2]' 'netbird_peer.example[1]'` and `terraform state mv 'netbird_peer.example[3]' 'netbird_peer.example[2]'` (a `moved` block cannot do this, as the old address is still in the configuration), and only then remove the element from the configuration. Check that the plan destroys no peer before applying.",
+		MarkdownDescription: "NetBird peer is a machine that runs the NetBird agent and is connected to the network. This resource doesn't create the Peer itself but manages it: creating the resource adopts the existing peer with the given `id` and applies the configured settings. A new `id` adopts another peer in place (the previous one stays registered, with the settings it has): the attributes set in the configuration are applied to the new peer, and those left out take its values, which the plan shows as known after apply. An attribute in `ignore_changes` keeps the previous peer's value in the plan; when that value differs from the configured one or, if the attribute is left out, from the new peer's, the apply refuses before it changes anything (remove the attribute from `ignore_changes` for that apply, or set it in the configuration). The read-only `created_at`, `ephemeral`, `disapproval_reason`, `local_flags` and `network_addresses` are the server's; an apply refuses before it changes anything when `ignore_changes` keeps a value of them that the peer no longer has. Destroying the resource deletes the peer from NetBird, which removes the device from the network until it registers again (and, where peer approval is enabled and enforced, as on NetBird Cloud and self-hosted Enterprise, until the new peer is approved; the Community server does not enforce it), takes it out of every group, and deletes every policy with a rule that names the peer itself as a source or destination resource. The device can register again only with a setup key that is still usable (a one-off key is spent by its first use) or through its user's login, and then joins as a new peer with a new ID: the groups of that key or user take it back in (a temporary browser-access peer gets none of its user's groups), but groups it was added to by hand and the deleted policies are not restored, and a `netbird_route` whose `peer` named it keeps the old ID. NetBird refuses the delete while a network router or a reverse proxy service names the peer directly; detach it from those first. To stop managing a peer without deleting it, replace the resource block with a `removed` block (`from = netbird_peer.example` and `lifecycle { destroy = false }`), or remove the block and run `terraform state rm` with the resource address (for example `terraform state rm netbird_peer.example`), then check that the plan deletes nothing. Both release every instance of the resource. To release one `for_each` instance, remove its key from the configuration and run `terraform state rm` with its instance address (for example `terraform state rm 'netbird_peer.example[\"east\"]'`) before applying; with `count`, removing a middle element shifts the later ones to lower indices, so release it in the state first: for index 1 of 4, run `terraform state rm 'netbird_peer.example[1]'`, then `terraform state mv 'netbird_peer.example[2]' 'netbird_peer.example[1]'` and `terraform state mv 'netbird_peer.example[3]' 'netbird_peer.example[2]'` (a `moved` block cannot do this, as the old address is still in the configuration), and only then remove the element from the configuration. Check that the plan destroys no peer before applying.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -121,12 +122,12 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 			"created_at": schema.StringAttribute{
 				MarkdownDescription: "When the peer was created (RFC 3339 in UTC, with fractional seconds when the server has them)",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
+				PlanModifiers:       []planmodifier.String{samePeerUseState{nonNull: true}},
 			},
 			"ephemeral": schema.BoolAttribute{
 				MarkdownDescription: "Whether the peer is ephemeral: NetBird removes it after it has been offline for a while",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{samePeerUseState{}},
+				PlanModifiers:       []planmodifier.Bool{samePeerUseState{nonNull: true}},
 			},
 			"os": schema.StringAttribute{
 				MarkdownDescription: "Peer OS",
@@ -392,6 +393,10 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	// A new id adopts another peer: the prior state describes a different
 	// device and is no baseline for it.
+	if held := peerServerDecidedHeld(data, live); len(held) > 0 {
+		resp.Diagnostics.AddError("Plan holds values the server decides", peerServerDecidedDetail(held)+" Nothing was changed.")
+		return
+	}
 	retarget := !prior.Id.Equal(data.Id)
 	if !retarget {
 		if changed := peerChangedSincePlan(prior, data, live); len(changed) > 0 {
@@ -618,6 +623,9 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 	if !peerApprovalHeld(plan, updated) {
 		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true, r.redactor)
 	}
+	if held := peerServerDecidedHeld(plan, updated); len(held) > 0 {
+		return updated, true, errors.New(peerServerDecidedDetail(held))
+	}
 	return updated, false, nil
 }
 
@@ -697,8 +705,11 @@ func peerRequestRefused(live *api.Peer, req api.PeerRequest) error {
 // samePeerUseState plans an attribute left out of the configuration with its
 // value in the state, like UseStateForUnknown, but only while the id stays the
 // same: a new id adopts another peer, whose values the state does not hold,
-// so they stay unknown and the apply records the new peer's.
-type samePeerUseState struct{}
+// so they stay unknown and the apply records the new peer's. With nonNull, a
+// null in the state is not kept either.
+type samePeerUseState struct {
+	nonNull bool
+}
 
 var (
 	_ planmodifier.String = samePeerUseState{}
@@ -714,10 +725,12 @@ func (m samePeerUseState) MarkdownDescription(ctx context.Context) string {
 }
 
 // keep reports whether the planned value should be the state's.
-func (samePeerUseState) keep(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, planValue, configValue attr.Value) (bool, diag.Diagnostics) {
+func (m samePeerUseState) keep(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, stateValue, planValue, configValue attr.Value) (bool, diag.Diagnostics) {
 	// A null value in an existing state is kept like any other (a peer
-	// without an IPv6 address); only a resource not in the state yet has none.
-	if state.Raw.IsNull() || !planValue.IsUnknown() || configValue.IsUnknown() {
+	// without an IPv6 address); only a resource not in the state yet has none,
+	// unless the attribute is never null for a peer and a null only means a
+	// state written before the attribute existed.
+	if state.Raw.IsNull() || !planValue.IsUnknown() || configValue.IsUnknown() || m.nonNull && stateValue.IsNull() {
 		return false, nil
 	}
 	var planID, stateID types.String
@@ -727,7 +740,7 @@ func (samePeerUseState) keep(ctx context.Context, plan tfsdk.Plan, state tfsdk.S
 }
 
 func (m samePeerUseState) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	keep, diags := m.keep(ctx, req.Plan, req.State, req.PlanValue, req.ConfigValue)
+	keep, diags := m.keep(ctx, req.Plan, req.State, req.StateValue, req.PlanValue, req.ConfigValue)
 	resp.Diagnostics.Append(diags...)
 	if keep {
 		resp.PlanValue = req.StateValue
@@ -735,7 +748,7 @@ func (m samePeerUseState) PlanModifyString(ctx context.Context, req planmodifier
 }
 
 func (m samePeerUseState) PlanModifyBool(ctx context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
-	keep, diags := m.keep(ctx, req.Plan, req.State, req.PlanValue, req.ConfigValue)
+	keep, diags := m.keep(ctx, req.Plan, req.State, req.StateValue, req.PlanValue, req.ConfigValue)
 	resp.Diagnostics.Append(diags...)
 	if keep {
 		resp.PlanValue = req.StateValue
