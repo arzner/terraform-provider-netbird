@@ -166,8 +166,10 @@ resource "netbird_reverse_proxy_service" "tls_backend" {
 ### Read-Only
 
 - `id` (String) Service ID
+- `meta` (Attributes) What NetBird reports about the service that stays as it is. The service's `status` and `certificate_issued_at` are on the data source only: NetBird answers a create with `pending`, and the proxy reports the actual status right after, so the resource would hold a status that is out of date after every apply. (see [below for nested schema](#nestedatt--meta))
 - `port_auto_assigned` (Boolean) Whether the listen port was auto-assigned by the server
 - `proxy_cluster` (String) The proxy cluster handling this service (derived from domain)
+- `terminated` (Boolean) Whether NetBird terminated the service (for a breach of its terms of service). A terminated service cannot be updated and reads as disabled.
 
 <a id="nestedatt--auth"></a>
 ### Nested Schema for `auth`
@@ -278,6 +280,14 @@ Optional:
 - `blocked_cidrs` (List of String) CIDR blocklist
 - `blocked_countries` (List of String) ISO 3166-1 alpha-2 country codes to block
 - `crowdsec_mode` (String) CrowdSec IP reputation mode: `off`, `enforce` or `observe`. The server accepts each mode whether or not the cluster supports CrowdSec: with `enforce`, a proxy without a ready CrowdSec checker denies every request from outside the tunnel, while `observe` lets them through. Requests over the NetBird tunnel, including all access to a private service, are not checked against CrowdSec. Left out, the server treats it as `off`.
+
+
+<a id="nestedatt--meta"></a>
+### Nested Schema for `meta`
+
+Read-Only:
+
+- `created_at` (String) When the service was created (RFC 3339). NetBird keeps it on every update.
 
 ## Import
 
