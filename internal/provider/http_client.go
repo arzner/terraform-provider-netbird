@@ -5,16 +5,15 @@ package provider
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"net/http/httptrace"
+	"net/url"
 	"strconv"
-	"sync"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -49,6 +48,7 @@ type apiClient struct {
 	maxRetries int
 	waitMin    time.Duration
 	waitMax    time.Duration
+	onWait     func() // called when a wait before a retry starts; for tests
 }
 
 func newAPIClient(timeout time.Duration, maxRetries int) apiClient {
@@ -76,18 +76,22 @@ type attempt struct {
 	resp *http.Response
 	body []byte
 	err  error
-	// connectFailed is set when the transport reports that opening the
-	// connection failed (the dial or the TLS handshake), before any byte of
-	// the request could be written.
-	connectFailed bool
 }
 
 func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	if !repeatable(req.Method) {
+		req = sendOnce(req)
+	}
 	for n := 1; ; n++ {
 		a := c.try(req, n)
 		if a.err != nil && ctx.Err() != nil {
 			return nil, a.err
+		}
+		// Go hands back a 307 or 308 of a request it cannot rewind instead of
+		// following it; CheckRedirect stops the others.
+		if a.err == nil && !repeatable(req.Method) && a.resp.StatusCode >= 300 && a.resp.StatusCode < 400 {
+			return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: redirectedMutation(req.Method, a.resp.StatusCode)}
 		}
 		wait, retry := c.retryWait(req, a, n)
 		if !retry || n > c.maxRetries {
@@ -99,6 +103,9 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 			}
 			a.resp.Body = io.NopCloser(bytes.NewReader(a.body))
 			return a.resp, nil
+		}
+		if c.onWait != nil {
+			c.onWait()
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -114,20 +121,6 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 func (c apiClient) try(req *http.Request, n int) attempt {
 	ctx, cancel := context.WithTimeout(req.Context(), c.timeout)
 	defer cancel()
-	// The trace only records the errors the transport reports; whether the
-	// connection failed is decided by matching the error Do returns, so a
-	// failed dial that raced with a reused connection proves nothing.
-	var mu sync.Mutex
-	var handshakeErrs []error
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
-			if err != nil {
-				mu.Lock()
-				handshakeErrs = append(handshakeErrs, err)
-				mu.Unlock()
-			}
-		},
-	})
 	r := req.Clone(ctx)
 	if n > 1 && hasBody(req) {
 		body, err := req.GetBody()
@@ -136,11 +129,9 @@ func (c apiClient) try(req *http.Request, n int) attempt {
 		}
 		r.Body = body
 	}
-	resp, err := c.client.Do(r)
+	resp, err := c.httpClient().Do(r)
 	if err != nil {
-		mu.Lock()
-		defer mu.Unlock()
-		return attempt{err: c.attemptError(req.Context(), ctx, err), connectFailed: dialFailed(err, handshakeErrs)}
+		return attempt{err: c.attemptError(req.Context(), ctx, err)}
 	}
 	limit := c.limit
 	if l, ok := req.Context().Value(responseLimitKey{}).(int64); ok && l < limit {
@@ -154,19 +145,48 @@ func (c apiClient) try(req *http.Request, n int) attempt {
 	return attempt{resp: resp, body: body}
 }
 
-// dialFailed reports whether err is the transport's report that the dial or
-// the TLS handshake of the request's connection failed.
-func dialFailed(err error, handshakeErrs []error) bool {
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return true
+// sendOnce prepares a request that creates or changes something so that
+// nothing below the provider sends it twice. Without GetBody, Go's transport
+// cannot rewind the body to replay it: HTTP/1 replays only a replayable
+// request (isReplayable), and HTTP/2 reuses a body it cannot rewind only on a
+// connection that was never used (shouldRetryRequest, Go 1.26 and 1.27). A
+// request without a body would be replayed by HTTP/2 after REFUSED_STREAM, a
+// GOAWAY or, in Go 1.26, a PROTOCOL_ERROR from the peer, so it gets an empty
+// body that cannot be rewound either.
+func sendOnce(req *http.Request) *http.Request {
+	r := req.Clone(req.Context())
+	r.GetBody = nil
+	if !hasBody(r) {
+		r.Body = emptyBody{}
 	}
-	for _, h := range handshakeErrs {
-		if errors.Is(err, h) {
-			return true
+	return r
+}
+
+func redirectedMutation(method string, status int) error {
+	return fmt.Errorf("the management API answered %s with a redirect (HTTP %d), which the provider "+
+		"does not follow for a request that creates or changes something", method, status)
+}
+
+type emptyBody struct{}
+
+func (emptyBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (emptyBody) Close() error             { return nil }
+
+// httpClient is c.client without following a redirect of a request that
+// creates or changes something: the server may have acted on it already.
+func (c apiClient) httpClient() *http.Client {
+	cl := *c.client
+	inner := cl.CheckRedirect
+	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !repeatable(via[0].Method) {
+			return redirectedMutation(via[0].Method, req.Response.StatusCode)
 		}
+		if inner != nil {
+			return inner(req, via)
+		}
+		return nil
 	}
-	return false
+	return &cl
 }
 
 // attemptError names request_timeout when the attempt, not the caller, ran
@@ -180,27 +200,14 @@ func (c apiClient) attemptError(caller, attempt context.Context, err error) erro
 }
 
 // retryWait reports whether the attempt is worth repeating and how long to
-// wait first.
-//
-// Only GET, HEAD and DELETE are repeated after the request may have reached
-// the server; a repeated DELETE that finds the object gone counts as done
-// (deleteError). POST, PUT and PATCH are not safe to repeat on NetBird (a PUT
-// of account settings replaces them with what was read before the wait), so
-// they are repeated only when the transport reports that the connection could
-// not be opened, before any of the request was written. Below this, Go's
-// transport replays a request itself only when the server provably did not
-// get it: HTTP/1 on a reused connection where nothing was written, HTTP/2 on
-// REFUSED_STREAM, a GOAWAY that excludes the stream, or an unusable
-// connection.
+// wait first. Only GET, HEAD and DELETE are repeated; a repeated DELETE that
+// finds the object gone counts as done (deleteError). POST, PUT and PATCH are
+// sent once (see sendOnce): on NetBird a PUT is not idempotent either, since
+// a group update removes peers by first match and an account settings update
+// would replay a body read before the wait.
 func (c apiClient) retryWait(req *http.Request, a attempt, n int) (time.Duration, bool) {
-	if hasBody(req) && req.GetBody == nil {
+	if !repeatable(req.Method) || hasBody(req) && req.GetBody == nil || errors.Is(a.err, errResponseTooLarge) {
 		return 0, false
-	}
-	if errors.Is(a.err, errResponseTooLarge) {
-		return 0, false
-	}
-	if !repeatable(req.Method) {
-		return c.backoff(n), a.resp == nil && a.connectFailed && transient(a.err)
 	}
 	if a.resp == nil {
 		return c.backoff(n), transient(a.err)
@@ -256,7 +263,7 @@ func retryAfter(header string, now time.Time) (time.Duration, bool) {
 }
 
 // transient reports whether err is a network failure that a later attempt
-// may not meet. A certificate the client rejects, a redirect it cannot follow
+// may not meet, also on the way to a proxy (a *net.OpError "proxyconnect"). A certificate the client rejects, a redirect it cannot follow
 // or a host name that does not resolve fails the same way every time.
 func transient(err error) bool {
 	var dnsErr *net.DNSError
@@ -270,7 +277,10 @@ func transient(err error) bool {
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNABORTED) ||
 		errors.Is(err, syscall.EPIPE) || errors.As(err, &opErr) ||
 		// Go's TLS handshake timeout is a net.Error of its own.
-		errors.As(err, &netErr) && netErr.Timeout()
+		errors.As(err, &netErr) && netErr.Timeout() ||
+		// A server that restarts sends GOAWAY and closes the connection; the
+		// HTTP/2 error type is not exported.
+		strings.Contains(err.Error(), "http2: server sent GOAWAY and closed the connection")
 }
 
 // repeatable reports whether a request may be sent again after it may have

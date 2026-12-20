@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // testAPIClient is apiClient with waits short enough for unit tests.
@@ -287,51 +290,49 @@ func dialCounting(t *testing.T, failDials int32) (*http.Client, *atomic.Int32) {
 	return &http.Client{Transport: transport}, &dials
 }
 
-// A POST whose connection could not be opened never reached the server; it
-// is retried with the same body.
-func Test_apiClient_retriesPOSTNotConnected(t *testing.T) {
-	const body = `{"name":"group"}`
-	var got []string
-	srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
-		b, _ := io.ReadAll(r.Body)
-		got = append(got, string(b))
+// Even a POST whose connection could not be opened is not sent again: a
+// failed dial does not prove that a pooled connection did not carry it.
+func Test_apiClient_POSTNotRetriedAfterRefusedDial(t *testing.T) {
+	srv, n := countingServer(t, func(w http.ResponseWriter, _ *http.Request, _ int32) {
 		w.WriteHeader(http.StatusCreated)
 	})
-	client, dials := dialCounting(t, 2)
-	resp, err := send(t, testAPIClient(client, healthyTimeout, 3), http.MethodPost, srv.URL, body)
-	if err != nil {
-		t.Fatal(err)
+	client, dials := dialCounting(t, 1)
+	_, err := send(t, testAPIClient(client, healthyTimeout, 3), http.MethodPost, srv.URL, `{}`)
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("expected the refused connection, found %v", err)
 	}
-	if resp.StatusCode != http.StatusCreated || n.Load() != 1 || dials.Load() != 3 {
-		t.Errorf("expected one request after three dials, found status %d, %d requests, %d dials",
-			resp.StatusCode, n.Load(), dials.Load())
-	}
-	if len(got) != 1 || got[0] != body {
-		t.Errorf("expected the body once, found %q", got)
+	if n.Load() != 0 || dials.Load() != 1 {
+		t.Errorf("expected one dial and no request, found %d dials and %d requests", dials.Load(), n.Load())
 	}
 }
 
-// A real refused connection: nothing listens on the port.
-func Test_apiClient_retriesPOSTRefused(t *testing.T) {
+// A GET is retried after a refused connection, also when the proxy refuses
+// it (a *net.OpError "proxyconnect").
+func Test_apiClient_GETRetriedAfterRefusedProxy(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := l.Addr().String()
+	proxy := &url.URL{Scheme: "http", Host: l.Addr().String()}
 	_ = l.Close()
 	client, dials := dialCounting(t, 0)
-	_, err = send(t, testAPIClient(client, healthyTimeout, 2), http.MethodPost, "http://"+addr, `{}`)
-	if !errors.Is(err, syscall.ECONNREFUSED) {
-		t.Fatalf("expected a refused connection, found %v", err)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected transport %T", client.Transport)
+	}
+	transport.Proxy = http.ProxyURL(proxy)
+	_, err = send(t, testAPIClient(client, healthyTimeout, 2), http.MethodGet, "http://management.invalid/api/groups", "")
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "proxyconnect" {
+		t.Fatalf("expected a refused proxy connection, found %v", err)
 	}
 	if dials.Load() != 3 {
 		t.Errorf("expected 3 dials, found %d", dials.Load())
 	}
 }
 
-// A TLS handshake that times out happens before any of the request is
-// written, so even a POST is retried.
-func Test_apiClient_retriesPOSTHandshakeTimeout(t *testing.T) {
+// A GET is retried when its TLS handshake times out, Go's own timeout error.
+func Test_apiClient_GETRetriedAfterHandshakeTimeout(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -350,12 +351,177 @@ func Test_apiClient_retriesPOSTHandshakeTimeout(t *testing.T) {
 		}
 	}()
 	transport := &http.Transport{TLSHandshakeTimeout: 50 * time.Millisecond}
-	_, err = send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 2), http.MethodPost, "https://"+l.Addr().String(), `{}`)
+	_, err = send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 2), http.MethodGet, "https://"+l.Addr().String(), "")
 	if err == nil || !strings.Contains(err.Error(), "TLS handshake timeout") {
 		t.Fatalf("expected the handshake timeout, found %v", err)
 	}
 	if accepted.Load() != 3 {
 		t.Errorf("expected 3 connections, found %d", accepted.Load())
+	}
+}
+
+// A request that creates or changes something is not sent again after a
+// redirect: neither a 303 (which Go would follow with a GET) nor a 307 or 308
+// (which Go would follow with the same body).
+func Test_apiClient_mutationRedirectNotFollowed(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := "http://" + l.Addr().String() + "/elsewhere"
+	_ = l.Close()
+	for _, status := range []int{http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
+			t.Run(fmt.Sprintf("%s %d", method, status), func(t *testing.T) {
+				srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+					location := refused
+					if status != http.StatusSeeOther {
+						location = "/again" // the same server, which would count a second request
+					}
+					http.Redirect(w, r, location, status)
+				})
+				_, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), method, srv.URL, `{}`)
+				if err == nil || !strings.Contains(err.Error(), "does not follow") {
+					t.Fatalf("expected the redirect to be refused, found %v", err)
+				}
+				if n.Load() != 1 {
+					t.Errorf("expected one request, found %d", n.Load())
+				}
+			})
+		}
+	}
+	// A GET still follows a redirect.
+	srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, n int32) {
+		if n == 1 {
+			http.Redirect(w, r, "/again", http.StatusTemporaryRedirect)
+		}
+	})
+	if resp, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), http.MethodGet, srv.URL, ""); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected the GET to follow the redirect, found %v", err)
+	}
+	if n.Load() != 2 {
+		t.Errorf("expected two requests, found %d", n.Load())
+	}
+}
+
+// What reaches the transport for a request that creates or changes
+// something cannot be rewound, so the transport cannot replay it; a request
+// without a body gets an empty one, which HTTP/2 does not replay either.
+func Test_apiClient_mutationsCannotBeReplayed(t *testing.T) {
+	for _, tc := range []struct {
+		method, body string
+		replayable   bool
+	}{
+		{http.MethodPost, `{"name":"x"}`, false},
+		{http.MethodPost, "", false},
+		{http.MethodPut, `{"name":"x"}`, false},
+		{http.MethodPatch, `{"name":"x"}`, false},
+		{http.MethodGet, "", true},
+		{http.MethodDelete, "", true},
+	} {
+		t.Run(tc.method+" "+tc.body, func(t *testing.T) {
+			var seen *http.Request
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				seen = r
+				return &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}, Request: r}, nil
+			})
+			if _, err := send(t, testAPIClient(&http.Client{Transport: rt}, healthyTimeout, 3), tc.method, "http://management.invalid/api/groups", tc.body); err != nil {
+				t.Fatal(err)
+			}
+			bodyless := seen.Body == nil || seen.Body == http.NoBody
+			if replayable := seen.GetBody != nil || bodyless; replayable != tc.replayable {
+				t.Errorf("expected replayable %t, found GetBody %t and no body %t", tc.replayable, seen.GetBody != nil, bodyless)
+			}
+		})
+	}
+	// The empty body reaches the server as an empty body.
+	srv, _ := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+		if b, _ := io.ReadAll(r.Body); len(b) != 0 {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	if resp, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), http.MethodPost, srv.URL, ""); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected the bodyless POST to arrive empty, found %v", err)
+	}
+}
+
+// h2cServer is an HTTP/2 server without TLS, written frame by frame: it
+// answers the first connection with a GOAWAY that covers the request and
+// closes it, as a restarting server does, and every later one with 200.
+func h2cServer(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go serveH2C(conn, conns.Add(1) == 1)
+		}
+	}()
+	return "http://" + l.Addr().String(), &conns
+}
+
+func serveH2C(conn net.Conn, goAway bool) {
+	defer conn.Close()
+	if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+		return
+	}
+	fr := http2.NewFramer(conn, conn)
+	if fr.WriteSettings() != nil {
+		return
+	}
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				_ = fr.WriteSettingsAck()
+			}
+		case *http2.HeadersFrame:
+			if goAway {
+				_ = fr.WriteGoAway(f.StreamID, http2.ErrCodeNo, nil)
+				return
+			}
+			var block bytes.Buffer
+			_ = hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+			_ = fr.WriteHeaders(http2.HeadersFrameParam{
+				StreamID: f.StreamID, BlockFragment: block.Bytes(), EndStream: true, EndHeaders: true,
+			})
+		}
+	}
+}
+
+// A GET survives a server that sends GOAWAY and closes the connection.
+func Test_apiClient_GETRetriedAfterGoAway(t *testing.T) {
+	addr, conns := h2cServer(t)
+	transport := &http.Transport{Protocols: new(http.Protocols)}
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	resp, err := send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 3), http.MethodGet, addr, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || conns.Load() != 2 {
+		t.Errorf("expected 200 on the second connection, found %d on connection %d", resp.StatusCode, conns.Load())
+	}
+}
+
+func Test_transient_goAway(t *testing.T) {
+	addr, _ := h2cServer(t)
+	transport := &http.Transport{Protocols: new(http.Protocols)}
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	_, err := send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 0), http.MethodGet, addr, "")
+	if err == nil || !transient(err) {
+		t.Fatalf("expected a transient GOAWAY error, found %v", err)
 	}
 }
 
@@ -392,26 +558,30 @@ func Test_apiClient_honoursRetryAfter(t *testing.T) {
 	}
 }
 
-// Cancelling the request (Ctrl-C in Terraform) during the wait stops it at
-// once.
+// Cancelling the request (Ctrl-C in Terraform) during the wait before a
+// retry stops it at once.
 func Test_apiClient_cancelDuringBackoff(t *testing.T) {
-	answered := make(chan struct{})
 	srv, n := countingServer(t, func(w http.ResponseWriter, _ *http.Request, _ int32) {
 		w.Header().Set("Retry-After", "30")
 		w.WriteHeader(http.StatusTooManyRequests)
-		close(answered)
 	})
 	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		<-answered
+	defer cancel()
+	waiting := false
+	c := testAPIClient(srv.Client(), healthyTimeout, 3)
+	c.onWait = func() {
+		waiting = true
 		cancel()
-	}()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	_, err = testAPIClient(srv.Client(), healthyTimeout, 3).Do(req)
+	_, err = c.Do(req)
+	if !waiting {
+		t.Fatal("the client never started to wait")
+	}
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("expected the cancellation, found %v", err)
 	}
