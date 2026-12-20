@@ -82,6 +82,7 @@ func Test_expirySecondsPlanModifier_imported(t *testing.T) {
 	if !ok {
 		t.Fatal("schema type is not an object")
 	}
+	updated := time.Now().UTC().Add(-time.Minute)
 	keyState := func(expires time.Time) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range typ.AttributeTypes {
@@ -89,21 +90,21 @@ func Test_expirySecondsPlanModifier_imported(t *testing.T) {
 		}
 		values["id"] = tftypes.NewValue(tftypes.String, "k1")
 		values["expires"] = tftypes.NewValue(tftypes.String, expires.Format(time.RFC3339))
+		values["updated_at"] = tftypes.NewValue(tftypes.String, updated.Format(time.RFC3339))
 		return tftypes.NewValue(typ, values)
 	}
-	now := time.Now().UTC()
 	for name, tc := range map[string]struct {
 		expires     time.Time
 		planValue   types.Int32
 		wantReplace bool
 	}{
 		"left out":                       {time.Time{}, types.Int32Null(), false},
-		"unknown":                        {time.Time{}, types.Int32Unknown(), false},
-		"consistent lifetime":            {now.Add(1700 * time.Second), types.Int32Value(1800), false},
+		"consistent lifetime":            {updated.Add(1800 * time.Second), types.Int32Value(1800), false},
 		"consistent unlimited":           {time.Time{}, types.Int32Value(0), false},
+		"known only at apply":            {updated.Add(1800 * time.Second), types.Int32Unknown(), true},
 		"lifetime for a key without one": {time.Time{}, types.Int32Value(1800), true},
-		"unlimited for an expiring key":  {now.Add(time.Hour), types.Int32Value(0), true},
-		"shorter than the time left":     {now.Add(2 * time.Hour), types.Int32Value(1800), true},
+		"unlimited for an expiring key":  {updated.Add(time.Hour), types.Int32Value(0), true},
+		"shorter than its history":       {updated.Add(75 * time.Second), types.Int32Value(5), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := tfsdk.State{Schema: sch.Schema, Raw: keyState(tc.expires)}

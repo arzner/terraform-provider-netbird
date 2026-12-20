@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -86,10 +87,11 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"expiry_seconds": schema.Int32Attribute{
-				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced; an imported key has none. A value set for an imported key is checked against its expiry date: one the key cannot have been created with (a lifetime for a key that never expires, `0` for one that does, or a lifetime shorter than the time left) replaces the key, and any other is recorded as configured, since the provider cannot verify the exact lifetime.",
+				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced; an imported key has none. Must not be negative. A value set for an imported key is checked against its timestamps: one the key cannot have been created with (a lifetime for a key that never expires, `0` for one that does, or a lifetime shorter than the time from its `updated_at` to its expiry) replaces the key, and any other is recorded as configured, since the provider cannot verify the exact lifetime. A value known only at apply replaces an imported key, as it cannot be checked at plan time.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int32{adoptInt32OnCreate(0), expirySecondsPlanModifier{}},
+				Validators:          []validator.Int32{int32validator.AtLeast(0)},
 			},
 			"updated_at": schema.StringAttribute{
 				MarkdownDescription: "Creation timestamp",
@@ -173,25 +175,23 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 
 // expirySecondsPlanModifier replaces the setup key when its configured lifetime
 // changes, and when a lifetime configured for a key without one in state
-// contradicts the key's expiry date.
+// contradicts the key's timestamps.
 //
 // The API has no field for the lifetime a key was created with. It reports an
 // absolute expiry date and no creation date, so nothing can be measured back
 // out of a read, and a key that was imported rather than created has no value
 // for it in state. An update cannot send it either (NetBird's update takes
 // only auto_groups and revoked). So a configured value for such a key is
-// checked against the expiry date of the refreshed state: a value NetBird's
-// key cannot have been created with replaces the key, and any other value is
-// recorded as configured, which the provider cannot verify further. A change
-// between two known values replaces, because the server cannot move an
-// expiry date.
+// checked against the refreshed state: a value NetBird's key cannot have been
+// created with replaces the key, and any other value is recorded as
+// configured, which the provider cannot verify further. A value known only at
+// apply cannot be checked, so it replaces the key, which is right whatever it
+// turns out to be. A change between two known values replaces, because the
+// server cannot move an expiry date.
 type expirySecondsPlanModifier struct{}
 
-// expirySkew allows for the clocks of the provider and NetBird differing.
-const expirySkew = time.Minute
-
 func (expirySecondsPlanModifier) Description(context.Context) string {
-	return "Replaces the setup key when the configured expiry changes, or when it contradicts the expiry date of a key that has none in state."
+	return "Replaces the setup key when the configured expiry changes, or when it contradicts the timestamps of a key that has none in state."
 }
 
 func (m expirySecondsPlanModifier) MarkdownDescription(ctx context.Context) string {
@@ -209,32 +209,47 @@ func (expirySecondsPlanModifier) PlanModifyInt32(ctx context.Context, req planmo
 		}
 		return
 	}
-	// Imported: nothing recorded. Left out it stays so (adoptInt32OnCreate),
-	// and a value known only at apply cannot be checked.
-	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+	// Imported: nothing recorded. Left out it stays so (adoptInt32OnCreate).
+	if req.PlanValue.IsNull() {
 		return
 	}
-	var expires types.String
+	if req.PlanValue.IsUnknown() {
+		resp.RequiresReplace = true
+		return
+	}
+	var expires, updatedAt types.String
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("expires"), &expires)...)
-	if resp.Diagnostics.HasError() || expires.IsNull() || expires.IsUnknown() {
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("updated_at"), &updatedAt)...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	at, err := time.Parse(time.RFC3339, expires.ValueString())
-	if err != nil {
-		return
-	}
-	if expiryContradicts(at, req.PlanValue.ValueInt32(), time.Now()) {
+	if expiryContradicts(parseStateTime(expires), parseStateTime(updatedAt), req.PlanValue.ValueInt32()) {
 		resp.RequiresReplace = true
 	}
 }
 
-// expiryContradicts reports whether a key expiring at (zero: never) cannot
-// have been created with a lifetime of seconds (0: unlimited) by now.
-func expiryContradicts(at time.Time, seconds int32, now time.Time) bool {
-	if at.IsZero() || seconds == 0 {
-		return at.IsZero() != (seconds == 0)
+// parseStateTime parses an RFC 3339 time from the state; zero when absent.
+func parseStateTime(v types.String) time.Time {
+	if v.IsNull() || v.IsUnknown() {
+		return time.Time{}
 	}
-	return at.After(now.Add(time.Duration(seconds)*time.Second + expirySkew))
+	t, err := time.Parse(time.RFC3339, v.ValueString())
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// expiryContradicts reports whether a key expiring at expires (zero: never)
+// and existing at updatedAt (zero: unknown) cannot have been created with a
+// lifetime of seconds (0: unlimited). A key is created no later than its
+// updated_at, so its lifetime is at least expires - updated_at; both come from
+// NetBird's clock, so no skew is allowed for.
+func expiryContradicts(expires, updatedAt time.Time, seconds int32) bool {
+	if expires.IsZero() || seconds == 0 {
+		return expires.IsZero() != (seconds == 0)
+	}
+	return !updatedAt.IsZero() && time.Duration(seconds)*time.Second < expires.Sub(updatedAt)
 }
 
 // ModifyPlan refuses a usage limit a one-off key cannot honour. The server

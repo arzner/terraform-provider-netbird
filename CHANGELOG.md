@@ -189,10 +189,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   including the refresh that `terraform destroy` runs first; `terraform destroy -refresh=false`
   now goes through. An imported key has no `expiry_seconds` (NetBird reports an expiry date but
   no lifetime) and keeps none while the configuration leaves it out. A value set later is checked
-  against the expiry date: one the key cannot have been created with (a lifetime for a key that
-  never expires, `0` for one that does, or a lifetime shorter than the time left) replaces the
-  key, since an update cannot send it; any other is recorded as configured, which the provider
-  cannot verify further.
+  against the key's timestamps: one the key cannot have been created with (a lifetime for a key
+  that never expires, `0` for one that does, or a lifetime shorter than the time from its
+  `updated_at` to its expiry) replaces the key, since an update cannot send it, and so does a
+  value known only at apply; any other is recorded as configured, which the provider cannot
+  verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
+  key with one NetBird refuses to create.
 
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
