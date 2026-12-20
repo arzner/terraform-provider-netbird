@@ -8,6 +8,12 @@ it is based on.
 
 ## [Unreleased]
 
+Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,
+[#244](https://github.com/netbirdio/terraform-provider-netbird/pull/244) and
+[#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) were already in the fork
+(#2, #5), and [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) is ported
+below without its NetBird bump, since the fork is on v0.85 (#124).
+
 ### Changed
 
 - Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
@@ -31,6 +37,13 @@ it is based on.
   descriptions do. Without one, on import and in the data source, it reads as none, so a
   configuration with `[]` plans one update in place after an import, as one with an empty
   `description` does (#59).
+- `netbird_account_settings` resource and data source: reading an account when the Management API
+  response omits `extra` no longer panics. The extra settings read as off and
+  `user_email_mapping_enabled` as null (#124; upstream
+  [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) by Brad Ison). An update
+  of such an account sends no `extra` unless the configuration sets one of the extra settings, so
+  it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
+  configuration is known after apply while it is null.
 
 ## [0.2.0] - 2026-12-19
 

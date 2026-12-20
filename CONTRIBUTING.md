@@ -84,20 +84,32 @@ The fork started from
 [netbirdio/terraform-provider-netbird](https://github.com/netbirdio/terraform-provider-netbird)
 and stays open to it.
 
-- **Merging upstream.** The `main` rules allow only squash merges and require
-  every commit to be signed, so upstream's history cannot be merged into `main`
-  as it stands. How to do that is open in
-  [#124](https://github.com/arzner/terraform-provider-netbird/issues/124);
-  until it is decided, upstream changes come in by porting.
-- **Porting an upstream pull request.** Check the fix against the NetBird source
-  at the pinned version first; port only what holds. Cherry-pick with
-  `git cherry-pick -S -x <commit>` so the commits keep their author, name their
-  origin and are signed. `-x` adds the `(cherry picked from commit ...)` line
-  only to a cherry-pick without conflicts, so check it after resolving one,
-  and again in the squash message before merging. GitHub credits the upstream
-  author of a squashed port with a `Co-authored-by` trailer. Link the
+- **Upstream history is not merged.** The `main` rules allow only squash
+  merges and require every commit to be signed, so upstream's history cannot
+  be merged into `main`, and the fork keeps those rules
+  ([#124](https://github.com/arzner/terraform-provider-netbird/issues/124)).
+  Upstream changes come in by porting, one upstream commit or pull request at
+  a time.
+- **Porting an upstream change.** Check the fix against the NetBird source at
+  the pinned version and against what the fork already does; port only what
+  holds and is still missing, tests included. Cherry-pick with
+  `git cherry-pick -S -x <commit>` so the commit keeps its author, names its
+  origin and is signed. After resolving a conflict, check that the resolved
+  message still has the `(cherry picked from commit ...)` line and add it only
+  if it is missing. When the fork's code has diverged and the change is
+  reworked or reimplemented, the commit is yours: name the upstream commit in
+  the body (the `(cherry picked from commit ...)` line of a cherry-pick) and
+  credit the human upstream author with a `Co-authored-by: Name <email>`
+  trailer taken from the upstream commit; bots such as Dependabot get no
+  trailer. GitHub turns a kept author into such a trailer on the squash merge;
+  check that the squash message keeps both lines before merging. Link the
   upstream pull request in the issue and the pull request, and credit the
-  author in the changelog entry. Changes on top of the port go in separate commits.
+  author in the changelog entry. Changes on top of the port go in separate
+  commits.
+- **Recording the upstream base.** The changelog names the last upstream
+  commit whose changes the fork carries (see each release's "Based on
+  upstream" line). After a port, move it in `[Unreleased]` and say which
+  upstream commits were ported and which the fork already covered.
 - **Offering fixes back.** A fix that applies upstream as well is offered there
   as its own pull request against upstream `main`, written for that codebase.
 
