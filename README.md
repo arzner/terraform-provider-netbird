@@ -182,17 +182,20 @@ next plan and apply set it. This applies to the updates of
 `netbird_user_invite` have nothing to overwrite: they are replaced, not
 updated (an invite's `expires_in` only regenerates it).
 
-An optional attribute the configuration leaves out keeps the value the
-server has: the plan shows the value from the last refresh as unchanged, so
-plans stay quiet, and an update does not revert it (it sends nothing for it,
-or the value it has just read). If that value
+An optional attribute without a default that the configuration leaves out
+keeps the value the server has: the plan shows the value from the last
+refresh as unchanged, so plans stay quiet, and an update does not revert it
+(it sends nothing for it, or the value it has just read). If that value
 changes on the server between the plan and the apply, the apply stops with
 "... changed after the plan" before it writes anything, rather than ending
 with "Provider produced inconsistent result after apply"; the next plan
-shows the new value, and applying it changes nothing else. A few left-out
-attributes are the server's to decide instead and plan as known after apply
-on an update (for example the settings of `netbird_scim`, a network
-resource's `groups`, a policy rule's `ports`); they are not compared.
+shows the new value, and applying it changes nothing else. An attribute
+with a default (its documentation names it) is different: left out, it is
+set back to the default, as the plan shows. A few left-out attributes are
+the server's to decide and plan as known after apply on an update (for
+example the settings of `netbird_scim`, a network resource's `groups`, a
+policy rule's `ports`), and so do values the server changes on its own,
+such as a setup key's `used_times` and `last_used`; they are not compared.
 
 This protects in-place updates only: a saved plan that destroys or adopts an
 object acts on it as it is then. The NetBird API has no conditional updates

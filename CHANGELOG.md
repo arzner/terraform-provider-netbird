@@ -172,6 +172,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- The check for changes after the plan compares whether a nested object, map or list of objects
+  is there at all before it compares its members. An account's `dashboard_features` left out and
+  set to `{}` on the server after the plan (an object whose only member is null) passed the
+  check, and the apply ended with "Provider produced inconsistent result after apply"; it now
+  stops before writing anything (#43).
+- `netbird_setup_key`: `last_used` and `used_times`, which the server changes on its own, are
+  known after apply in an update plan instead of keeping the state's values. A peer enrolling
+  with the key between the plan and the apply (of a revocation, say) ended the apply with
+  "Provider produced inconsistent result after apply" (#43). `last_used` of `netbird_token` and
+  `netbird_reverse_proxy_token` follows the same rule.
 - IDs that are not in Unicode normal form C (NFC) are refused instead of reaching the state
   altered. Terraform keeps every string in NFC, so a user ID from an identity provider or an
   integration group ID in another form became another ID, which could refer to no object or to
