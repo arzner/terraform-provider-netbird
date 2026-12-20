@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -38,6 +37,7 @@ func TestProviderUserAgent(t *testing.T) {
 	}))
 	defer server.Close()
 
+	clearConnectionEnv(t, nil)
 	t.Setenv("NB_MANAGEMENT_URL", server.URL)
 	t.Setenv("NB_PAT", "test-token")
 	t.Setenv("NB_ACCOUNT_ID", "") // the server knows only its stand-in account
@@ -64,6 +64,11 @@ func TestProviderUserAgent(t *testing.T) {
 			"account_id":      tftypes.NewValue(tftypes.String, nil),
 			"request_timeout": tftypes.NewValue(tftypes.Number, nil),
 			"max_retries":     tftypes.NewValue(tftypes.Number, nil),
+
+			"bearer_token":         tftypes.NewValue(tftypes.String, nil),
+			"ca_certificate":       tftypes.NewValue(tftypes.String, nil),
+			"insecure_skip_verify": tftypes.NewValue(tftypes.Bool, nil),
+			"headers":              tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
 		}),
 		Schema: schemaResp.Schema,
 	}
@@ -143,15 +148,7 @@ func TestConfigure_requestSettings(t *testing.T) {
 				_, _ = w.Write([]byte(`[{"id":"acc-1"}]`))
 			}))
 			t.Cleanup(srv.Close)
-			for _, name := range []string{"NB_ACCOUNT_ID", "NB_MAX_RETRIES", "NB_REQUEST_TIMEOUT"} {
-				t.Setenv(name, "")
-				if err := os.Unsetenv(name); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for k, v := range tt.env {
-				t.Setenv(k, v)
-			}
+			clearConnectionEnv(t, tt.env)
 			values := map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")}
 			for k, v := range tt.values {
 				values[k] = v

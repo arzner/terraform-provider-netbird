@@ -351,11 +351,13 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 }
 
 // networkResourceGone reports whether err is NetBird's 404 for this network
-// resource. Other not-found errors, such as a token NetBird no longer knows,
-// say nothing about the resource, and neither does the same text in another
-// status, such as a gateway's 503.
-func networkResourceGone(err error, id string) bool {
-	return netbird.IsNotFound(err) && strings.Contains(err.Error(), "network resource: "+id+" not found")
+// resource. It goes by the status alone, never by the message, which the API
+// client may replace (see apiClient.errorBody); only an answer in NetBird's
+// own error form keeps its 404, so a gateway's 404 page is not taken for a
+// deleted resource. A token NetBird no longer knows also answers 404, which
+// the startup check catches before any resource is read or deleted.
+func networkResourceGone(err error, _ string) bool {
+	return netbird.IsNotFound(err)
 }
 
 // networkResourceDescription reads a description as the server stores it:
