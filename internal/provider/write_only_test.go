@@ -509,10 +509,13 @@ func Test_writeOnlyNotGuarded_nested(t *testing.T) {
 			}}},
 		}},
 	}}
-	typ := sch.Type().TerraformType(ctx).(tftypes.Object)
-	authType := typ.AttributeTypes["auth"].(tftypes.Object)
-	itemsType := authType.AttributeTypes["items"].(tftypes.List)
-	itemType := itemsType.ElementType.(tftypes.Object)
+	typ, ok1 := sch.Type().TerraformType(ctx).(tftypes.Object)
+	authType, ok2 := typ.AttributeTypes["auth"].(tftypes.Object)
+	itemsType, ok3 := authType.AttributeTypes["items"].(tftypes.List)
+	itemType, ok4 := itemsType.ElementType.(tftypes.Object)
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		t.Fatal("unexpected schema types")
+	}
 	value := func(name, secret, item string) tftypes.Value {
 		str := func(s string) tftypes.Value {
 			if s == "" {
