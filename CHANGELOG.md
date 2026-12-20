@@ -16,6 +16,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Data sources `netbird_setup_keys`, `netbird_posture_checks`, `netbird_nameserver_groups` and
+  `netbird_dns_zones`, in the shape of `netbird_policies` and the others (#188): the items have
+  the attributes of the singular data source and are sorted by ID, an empty result is not an
+  error, and at least one filter is required. `netbird_setup_keys` filters by `name`, `type` and
+  `revoked`, and like `netbird_setup_key` does not expose the key value. `netbird_posture_checks`
+  filters by `name` and by `check`, a kind of check such as `geo_location_check`; NetBird refuses
+  a new posture check with a name in use but lets an update rename one to it, so `name` can match
+  several. `netbird_nameserver_groups` filters by `name` and `enabled`, and `netbird_dns_zones` by
+  `name` and `domain`, compared case-sensitively in Unicode normal form C, as NetBird keeps the
+  spelling it was given (#69).
 - `netbird_reverse_proxy_service`: `meta.created_at` and `terminated`, as NetBird reports them;
   the data source also has `meta.status` and `meta.certificate_issued_at`. The resource leaves
   those two out: NetBird answers a create with `pending`, and the proxy reports the actual status

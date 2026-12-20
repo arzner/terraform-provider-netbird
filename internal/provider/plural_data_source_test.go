@@ -24,6 +24,10 @@ var pluralSingular = map[string][2]func() datasource.DataSource{
 	"networks":          {NewNetworksDataSource, NewNetworkDataSource},
 	"network_resources": {NewNetworkResourcesDataSource, NewNetworkResourceDataSource},
 	"routes":            {NewRoutesDataSource, NewRouteDataSource},
+	"setup_keys":        {NewSetupKeysDataSource, NewSetupKeyDataSource},
+	"posture_checks":    {NewPostureChecksDataSource, NewPostureCheckDataSource},
+	"nameserver_groups": {NewNameserverGroupsDataSource, NewNameserverGroupDataSource},
+	"dns_zones":         {NewDNSZonesDataSource, NewDNSZoneDataSource},
 }
 
 // Test_pluralItemsMatchSingular: an item of a plural data source has exactly
@@ -31,7 +35,8 @@ var pluralSingular = map[string][2]func() datasource.DataSource{
 // mapping fills it and the two cannot drift apart.
 func Test_pluralItemsMatchSingular(t *testing.T) {
 	ctx := context.Background()
-	itemsAttr := map[string]string{"policies": "policies", "networks": "networks", "network_resources": "resources", "routes": "routes"}
+	itemsAttr := map[string]string{"policies": "policies", "networks": "networks", "network_resources": "resources", "routes": "routes",
+		"setup_keys": "setup_keys", "posture_checks": "posture_checks", "nameserver_groups": "nameserver_groups", "dns_zones": "zones"}
 	for name, pair := range pluralSingular {
 		t.Run(name, func(t *testing.T) {
 			var plural, singular datasource.SchemaResponse
@@ -184,3 +189,87 @@ func Test_pluralDataSources_items(t *testing.T) {
 }
 
 func pathRoot(name string) path.Path { return path.Root(name) }
+
+func Test_pluralDataSources_read2(t *testing.T) {
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	boolean := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	keys := `[
+	  {"id":"k3","name":"ci","type":"reusable","revoked":false,"key":"SECRET****","auto_groups":[],"expires":"2030-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","last_used":"0001-01-01T00:00:00Z"},
+	  {"id":"k1","name":"ci","type":"one-off","revoked":false,"key":"SECRET****","auto_groups":[],"expires":"2030-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","last_used":"0001-01-01T00:00:00Z"},
+	  {"id":"k2","name":"ci","type":"reusable","revoked":true,"key":"SECRET****","auto_groups":[],"expires":"2030-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","last_used":"0001-01-01T00:00:00Z"}]`
+	checks := `[
+	  {"id":"c2","name":"version","checks":{"nb_version_check":{"min_version":"0.40.0"}}},
+	  {"id":"c1","name":"geo","checks":{"geo_location_check":{"action":"allow","locations":[{"country_code":"DE"}]}}},
+	  {"id":"c3","name":"both","checks":{"nb_version_check":{"min_version":"0.40.0"},"geo_location_check":{"action":"deny","locations":[{"country_code":"US"}]}}}]`
+	nameservers := `[
+	  {"id":"s2","name":"corp","enabled":true,"groups":["g1"],"nameservers":[{"ip":"1.1.1.1","ns_type":"udp","port":53}],"domains":[],"primary":true,"search_domains_enabled":false,"description":""},
+	  {"id":"s1","name":"corp","enabled":false,"groups":["g1"],"nameservers":[{"ip":"1.1.1.1","ns_type":"udp","port":53}],"domains":[],"primary":true,"search_domains_enabled":false,"description":""}]`
+	zones := `[
+	  {"id":"z2","name":"corp","domain":"b.corp","enabled":true,"enable_search_domain":false,"distribution_groups":["g1"],"records":[]},
+	  {"id":"z1","name":"corp","domain":"a.corp","enabled":true,"enable_search_domain":false,"distribution_groups":["g1"],"records":[]}]`
+	for name, tc := range map[string]struct {
+		ds      func() datasource.DataSource
+		body    string
+		values  map[string]tftypes.Value
+		wantIDs string
+		wantErr string
+	}{
+		"setup keys by name, sorted":       {NewSetupKeysDataSource, keys, map[string]tftypes.Value{"name": str("ci")}, "k1,k2,k3", ""},
+		"setup keys by type":               {NewSetupKeysDataSource, keys, map[string]tftypes.Value{"name": str("ci"), "type": str("reusable")}, "k2,k3", ""},
+		"setup keys by revoked":            {NewSetupKeysDataSource, keys, map[string]tftypes.Value{"revoked": boolean(true)}, "k2", ""},
+		"setup keys matching nothing":      {NewSetupKeysDataSource, keys, map[string]tftypes.Value{"name": str("none")}, "", ""},
+		"setup keys without a filter":      {NewSetupKeysDataSource, keys, nil, "", "No selector"},
+		"posture checks by name":           {NewPostureChecksDataSource, checks, map[string]tftypes.Value{"name": str("geo")}, "c1", ""},
+		"posture checks by check, sorted":  {NewPostureChecksDataSource, checks, map[string]tftypes.Value{"check": str("netbird_version_check")}, "c2,c3", ""},
+		"posture checks by both":           {NewPostureChecksDataSource, checks, map[string]tftypes.Value{"name": str("both"), "check": str("geo_location_check")}, "c3", ""},
+		"posture checks matching nothing":  {NewPostureChecksDataSource, checks, map[string]tftypes.Value{"check": str("process_check")}, "", ""},
+		"posture checks without a filter":  {NewPostureChecksDataSource, checks, nil, "", "No selector"},
+		"nameserver groups by name":        {NewNameserverGroupsDataSource, nameservers, map[string]tftypes.Value{"name": str("corp")}, "s1,s2", ""},
+		"nameserver groups by enabled":     {NewNameserverGroupsDataSource, nameservers, map[string]tftypes.Value{"name": str("corp"), "enabled": boolean(false)}, "s1", ""},
+		"nameserver groups without filter": {NewNameserverGroupsDataSource, nameservers, nil, "", "No selector"},
+		"dns zones by name, sorted":        {NewDNSZonesDataSource, zones, map[string]tftypes.Value{"name": str("corp")}, "z1,z2", ""},
+		"dns zones by domain":              {NewDNSZonesDataSource, zones, map[string]tftypes.Value{"name": str("corp"), "domain": str("b.corp")}, "z2", ""},
+		"dns zones without a filter":       {NewDNSZonesDataSource, zones, nil, "", "No selector"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp, _ := pluralRead(t, tc.ds(), tc.body, tc.values)
+			if tc.wantErr != "" {
+				if !strings.Contains(diagText(resp.Diagnostics), tc.wantErr) {
+					t.Fatalf("expected %q, found %v", tc.wantErr, resp.Diagnostics)
+				}
+				return
+			}
+			if got := stateIDs(t, resp); got != tc.wantIDs {
+				t.Errorf("expected ids %q, found %q", tc.wantIDs, got)
+			}
+		})
+	}
+}
+
+// netbird_setup_keys does not show the key value: its items are those of
+// netbird_setup_key, which has no key attribute, whatever the server sends.
+func Test_setupKeysDataSource_noKeyValue(t *testing.T) {
+	var sch datasource.SchemaResponse
+	NewSetupKeysDataSource().Schema(context.Background(), datasource.SchemaRequest{}, &sch)
+	obj, ok := sch.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	list, ok := obj.AttributeTypes["setup_keys"].(tftypes.List)
+	if !ok {
+		t.Fatal("setup_keys is not a list")
+	}
+	item, ok := list.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("an item is not an object")
+	}
+	if _, has := item.AttributeTypes["key"]; has {
+		t.Error("an item has a key attribute")
+	}
+	resp, _ := pluralRead(t, NewSetupKeysDataSource(),
+		`[{"id":"k1","name":"ci","type":"reusable","key":"SECRET-VALUE","auto_groups":[],"expires":"2030-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","last_used":"0001-01-01T00:00:00Z"}]`,
+		map[string]tftypes.Value{"name": tftypes.NewValue(tftypes.String, "ci")})
+	if strings.Contains(resp.State.Raw.String(), "SECRET") {
+		t.Error("the state holds the key value")
+	}
+}
