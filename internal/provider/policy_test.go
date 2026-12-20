@@ -739,3 +739,51 @@ func Test_policyAPIToTerraform_emptyGroupLists(t *testing.T) {
 		}
 	}
 }
+
+// The server stores ports = [] and port_ranges = [] as no ports and leaves
+// them out of the response: a planned or stored empty list stays empty, a
+// null one stays null, and without one (an import) the read is null.
+func Test_policyAPIToTerraform_emptyPorts(t *testing.T) {
+	ctx := context.Background()
+	rangeType := PolicyRulePortRangeModel{}.TFType()
+	emptyPorts := types.ListValueMust(types.StringType, []attr.Value{})
+	emptyRanges := types.ListValueMust(rangeType, []attr.Value{})
+	nullPorts, nullRanges := types.ListNull(types.StringType), types.ListNull(rangeType)
+	priorRule := func(ports, ranges types.List) types.List {
+		attrs := map[string]attr.Value{}
+		for n, at := range (PolicyRuleModel{}).TFType().AttrTypes {
+			v, err := at.ValueFromTerraform(ctx, tftypes.NewValue(at.TerraformType(ctx), nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			attrs[n] = v
+		}
+		attrs["ports"], attrs["port_ranges"] = ports, ranges
+		return types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{types.ObjectValueMust(PolicyRuleModel{}.TFType().AttrTypes, attrs)})
+	}
+	for name, tc := range map[string]struct {
+		prior         types.List
+		ports, ranges types.List
+	}{
+		"import":             {types.ListNull(PolicyRuleModel{}.TFType()), nullPorts, nullRanges},
+		"empty ports kept":   {priorRule(emptyPorts, nullRanges), emptyPorts, nullRanges},
+		"empty ranges kept":  {priorRule(nullPorts, emptyRanges), nullPorts, emptyRanges},
+		"null kept":          {priorRule(nullPorts, nullRanges), nullPorts, nullRanges},
+		"unknown reads null": {priorRule(types.ListUnknown(types.StringType), types.ListUnknown(rangeType)), nullPorts, nullRanges},
+	} {
+		data := PolicyModel{Rules: tc.prior, SourcePostureChecks: types.ListNull(types.StringType)}
+		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
+			Id: valPtr("r1"), Name: "r", Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolTcp, Enabled: true,
+		}}}
+		if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var rules []PolicyRuleModel
+		if d := data.Rules.ElementsAs(ctx, &rules, false); d.HasError() || len(rules) != 1 {
+			t.Fatalf("%s: %v %v", name, d, rules)
+		}
+		if !rules[0].Ports.Equal(tc.ports) || !rules[0].PortRanges.Equal(tc.ranges) {
+			t.Errorf("%s: expected ports %v and port_ranges %v, found %v and %v", name, tc.ports, tc.ranges, rules[0].Ports, rules[0].PortRanges)
+		}
+	}
+}
