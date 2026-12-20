@@ -16,6 +16,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Data sources `netbird_setup_keys`, `netbird_posture_checks`, `netbird_nameserver_groups` and
+  `netbird_dns_zones`, in the shape of `netbird_policies` and the others (#188): the items have
+  the attributes of the singular data source and are sorted by ID, an empty result is not an
+  error, and at least one filter is required. `netbird_setup_keys` filters by `name`, `type` and
+  `revoked`, and like `netbird_setup_key` does not expose the key value. `netbird_posture_checks`
+  filters by `name` and by `check`, a kind of check such as `geo_location_check`, since NetBird
+  refuses two posture checks with one name. `netbird_nameserver_groups` filters by `name` and
+  `enabled` (names are unique too), and `netbird_dns_zones` by `name` and `domain` (#69).
 - Data sources `netbird_policies`, `netbird_networks`, `netbird_network_resources` and
   `netbird_routes` list the objects matching their filters, in the shape of `netbird_groups` and
   `netbird_users`: an empty result is not an error, the items are sorted by ID and have the
