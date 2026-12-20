@@ -185,7 +185,7 @@ func (r *Group) addNetworkResourceTypes(ctx context.Context, ids []string, resou
 	for _, network := range networks {
 		networkResources, err := r.client.Networks.Resources(network.Id).List(ctx)
 		if err != nil {
-			return withPrefix("list resources of network "+network.Id, err)
+			return withPrefix("list network resources", err)
 		}
 		for _, res := range networkResources {
 			resourceTypes[res.Id] = api.ResourceType(res.Type)

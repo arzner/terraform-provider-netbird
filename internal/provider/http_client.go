@@ -20,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 const (
@@ -390,14 +391,31 @@ func netbirdErrorMessage(status int, body []byte) (string, bool) {
 	return msg, true
 }
 
-// printableMessage is NetBird's message, or fixed when it repeats a
-// configured secret, answers a rejected credential or is overlong.
+// printableMessage is NetBird's message as serverText makes it printable,
+// or fixed when it answers a rejected credential or serverText withholds it.
 func (c apiClient) printableMessage(status int, msg, fixed string) string {
-	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired ||
-		len(msg) > maxErrorMessage || c.repeatsSecret(msg) {
+	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired {
 		return fixed
 	}
-	return msg
+	if text, ok := serverText(c.secrets, msg); ok {
+		return text
+	}
+	return fixed
+}
+
+// serverText makes a text the server wrote printable: control characters,
+// line breaks included, become spaces, and it is withheld (ok false) when it
+// repeats a configured secret or is longer than maxErrorMessage.
+func serverText(secrets []string, s string) (string, bool) {
+	if len(s) > maxErrorMessage || repeatsSecret(secrets, s) {
+		return "", false
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s), true
 }
 
 // netbirdDenial is NetBird's refusal of a request the credential is valid
@@ -419,9 +437,9 @@ func (e netbirdDenial) Error() string { return e.msg }
 // which go by the status alone.
 const minSecretLength = 8
 
-// repeatsSecret reports whether s holds a configured secret value.
-func (c apiClient) repeatsSecret(s string) bool {
-	for _, secret := range c.secrets {
+// repeatsSecret reports whether s holds one of the configured secrets.
+func repeatsSecret(secrets []string, s string) bool {
+	for _, secret := range secrets {
 		if len(secret) >= minSecretLength && strings.Contains(s, secret) {
 			return true
 		}

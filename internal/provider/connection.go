@@ -9,7 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 // connection holds how the provider reaches the management API besides the
@@ -145,3 +148,23 @@ var errRedirectLeavesOrigin = safeError("the Management API redirected the reque
 type safeError string
 
 func (e safeError) Error() string { return string(e) }
+
+// clientSecrets holds, per configured client, the secrets its requests carry
+// (connection.secrets), so that a resource can check a text the server wrote
+// into an answer, which the API client does not look at, before showing it.
+var clientSecrets sync.Map // *netbird.Client -> []string
+
+func registerSecrets(c *netbird.Client, secrets []string) {
+	clientSecrets.Store(c, secrets)
+}
+
+// secretsOf returns the secrets registered for c, none for a client the
+// provider did not configure (a test's).
+func secretsOf(c *netbird.Client) []string {
+	if v, ok := clientSecrets.Load(c); ok {
+		if s, ok := v.([]string); ok {
+			return s
+		}
+	}
+	return nil
+}

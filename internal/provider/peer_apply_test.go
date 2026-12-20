@@ -423,3 +423,52 @@ func Test_Peer_Update_approval(t *testing.T) {
 		}
 	})
 }
+
+// Test_applyPeer_disapprovalReasonChecked: the reason the server gives for
+// withholding approval is shown, as NetBird's error messages are: without
+// control characters, and not at all when it repeats a configured secret or
+// is overlong.
+func Test_applyPeer_disapprovalReasonChecked(t *testing.T) {
+	const secret = "nbp_SECRET_CREDENTIAL_1234"
+	for name, tc := range map[string]struct {
+		reason   string
+		want     string
+		withheld bool
+	}{
+		"plain":              {reason: "EDR check failed", want: ": EDR check failed"},
+		"control characters": {reason: "EDR\r\nX-Injected: 1\x1b[31m", want: ": EDR  X-Injected: 1 [31m"},
+		"repeats a secret":   {reason: "token " + secret + " seen", withheld: true},
+		"overlong":           {reason: strings.Repeat("x", maxErrorMessage+1), withheld: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				b, _ := json.Marshal(map[string]any{"id": "p", "name": body["name"], "approval_required": true, "disapproval_reason": tc.reason})
+				_, _ = w.Write(b)
+			}))
+			defer srv.Close()
+			client := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT(secret))
+			registerSecrets(client, []string{secret})
+			r := &Peer{client: client}
+			live := &api.Peer{Id: "p", Name: "old", ApprovalRequired: true, UserId: "u"}
+			plan := PeerModel{Name: types.StringValue("new"), ApprovalRequired: types.BoolValue(false)}
+			_, _, err := r.applyPeer(context.Background(), live, plan, plan)
+			// What Create and Update put into the diagnostic.
+			got := apiErrorDetail(err)
+			if !strings.Contains(got, "approval_required = false did not take effect") {
+				t.Fatalf("unexpected detail %q", got)
+			}
+			if strings.Contains(got, "SECRET") || strings.ContainsAny(got, "\r\n\x1b") {
+				t.Errorf("the detail repeats a secret or a control character: %q", got)
+			}
+			if tc.withheld != strings.Contains(got, "the reason the server gave is not shown") {
+				t.Errorf("expected the reason withheld %v: %q", tc.withheld, got)
+			}
+			if !tc.withheld && !strings.HasSuffix(got, tc.want) {
+				t.Errorf("expected the detail to end in %q, found %q", tc.want, got)
+			}
+		})
+	}
+}

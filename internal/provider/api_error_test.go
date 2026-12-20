@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -155,42 +159,137 @@ func Test_apiErrorDetail_callSites(t *testing.T) {
 	})
 }
 
-// rawErrorText matches a line that puts an error's text, or an error
-// formatted with %v or %s, into a string.
-var rawErrorText = regexp.MustCompile(`\.Error\(\)|Sprintf\(.*%[vs].*\berr\b`)
+// errorValueName matches the names the provider gives error values; the
+// check works on the syntax alone, since the golang.org/x/tools in go.mod
+// cannot load the types of this Go version.
+var errorValueName = regexp.MustCompile(`^(err|e|[a-z][A-Za-z]*Err)$`)
 
-// Test_noRawErrorsInDiagnostics: no resource, data source or helper puts an
-// error's text into a diagnostic or a message itself; apiErrorDetail (or
-// addAPIError) decides what is shown. A line that does so for an error the
-// provider makes from configuration, not from an API call, says so with the
-// marker "not an API error". The API client and the helper itself are
-// exempt: they are where the decision is made.
-func Test_noRawErrorsInDiagnostics(t *testing.T) {
-	exempt := map[string]bool{"api_error.go": true, "http_client.go": true, "connection.go": true}
-	files, err := filepath.Glob("*.go")
+// isErrorValue reports an expression the provider uses for an error: a name
+// errorValueName matches (a variable or a field), or a call that returns a
+// new error (errors.Join, errors.New, fmt.Errorf).
+func isErrorValue(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return errorValueName.MatchString(e.Name)
+	case *ast.SelectorExpr:
+		return errorValueName.MatchString(e.Sel.Name)
+	case *ast.ParenExpr:
+		return isErrorValue(e.X)
+	case *ast.CallExpr:
+		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+			if pkg, ok := sel.X.(*ast.Ident); ok {
+				switch pkg.Name + "." + sel.Sel.Name {
+				case "errors.Join", "errors.New", "fmt.Errorf":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// rawErrorFindings parses the Go files in dir (tests left out) and reports,
+// for every file not in exempt, each place that turns an error into text: a
+// call of an Error method, or a fmt function given an error value as an
+// argument (fmt.Sprint(err), a Sprintf across lines, errors.Join passed to
+// fmt). Where the text goes is not traced: any such formatting outside the
+// API client and apiErrorDetail is reported, which covers what reaches a
+// diagnostic or a log. A line marked "not an API error", the call's or the
+// argument's, is let pass. Findings are "file:line".
+func rawErrorFindings(t *testing.T, dir string, exempt map[string]bool) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	checked := 0
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") || exempt[f] {
+	fset := token.NewFileSet()
+	var findings []string
+	parsed := 0
+	for _, path := range files {
+		name := filepath.Base(path)
+		if strings.HasSuffix(name, "_test.go") || exempt[name] {
 			continue
 		}
-		src, err := os.ReadFile(f)
+		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
 		}
-		checked++
-		for i, line := range strings.Split(string(src), "\n") {
-			code := strings.TrimSpace(line)
-			if strings.HasPrefix(code, "//") || !rawErrorText.MatchString(code) || strings.Contains(code, "not an API error") {
-				continue
+		parsed++
+		marked := map[int]bool{}
+		for _, group := range file.Comments {
+			for _, c := range group.List {
+				if strings.Contains(c.Text, "not an API error") {
+					marked[fset.Position(c.Pos()).Line] = true
+				}
 			}
-			t.Errorf("%s:%d puts an error's text into a message; use addAPIError or apiErrorDetail, or mark a "+
-				"configuration error with \"// not an API error: <why>\": %s", f, i+1, code)
+		}
+		report := func(call, arg ast.Node) {
+			callLine, argLine := fset.Position(call.Pos()).Line, fset.Position(arg.Pos()).Line
+			if !marked[callLine] && !marked[argLine] {
+				findings = append(findings, fmt.Sprintf("%s:%d", name, argLine))
+			}
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if sel.Sel.Name == "Error" && len(call.Args) == 0 {
+				report(call, call)
+				return true
+			}
+			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" {
+				for _, arg := range call.Args {
+					if isErrorValue(arg) {
+						report(call, arg)
+					}
+				}
+			}
+			return true
+		})
+	}
+	if parsed == 0 {
+		t.Fatalf("no Go files in %s", dir)
+	}
+	return findings
+}
+
+// Test_rawErrorCheck: the check finds what the fixture marks "want", and
+// nothing else.
+func Test_rawErrorCheck(t *testing.T) {
+	dir := filepath.Join("testdata", "rawerrors")
+	src, err := os.ReadFile(filepath.Join(dir, "rawerrors.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for i, line := range strings.Split(string(src), "\n") {
+		if strings.HasSuffix(strings.TrimSpace(line), "// want") {
+			want = append(want, fmt.Sprintf("rawerrors.go:%d", i+1))
 		}
 	}
-	if checked < 50 {
-		t.Fatalf("checked only %d files; the test runs in the wrong directory", checked)
+	got := rawErrorFindings(t, dir, nil)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("expected findings %v, found %v", want, got)
+	}
+}
+
+// Test_noRawErrorsInDiagnostics: no resource, data source or helper turns an
+// error into text itself; apiErrorDetail (or addAPIError) decides what is
+// shown. A line that formats an error the provider makes from configuration,
+// not from an API call, says so with the marker "not an API error". The API
+// client and the helper itself are exempt: they are where the decision is
+// made.
+func Test_noRawErrorsInDiagnostics(t *testing.T) {
+	exempt := map[string]bool{"api_error.go": true, "http_client.go": true, "connection.go": true}
+	for _, f := range rawErrorFindings(t, ".", exempt) {
+		t.Errorf("%s turns an error into text; use addAPIError or apiErrorDetail, or mark a configuration "+
+			"error with \"// not an API error: <why>\"", f)
 	}
 }
