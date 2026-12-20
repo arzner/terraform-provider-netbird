@@ -3,12 +3,12 @@
 page_title: "netbird Provider"
 subcategory: ""
 description: |-
-  When it is configured, the provider asks the Management API for the token's account (GET /api/accounts) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless account_id is set. While management_url, token or tenant_account is unknown during planning, for example when the same configuration creates the server, the provider sends no request at all: the check is skipped, and a data source read, refresh or import that needs the API fails until the value is known, while resources it only creates are planned as usual. A Terraform that supports deferred actions defers all of them instead.
+  When it is configured, the provider asks the Management API for the token's account (GET /api/accounts) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless account_id is set. While management_url, token, bearer_token, tenant_account, headers, ca_certificate or insecure_skip_verify is unknown during planning, for example when the same configuration creates the server, the provider sends no request at all: the check is skipped, and a data source read, refresh or import that needs the API fails until the value is known, while resources it only creates are planned as usual. A Terraform that supports deferred actions defers all of them instead.
 ---
 
 # netbird Provider
 
-When it is configured, the provider asks the Management API for the token's account (`GET /api/accounts`) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless `account_id` is set. While `management_url`, `token` or `tenant_account` is unknown during planning, for example when the same configuration creates the server, the provider sends no request at all: the check is skipped, and a data source read, refresh or import that needs the API fails until the value is known, while resources it only creates are planned as usual. A Terraform that supports deferred actions defers all of them instead.
+When it is configured, the provider asks the Management API for the token's account (`GET /api/accounts`) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless `account_id` is set. While `management_url`, `token`, `bearer_token`, `tenant_account`, `headers`, `ca_certificate` or `insecure_skip_verify` is unknown during planning, for example when the same configuration creates the server, the provider sends no request at all: the check is skipped, and a data source read, refresh or import that needs the API fails until the value is known, while resources it only creates are planned as usual. A Terraform that supports deferred actions defers all of them instead.
 
 ## Example Usage
 
@@ -29,8 +29,25 @@ terraform {
 }
 
 provider "netbird" {
-  token          = var.netbird_token        # Required
+  token          = var.netbird_token        # Required, unless bearer_token is set
   management_url = "https://api.netbird.io" # Optional, defaults to this value
+}
+
+# A self-hosted Management API behind a private CA and an access gateway that
+# expects its own credentials in request headers.
+variable "gateway_client_secret" {
+  sensitive = true
+}
+
+provider "netbird" {
+  alias          = "self_hosted"
+  management_url = "https://netbird.internal.example.com"
+  token          = var.netbird_token
+  ca_certificate = file("${path.module}/internal-ca.pem")
+  headers = {
+    "CF-Access-Client-Id"     = "client-id.access"
+    "CF-Access-Client-Secret" = var.gateway_client_secret
+  }
 }
 ```
 
@@ -40,8 +57,12 @@ provider "netbird" {
 ### Optional
 
 - `account_id` (String) ID of the account the provider must manage. When set, the provider stops with an error unless the Management API reports this account for the token, which catches a token of another account, server or environment. The request carries `tenant_account` like every other; a server that does not honour impersonation reports the token's own account. The token must be allowed to read the account. Can be also set through the NB_ACCOUNT_ID environment variable; the value in the provider block takes precedence.
+- `bearer_token` (String, Sensitive) An access token (JWT) from the identity provider NetBird is set up with, sent as `Authorization: Bearer`, instead of a personal access token in `token`. NetBird accepts it until it expires, and the provider does not renew it, so it suits short runs, such as a CI job that gets a token first. Can be also set through the NB_BEARER_TOKEN environment variable. Only one of `token` and `bearer_token` can be set; one set in the provider block wins over either environment variable, and with neither in the block, setting both NB_PAT and NB_BEARER_TOKEN is an error.
+- `ca_certificate` (String) PEM-encoded CA certificates the Management API's certificate may chain to, in addition to the system's trusted ones, for a server behind a private CA; for a file, use `file("ca.pem")`. Can be also set through the NB_CA_CERTIFICATE environment variable (the PEM text, not a path); the value in the provider block takes precedence.
+- `headers` (Map of String, Sensitive) Extra HTTP headers sent with every request to the Management API, such as the credentials of an authenticating reverse proxy in front of it. Sensitive: Terraform hides them in its output, and the provider neither logs them nor repeats them in an error, but like every sensitive value they are stored in plain text in a saved plan file, and Go's HTTP/2 debug logging (GODEBUG=http2debug=2) or a capture of the provider protocol (TF_LOG_SDK_PROTO_DATA_DIR) records them. The provider follows no redirect away from the Management API's scheme, host and port. Headers the provider sets itself or that control the connection are refused: `Authorization` (use `token` or `bearer_token`), `Proxy-Authorization` and `Proxy-Authenticate` (put a forward proxy's credentials into its URL in HTTPS_PROXY), `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Length`, `Host`, `User-Agent`, and the hop-by-hop headers.
+- `insecure_skip_verify` (Boolean) **Unsafe.** Accept any certificate from the Management API, so that anyone on the network path can read and change the requests, including the token. Only for a test server; for a private CA use `ca_certificate`. The provider warns on every run while it is on. While it is on, the provider connects to the Management API directly and ignores HTTP_PROXY, HTTPS_PROXY and NO_PROXY, so that no proxy's certificate goes unchecked too. Cannot be `true` while a CA is set through `ca_certificate` or NB_CA_CERTIFICATE. Can be also set through the NB_INSECURE_SKIP_VERIFY environment variable (`true` or `false`); the value in the provider block takes precedence.
 - `management_url` (String) NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence
 - `max_retries` (Number) How many times the provider retries a failed Management API request that reads or deletes (GET, HEAD, DELETE): after an answer 429, 502, 503 or 504, a connection error, or an attempt that exceeded `request_timeout`. A DELETE that finds the object gone on a retry counts as done. Requests that create or change something (POST, PUT and PATCH) are attempted once by the client: they are never retried, Go's HTTP transport cannot resend them, and redirects of them are not followed; their failure is reported. The wait doubles from 1 up to 15 seconds, or follows a `Retry-After` header; an answer that asks to wait more than a minute is returned at once. Defaults to 4; 0 turns the provider's retries off (Go's HTTP/2 transport may still resend a GET the server reports it did not process). Can be also set through the NB_MAX_RETRIES environment variable; the value in the provider block takes precedence.
 - `request_timeout` (Number) Seconds each attempt of a Management API request may take, from connecting to reading the whole response; an attempt that runs out of time fails or is retried like a connection error. Defaults to 30. Can be also set through the NB_REQUEST_TIMEOUT environment variable; the value in the provider block takes precedence.
 - `tenant_account` (String) Account ID to impersonate, can be also set through NB_ACCOUNT Environment Variable, value defined in Terraform files takes precedence
-- `token` (String, Sensitive) Admin PAT for NetBird Management Server, can be also set through NB_PAT Environment Variable, value defined in Terraform files takes precedence
+- `token` (String, Sensitive) Admin PAT for NetBird Management Server, can be also set through NB_PAT Environment Variable, value defined in Terraform files takes precedence. Either this or `bearer_token` is required.

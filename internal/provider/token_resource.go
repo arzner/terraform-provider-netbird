@@ -211,7 +211,7 @@ func (r *Token) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 	token, err := r.client.Tokens.Get(ctx, data.UserID.ValueString(), data.Id.ValueString())
 
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

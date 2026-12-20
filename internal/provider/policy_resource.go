@@ -1013,7 +1013,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 
 	policy, err := r.client.Policies.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

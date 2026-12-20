@@ -176,7 +176,7 @@ func (r *DNSRecord) Read(ctx context.Context, req resource.ReadRequest, resp *re
 
 	record, err := r.client.DNSZones.GetRecord(ctx, data.ZoneId.ValueString(), data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

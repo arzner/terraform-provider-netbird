@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,24 +46,17 @@ var errResponseTooLarge = errors.New("management API response exceeds the size l
 // body counts against the attempt. Transient failures are retried with
 // backoff; see retryWait for which ones.
 type apiClient struct {
-	client     *http.Client
+	client *http.Client
+	// headers are added to every request.
+	headers http.Header
+	// secrets are the configured values no error message may repeat.
+	secrets    []string
 	limit      int64
 	timeout    time.Duration
 	maxRetries int
 	waitMin    time.Duration
 	waitMax    time.Duration
 	onWait     func() // called when a wait before a retry starts; for tests
-}
-
-func newAPIClient(timeout time.Duration, maxRetries int) apiClient {
-	return apiClient{
-		client:     http.DefaultClient,
-		limit:      maxResponseBody,
-		timeout:    timeout,
-		maxRetries: maxRetries,
-		waitMin:    retryWaitMin,
-		waitMax:    retryWaitMax,
-	}
 }
 
 type responseLimitKey struct{}
@@ -80,8 +75,36 @@ type attempt struct {
 	err  error
 }
 
+// Do sends the request and reads the whole answer. Its errors and the
+// messages of failed answers say what went wrong without quoting what the
+// request carried or the server answered (see describe and errorBody), and
+// keep the error types and statuses the provider decides on.
 func (c apiClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.do(req)
+	if err == nil && resp.StatusCode > 299 {
+		// do read the whole body into memory.
+		body, _ := io.ReadAll(resp.Body)
+		body, err = c.errorBody(resp.StatusCode, body)
+		var denial netbirdDenial
+		if errors.As(err, &denial) {
+			return nil, denial
+		}
+		if err == nil {
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			resp.ContentLength = int64(len(body))
+		}
+	}
+	if err != nil {
+		return nil, requestError{msg: c.describe(err), err: err}
+	}
+	return resp, nil
+}
+
+func (c apiClient) do(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	if len(c.headers) > 0 {
+		req = withHeaders(req, c.headers)
+	}
 	if !repeatable(req.Method) {
 		req = sendOnce(req)
 	}
@@ -95,14 +118,14 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 		// others. The error names neither URL: management_url may carry a
 		// password and a Location a signed query.
 		if a.err == nil && !repeatable(req.Method) && a.resp.StatusCode >= 300 && a.resp.StatusCode < 400 {
-			return nil, fmt.Errorf("the management API answered %s with a redirect (HTTP %d), which the provider "+
-				"does not follow for a request that creates or changes something", req.Method, a.resp.StatusCode)
+			return nil, safeError(fmt.Sprintf("the management API answered %s with a redirect (HTTP %d), which the provider "+
+				"does not follow for a request that creates or changes something", req.Method, a.resp.StatusCode))
 		}
 		wait, retry := c.retryWait(req, a, n)
 		if !retry || n > c.maxRetries {
 			if a.err != nil {
 				if n > 1 {
-					return nil, fmt.Errorf("%w (gave up after %d attempts)", a.err, n)
+					return nil, gaveUp{err: a.err, attempts: n}
 				}
 				return nil, a.err
 			}
@@ -167,6 +190,20 @@ func sendOnce(req *http.Request) *http.Request {
 	return r
 }
 
+// withHeaders returns req with the configured headers added. It replaces
+// none the request already has: the client library sets only the ones
+// reservedHeader refuses.
+func withHeaders(req *http.Request, headers http.Header) *http.Request {
+	r := req.Clone(req.Context())
+	for name, values := range headers {
+		if _, set := r.Header[name]; set {
+			continue
+		}
+		r.Header[name] = slices.Clone(values)
+	}
+	return r
+}
+
 type emptyBody struct{}
 
 func (emptyBody) Read([]byte) (int, error) { return 0, io.EOF }
@@ -181,6 +218,12 @@ func (c apiClient) httpClient() *http.Client {
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if !repeatable(via[0].Method) {
 			return http.ErrUseLastResponse
+		}
+		// The request carries the credential and the configured headers,
+		// which http.Client would forward to the same host on another port,
+		// to a subdomain, and from HTTPS to HTTP.
+		if !sameOrigin(via[0].URL, req.URL) {
+			return errRedirectLeavesOrigin
 		}
 		if inner != nil {
 			return inner(req, via)
@@ -219,9 +262,171 @@ func (t noMutationLocation) RoundTrip(req *http.Request) (*http.Response, error)
 // deadline.
 func (c apiClient) attemptError(caller, attempt context.Context, err error) error {
 	if caller.Err() == nil && errors.Is(attempt.Err(), context.DeadlineExceeded) && !errors.Is(err, errResponseTooLarge) {
-		return fmt.Errorf("%w: no complete answer from the management API within request_timeout (%s)", err, c.timeout)
+		return attemptTimedOut{err: err, timeout: c.timeout}
 	}
 	return err
+}
+
+// attemptTimedOut is an attempt that ran out of request_timeout.
+type attemptTimedOut struct {
+	err     error
+	timeout time.Duration
+}
+
+func (e attemptTimedOut) Error() string {
+	return fmt.Sprintf("%v: %s", e.err, e.message())
+}
+func (e attemptTimedOut) Unwrap() error { return e.err }
+func (e attemptTimedOut) message() string {
+	return fmt.Sprintf("no complete answer from the management API within request_timeout (%s)", e.timeout)
+}
+
+// gaveUp is the last error of a request tried more than once.
+type gaveUp struct {
+	err      error
+	attempts int
+}
+
+func (g gaveUp) Error() string {
+	return fmt.Sprintf("%v (gave up after %d attempts)", g.err, g.attempts)
+}
+func (g gaveUp) Unwrap() error { return g.err }
+
+// requestError is an error of the API client as the provider shows it: msg
+// says what failed and quotes nothing; err, for errors.Is and errors.As,
+// keeps the cause, whose own message may hold a URL, the server's words or
+// a configured value.
+type requestError struct {
+	msg string
+	err error
+}
+
+func (e requestError) Error() string { return e.msg }
+func (e requestError) Unwrap() error { return e.err }
+
+// describe says what went wrong with a request, in words of the provider's
+// own: Go's messages quote the URL, which can hold a password or a signed
+// query, and a proxy's error may echo the request.
+func (c apiClient) describe(err error) string {
+	var g gaveUp
+	if errors.As(err, &g) {
+		return fmt.Sprintf("%s (gave up after %d attempts)", c.describe(g.err), g.attempts)
+	}
+	var safe safeError
+	var timedOut attemptTimedOut
+	var dnsErr *net.DNSError
+	switch {
+	case errors.As(err, &safe):
+		return safe.Error()
+	case errors.Is(err, errResponseTooLarge):
+		return errResponseTooLarge.Error()
+	case errors.As(err, &timedOut):
+		return timedOut.message()
+	case errors.Is(err, context.Canceled):
+		return "the request to the management API was canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the request to the management API ran out of time"
+	case untrustedCertificate(err):
+		return "the certificate of the management API, or of an HTTPS proxy on the way, is not trusted"
+	case notTLS(err):
+		return "the server did not answer with TLS"
+	case errors.As(err, &dnsErr) && dnsErr.IsNotFound:
+		return "the host name of the management API or of a proxy does not resolve"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "the connection to the management API was refused"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE), errors.Is(err, io.EOF),
+		errors.Is(err, io.ErrUnexpectedEOF), http2Refused(err):
+		return "the connection to the management API closed before the answer was complete"
+	default:
+		return "the request did not reach the management API, or was redirected where it could not follow"
+	}
+}
+
+// maxErrorMessage bounds the length of a server's message passed on.
+const maxErrorMessage = 1000
+
+// errorBody is the answer to a failed request as the provider passes it on.
+// Only NetBird's own error form, a JSON object with the keys "message" (a
+// non-empty string) and "code" (the status, as a number) written exactly so,
+// stays an answer the client library makes an *APIError of, keeping its
+// status (a 404 means not found). Anything else (null, another object, keys
+// in other letter case, a gateway's page, text) becomes an error without a
+// status, so it is never taken for not found, naming the status in a fixed
+// text. Decisions on the message are made here, on the message as NetBird
+// sent it, and carried in the error's type: a 403 NetBird denies the request
+// with becomes a netbirdDenial. Only then is the message made printable
+// (printableMessage).
+func (c apiClient) errorBody(status int, body []byte) ([]byte, error) {
+	fixed := fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
+	original, ok := netbirdErrorMessage(status, body)
+	if !ok {
+		return nil, safeError(fixed + ", in a form that is not NetBird's")
+	}
+	msg := c.printableMessage(status, original, fixed)
+	if status == http.StatusForbidden && isNetBirdDenial(original) {
+		return nil, netbirdDenial{msg: msg}
+	}
+	return json.Marshal(map[string]any{"message": msg, "code": status})
+}
+
+// netbirdErrorMessage is the message of an answer in NetBird's error form.
+// The keys are looked up as written: Go's decoder matches struct fields in
+// any letter case, so {"Message":...,"Code":404} from a gateway would pass.
+func netbirdErrorMessage(status int, body []byte) (string, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return "", false
+	}
+	var msg string
+	raw, ok := fields["message"]
+	if !ok || len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &msg) != nil || msg == "" {
+		return "", false
+	}
+	// The code is compared as written, so that "404" in quotes or 404.0 is
+	// not NetBird's.
+	if string(fields["code"]) != strconv.Itoa(status) {
+		return "", false
+	}
+	return msg, true
+}
+
+// printableMessage is NetBird's message, or fixed when it repeats a
+// configured secret, answers a rejected credential or is overlong.
+func (c apiClient) printableMessage(status int, msg, fixed string) string {
+	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired ||
+		len(msg) > maxErrorMessage || c.repeatsSecret(msg) {
+		return fixed
+	}
+	return msg
+}
+
+// netbirdDenial is NetBird's refusal of a request the credential is valid
+// for: its role may not do it, or its user is blocked or pending approval
+// (isNetBirdDenial, decided on NetBird's message before it is made
+// printable). msg is the printable message.
+type netbirdDenial struct {
+	msg string
+}
+
+func (e netbirdDenial) Error() string { return e.msg }
+
+// minSecretLength is the length from which a configured value counts as a
+// secret a message must not repeat. A shorter one, such as a header "1",
+// would turn most of NetBird's messages into the fixed text, including the
+// denials the startup check tells apart; a personal access token or a JWT is
+// far longer. A shorter header value a server echoes is passed on: an
+// accepted residual risk. The message never decides a refresh or a destroy,
+// which go by the status alone.
+const minSecretLength = 8
+
+// repeatsSecret reports whether s holds a configured secret value.
+func (c apiClient) repeatsSecret(s string) bool {
+	for _, secret := range c.secrets {
+		if len(secret) >= minSecretLength && strings.Contains(s, secret) {
+			return true
+		}
+	}
+	return false
 }
 
 // retryWait reports whether the attempt is worth repeating and how long to
@@ -309,14 +514,28 @@ func transient(err error) bool {
 		errors.As(err, &netErr) && netErr.Timeout() || http2Refused(err)
 }
 
+// rejectedCertificate reports a TLS failure that repeats on every attempt:
+// a certificate the client does not trust, or a server that does not speak
+// TLS.
 func rejectedCertificate(err error) bool {
+	return untrustedCertificate(err) || notTLS(err)
+}
+
+// untrustedCertificate reports a certificate the client does not trust.
+func untrustedCertificate(err error) bool {
 	var verification *tls.CertificateVerificationError
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostname x509.HostnameError
 	var invalid x509.CertificateInvalidError
-	var record tls.RecordHeaderError
 	return errors.As(err, &verification) || errors.As(err, &unknownAuthority) ||
-		errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &record)
+		errors.As(err, &hostname) || errors.As(err, &invalid)
+}
+
+// notTLS reports an answer to the TLS handshake that is not TLS, as from a
+// plain HTTP server.
+func notTLS(err error) bool {
+	var record tls.RecordHeaderError
+	return errors.As(err, &record)
 }
 
 // http2Refused reports whether err is the HTTP/2 transport's report that
@@ -370,8 +589,10 @@ func readBounded(body io.ReadCloser, limit int64) ([]byte, error) {
 }
 
 // errProviderConfigUnknown is what every request returns while a provider value
-// that decides where requests go or what they carry is known only at apply.
-var errProviderConfigUnknown = errors.New("management_url, token or tenant_account is not known until apply, " +
+// that decides where requests go, what they carry or whom they trust is known
+// only at apply.
+var errProviderConfigUnknown = errors.New("management_url, token, bearer_token, tenant_account, headers, " +
+	"ca_certificate or insecure_skip_verify is not known until apply, " +
 	"so the provider sends no request to the NetBird Management API while planning; apply what the value " +
 	"depends on first (for example with -target), or use a value that is known while planning")
 
