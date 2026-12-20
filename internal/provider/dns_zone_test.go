@@ -178,3 +178,27 @@ func Test_dnsZone_planSendsNoRequest(t *testing.T) {
 		}
 	}
 }
+
+// NetBird keeps a domain as given, while Terraform normalizes a configured
+// string to NFC: "\u212a.example" (KELVIN SIGN) on the server is configured
+// as "K.example". Case stays significant: NetBird holds "MiXeD.example" and
+// "mixed.example" side by side.
+func Test_dnsZoneMatches_domain(t *testing.T) {
+	for _, tc := range []struct {
+		stored, configured string
+		want               bool
+	}{
+		{"\u212a.example", "K.example", true},
+		{"\u212a.example", "\u212a.example", true},
+		{"K.example", "K.example", true},
+		{"MiXeD.example", "MiXeD.example", true},
+		{"MiXeD.example", "mixed.example", false},
+		{"mixed.example", "MiXeD.example", false},
+		{"a.example.", "a.example", false},
+	} {
+		got := dnsZoneMatches(&api.Zone{Domain: tc.stored}, DNSZonesModel{Name: types.StringNull(), Domain: types.StringValue(tc.configured)})
+		if got != tc.want {
+			t.Errorf("stored %q, configured %q: expected %v, found %v", tc.stored, tc.configured, tc.want, got)
+		}
+	}
+}
