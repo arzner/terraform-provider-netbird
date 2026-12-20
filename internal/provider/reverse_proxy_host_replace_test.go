@@ -68,8 +68,9 @@ func newHostPlanner(t *testing.T) hostPlanner {
 	return hostPlanner{t: t, server: server, schema: sch.Schema, typ: typ, targetType: targetType, optsType: optsType, authType: authType}
 }
 
-// hostTarget is one target as a test case writes it: nil leaves a value out,
-// and unknownType or unknownHost makes it one not known at plan time.
+// hostTarget is one target as a test case writes it: nil or "" leaves a value
+// out, and unknownType or unknownHost makes it one not known at plan time. A
+// stored target without action has "inherit"; protocol defaults to http.
 type hostTarget struct {
 	id, targetType string
 	host           *string
@@ -77,6 +78,9 @@ type hostTarget struct {
 	port           int
 	unknownType    bool
 	unknownHost    bool
+	path           *string
+	action         string
+	protocol       string
 }
 
 func hostOf(s string) *string { return &s }
@@ -101,6 +105,12 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	}
 	values["port"] = tftypes.NewValue(tftypes.Number, port)
 	values["protocol"] = tftypes.NewValue(tftypes.String, "http")
+	if tg.protocol != "" {
+		values["protocol"] = tftypes.NewValue(tftypes.String, tg.protocol)
+	}
+	if tg.path != nil {
+		values["path"] = tftypes.NewValue(tftypes.String, *tg.path)
+	}
 	if tg.host != nil {
 		values["host"] = tftypes.NewValue(tftypes.String, *tg.host)
 	}
@@ -119,10 +129,14 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
 		values["access_action"] = tftypes.NewValue(tftypes.String, "inherit")
 	}
+	if tg.action != "" {
+		values["access_action"] = tftypes.NewValue(tftypes.String, tg.action)
+	}
 	return tftypes.NewValue(p.targetType, values)
 }
 
-// service is a configuration (stored false) or a state of the service.
+// service is a configuration (stored false) or a state of the service. A
+// configuration with mode "" leaves the mode out.
 func (p hostPlanner) service(mode string, stored bool, targets ...hostTarget) tftypes.Value {
 	values := map[string]tftypes.Value{}
 	for n, at := range p.typ.AttributeTypes {
@@ -138,7 +152,9 @@ func (p hostPlanner) service(mode string, stored bool, targets ...hostTarget) tf
 	}
 	values["name"] = tftypes.NewValue(tftypes.String, "svc")
 	values["domain"] = tftypes.NewValue(tftypes.String, "svc.example")
-	values["mode"] = tftypes.NewValue(tftypes.String, mode)
+	if mode != "" {
+		values["mode"] = tftypes.NewValue(tftypes.String, mode)
+	}
 	values["targets"] = tftypes.NewValue(p.typ.AttributeTypes["targets"], list)
 	values["auth"] = tftypes.NewValue(p.authType, auth)
 	if stored {
@@ -154,6 +170,19 @@ func (p hostPlanner) service(mode string, stored bool, targets ...hostTarget) tf
 			values["listen_port"] = tftypes.NewValue(tftypes.Number, 15439)
 		}
 	}
+	return tftypes.NewValue(p.typ, values)
+}
+
+// private makes a configuration or state of the service private, with one
+// access group.
+func (p hostPlanner) private(service tftypes.Value) tftypes.Value {
+	var values map[string]tftypes.Value
+	if err := service.As(&values); err != nil {
+		p.t.Fatal(err)
+	}
+	values["private"] = tftypes.NewValue(tftypes.Bool, true)
+	values["access_groups"] = tftypes.NewValue(p.typ.AttributeTypes["access_groups"],
+		[]tftypes.Value{tftypes.NewValue(tftypes.String, "g1")})
 	return tftypes.NewValue(p.typ, values)
 }
 
@@ -290,6 +319,9 @@ func Test_ReverseProxyService_replacePlansWithIgnoredTargetValue(t *testing.T) {
 	p := newHostPlanner(t)
 	for name, tc := range map[string]struct {
 		mode string
+		// modeLeftOut leaves the mode out of the configuration, so the new
+		// service has the stored HTTP mode too.
+		modeLeftOut bool
 		// state is the current target, written the configured one, and
 		// ignored the configuration as the first plan sees it.
 		state, written, ignored hostTarget
@@ -311,8 +343,12 @@ func Test_ReverseProxyService_replacePlansWithIgnoredTargetValue(t *testing.T) {
 		// ignore_changes = [targets[0].host]: a loopback subnet host, which
 		// the server takes without direct_upstream, with the new
 		// direct_upstream.
+		// The mode is left out: a TCP service, which ignore_changes = [mode]
+		// could hide, takes that host for a subnet target, so the warning
+		// would come from the mode alone
+		// (Test_ReverseProxyService_replacePlansWithKeptActionOrMode).
 		"host kept": {
-			mode:    "http",
+			mode: "http", modeLeftOut: true,
 			state:   hostTarget{id: "res1", targetType: "subnet", host: hostOf("127.0.0.1"), direct: directOf(false)},
 			written: hostTarget{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5"), direct: directOf(true)},
 			ignored: hostTarget{id: "res1", targetType: "subnet", host: hostOf("127.0.0.1"), direct: directOf(true)},
@@ -329,7 +365,11 @@ func Test_ReverseProxyService_replacePlansWithIgnoredTargetValue(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
 			state := p.service(tc.mode, true, tc.state)
-			first := p.plan(state, p.service(tc.mode, false, tc.ignored))
+			configMode := tc.mode
+			if tc.modeLeftOut {
+				configMode = ""
+			}
+			first := p.plan(state, p.service(configMode, false, tc.ignored))
 			checkHostDiagnostics(t, first, map[int]int{0: hostWarning})
 			for _, d := range first {
 				if d.Summary != "Host not usable" {
@@ -359,10 +399,13 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 	subnet := hostTarget{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5")}
 	const warning, failure = hostWarning, hostError
 	for name, tc := range map[string]struct {
-		mode   string
-		state  []hostTarget // nil for a create plan
-		config []hostTarget
-		want   map[int]int // by target index; a missing one is none
+		mode string
+		// modeLeftOut leaves the mode out of the configuration of an
+		// existing service, so a replacement has the stored HTTP mode too.
+		modeLeftOut bool
+		state       []hostTarget // nil for a create plan
+		config      []hostTarget
+		want        map[int]int // by target index; a missing one is none
 	}{
 		"new service, subnet without a host": {
 			mode: "http", config: []hostTarget{{id: "res1", targetType: "subnet"}}, want: map[int]int{0: failure},
@@ -381,9 +424,11 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 			config: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("")}}, want: map[int]int{0: failure},
 		},
 		// The stored type, but an HTTP service refuses this host for every
-		// type once direct_upstream is set.
+		// type once direct_upstream is set. With the mode configured, which
+		// ignore_changes may keep, a TCP subnet target could take it
+		// (Test_ReverseProxyService_replacePlansWithKeptActionOrMode).
 		"stored type, new direct_upstream and loopback host": {
-			mode: "http", state: []hostTarget{peer},
+			mode: "http", modeLeftOut: true, state: []hostTarget{peer},
 			config: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)}},
 			want:   map[int]int{0: failure},
 		},
@@ -447,7 +492,7 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 		// An unknown type is still checked for what every type of an HTTP
 		// service refuses.
 		"type unknown, direct_upstream and loopback host": {
-			mode: "http", state: []hostTarget{peer},
+			mode: "http", modeLeftOut: true, state: []hostTarget{peer},
 			config: []hostTarget{{id: "peer1", unknownType: true, host: hostOf("127.0.0.1"), direct: directOf(true)}},
 			want:   map[int]int{0: failure},
 		},
@@ -458,7 +503,11 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 			if tc.state != nil {
 				prior = p.service(tc.mode, true, tc.state...)
 			}
-			checkHostDiagnostics(t, p.plan(prior, p.service(tc.mode, false, tc.config...)), tc.want)
+			configMode := tc.mode
+			if tc.modeLeftOut {
+				configMode = ""
+			}
+			checkHostDiagnostics(t, p.plan(prior, p.service(configMode, false, tc.config...)), tc.want)
 		})
 	}
 }

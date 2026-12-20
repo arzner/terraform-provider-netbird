@@ -3045,6 +3045,187 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_ReplaceTriggeredIgnoredAccessAction: a replacement
+// through replace_triggered_by (as -replace) plans against the current
+// service first, with ignore_changes applied, and only then plans the new
+// service. A service whose target blocks /admin, with ignore_changes =
+// [targets[0].access_action], is replaced by one whose target inherits on a
+// path that is not a canonical prefix: the first plan sees the kept block on
+// the new path, which the server refuses, and only warns, since the action
+// is the current target's; the new service is valid and gets created.
+func Test_ReverseProxyService_ReplaceTriggeredIgnoredAccessAction(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(path, action string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[3]q
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = %[2]q
+  mode   = "http"
+
+  targets = [{
+    target_id     = %[4]q
+    target_type   = "peer"
+    port          = 8080
+    protocol      = "http"
+    path          = %[3]q
+    access_action = %[5]q
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [targets[0].access_action]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, domain, path, peerID, action)
+	}
+	onServer := func(path, action string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if len(svc.Targets) != 1 || svc.Targets[0].Path == nil || *svc.Targets[0].Path != path ||
+				svc.Targets[0].AccessAction == nil || string(*svc.Targets[0].AccessAction) != action {
+				return fmt.Errorf("expected one target at %s with %s on the server, found %+v", path, action, svc.Targets)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("/admin", "block"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.access_action", "block"),
+					onServer("/admin", "block"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// The trigger changes with the path, so the service is
+				// replaced.
+				Config: config("/legacy//api", "inherit"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testIDChanged(rNameFull, &firstID),
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.path", "/legacy//api"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.access_action", "inherit"),
+					testCheckGone(testClient().ReverseProxyServices.Get, &firstID),
+					onServer("/legacy//api", "inherit"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_ReplaceTriggeredIgnoredHTTPMode: the same first
+// plan of a replacement for a stored HTTP mode. An HTTP service with a peer
+// target and ignore_changes = [mode] is replaced by a TCP service with a
+// subnet target whose loopback host is a direct upstream: HTTP refuses that
+// host for every target type, TCP takes it for a subnet target. The first
+// plan, which sees the kept HTTP mode, only warns, and the TCP service gets
+// created with that host.
+func Test_ReverseProxyService_ReplaceTriggeredIgnoredHTTPMode(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(mode, port, targetID, targetType, protocol, extra string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[2]q
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = %[3]q
+  mode   = %[2]q
+  %[4]s
+
+  targets = [{
+    target_id   = %[5]q
+    target_type = %[6]q
+    port        = 8080
+    protocol    = %[7]q
+    %[8]s
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [mode]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, mode, domain, port, targetID, targetType, protocol, extra)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("http", "", peerID, "peer", "http", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "mode", "http"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// The trigger changes with the mode, so the service is replaced.
+				Config: config("tcp", "listen_port = 15447", e2eResourceSubnetID(), "subnet", "tcp",
+					`host = "127.0.0.1"
+    options = { direct_upstream = true }`),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testIDChanged(rNameFull, &firstID),
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "mode", "tcp"),
+					testCheckGone(testClient().ReverseProxyServices.Get, &firstID),
+					func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if svc.Mode == nil || *svc.Mode != "tcp" || len(svc.Targets) != 1 ||
+							string(svc.Targets[0].TargetType) != "subnet" || svc.Targets[0].Host == nil ||
+							*svc.Targets[0].Host != "127.0.0.1" {
+							return fmt.Errorf("expected a TCP service with a subnet target at 127.0.0.1, found mode %v targets %+v",
+								svc.Mode, svc.Targets)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace
