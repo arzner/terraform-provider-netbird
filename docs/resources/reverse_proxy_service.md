@@ -4,15 +4,32 @@ page_title: "netbird_reverse_proxy_service Resource - netbird"
 subcategory: ""
 description: |-
   Create and manage Reverse Proxy Services for the NetBird reverse proxy.
+  Keeping the secrets out of the state. auth.password_auth.password_wo, auth.pin_auth.pin_wo and auth.header_auths[*].value_wo are write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends them to NetBird but never stores them in the plan or the state, unlike password, pin and value, which are stored (sensitive only hides them from the output). Since the provider never sees the value again, it sends it on create, on an update while NetBird holds none to keep (the method or the header was not enabled), and on an update that changes its *_wo_version; otherwise the update leaves it out and NetBird keeps the one it has. Changing a write-only value alone plans nothing. Each header auth has its own value_wo_version, compared with the state's header auth of the same header name, as NetBird keeps values by header name: reordering the list sends nothing. A replacement creates the service anew and sends every write-only value from the configuration. Pass the secrets in variables declared with ephemeral = true (and sensitive = true): a variable that is only sensitive is stored in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version (any number, for example 1), and remove the stored attribute from ignore_changes if it is listed there: the next apply updates the service in place, sends the secret and removes the stored one from the state. A plan that keeps a stored secret in the state through ignore_changes while its write-only variant is set is refused. An import sets no secret and no version.
 ---
 
 # netbird_reverse_proxy_service (Resource)
 
 Create and manage Reverse Proxy Services for the NetBird reverse proxy.
 
+**Keeping the secrets out of the state.** `auth.password_auth.password_wo`, `auth.pin_auth.pin_wo` and `auth.header_auths[*].value_wo` are write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends them to NetBird but never stores them in the plan or the state, unlike `password`, `pin` and `value`, which are stored (sensitive only hides them from the output). Since the provider never sees the value again, it sends it on create, on an update while NetBird holds none to keep (the method or the header was not enabled), and on an update that changes its `*_wo_version`; otherwise the update leaves it out and NetBird keeps the one it has. Changing a write-only value alone plans nothing. Each header auth has its own `value_wo_version`, compared with the state's header auth of the same header name, as NetBird keeps values by header name: reordering the list sends nothing. A replacement creates the service anew and sends every write-only value from the configuration. Pass the secrets in variables declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version (any number, for example 1), and remove the stored attribute from `ignore_changes` if it is listed there: the next apply updates the service in place, sends the secret and removes the stored one from the state. A plan that keeps a stored secret in the state through `ignore_changes` while its write-only variant is set is refused. An import sets no secret and no version.
+
 ## Example Usage
 
 ```terraform
+# Ephemeral as well as sensitive: a variable that is only sensitive is stored
+# in a saved plan file; an ephemeral one is stored nowhere.
+variable "web_app_password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
+variable "web_app_api_key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
 data "netbird_reverse_proxy_domain" "free" {
   type = "free"
 }
@@ -38,10 +55,21 @@ resource "netbird_reverse_proxy_service" "web_app" {
   }]
 
   auth = {
+    # Write-only: sent to NetBird, never stored in the plan or the state.
+    # Change the version to send a new password; changing the password alone
+    # plans nothing.
     password_auth = {
-      enabled  = true
-      password = var.web_app_password
+      enabled             = true
+      password_wo         = var.web_app_password
+      password_wo_version = 1
     }
+    # Each header auth has its own version, matched by header name.
+    header_auths = [{
+      enabled          = true
+      header           = "X-API-Key"
+      value_wo         = var.web_app_api_key
+      value_wo_version = 1
+    }]
   }
 }
 
@@ -201,7 +229,12 @@ Required:
 
 - `enabled` (Boolean)
 - `header` (String) HTTP header name to check
-- `value` (String, Sensitive) Expected header value
+
+Optional:
+
+- `value` (String, Sensitive) Expected header value. Stored in the state; to keep it out, set `value_wo` instead. Set this or `value_wo`.
+- `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Expected header value, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create, on an update while NetBird holds none to keep for this header name (it was not enabled), and on an update that changes `value_wo_version`; otherwise an update keeps the one NetBird has for this header name. The versions go with the header names, so reordering the list sends nothing. A replacement creates the service anew and sends it from the configuration. Set this or `value`, not both. Must not be empty or blank.
+- `value_wo_version` (Number) Any number that you change to send `value_wo` again on the next apply; NetBird does not return the value, so the provider cannot see when it changes.
 
 
 <a id="nestedatt--auth--link_auth"></a>
@@ -221,7 +254,9 @@ Required:
 
 Optional:
 
-- `password` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
+- `password` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled. Stored in the state; to keep it out, set `password_wo` instead.
+- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Password, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create, on an update while NetBird holds none to keep (the method was not enabled), and on an update that changes `password_wo_version`; otherwise an update keeps the one NetBird has. A replacement creates the service anew and sends it from the configuration. Set this or `password`, not both. Must not be empty or blank.
+- `password_wo_version` (Number) Any number that you change to send `password_wo` again on the next apply; NetBird does not return the password, so the provider cannot see when it changes.
 
 
 <a id="nestedatt--auth--pin_auth"></a>
@@ -233,7 +268,9 @@ Required:
 
 Optional:
 
-- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
+- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled. Stored in the state; to keep it out, set `pin_wo` instead.
+- `pin_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) PIN, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create, on an update while NetBird holds none to keep (the method was not enabled), and on an update that changes `pin_wo_version`; otherwise an update keeps the one NetBird has. A replacement creates the service anew and sends it from the configuration. Set this or `pin`, not both. Must not be empty or blank.
+- `pin_wo_version` (Number) Any number that you change to send `pin_wo` again on the next apply; NetBird does not return the PIN, so the provider cannot see when it changes.
 
 
 

@@ -26,6 +26,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   close warns with its ID and the HTTP status only, a create that may have succeeded without a
   readable answer is cleaned up, or reported for a lookup by its configured name, and the setup
   key is reusable with `usage_limit` uses (default 1) (#67).
+- Write-only secrets on `netbird_reverse_proxy_service`: `auth.password_auth.password_wo`,
+  `auth.pin_auth.pin_wo` and `auth.header_auths[*].value_wo`, each with its `*_wo_version`, send
+  the secret to NetBird without storing it in the plan or the state (Terraform 1.11+, OpenTofu
+  1.11+). A secret is sent on create, on an update while NetBird holds none to keep (the method or
+  the header was not enabled), and on an update that changes its version; otherwise NetBird keeps
+  the one it has. A header auth's version is compared by header name, so reordering the list
+  sends nothing, and a replacement sends every secret from the configuration. `header_auths[*].value`
+  is now optional: set it or `value_wo`. A plan that keeps a stored secret through
+  `ignore_changes` while its write-only variant is set is refused, and a blank write-only secret
+  is refused at plan (#198).
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
