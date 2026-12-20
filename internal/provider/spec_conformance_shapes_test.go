@@ -294,6 +294,25 @@ func Test_specCheck_shapes(t *testing.T) {
 			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.MapAttribute{Optional: true, ElementType: types.MapType{ElemType: types.StringType}}}),
 		},
 		{
+			// The reference stands for a single value: an array of arrays of
+			// values, not of objects.
+			name:    "items of items behind a reference to a single value",
+			fixture: property("{type: array, items: {type: array, items: {$ref: '#/components/schemas/Text'}}}", text),
+			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.ListAttribute{Optional: true, ElementType: types.ListType{ElemType: types.StringType}}}),
+		},
+		{
+			name:    "map values of arrays behind a reference to a single value",
+			fixture: property("{type: object, additionalProperties: {type: array, items: {$ref: '#/components/schemas/Text'}}}", text),
+			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.MapAttribute{Optional: true, ElementType: types.ListType{ElemType: types.StringType}}}),
+		},
+		{
+			// One node, two shapes: a string with items.
+			name:    "items beside a single-value type",
+			fixture: property("{type: string, items: {type: string}}"),
+			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.ListAttribute{Optional: true, ElementType: types.StringType}}),
+			want:    "Request.x: cannot follow a shape from more than one source",
+		},
+		{
 			// {} allows any value, as true does: the two declarations are one.
 			name:    "values declared as true and again as an empty schema",
 			fixture: twice("{type: object, additionalProperties: true}", "{type: object, additionalProperties: {}}"),
@@ -408,9 +427,11 @@ func Test_specCheck_refTransparent(t *testing.T) {
 		"a list of maps of maps": rschema.ListAttribute{Optional: true, ElementType: types.MapType{ElemType: types.MapType{ElemType: types.StringType}}},
 	}
 	places := map[string]string{
-		"as the property": "%s",
-		"as items":        "{type: array, items: %s}",
-		"as map values":   "{type: object, additionalProperties: %s}",
+		"as the property":        "%s",
+		"as items":               "{type: array, items: %s}",
+		"as map values":          "{type: object, additionalProperties: %s}",
+		"as items of items":      "{type: array, items: {type: array, items: %s}}",
+		"as items of map values": "{type: object, additionalProperties: {type: array, items: %s}}",
 	}
 	// outcome is what a finding says, without the names that differ between
 	// the two spellings.

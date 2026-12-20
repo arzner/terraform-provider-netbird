@@ -689,10 +689,17 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		if err != nil {
 			return specProperty{}, fmt.Errorf("items: %w", err)
 		}
-		if item.array && (item.items != "" || item.inline != nil) {
+		if item.array {
 			// A collection of collections of objects: the comparison follows
-			// one level of items only.
-			return specProperty{}, cannotFollow("a collection of collections of objects")
+			// one level of items only. Whether the inner items are objects is
+			// read from what they resolve to, never from a $ref alone.
+			inner, err := s.shapeOf(item)
+			if err != nil {
+				return specProperty{}, fmt.Errorf("items: %w", err)
+			}
+			if inner.elem != nil && inner.elem.kind == shapeObject {
+				return specProperty{}, cannotFollow("a collection of collections of objects")
+			}
 		}
 		out.inline, out.array = item.inline, true
 		if !item.array {
@@ -777,11 +784,13 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 
 // ownConflict reports whether a node's own keywords give it two shapes: an
 // array (items or type array) and an object (members, values, or type
-// object). The other pairs are refused where they are read.
+// object), or a single-value type beside either. The other pairs are
+// refused where they are read.
 func (d schemaDoc) ownConflict() bool {
 	array := d.Items != nil || d.Type == "array"
 	object := len(d.Properties) > 0 || d.AdditionalProperties != nil || d.OpenMap || d.Type == "object"
-	return array && object
+	scalar := d.Type != "" && d.Type != "array" && d.Type != "object"
+	return array && object || scalar && (array || object)
 }
 
 // ownShape is what a schema node's own keywords say about its shape,
