@@ -6,6 +6,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -116,6 +118,7 @@ func (d *PeersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 				ElementType:         types.StringType,
 				Computed:            true,
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"ssh_enabled": schema.BoolAttribute{
 				MarkdownDescription: "Enable SSH to Peer",
@@ -184,6 +187,7 @@ func (d *PeersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 		},
 	}
