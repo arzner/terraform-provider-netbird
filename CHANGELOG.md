@@ -22,6 +22,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   sensitive and set only on create; an import takes `expires_in` from the token's timestamps
   (#70; upstream
   [#297](https://github.com/netbirdio/terraform-provider-netbird/pull/297) by tioan).
+- `netbird_user_invite`: invite links for new local users of NetBird's embedded identity provider
+  (`/api/users/invites`; it needs local authentication enabled, otherwise NetBird refuses invites
+  with HTTP 412). `email`, `name`, `role` (any role but `owner`) and `auto_groups` replace the
+  invite when changed, since NetBird has no update for it; a new `expires_in` (3600 to
+  2147483647 seconds) regenerates it in place with a new `invite_token` (sensitive, returned only
+  on create and regenerate, so an import cannot recover it, and null after a regeneration outside
+  Terraform) and `expires_at`. Accepting the invite deletes it on the server; while a user with its
+  email exists, the resource stays with `accepted = true` instead of being created again, and a new
+  `name`, `role` or `auto_groups` for that email (compared case-insensitively, as NetBird does), or
+  an email known only at apply, is refused at plan (#71).
 - `netbird_agent_network_budget_rule` resource and data source: account-level Agent Network budget
   rules, token and USD caps bound to groups and users that apply across all Agent Network
   policies, the lowest cap winning; with no targets a rule applies to every caller. A per-user cap

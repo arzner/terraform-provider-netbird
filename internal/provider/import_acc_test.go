@@ -110,6 +110,21 @@ resource "netbird_reverse_proxy_token" "%[1]s" {
 }`, n),
 		},
 		{
+			// An invite is read from the list; an import knows no email, so
+			// no user can make it count as accepted.
+			name:    "user_invite that does not exist",
+			address: "netbird_user_invite." + n,
+			id:      "nosuchinvite",
+			want:    gone,
+			config: fmt.Sprintf(`
+resource "netbird_user_invite" "%[1]s" {
+  email       = "%[1]s@example.com"
+  name        = "%[1]s"
+  role        = "user"
+  auto_groups = []
+}`, n),
+		},
+		{
 			name:    "dns_zone that does not exist",
 			address: "netbird_dns_zone." + n,
 			id:      "nosuchzone",

@@ -42,6 +42,7 @@ func Test_deleteNotFound(t *testing.T) {
 		"netbird_setup_key":             "/api/setup-keys/id",
 		"netbird_token":                 "/api/users/user_id/tokens/id",
 		"netbird_user":                  "/api/users/id",
+		"netbird_user_invite":           "/api/users/invites/id",
 	}
 	for name, tc := range map[string]struct {
 		deleteStatus int
