@@ -301,7 +301,56 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "one", "false", "1"}, [4]string{"r1", "two", "true", "1"})
 			},
-			want: []string{"rules[0].enabled"}},
+			want: []string{"rules"}},
+		// Maps compare key by key: the server holds the planned x and the
+		// prior y, which the write loses nothing of.
+		"map, each key prior or planned": {
+			prior:  func(m *testLeafModel) { m.Extra = testMap("x", "1", "y", "1") },
+			plan:   func(m *testLeafModel) { m.Extra = testMap("x", "2", "y", "2") },
+			config: func(m *testLeafModel) { m.Extra = testMap("x", "2", "y", "2") },
+			live:   func(m *testLeafModel) { m.Extra = testMap("x", "2", "y", "1") }},
+		"map, a key at a third value": {
+			prior:  func(m *testLeafModel) { m.Extra = testMap("x", "1", "y", "1") },
+			plan:   func(m *testLeafModel) { m.Extra = testMap("x", "2", "y", "2") },
+			config: func(m *testLeafModel) { m.Extra = testMap("x", "2", "y", "2") },
+			live:   func(m *testLeafModel) { m.Extra = testMap("x", "3", "y", "1") },
+			want:   []string{"extra"}},
+		"rule id in another form, nothing changed": {
+			prior: func(m *testLeafModel) { m.Rules = testRules([4]string{"caf\u00e9", "one", "true", "1"}) },
+			plan:  func(m *testLeafModel) { m.Rules = testRules([4]string{"caf\u00e9", "one", "true", "1"}) },
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "one", "true", "0"})
+			},
+			live: func(m *testLeafModel) { m.Rules = testRules([4]string{"cafe\u0301", "one", "true", "1"}) }},
+		// With ids shared, the list is compared whole, as a multiset: the
+		// planned elements, read back in another order, are no change.
+		"duplicate ids, planned list applied in another order": {
+			prior: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "b", "true", "1"})
+			},
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "b", "false", "1"}, [4]string{"r1", "a", "true", "1"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "b", "false", "0"}, [4]string{"", "a", "true", "0"})
+			},
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "a", "true", "7"}, [4]string{"r1", "b", "false", "7"})
+			}},
+		"duplicate ids, a third list": {
+			prior: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "a", "true", "1"}, [4]string{"r1", "b", "true", "1"})
+			},
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "b", "false", "1"}, [4]string{"r1", "a", "true", "1"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "b", "false", "0"}, [4]string{"", "a", "true", "0"})
+			},
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "a", "false", "1"}, [4]string{"r1", "b", "true", "1"})
+			},
+			want: []string{"rules"}},
 		"rules listed in another order by the server": {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r2", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})
@@ -408,5 +457,30 @@ func Test_changedAfterPlanText_hints(t *testing.T) {
 		if got := strings.Contains(text, "NetBird moved the peer's address"); got != tc.moved {
 			t.Errorf("%v: expected the address hint %v, found %s", tc.lines, tc.moved, text)
 		}
+	}
+}
+
+func testMap(kv ...string) types.Map {
+	elems := map[string]attr.Value{}
+	for i := 0; i+1 < len(kv); i += 2 {
+		elems[kv[i]] = types.StringValue(kv[i+1])
+	}
+	return types.MapValueMust(types.StringType, elems)
+}
+
+// Test_changedAfterPlan_ambiguous: two entries that differ only in Unicode
+// form cannot be compared one to one, so the update is refused instead of
+// merging them.
+func Test_changedAfterPlan_ambiguous(t *testing.T) {
+	ctx := context.Background()
+	prior, live := testLeafBase(), testLeafBase()
+	live.Extra = testMap("caf\u00e9", "1", "cafe\u0301", "2")
+	_, diags := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, prior)),
+		tfsdk.Config(testLeafState(t, prior)), testLeafState(t, live), changedAfterPlanOptions{})
+	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "differ only in Unicode form") {
+		t.Fatalf("expected the ambiguity refused, found %v", diags)
+	}
+	if strings.Contains(diags.Errors()[0].Detail(), "caf") {
+		t.Errorf("the keys must not be shown: %v", diags)
 	}
 }

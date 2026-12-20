@@ -164,10 +164,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   made from nor the planned one ("... changed after the plan"; run plan again). That holds for
   values the plan keeps and for ones it changes: a plan from A to B stops when the server holds C
   by then, and applies when it holds A or B. Nested values are compared value by value (a
-  nameserver's port, a policy rule's `enabled`), list elements by their ID where it is unique,
-  strings everywhere after Unicode normalization, numbers at the precision the attribute holds,
-  and a null value is a baseline like any other; the error names the changed attributes (a map as
-  a whole), never their values or keys. This covers `netbird_account_settings` (all settings, not
+  nameserver's port, a policy rule's `enabled`, a map key by key), list elements by their ID where
+  it is unique and as a multiset where IDs repeat, strings everywhere (map keys and list elements
+  too) after Unicode normalization, numbers at the precision the attribute holds, and a null value
+  is a baseline like any other. Two entries that differ only in Unicode form cannot be told apart
+  and stop the update. The error names the changed attributes (a map as a whole), never their
+  values or keys. This covers `netbird_account_settings` (all settings, not
   only `pq_mlkem_mode`), the `netbird_agent_network_*` resources, `netbird_dns_record`,
   `netbird_dns_settings`, `netbird_dns_zone`, `netbird_group`, `netbird_identity_provider`,
   `netbird_nameserver_group`, `netbird_network`, `netbird_network_resource`,

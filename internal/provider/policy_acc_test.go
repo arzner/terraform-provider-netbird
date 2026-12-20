@@ -1029,7 +1029,7 @@ resource "terraform_data" "source" {
 						}},
 					},
 				},
-				ExpectError: regexp.MustCompile(`authorized_groups\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`rule\[0\]\.authorized_groups`),
 			},
 			{
 				// The server keeps the map only for netbird-ssh: a rule that

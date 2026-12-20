@@ -443,6 +443,7 @@ func Test_user_updateRefusesResolvedRename(t *testing.T) {
 		values["email"] = tftypes.NewValue(tftypes.String, "")
 		values["role"] = tftypes.NewValue(tftypes.String, "user")
 		values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+		values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
 		values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
 		return tftypes.NewValue(typ, values)
 	}
@@ -537,6 +538,18 @@ func Test_staleUserPlan(t *testing.T) {
 		"partly ignored list in another order": {user("user", groups("a", "b", "d")), user("user", groups("a", "b", "c")), user("user", groups("x", "b", "c")), true,
 			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
 				Role: types.StringValue("user"), AutoGroups: groups("b", "a", "d"), IsBlocked: types.BoolValue(false)}},
+		// An imported name in decomposed form, configured composed, with a
+		// role change: the same name, no reason to stop.
+		"name in another Unicode form, role changed": {
+			UserModel{Name: types.StringValue("cafe\u0301"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("auditor"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)},
+			UserModel{Name: types.StringValue("cafe\u0301"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)},
+			UserModel{Name: types.StringValue("caf\u00e9"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)},
+			false,
+			&UserModel{Name: types.StringValue("caf\u00e9"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("auditor"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)}},
 		// The server already holds the planned groups: nothing is lost.
 		"server already holds the plan": {user("user", groups("a", "c")), user("user", groups("a", "b")), user("user", groups("a", "c")), false,
 			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),

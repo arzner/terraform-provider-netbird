@@ -158,13 +158,19 @@ existing configurations is released as a new minor version (0.x) or, from
 ### Changes made outside Terraform
 
 Manage an object either with Terraform or by hand, not both. An in-place
-update reads the object before it writes, and when a setting that the plan
-keeps (shows unchanged, or plans from the state because the configuration
-leaves it out) changed on the server after the plan was made, it stops with
+update reads the object before it writes, and when a value on the server is
+neither the one the plan was made from nor the planned one, it stops with
 "... changed after the plan" before it writes anything and asks for a new
-plan, instead of reverting the change without having shown it or ending with
-a result that contradicts the plan. A setting the plan changes gets the
-planned value, as the plan shows. This applies to the updates of
+plan, instead of discarding that change without having shown it or ending
+with a result that contradicts the plan. That holds for values the plan
+keeps and for ones it changes: a plan from A to B applies when the server
+holds A or B, and stops when it holds C. Nested values are compared one by
+one (a map key by key, list elements by their ID where it is unique), names
+in any Unicode normalization form are the same name, and the error names
+the changed attributes, never their values or map keys. The change can come
+from another resource in the same apply: a new network range moves the
+account's peers, so a peer whose address the same apply sets stops, and the
+next plan and apply set it. This applies to the updates of
 `netbird_account_settings`, the `netbird_agent_network_*` resources,
 `netbird_dns_record`, `netbird_dns_settings`, `netbird_dns_zone`,
 `netbird_group`, `netbird_identity_provider`, `netbird_nameserver_group`,

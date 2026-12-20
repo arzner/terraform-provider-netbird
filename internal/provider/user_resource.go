@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -776,60 +777,43 @@ func findUser(ctx context.Context, client *netbird.Client, id string) (*api.User
 	return nil, providerErrorf("user %s not found", id)
 }
 
-// staleUserPlan reports an attribute the plan shows unchanged that changed on
-// the server after the plan was made: sending the planned value would revert
-// a change the plan never showed, and keeping the server's would contradict
-// the plan. A new plan shows the change. That holds for an attribute the plan
-// changes too, when the server holds a third value by then; a server that
-// already holds the planned value loses nothing to the write.
+// staleUserPlan runs the shared changed-after-plan guard on a user: an
+// attribute whose live value is neither the one the plan was made from nor
+// the planned one stops the update before it writes. A value the server did
+// not report (a block flag, #112) is not known to have changed.
 func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) diag.Diagnostics {
-	var d diag.Diagnostics
-	same := func(a, b attr.Value) bool {
-		if la, ok := a.(types.List); ok {
-			if lb, ok := b.(types.List); ok {
-				return sameStringSet(ctx, la, lb)
-			}
+	var sch resource.SchemaResponse
+	(&User{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	var diags diag.Diagnostics
+	priorState := tfsdk.State{Schema: sch.Schema}
+	liveState := tfsdk.State{Schema: sch.Schema}
+	planned := tfsdk.Plan{Schema: sch.Schema}
+	configured := tfsdk.Plan{Schema: sch.Schema}
+	for _, set := range []struct {
+		m   UserModel
+		set func(context.Context, any) diag.Diagnostics
+	}{{state, priorState.Set}, {current, liveState.Set}, {plan, planned.Set}, {config, configured.Set}} {
+		m := set.m
+		if len(m.Permissions.AttributeTypes(ctx)) == 0 {
+			m.Permissions = types.ObjectNull(userPermissionsAttrTypes)
 		}
-		return a.Equal(b)
-	}
-	for _, f := range []struct {
-		name                         string
-		plan, config, state, current attr.Value
-	}{
-		{"name", plan.Name, config.Name, state.Name, current.Name},
-		{"email", plan.Email, config.Email, state.Email, current.Email},
-		{"is_service_user", plan.IsServiceUser, config.IsServiceUser, state.IsServiceUser, current.IsServiceUser},
-		{"role", plan.Role, config.Role, state.Role, current.Role},
-		{"auto_groups", plan.AutoGroups, config.AutoGroups, state.AutoGroups, current.AutoGroups},
-		{"is_blocked", plan.IsBlocked, config.IsBlocked, state.IsBlocked, current.IsBlocked},
-	} {
-		// A value the server did not report (a block flag, #112) is not
-		// known to have changed.
-		// The configured value is compared in order: ignore_changes keeps
-		// list elements by index. A server that already holds the planned
-		// value loses nothing to the write.
-		// A value the plan changes is checked too: the server holding a
-		// third value would lose it to the write.
-		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || same(f.state, f.current) || same(f.plan, f.current) {
-			continue
+		if m.AutoGroups.ElementType(ctx) == nil {
+			m.AutoGroups = types.ListNull(types.StringType)
 		}
-		d.AddAttributeError(path.Root(f.name), "User changed after the plan",
-			"This user's "+f.name+" changed on the server after the plan was made, so nothing was written. Run plan again to see the change.")
+		diags.Append(set.set(ctx, m)...)
 	}
-	return d
+	if diags.HasError() {
+		return diags
+	}
+	stale, d := changedAfterPlan(ctx, priorState, planned, tfsdk.Config{Schema: sch.Schema, Raw: configured.Raw}, liveState, userChangedAfterPlanOptions)
+	diags.Append(d...)
+	if len(stale) > 0 {
+		diags.AddError(changedAfterPlanSummary("user"), changedAfterPlanDetail("user", stale))
+	}
+	return diags
 }
 
-// sameStringSet reports whether two known string lists hold the same
-// elements, in any order.
-func sameStringSet(ctx context.Context, a, b types.List) bool {
-	if a.IsNull() || a.IsUnknown() || b.IsNull() || b.IsUnknown() {
-		return a.Equal(b)
-	}
-	var as, bs []string
-	if a.ElementsAs(ctx, &as, false).HasError() || b.ElementsAs(ctx, &bs, false).HasError() {
-		return false
-	}
-	slices.Sort(as)
-	slices.Sort(bs)
-	return slices.Equal(as, bs)
-}
+// userChangedAfterPlanOptions declares what only a user has: NetBird reports
+// no block flag for a user an external identity provider does not return
+// (#112), so a null one is not a change.
+var userChangedAfterPlanOptions = changedAfterPlanOptions{unreported: []string{"is_blocked"}}

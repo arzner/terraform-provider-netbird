@@ -43,6 +43,9 @@ type changedAfterPlanOptions struct {
 	// skip names top-level attributes the resource leaves out of the
 	// comparison.
 	skip []string
+	// unreported names top-level attributes the server may leave out of
+	// its answer: a null live value there is not a change.
+	unreported []string
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -80,6 +83,23 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 		if diags.HasError() {
 			return nil, diags
 		}
+		// Everything below compares canonical values only.
+		var ambiguous []string
+		before, ambiguous = canonical(ctx, p, before, ambiguous)
+		planned, ambiguous = canonical(ctx, p, planned, ambiguous)
+		configured, ambiguous = canonical(ctx, p, configured, ambiguous)
+		now, ambiguous = canonical(ctx, p, now, ambiguous)
+		if len(ambiguous) > 0 {
+			slices.Sort(ambiguous)
+			diags.AddError("Cannot compare with the plan",
+				"Cannot compare "+strings.Join(slices.Compact(ambiguous), ", ")+" with the plan: two entries differ only in "+
+					"Unicode form, so they cannot be told apart as the provider compares names. Nothing was changed. Give the "+
+					"entries names that differ in more than their Unicode form.")
+			return nil, diags
+		}
+		if isNullOrMissing(now) && slices.Contains(opts.unreported, name) {
+			continue
+		}
 		w.walk(p, before, planned, configured, now)
 	}
 	sort.Slice(w.stale, func(i, j int) bool { return w.stale[i].path < w.stale[j].path })
@@ -98,6 +118,11 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 		return
 	}
 	switch v := firstValue(planned, before, now).(type) {
+	case types.Map:
+		if w.mapChanged(before, planned, now) {
+			w.stale = append(w.stale, staleAttribute{path: p.String()})
+		}
+		return
 	case types.Object:
 		for name := range v.AttributeTypes(w.ctx) {
 			w.walk(p.AtName(name), member(before, name), member(planned, name), member(configured, name), member(now, name))
@@ -124,8 +149,16 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 // or where they are found.
 func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, planned, configured, now attr.Value) {
 	_, keyed := et.AttrTypes["id"]
-	// An id names an element only where no two elements share it.
-	keyed = keyed && uniqueIDs(before) && uniqueIDs(planned) && uniqueIDs(now)
+	if keyed && (!uniqueIDs(before) || !uniqueIDs(planned) || !uniqueIDs(now)) {
+		// Shared ids name no element, and the read may list the elements
+		// in another order: the list is compared whole, as a multiset.
+		settable := w.settableMembers(p, et)
+		same := func(a, b attr.Value) bool { return sameObjectElements(w.ctx, elements(a), elements(b), settable) }
+		if planned != nil && !planned.IsUnknown() && !same(now, before) && !same(now, planned) {
+			w.stale = append(w.stale, staleAttribute{path: p.String()})
+		}
+		return
+	}
 	type slot struct {
 		index                            int
 		before, planned, configured, now attr.Value
@@ -140,12 +173,6 @@ func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, pl
 			order = append(order, key)
 		}
 		return s
-	}
-	elements := func(v attr.Value) []attr.Value {
-		if l, ok := v.(types.List); ok {
-			return l.Elements()
-		}
-		return nil
 	}
 	key := func(e attr.Value, i int) (string, bool) {
 		if !keyed {
@@ -195,6 +222,164 @@ func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, pl
 		}
 		w.walk(p.AtListIndex(s.index), s.before, s.planned, configuredElem, s.now)
 	}
+}
+
+// elements returns the elements of a list, none for anything else.
+func elements(v attr.Value) []attr.Value {
+	if l, ok := v.(types.List); ok {
+		return l.Elements()
+	}
+	return nil
+}
+
+// mapChanged compares a map key by key: each key, absent counting as a value,
+// must hold the prior or the planned value; a planned value that is unknown
+// is the server's.
+func (w *leafWalker) mapChanged(before, planned, now attr.Value) bool {
+	entries := func(v attr.Value) map[string]attr.Value {
+		if m, ok := v.(types.Map); ok && !m.IsNull() && !m.IsUnknown() {
+			return m.Elements()
+		}
+		return map[string]attr.Value{}
+	}
+	b, pl, n := entries(before), entries(planned), entries(now)
+	keys := map[string]bool{}
+	for _, m := range []map[string]attr.Value{b, pl, n} {
+		for k := range m {
+			keys[k] = true
+		}
+	}
+	for k := range keys {
+		if isStale(w.ctx, b[k], pl[k], nil, n[k]) {
+			return true
+		}
+	}
+	return false
+}
+
+// settableMembers names the members of a list's element object the
+// configuration can set; computed-only ones are the server's.
+func (w *leafWalker) settableMembers(p path.Path, et types.ObjectType) []string {
+	var names []string
+	for name := range et.AttrTypes {
+		a, d := w.schema.Schema.AttributeAtPath(w.ctx, p.AtListIndex(0).AtName(name))
+		if d.HasError() || a.IsRequired() || a.IsOptional() {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// sameObjectElements reports whether two lists of objects hold the same elements in
+// any order, comparing the settable members; an unknown member matches any
+// value.
+func sameObjectElements(ctx context.Context, a, b []attr.Value, settable []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	same := func(x, y attr.Value) bool {
+		for _, name := range settable {
+			mx, my := member(x, name), member(y, name)
+			if mx != nil && mx.IsUnknown() || my != nil && my.IsUnknown() {
+				continue
+			}
+			if !sameValue(ctx, mx, my) {
+				return false
+			}
+		}
+		return true
+	}
+	used := make([]bool, len(b))
+	for _, x := range a {
+		found := false
+		for j, y := range b {
+			if !used[j] && same(x, y) {
+				used[j], found = true, true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// canonical returns v in the form the guard compares: every string, also in
+// lists, sets and maps and as a map key, in NFC. Two entries that the
+// normalization would merge (two map keys, two set elements, two list
+// elements with ids in different forms) are reported in ambiguous by path
+// and kept apart.
+func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []string) (attr.Value, []string) {
+	if v == nil || v.IsNull() || v.IsUnknown() {
+		return v, ambiguous
+	}
+	switch tv := v.(type) {
+	case types.String:
+		return types.StringValue(norm.NFC.String(tv.ValueString())), ambiguous
+	case types.Object:
+		attrs := map[string]attr.Value{}
+		for name, a := range tv.Attributes() {
+			attrs[name], ambiguous = canonical(ctx, p.AtName(name), a, ambiguous)
+		}
+		obj, d := types.ObjectValue(tv.AttributeTypes(ctx), attrs)
+		if d.HasError() {
+			return v, ambiguous
+		}
+		return obj, ambiguous
+	case types.List:
+		elems := make([]attr.Value, 0, len(tv.Elements()))
+		ids := map[string]string{}
+		for _, e := range tv.Elements() {
+			if id, ok := member(e, "id").(types.String); ok && !id.IsNull() && !id.IsUnknown() {
+				c := norm.NFC.String(id.ValueString())
+				if raw, seen := ids[c]; seen && raw != id.ValueString() {
+					ambiguous = append(ambiguous, p.String())
+				}
+				ids[c] = id.ValueString()
+			}
+			var ce attr.Value
+			ce, ambiguous = canonical(ctx, p, e, ambiguous)
+			elems = append(elems, ce)
+		}
+		l, d := types.ListValue(tv.ElementType(ctx), elems)
+		if d.HasError() {
+			return v, ambiguous
+		}
+		return l, ambiguous
+	case types.Set:
+		elems := make([]attr.Value, 0, len(tv.Elements()))
+		for _, e := range tv.Elements() {
+			var ce attr.Value
+			ce, ambiguous = canonical(ctx, p, e, ambiguous)
+			for _, prev := range elems {
+				if prev.Equal(ce) {
+					ambiguous = append(ambiguous, p.String())
+				}
+			}
+			elems = append(elems, ce)
+		}
+		set, d := types.SetValue(tv.ElementType(ctx), elems)
+		if d.HasError() {
+			return v, ambiguous
+		}
+		return set, ambiguous
+	case types.Map:
+		elems := map[string]attr.Value{}
+		for k, e := range tv.Elements() {
+			c := norm.NFC.String(k)
+			if _, seen := elems[c]; seen {
+				ambiguous = append(ambiguous, p.String())
+			}
+			elems[c], ambiguous = canonical(ctx, p, e, ambiguous)
+		}
+		m, d := types.MapValue(tv.ElementType(ctx), elems)
+		if d.HasError() {
+			return v, ambiguous
+		}
+		return m, ambiguous
+	}
+	return v, ambiguous
 }
 
 // uniqueIDs reports whether no two elements of a list of objects share a

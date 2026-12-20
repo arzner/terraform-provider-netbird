@@ -1091,11 +1091,10 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 		// keepLiveAuthorizedGroups sends it as the server has it.
 		liveModel := prior
 		resp.Diagnostics.Append(policyAPIToTerraform(ctx, live, &liveModel)...)
-		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "policy", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
-			return
-		}
-		resp.Diagnostics.Append(checkDroppedAuthorizedGroups(data, prior, liveModel)...)
-		if resp.Diagnostics.HasError() {
+		guardReq := req
+		guardReq.Plan, d = policyPlanAsSent(ctx, req.Plan, data)
+		resp.Diagnostics.Append(d...)
+		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
 			return
 		}
 		resp.Diagnostics.Append(keepLiveAuthorizedGroups(netbirdSSHRules(rules), rules, data, prior, live)...)
@@ -1190,30 +1189,46 @@ func liveRuleByID(live *api.Policy, id types.String) *api.PolicyRule {
 	return nil
 }
 
-// checkDroppedAuthorizedGroups is the one special case of authorized_groups:
-// a map the plan leaves unknown is the server's, which the guard does not
-// compare, but on a rule the update sends with another protocol than
-// netbird-ssh the request drops it. A map the server holds that differs from
-// the stored one would then be lost without the plan having shown it, so the
-// update stops. live is the policy as Read maps it from the prior state.
-func checkDroppedAuthorizedGroups(plan, prior, live PolicyModel) diag.Diagnostics {
+// policyPlanAsSent is the plan as the update sends it, for the guard: an
+// authorized_groups map the plan leaves unknown on a rule sent with another
+// protocol than netbird-ssh is dropped by the request, so it is planned null;
+// the server holding no map then loses nothing. On a netbird-ssh rule an
+// unknown map is sent as the server has it (keepLiveAuthorizedGroups), and
+// stays unknown.
+func policyPlanAsSent(ctx context.Context, plan tfsdk.Plan, data PolicyModel) (tfsdk.Plan, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	n := min(len(plan.Rules.Elements()), len(prior.Rules.Elements()), len(live.Rules.Elements()))
-	for i := range n {
-		planned := listElementObject(plan.Rules, i).Attributes()
-		groups, _ := planned["authorized_groups"].(types.Map)
-		protocol, _ := planned["protocol"].(types.String)
-		if !groups.IsUnknown() || protocol.ValueString() == string(api.PolicyRuleProtocolNetbirdSsh) {
+	if data.Rules.IsNull() || data.Rules.IsUnknown() {
+		return plan, diags
+	}
+	rules := slices.Clone(data.Rules.Elements())
+	changed := false
+	for i, r := range rules {
+		rule, ok := r.(types.Object)
+		if !ok || rule.IsNull() || rule.IsUnknown() {
 			continue
 		}
-		before := listElementObject(prior.Rules, i).Attributes()["authorized_groups"]
-		now := listElementObject(live.Rules, i).Attributes()["authorized_groups"]
-		if !sameValue(context.Background(), before, now) {
-			diags.AddAttributeError(path.Root("rule").AtListIndex(i).AtName("authorized_groups"), "Policy rule changed after the plan",
-				"The rule's authorized_groups changed on the server after this plan was made, and the update, which sends the rule with another protocol than netbird-ssh, would drop it. Nothing was changed. Run plan again.")
+		attrs := rule.Attributes()
+		groups, _ := attrs["authorized_groups"].(types.Map)
+		protocol, _ := attrs["protocol"].(types.String)
+		if !groups.IsUnknown() || protocol.IsUnknown() || protocol.ValueString() == string(api.PolicyRuleProtocolNetbirdSsh) {
+			continue
 		}
+		attrs = maps.Clone(attrs)
+		attrs["authorized_groups"] = types.MapNull(groups.ElementType(ctx))
+		obj, d := types.ObjectValue(rule.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		rules[i], changed = obj, true
 	}
-	return diags
+	if !changed || diags.HasError() {
+		return plan, diags
+	}
+	list, d := types.ListValue(data.Rules.ElementType(ctx), rules)
+	diags.Append(d...)
+	sent := data
+	sent.Rules = list
+	out := tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}
+	diags.Append(out.Set(ctx, sent)...)
+	return out, diags
 }
 
 // keepLiveAuthorizedGroups checks the listed rules against the live ones
