@@ -10,6 +10,9 @@ it is based on.
 
 ### Changed
 
+- Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
+  against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
+  the provider is unchanged.
 - `netbird_reverse_proxy_service`: the `targets` docs name a known limitation. A target that is
   a whole object not known yet, such as `targets = [var.target]` during `terraform validate`,
   fails validation with "Missing Configuration for Required Attribute" for `target_id`,
