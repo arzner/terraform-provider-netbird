@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -32,7 +34,9 @@ func Test_ReverseProxyToken_Create(t *testing.T) {
 				Config: testReverseProxyTokenResource(rName, rName, "expires_in = 86400"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
-					resource.TestCheckResourceAttrSet(rNameFull, "token"),
+					// nbx_ and 36 characters (types.ProxyTokenPrefix and
+					// ProxyTokenLength, v0.85.2): the plaintext from create.
+					resource.TestMatchResourceAttr(rNameFull, "token", regexp.MustCompile(`^nbx_.{36}$`)),
 					resource.TestCheckResourceAttrSet(rNameFull, "created_at"),
 					resource.TestCheckResourceAttrSet(rNameFull, "expires_at"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
@@ -59,6 +63,26 @@ func Test_ReverseProxyToken_Create(t *testing.T) {
 				ImportStateVerify: true,
 				// The API returns the plaintext token only from create.
 				ImportStateVerifyIgnore: []string{"token"},
+			},
+			{
+				// Imported, expires_in comes from the two timestamps, so the
+				// configuration that created the token plans no change.
+				Config:          testReverseProxyTokenResource(rName, rName, "expires_in = 86400"),
+				ResourceName:    rNameFull,
+				ImportState:     true,
+				ImportStateKind: resource.ImportBlockWithID,
+			},
+			{
+				// A configuration that leaves expires_in out asks for a token
+				// that never expires, which this one is not: it is replaced.
+				Config:             testReverseProxyTokenResource(rName, rName, ""),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStateKind:    resource.ImportBlockWithID,
+				ExpectNonEmptyPlan: true,
+				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionReplace),
+				}},
 			},
 		},
 	})
@@ -102,6 +126,44 @@ func Test_ReverseProxyToken_NeverExpires(t *testing.T) {
 	})
 }
 
+// Test_ReverseProxyToken_RejectsLongName: the server limits the name to 255
+// bytes (handler.go, v0.85.2), so a name of 255 bytes is created and one of
+// 256 bytes is refused at plan time, also when it is 128 characters long.
+func Test_ReverseProxyToken_RejectsLongName(t *testing.T) {
+	testE2E(t)
+	rName := "pt" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_reverse_proxy_token." + rName
+	longest := rName + strings.Repeat("x", 255-len(rName))
+	var createdID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckReverseProxyTokenRevoked(&createdID),
+		Steps: []resource.TestStep{
+			{
+				Config:      testReverseProxyTokenResource(rName, strings.Repeat("\u00e9", 128), ""),
+				ExpectError: regexp.MustCompile(`(?s)name.*255`),
+			},
+			{
+				Config: testReverseProxyTokenResource(rName, longest, ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					func(*terraform.State) error {
+						token, err := testReverseProxyToken(createdID)
+						if err != nil {
+							return err
+						}
+						if token.Name != longest {
+							return fmt.Errorf("name on the server: expected %d bytes, found %q", len(longest), token.Name)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
 func Test_ReverseProxyToken_RejectsInvalidLifetime(t *testing.T) {
 	testE2E(t)
 	rName := "pt" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -136,6 +198,33 @@ func testReverseProxyToken(id string) (*api.ProxyToken, error) {
 		return nil, fmt.Errorf("reverse proxy token %s is not among the %d listed tokens", id, len(tokens))
 	}
 	return &tokens[idx], nil
+}
+
+// testReverseProxyTokenReplaced checks a replacement on the server: the token
+// in state is active, and every other token named like the old one is revoked.
+func testReverseProxyTokenReplaced(address, oldName string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		id := s.RootModule().Resources[address].Primary.Attributes["id"]
+		tokens, err := testClient().ReverseProxyTokens.List(context.Background())
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, t := range tokens {
+			switch {
+			case t.Id == id && t.Revoked:
+				return fmt.Errorf("the replacement token %s is revoked", id)
+			case t.Id == id:
+				found = true
+			case t.Name == oldName && !t.Revoked:
+				return fmt.Errorf("the replaced token %s is still active", t.Id)
+			}
+		}
+		if !found {
+			return fmt.Errorf("the replacement token %s is not listed", id)
+		}
+		return nil
+	}
 }
 
 // testCheckReverseProxyTokenRevoked checks the destroy on the server. The API

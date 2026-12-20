@@ -99,6 +99,17 @@ resource "netbird_token" "%[1]s" {
 
 		// Well-formed IDs that name nothing. These do reach the server.
 		{
+			// The API has no lookup by ID: Read finds the token in the list.
+			name:    "reverse_proxy_token that does not exist",
+			address: "netbird_reverse_proxy_token." + n,
+			id:      "nosuchtoken",
+			want:    gone,
+			config: fmt.Sprintf(`
+resource "netbird_reverse_proxy_token" "%[1]s" {
+  name = "%[1]s"
+}`, n),
+		},
+		{
 			name:    "dns_zone that does not exist",
 			address: "netbird_dns_zone." + n,
 			id:      "nosuchzone",

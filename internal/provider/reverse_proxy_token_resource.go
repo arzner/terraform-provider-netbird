@@ -57,7 +57,9 @@ func (r *ReverseProxyToken) Schema(ctx context.Context, req resource.SchemaReque
 
 The management API has no way to change a token, so every change replaces it, and destroying the resource revokes the token. A revoked token stays in the API's list with ` + "`revoked`" + ` set; this resource treats it as gone and plans a new one. Revoking a token disconnects every proxy that authenticated with it. ` + "`create_before_destroy`" + ` only orders the two steps within one apply: the old token is revoked in the same apply that creates the new one, so the proxies stay disconnected until the new token reaches them by a separate rollout.
 
-An expired token stays in state, as with ` + "`netbird_token`" + `; Terraform plans no replacement when it expires, so rotate it before ` + "`expires_at`" + `, for example by changing ` + "`name`" + ` or with ` + "`replace_triggered_by`" + `.`,
+An expired token stays in state, as with ` + "`netbird_token`" + `; Terraform plans no replacement when it expires, so rotate it before ` + "`expires_at`" + `, for example by changing ` + "`name`" + ` or with ` + "`replace_triggered_by`" + `.
+
+An import takes ` + "`expires_in`" + ` from the token's creation and expiry times; ` + "`token`" + ` stays unset, since the API returns it only on create. A configuration whose ` + "`expires_in`" + ` differs from the imported token's, or leaves it out for a token that expires, plans a replacement.`,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -67,7 +69,7 @@ An expired token stays in state, as with ` + "`netbird_token`" + `; Terraform pl
 			},
 			"name": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Token name, at most 255 characters",
+				MarkdownDescription: "Token name, at most 255 bytes",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.LengthBetween(1, 255)},
 			},

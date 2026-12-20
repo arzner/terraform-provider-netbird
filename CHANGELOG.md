@@ -16,6 +16,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- `netbird_reverse_proxy_token`: create and revoke the account-scoped access tokens that
+  self-hosted proxies register with. The API cannot change a token, so `name` and `expires_in`
+  replace it and destroy revokes it; a token revoked elsewhere is planned anew. `token` is
+  sensitive and set only on create; an import takes `expires_in` from the token's timestamps
+  (#70; upstream
+  [#297](https://github.com/netbirdio/terraform-provider-netbird/pull/297) by tioan).
 - Provider: connection settings for a self-hosted Management API behind a private CA or an
   authenticating proxy (#157). `ca_certificate` (or `NB_CA_CERTIFICATE`) takes PEM certificates the
   server's chain may end in, besides the system's. `insecure_skip_verify` (or

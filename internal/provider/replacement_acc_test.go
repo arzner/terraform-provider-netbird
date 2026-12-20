@@ -182,6 +182,7 @@ func Test_Replace_ReverseProxyTokenName(t *testing.T) {
 		testReverseProxyTokenResource(rName, rName, ""),
 		testReverseProxyTokenResource(rName, rName+"-renamed", ""),
 		resource.TestCheckResourceAttr(address, "name", rName+"-renamed"),
+		testReverseProxyTokenReplaced(address, rName),
 	)
 }
 
@@ -193,6 +194,7 @@ func Test_Replace_ReverseProxyTokenLifetime(t *testing.T) {
 		testReverseProxyTokenResource(rName, rName, "expires_in = 3600"),
 		testReverseProxyTokenResource(rName, rName, "expires_in = 7200"),
 		resource.TestCheckResourceAttr(address, "expires_in", "7200"),
+		testReverseProxyTokenReplaced(address, rName),
 	)
 }
 

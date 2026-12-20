@@ -348,10 +348,11 @@ func Test_Drift_ReverseProxyTokenRevokedElsewhere(t *testing.T) {
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_reverse_proxy_token." + rName
 	cfg := testReverseProxyTokenResource(rName, rName, "")
-	var first string
+	var first, second string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckReverseProxyTokenRevoked(&second),
 		Steps: []resource.TestStep{
 			{
 				Config: cfg,
@@ -367,6 +368,7 @@ func Test_Drift_ReverseProxyTokenRevokedElsewhere(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(address, "token"),
 					testIDChanged(address, &first),
+					testRecordID(address, &second),
 					func(s *terraform.State) error {
 						id := s.RootModule().Resources[address].Primary.Attributes["id"]
 						token, err := testReverseProxyToken(id)
