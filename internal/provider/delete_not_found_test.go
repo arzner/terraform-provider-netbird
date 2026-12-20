@@ -36,6 +36,7 @@ func Test_deleteNotFound(t *testing.T) {
 		"netbird_policy":                "/api/policies/id",
 		"netbird_posture_check":         "/api/posture-checks/id",
 		"netbird_reverse_proxy_service": "/api/reverse-proxies/services/id",
+		"netbird_reverse_proxy_token":   "/api/reverse-proxies/proxy-tokens/id",
 		"netbird_route":                 "/api/routes/id",
 		"netbird_scim":                  "/api/integrations/scim-idp/id",
 		"netbird_setup_key":             "/api/setup-keys/id",

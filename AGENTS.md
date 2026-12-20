@@ -99,7 +99,6 @@ When adding one, complete all of these:
 - Register the constructor in `internal/provider/provider.go` (`Resources()` or
   `DataSources()`).
 - Add an example under `examples/{resources,data-sources}/netbird_<name>/`.
-- Add it to the resource list in `README.md`.
 - Run `make generate` to regenerate the `docs/` page from the schema and example.
 - Add acceptance tests in `<name>_acc_test.go`, including `CheckDestroy` and an
   `ImportState` step (see [Testing](#testing)).
