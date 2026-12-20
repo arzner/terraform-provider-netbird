@@ -180,13 +180,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `rewrite_redirects`. A configuration that relied on leaving one of these out to reset it must
   now set the value. A change made in NetBird between the plan and the apply still stops the
   apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
-  targets) keep their default: they are matched by position, so there is no stored value to
-  keep, and their defaults equal NetBird's. Checks across attributes see the adopted values: a
-  reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit whose
-  configuration drops a cap, is checked on the planned value instead of being refused as one-off or
-  uncapped, and destroy is never refused. An imported key has no `expiry_seconds` (NetBird reports
-  an expiry date but no lifetime) and keeps none while the configuration leaves it out, so setting
-  it later updates the state instead of replacing the key.
+  targets) keep their provider default: they are matched by position, so there is no stored value
+  to keep, and NetBird requires some of them (a rule's `action` and `protocol`) in a request. Checks
+  across attributes moved from configuration validation to the plan, where they see the adopted
+  values: a reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit
+  whose configuration drops a cap, is checked on the planned value instead of being refused as
+  one-off or uncapped. A configuration that contradicts itself is still refused by every plan,
+  including the refresh that `terraform destroy` runs first; `terraform destroy -refresh=false`
+  now goes through. An imported key has no `expiry_seconds` (NetBird reports an expiry date but
+  no lifetime) and keeps none while the configuration leaves it out. A value set later is checked
+  against the expiry date: one the key cannot have been created with (a lifetime for a key that
+  never expires, `0` for one that does, or a lifetime shorter than the time left) replaces the
+  key, since an update cannot send it; any other is recorded as configured, which the provider
+  cannot verify further.
 
 - **Behaviour change:** a route's `access_control_groups` and `skip_auto_apply`, a policy's
   `source_posture_checks` and a posture check's `description` left out of the configuration now
@@ -196,7 +202,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   posture check description was sent empty. Set `[]`, `false` or `""` to clear them; a route's
   `access_control_groups = []` no longer fails with "Provider produced inconsistent result after
   apply", since NetBird reports no groups as none at all (after an import, a configured `[]` takes
-  one apply that changes nothing on the server). Removing `client_secret_wo_version` or
+  one apply that leaves the membership unchanged). Removing `client_secret_wo_version` or
   `api_key_wo_version` from the configuration no longer sends the write-only secret again: left out,
   it is sent only on create, as documented, so a secret rotated in NetBird is not overwritten. Every
   Optional attribute's description now says what leaving it out does: the object keeps the

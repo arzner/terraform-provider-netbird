@@ -42,7 +42,7 @@ resource "netbird_route" "example" {
 
 ### Optional
 
-- `access_control_groups` (List of String) Access control group identifier associated with route. Left out of the configuration, a new route gets none and an existing one keeps the groups it has (an update rebuilds the route, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that changes nothing on the server.
+- `access_control_groups` (List of String) Access control group identifier associated with route. Left out of the configuration, a new route gets none and an existing one keeps the groups it has (an update rebuilds the route, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.
 - `description` (String) Route description. Left out of the configuration, a new object gets `""` and an existing one keeps the value it has.
 - `domains` (List of String) Domain list to be dynamically resolved. Max of 32 domains can be added per route configuration. Conflicts with network. Left out of the configuration, the route uses `network`; the two are exclusive.
 - `enabled` (Boolean) Route status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.

@@ -635,7 +635,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true), boolplanmodifier.UseStateForUnknown()},
 			},
 			"source_posture_checks": schema.ListAttribute{
-				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that changes nothing on the server.",
+				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,

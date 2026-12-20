@@ -64,7 +64,7 @@ resource "netbird_policy" "ssh_example" {
 - `description` (String) Policy Description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
 - `enabled` (Boolean) Policy enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `rule` (Block List) (see [below for nested schema](#nestedblock--rule))
-- `source_posture_checks` (List of String) Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that changes nothing on the server.
+- `source_posture_checks` (List of String) Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.
 
 ### Read-Only
 

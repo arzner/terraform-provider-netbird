@@ -22,7 +22,6 @@ import (
 
 var _ resource.Resource = &AgentNetworkBudgetRule{}
 var _ resource.ResourceWithImportState = &AgentNetworkBudgetRule{}
-var _ resource.ResourceWithValidateConfig = &AgentNetworkBudgetRule{}
 var _ resource.ResourceWithModifyPlan = &AgentNetworkBudgetRule{}
 
 func NewAgentNetworkBudgetRule() resource.Resource {
@@ -131,19 +130,10 @@ func (r *AgentNetworkBudgetRule) Configure(_ context.Context, req resource.Confi
 	r.client = client.AgentNetwork
 }
 
-// ValidateConfig surfaces the server's limit rules at plan time instead of
-// letting them fail mid-apply. Values left out are checked by ModifyPlan.
-func (r *AgentNetworkBudgetRule) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data AgentNetworkBudgetRuleModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	validateAgentNetworkLimits(data.TokenLimit, data.BudgetLimit, &resp.Diagnostics)
-}
-
-// ModifyPlan checks the limits again on the planned values, where a value
-// left out of the configuration holds what it is adopted as.
+// ModifyPlan surfaces the server's limit rules at plan time instead of
+// letting them fail mid-apply. It checks the planned values, where a value
+// left out of the configuration holds what it is adopted as, and never
+// refuses a destroy, which a ValidateConfig check would.
 func (r *AgentNetworkBudgetRule) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }
