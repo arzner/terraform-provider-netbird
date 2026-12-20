@@ -388,10 +388,13 @@ func Test_notBlank(t *testing.T) {
 
 func Test_privateRequestProblem(t *testing.T) {
 	on, off := true, false
+	tcp := api.ServiceRequestMode("tcp")
+	// blankKept: the configuration leaves access_groups out of a service
+	// that is private already, so a blank ID the server holds is kept.
 	for name, tc := range map[string]struct {
-		req        api.ServiceRequest
-		wasPrivate bool
-		wantError  bool
+		req       api.ServiceRequest
+		blankKept bool
+		wantError bool
 	}{
 		"private with a group":                  {api.ServiceRequest{Private: &on, AccessGroups: &[]string{"g1"}}, false, false},
 		"private, blank live ID":                {api.ServiceRequest{Private: &on, AccessGroups: &[]string{"g1", " "}}, false, true},
@@ -400,8 +403,14 @@ func Test_privateRequestProblem(t *testing.T) {
 		"public, blank ID":                      {api.ServiceRequest{Private: &off, AccessGroups: &[]string{" "}}, false, false},
 		"already private, blank kept":           {api.ServiceRequest{Private: &on, AccessGroups: &[]string{"g1", " "}}, true, false},
 		"private left out":                      {api.ServiceRequest{AccessGroups: &[]string{" "}}, false, false},
+		// What a private service cannot have, whatever the plan warned
+		// about: ignore_changes = [private] makes these warnings there.
+		"private, tcp": {api.ServiceRequest{Private: &on, AccessGroups: &[]string{"g1"}, Mode: &tcp}, true, true},
+		"private, bearer auth": {api.ServiceRequest{Private: &on, AccessGroups: &[]string{"g1"},
+			Auth: &api.ServiceAuthConfig{BearerAuth: &api.BearerAuthConfig{Enabled: true}}}, true, true},
+		"public, bearer auth": {api.ServiceRequest{Private: &off, Auth: &api.ServiceAuthConfig{BearerAuth: &api.BearerAuthConfig{Enabled: true}}}, false, false},
 	} {
-		if err := privateRequestProblem(tc.req, tc.wasPrivate); (err != nil) != tc.wantError {
+		if err := privateRequestProblem(tc.req, tc.blankKept); (err != nil) != tc.wantError {
 			t.Errorf("%s: expected error %v, found %v", name, tc.wantError, err)
 		}
 	}
