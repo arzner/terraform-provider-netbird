@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 func Test_Network_Create(t *testing.T) {
@@ -123,12 +124,13 @@ func Test_Network_RoutingPeersCount(t *testing.T) {
 	dsName := "data.netbird_network." + rName
 	peerID := testPeerID(t, "peer1")
 	var createdID string
-	withRouter := testNetworkResource(rName, `Test`) + fmt.Sprintf(`
+	router := fmt.Sprintf(`
 resource "netbird_network_router" "%[1]s" {
   network_id = netbird_network.%[1]s.id
   peer       = %[2]q
 }
 `, rName, peerID)
+	withRouter := testNetworkResource(rName, `Test`) + router
 	serverCount := func(want int) resource.TestCheckFunc {
 		return func(*terraform.State) error {
 			network, err := testClient().Networks.Get(context.Background(), createdID)
@@ -166,6 +168,22 @@ resource "netbird_network_router" "%[1]s" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "routing_peers_count", "1"),
 					resource.TestCheckResourceAttr(dsName, "routing_peers_count", "1"),
+					serverCount(1),
+				),
+			},
+			{
+				// An update plans the count as unknown rather than keeping
+				// the stored one: the server can change it at any time.
+				Config: testNetworkResource(rName, `Test V2`) + router,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("routing_peers_count")),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "description", "Test V2"),
+					resource.TestCheckResourceAttr(rNameFull, "routing_peers_count", "1"),
 					serverCount(1),
 				),
 			},

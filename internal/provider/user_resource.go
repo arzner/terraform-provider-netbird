@@ -23,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -144,10 +145,13 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"idp_id": schema.StringAttribute{
-				// NetBird derives it from the user ID, so it does not change.
+				// NetBird derives it from the user ID, so a known one does not
+				// change. A null one is not kept: a state written before the
+				// attribute existed, or by a create whose read-back failed,
+				// holds null for a user that has one.
 				MarkdownDescription: userIdpIdDescription,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"pending_approval": schema.BoolAttribute{
 				// No UseStateForUnknown: an approval clears it outside Terraform.
@@ -190,7 +194,7 @@ func (r *User) Configure(ctx context.Context, req resource.ConfigureRequest, res
 // Descriptions of the attributes netbird_user, its data source and the
 // items of netbird_users share.
 const (
-	userIdpIdDescription                 = "ID of the identity provider (connector) the user signs in with, for a user of NetBird's embedded identity provider; null for other users, such as service users."
+	userIdpIdDescription                 = "ID of the identity provider (connector) encoded in the user's ID, as NetBird's embedded identity provider (Dex) encodes it; NetBird decodes it from any ID in that form, also with another identity provider. Null for a user whose ID encodes none, such as a service user."
 	userPendingApprovalDescription       = "Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval."
 	userPermissionsDescription           = "What the user may do, as NetBird reports it only for the user the provider authenticates as (`is_current`); null for every other user."
 	userPermissionsRestrictedDescription = "Whether the user's view of peers is restricted."
@@ -228,19 +232,22 @@ func userPermissionsValue(ctx context.Context, p *api.UserPermissions) (types.Ob
 
 // withCallerPermissions adds the caller's permissions to a user that is the
 // caller. NetBird reports them only on GET /users/current, never in a listing
-// or in the answer to a write.
-func withCallerPermissions(ctx context.Context, client *netbird.Client, user *api.User) error {
-	if user.Permissions != nil || user.IsCurrent == nil || !*user.IsCurrent {
-		return nil
+// or in the answer to a write, and refuses that endpoint to every service
+// user. A refused or failed request leaves them unknown, which reads as null:
+// permissions are informational and must not fail the read of a user.
+func withCallerPermissions(ctx context.Context, client *netbird.Client, user *api.User) {
+	if user.Permissions != nil || user.IsCurrent == nil || !*user.IsCurrent ||
+		user.IsServiceUser == nil || *user.IsServiceUser {
+		return
 	}
 	me, err := client.Users.Current(ctx)
 	if err != nil {
-		return fmt.Errorf("read the current user's permissions: %w", err)
+		tflog.Debug(ctx, "permissions of the current user not read", map[string]any{"error": err.Error()})
+		return
 	}
 	if me.Id == user.Id {
 		user.Permissions = me.Permissions
 	}
-	return nil
 }
 
 // userAPIToTerraform copies an API user into the Terraform model, mapping absent optional fields to null.
@@ -269,6 +276,12 @@ func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) di
 	data.AutoGroups = l
 	data.IdpId = types.StringPointerValue(user.IdpId)
 	data.PendingApproval = types.BoolValue(user.PendingApproval)
+	// The fallback NetBird lists for a user its external identity provider
+	// does not return carries no pending flag, as it carries no block flag
+	// (#112). A service user is never pending.
+	if !blockReported(user) && (user.IsServiceUser == nil || !*user.IsServiceUser) {
+		data.PendingApproval = types.BoolNull()
+	}
 	p, diag := userPermissionsValue(ctx, user.Permissions)
 	ret.Append(diag...)
 	data.Permissions = p
@@ -348,10 +361,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 	}
 	for _, u := range users {
 		if u.Id == data.Id.ValueString() {
-			if err := withCallerPermissions(ctx, r.client, &u); err != nil {
-				resp.Diagnostics.AddError("Error reading User", err.Error())
-				return
-			}
+			withCallerPermissions(ctx, r.client, &u)
 			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, &u, &data)...)
 
 			if resp.Diagnostics.HasError() {
@@ -501,10 +511,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// stored either way, so the state takes the answer and the mismatch is
 	// reported.
 	planned := data
-	if err := withCallerPermissions(ctx, r.client, user); err != nil {
-		// The write is stored; the permissions are read again on refresh.
-		resp.Diagnostics.AddWarning("User permissions not read", "NetBird took the update, but "+err.Error())
-	}
+	withCallerPermissions(ctx, r.client, user)
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {
 		return

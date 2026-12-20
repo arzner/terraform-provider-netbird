@@ -313,10 +313,7 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 	for i := range filtered {
-		if err := withCallerPermissions(ctx, d.client, &filtered[i]); err != nil {
-			resp.Diagnostics.AddError("Error reading users", err.Error())
-			return
-		}
+		withCallerPermissions(ctx, d.client, &filtered[i])
 	}
 
 	resp.Diagnostics.Append(usersAPIToTerraform(ctx, filtered, &data)...)

@@ -93,7 +93,7 @@ func (r *Network) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 			"routing_peers_count": schema.Int64Attribute{
 				// No UseStateForUnknown: routers and the peers in their groups
 				// change it without a change to this network.
-				MarkdownDescription: "Number of routing peers in this network: each router's peer, plus every peer in each router's peer groups, counted once per router (a peer in two routers counts twice)",
+				MarkdownDescription: "Number of routing peers in this network as NetBird counts them: for each router, its peer, plus the peers of each of its peer groups. A peer is counted once for every router and every group it is reached through, so a peer in two of a router's groups, or in two routers, counts more than once.",
 				Computed:            true,
 			},
 		},

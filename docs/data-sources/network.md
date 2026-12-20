@@ -38,4 +38,4 @@ data "netbird_network" "by_id" {
 - `policies` (List of String) Policy IDs associated with resources inside this Network
 - `resources` (List of String) Network Resource IDs
 - `routers` (List of String) Network Router IDs
-- `routing_peers_count` (Number) Number of routing peers in this network: each router's peer, plus every peer in each router's peer groups, counted once per router (a peer in two routers counts twice)
+- `routing_peers_count` (Number) Number of routing peers in this network as NetBird counts them: for each router, its peer, plus the peers of each of its peer groups. A peer is counted once for every router and every group it is reached through, so a peer in two of a router's groups, or in two routers, counts more than once.

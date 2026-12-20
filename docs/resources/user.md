@@ -49,7 +49,7 @@ resource "netbird_user" "real_user" {
 ### Read-Only
 
 - `id` (String) The unique identifier of a user
-- `idp_id` (String) ID of the identity provider (connector) the user signs in with, for a user of NetBird's embedded identity provider; null for other users, such as service users.
+- `idp_id` (String) ID of the identity provider (connector) encoded in the user's ID, as NetBird's embedded identity provider (Dex) encodes it; NetBird decodes it from any ID in that form, also with another identity provider. Null for a user whose ID encodes none, such as a service user.
 - `is_current` (Boolean) Set to true if the caller user is the same as the resource user
 - `issued` (String) User issue method
 - `last_login` (String) User Last Login timedate

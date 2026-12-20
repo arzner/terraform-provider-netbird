@@ -114,7 +114,7 @@ const (
 		reverseProxyDomainUnreported
 	reverseProxyDomainSupportsCrowdsec    = "Whether every proxy connected to the cluster has CrowdSec configured." + reverseProxyDomainUnreported
 	reverseProxyDomainSupportsCustomPorts = "Whether the proxy cluster can bind arbitrary TCP and UDP ports." + reverseProxyDomainUnreported
-	reverseProxyDomainSupportsPrivate     = "Whether the proxy cluster supports private (NetBird-only) services, which needs at least one of its proxies to run embedded in a NetBird client." +
+	reverseProxyDomainSupportsPrivate     = "Whether at least one active proxy of the cluster runs in private mode and can serve private (NetBird-only) services, such as a proxy embedded in a NetBird client or one started in private mode." +
 		reverseProxyDomainUnreported
 )
 

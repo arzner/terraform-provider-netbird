@@ -41,7 +41,7 @@ data "netbird_user" "example" {
 ### Read-Only
 
 - `auto_groups` (List of String) Group IDs to auto-assign to peers registered by this user
-- `idp_id` (String) ID of the identity provider (connector) the user signs in with, for a user of NetBird's embedded identity provider; null for other users, such as service users.
+- `idp_id` (String) ID of the identity provider (connector) encoded in the user's ID, as NetBird's embedded identity provider (Dex) encodes it; NetBird decodes it from any ID in that form, also with another identity provider. Null for a user whose ID encodes none, such as a service user.
 - `is_blocked` (Boolean) If set to true then user is blocked and can't use the system; null when NetBird does not report it (#112, see `status`).
 - `is_current` (Boolean) Set to true if the caller user is the same as the resource user
 - `is_service_user` (Boolean) If set to true, user is a Service Account User

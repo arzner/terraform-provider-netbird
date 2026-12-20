@@ -152,10 +152,7 @@ func (d *UserDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
-	if err := withCallerPermissions(ctx, d.client, user); err != nil {
-		resp.Diagnostics.AddError("Error reading User", err.Error())
-		return
-	}
+	withCallerPermissions(ctx, d.client, user)
 	resp.Diagnostics.Append(userAPIToTerraform(ctx, user, &data)...)
 
 	if resp.Diagnostics.HasError() {

@@ -30,15 +30,18 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   attribute names this keeps).
 - Read-only attributes for response fields the resources and data sources left out (#101):
   - `netbird_user` resource and data source, and the items of `netbird_users`: `idp_id` (the
-    embedded identity provider's connector the user signs in with), `pending_approval` and
-    `permissions` (`is_restricted`, and `modules` as a map of module to a map of operation to
-    whether it is allowed). NetBird reports permissions only for the user the provider
-    authenticates as, through one more request when that user is read; they are null for every
-    other user.
+    identity provider connector encoded in the user's ID, in the form NetBird's embedded
+    identity provider uses), `pending_approval` (null when an external identity provider does not
+    return the user's profile, as for `is_blocked`) and `permissions` (`is_restricted`, and
+    `modules` as a map of module to a map of operation to whether it is allowed). NetBird reports
+    permissions only to a regular user about itself, so they are read with one more request when
+    the provider's own user is read, and are null for every other user, for a service user, and
+    when that request fails, which never fails the read.
   - `netbird_token` resource and data source: `created_by`, the user who created the token.
-  - `netbird_network` resource and data source: `routing_peers_count`. It changes with the
-    network's routers and their peer groups, so a read takes the new count without planning a
-    change.
+  - `netbird_network` resource and data source: `routing_peers_count`, as NetBird counts it: a
+    peer reached through several of a router's groups, or through several routers, counts each
+    time. It changes with the network's routers and their peer groups, so a read takes the new
+    count without planning a change.
   - `netbird_reverse_proxy_domain` resource and data source: `require_subdomain`,
     `supports_crowdsec`, `supports_custom_ports` and `supports_private`, the capabilities the
     proxies of the domain's cluster report; null while none has reported them, and
