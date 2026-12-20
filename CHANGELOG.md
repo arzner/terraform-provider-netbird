@@ -93,6 +93,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: an ID in a rule's `sources` or `destinations`, or in `source_posture_checks`,
+  that names no group or posture check fails the apply with an error on that attribute that names
+  it, instead of "Provider produced inconsistent result after apply". The server stores the policy
+  without such IDs; the state takes what it stored, in the configured order, so a failed create is
+  tracked (tainted) and a failed update plans the change again (#171).
+- `netbird_policy`: a null element in `source_posture_checks` or a rule's `ports` is refused at plan
+  time. It used to reach the request, which then left out the list's other elements (#171).
 - `netbird_peer`: a new `id` that adopts another peer no longer ends with "Provider produced
   inconsistent result after apply" when the peers differ in an attribute left out of the
   configuration (`name`, `ipv6`, `ssh_enabled`, `login_expiration_enabled`,
