@@ -38,7 +38,7 @@ func Test_networkRouter_reorderWarning(t *testing.T) {
 		"a duplicate added meanwhile": {state: []string{"g1", "g2"}, plan: []string{"g2", "g1"}, stored: []string{"g1", "g2", "g2"}, wantRead: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			reads := 0
+			reads, written := 0, false
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				router := map[string]any{"id": "r1", "enabled": true, "masquerade": false, "metric": 9999}
@@ -48,7 +48,14 @@ func Test_networkRouter_reorderWarning(t *testing.T) {
 					var body map[string]any
 					_ = json.NewDecoder(r.Body).Decode(&body)
 					router["peer_groups"] = body["peer_groups"]
+					written = true
 				case http.MethodGet:
+					if !written {
+						// The read before the update finds the router as
+						// the plan saw it.
+						router["peer_groups"] = tc.state
+						break
+					}
 					reads++
 					if tc.stored == nil {
 						w.WriteHeader(http.StatusInternalServerError)

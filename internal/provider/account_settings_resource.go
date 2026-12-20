@@ -216,14 +216,14 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"network_range": schema.StringAttribute{
-				MarkdownDescription: "Allows to define a custom network range for the account in CIDR format",
+				MarkdownDescription: "Allows to define a custom network range for the account in CIDR format. A change moves the account's peers to new addresses; a `netbird_peer` that sets an address in the same apply stops (\"Peer changed after the plan\") once the range is applied, and the next plan and apply set it.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:          []validator.String{canonicalPrefix{ipv6: false}},
 			},
 			"network_range_v6": schema.StringAttribute{
-				MarkdownDescription: "Allows to define a custom IPv6 overlay network range for the account in CIDR format",
+				MarkdownDescription: "Allows to define a custom IPv6 overlay network range for the account in CIDR format. A change moves the account's peers to new addresses; a `netbird_peer` that sets an address in the same apply stops (\"Peer changed after the plan\") once the range is applied, and the next plan and apply set it.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},

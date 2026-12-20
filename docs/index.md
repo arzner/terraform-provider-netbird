@@ -4,11 +4,14 @@ page_title: "netbird Provider"
 subcategory: ""
 description: |-
   When it is configured, the provider asks the Management API for the token's account (GET /api/accounts) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless account_id is set. While management_url, token, bearer_token, tenant_account, headers, ca_certificate or insecure_skip_verify is unknown during planning, for example when the same configuration creates the server, the provider sends no request at all: the check is skipped, and a data source read, refresh or import that needs the API fails until the value is known, while resources it only creates are planned as usual. A Terraform that supports deferred actions defers all of them instead.
+  An in-place update reads the object before it writes and stops, writing nothing, when a setting the plan keeps changed on the server after the plan was made ("... changed after the plan"; run plan again). The NetBird API has no conditional updates, so a change made while an apply is writing, after that read, is not detected.
 ---
 
 # netbird Provider
 
 When it is configured, the provider asks the Management API for the token's account (`GET /api/accounts`) and stops with an error if the server rejects the token as invalid, expired or revoked, before any resource reads or deletes. NetBird answers every request of a revoked token with 404, which a refresh or destroy would otherwise take as objects deleted outside Terraform. A token the server accepts but denies reading the account (HTTP 403) passes unless `account_id` is set. While `management_url`, `token`, `bearer_token`, `tenant_account`, `headers`, `ca_certificate` or `insecure_skip_verify` is unknown during planning, for example when the same configuration creates the server, the provider sends no request at all: the check is skipped, and a data source read, refresh or import that needs the API fails until the value is known, while resources it only creates are planned as usual. A Terraform that supports deferred actions defers all of them instead.
+
+An in-place update reads the object before it writes and stops, writing nothing, when a setting the plan keeps changed on the server after the plan was made ("... changed after the plan"; run plan again). The NetBird API has no conditional updates, so a change made while an apply is writing, after that read, is not detected.
 
 ## Example Usage
 

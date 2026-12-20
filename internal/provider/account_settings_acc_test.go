@@ -741,13 +741,49 @@ data "netbird_account_settings" "test" {
 				ExpectError:      changedAfterPlan,
 			},
 			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
-			// A mode the plan itself changes is written as the plan shows,
-			// whatever the server holds by then.
+			// A mode the plan itself changes, changed to a third mode on the
+			// server meanwhile: writing the planned one would discard it.
 			{
 				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
 				ConfigPlanChecks: changedOutside("off"),
+				ExpectError:      changedAfterPlan,
+			},
+			// The server already holds the planned mode: it applies.
+			{
+				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
+				ConfigPlanChecks: changedOutside("permissive"),
 				Check:            checkMode("permissive", expiration),
 			},
+			// Any other setting the plan keeps is guarded the same way: the
+			// configuration leaves auto_update_always out, and it changes on
+			// the server between plan and apply. The apply stops, and
+			// peer_login_expiration stays as it was.
+			{
+				Config: config("pq_mlkem_mode = \"permissive\"\n  " + withBefore),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					afterPlan(func() error {
+						current, err := testAccountSettings(env.AccountID)
+						if err != nil {
+							return err
+						}
+						flip := current.AutoUpdateAlways == nil || !*current.AutoUpdateAlways
+						if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{AutoUpdateAlways: &flip}); err != nil {
+							return err
+						}
+						after, err := testAccountSettings(env.AccountID)
+						if err != nil {
+							return err
+						}
+						if after.AutoUpdateAlways == nil || *after.AutoUpdateAlways != flip {
+							return fmt.Errorf("auto_update_always did not change on the server: %v", after.AutoUpdateAlways)
+						}
+						return nil
+					}),
+				}},
+				ExpectError: changedAfterPlan,
+			},
+			{Config: config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("permissive", expiration)},
 		},
 	})
 }
