@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,7 +68,7 @@ func Test_Account_WithoutExtraSettings(t *testing.T) {
 				return
 			}
 			lastPut = req.Settings
-			stored := req.Settings
+			stored := maps.Clone(req.Settings)
 			if raw, ok := req.Settings["extra"]; ok {
 				var in struct {
 					PeerApproval  bool `json:"peer_approval_enabled"`
