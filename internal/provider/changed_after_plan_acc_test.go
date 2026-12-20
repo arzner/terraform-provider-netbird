@@ -939,7 +939,9 @@ func Test_ChangedAfterPlan_NullBaseline(t *testing.T) {
 // Test_ChangedAfterPlan_NormalizedDescription: a value in another Unicode
 // normalization form is the same value, and no reason to stop. The
 // decomposed form is stored through the API before the plan, so the state,
-// the plan and the server hold the description in different forms.
+// the plan and the server hold the description in different forms. Only the
+// description, free text: a model ID in another form is refused (#117, see
+// Test_ChangedAfterPlan_DecomposedModelID).
 func Test_ChangedAfterPlan_NormalizedDescription(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -970,11 +972,9 @@ func Test_ChangedAfterPlan_NormalizedDescription(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					checks := g.Checks
-					checks.ModelAllowlist.Models = []string{"cafe\u0301"}
 					desc := "cafe\u0301"
 					if _, err := testAgentNetworkClient().UpdateGuardrail(context.Background(), id, api.AgentNetworkGuardrailRequest{
-						Name: g.Name, Description: &desc, Checks: checks,
+						Name: g.Name, Description: &desc, Checks: g.Checks,
 					}); err != nil {
 						t.Fatal(err)
 					}
