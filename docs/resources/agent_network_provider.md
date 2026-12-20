@@ -4,15 +4,26 @@ page_title: "netbird_agent_network_provider Resource - netbird"
 subcategory: ""
 description: |-
   Manage Agent Network providers (upstream AI API endpoints), see NetBird Docs https://docs.netbird.io/api/resources/agent-network for more information.
+  Keeping the API key out of the state. api_key_wo is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike api_key, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when api_key_wo_version changes: changing api_key_wo alone plans nothing and NetBird keeps the API key it has. Pass the API key in a variable declared with ephemeral = true (and sensitive = true): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace api_key with api_key_wo and set api_key_wo_version (any number, for example 1), and remove api_key from ignore_changes if it is listed there: the next apply updates the resource in place, sends the API key and removes api_key from the state. A plan that keeps api_key in the state through ignore_changes while api_key_wo is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the API key later, change api_key_wo and increase api_key_wo_version. An import sets neither.
 ---
 
 # netbird_agent_network_provider (Resource)
 
 Manage Agent Network providers (upstream AI API endpoints), see [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.
 
+**Keeping the API key out of the state.** `api_key_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `api_key`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `api_key_wo_version` changes: changing `api_key_wo` alone plans nothing and NetBird keeps the API key it has. Pass the API key in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `api_key` with `api_key_wo` and set `api_key_wo_version` (any number, for example 1), and remove `api_key` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the API key and removes `api_key` from the state. A plan that keeps `api_key` in the state through `ignore_changes` while `api_key_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the API key later, change `api_key_wo` and increase `api_key_wo_version`. An import sets neither.
+
 ## Example Usage
 
 ```terraform
+# Ephemeral as well as sensitive: a variable that is only sensitive is stored
+# in a saved plan file; an ephemeral one is stored nowhere.
+variable "openai_api_key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
 # The account needs an Agent Network gateway before agents have anywhere to send
 # traffic, and creating a provider does not make one. Bootstrap it with a
 # netbird_agent_network_settings resource (see its example) and depend on it, so
@@ -21,7 +32,11 @@ resource "netbird_agent_network_provider" "openai" {
   provider_id  = "openai_api"
   name         = "OpenAI Production"
   upstream_url = "https://api.openai.com"
-  api_key      = var.openai_api_key
+
+  # Write-only: sent to NetBird, never stored in the plan or the state. Change
+  # the version to send a new key; changing the key alone plans nothing.
+  api_key_wo         = var.openai_api_key
+  api_key_wo_version = 1
 
   depends_on = [netbird_agent_network_settings.main]
 
@@ -46,13 +61,17 @@ resource "netbird_agent_network_provider" "openai" {
 
 ### Required
 
-- `api_key` (String, Sensitive) Upstream provider API key. Sealed at rest; never returned in responses. Required on create; omit on update to keep the existing key.
 - `name` (String) Display name shown in the dashboard
 - `provider_id` (String) Catalog identifier for the upstream AI provider (e.g. `openai_api`, `anthropic_api`, `custom`)
 - `upstream_url` (String) Full upstream URL (with scheme) that NetBird forwards traffic to
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
+- `api_key` (String, Sensitive) Upstream provider API key, kept in the state (marked sensitive, which only hides it from the output). NetBird seals it at rest and never returns it. Set this or `api_key_wo`, not both; `api_key_wo` keeps the key out of the state. Must not be empty or blank.
+- `api_key_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Upstream provider API key, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `api_key_wo_version` changes, so change the version to send a new key. Set this or `api_key`, not both. Must not be empty or blank.
+- `api_key_wo_version` (Number) Any number that you change to send `api_key_wo` again on the next apply; NetBird does not return the key, so the provider cannot see when it changes. Left unchanged, an update keeps the key NetBird has.
 - `enabled` (Boolean) Whether the provider is enabled
 - `extra_values` (Map of String) Catalog-specific extra header values (e.g. `x-portkey-config` for Portkey gateways). Omit to leave the stored values unchanged. NetBird trims values and drops empty ones, so a value must not be empty or start or end with whitespace. `{}` clears them; NetBird stores no map then, and the provider keeps `{}` as configured (an import reads null).
 - `identity_header_groups` (String) Wire header name the proxy stamps with the caller's NetBird groups as a comma-separated list

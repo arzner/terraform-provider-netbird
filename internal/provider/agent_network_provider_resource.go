@@ -6,8 +6,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"strings"
 
@@ -29,6 +31,7 @@ import (
 
 var _ resource.Resource = &AgentNetworkProvider{}
 var _ resource.ResourceWithImportState = &AgentNetworkProvider{}
+var _ resource.ResourceWithModifyPlan = &AgentNetworkProvider{}
 
 func NewAgentNetworkProvider() resource.Resource {
 	return &AgentNetworkProvider{}
@@ -51,6 +54,17 @@ type AgentNetworkProviderModel struct {
 	MetadataDisabled     types.Bool   `tfsdk:"metadata_disabled"`
 	ExtraValues          types.Map    `tfsdk:"extra_values"`
 	Models               types.List   `tfsdk:"models"`
+}
+
+// agentNetworkProviderResourceModel is the resource's model: the one the data
+// source shares plus the write-only API key, which the data source does not
+// have.
+type agentNetworkProviderResourceModel struct {
+	AgentNetworkProviderModel
+	// ApiKeyWo is write-only: always null in the plan and the state; Create
+	// and Update read it from the configuration.
+	ApiKeyWo        types.String `tfsdk:"api_key_wo"`
+	ApiKeyWoVersion types.Int64  `tfsdk:"api_key_wo_version"`
 }
 
 type AgentNetworkProviderModelItem struct {
@@ -79,7 +93,7 @@ func (r *AgentNetworkProvider) Metadata(_ context.Context, req resource.Metadata
 
 func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manage Agent Network providers (upstream AI API endpoints), see [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.",
+		MarkdownDescription: "Manage Agent Network providers (upstream AI API endpoints), see [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.\n\n**Keeping the API key out of the state.** `api_key_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `api_key`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `api_key_wo_version` changes: changing `api_key_wo` alone plans nothing and NetBird keeps the API key it has. Pass the API key in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `api_key` with `api_key_wo` and set `api_key_wo_version` (any number, for example 1), and remove `api_key` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the API key and removes `api_key` from the state. A plan that keeps `api_key` in the state through `ignore_changes` while `api_key_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the API key later, change `api_key_wo` and increase `api_key_wo_version`. An import sets neither.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Provider ID",
@@ -104,9 +118,27 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				Required:            true,
 			},
 			"api_key": schema.StringAttribute{
-				MarkdownDescription: "Upstream provider API key. Sealed at rest; never returned in responses. Required on create; omit on update to keep the existing key.",
-				Required:            true,
+				MarkdownDescription: "Upstream provider API key, kept in the state (marked sensitive, which only hides it from the output). NetBird seals it at rest and never returns it. Set this or `api_key_wo`, not both; `api_key_wo` keeps the key out of the state. Must not be empty or blank.",
+				Optional:            true,
 				Sensitive:           true,
+				Validators:          []validator.String{nonBlankString{}},
+			},
+			"api_key_wo": schema.StringAttribute{
+				MarkdownDescription: "Upstream provider API key, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `api_key_wo_version` changes, so change the version to send a new key. Set this or `api_key`, not both. Must not be empty or blank.",
+				Optional:            true,
+				Sensitive:           true,
+				WriteOnly:           true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(path.MatchRoot("api_key")),
+					nonBlankString{},
+				},
+			},
+			"api_key_wo_version": schema.Int64Attribute{
+				MarkdownDescription: "Any number that you change to send `api_key_wo` again on the next apply; NetBird does not return the key, so the provider cannot see when it changes. Left unchanged, an update keeps the key NetBird has.",
+				Optional:            true,
+				Validators: []validator.Int64{
+					int64validator.AlsoRequires(path.MatchRoot("api_key_wo")),
+				},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the provider is enabled",
@@ -193,6 +225,12 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 	}
 }
 
+// ModifyPlan refuses a plan that keeps api_key while api_key_wo is set
+// (refuseStoredKept).
+func (r *AgentNetworkProvider) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	refuseStoredKept(ctx, req.Config, req.Plan, path.Root("api_key"), path.Root("api_key_wo"), &resp.Diagnostics)
+}
+
 func (r *AgentNetworkProvider) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return
@@ -263,6 +301,15 @@ func modelRatePtr(v types.Float64) *float64 {
 	return v.ValueFloat64Pointer()
 }
 
+// agentNetworkAPIKey is the api_key a request carries: absent for a null or
+// unknown key, which keeps the one NetBird has.
+func agentNetworkAPIKey(key types.String) *string {
+	if key.IsNull() || key.IsUnknown() {
+		return nil
+	}
+	return key.ValueStringPointer()
+}
+
 func agentNetworkProviderTerraformToRequest(ctx context.Context, data *AgentNetworkProviderModel) (api.AgentNetworkProviderRequest, diag.Diagnostics) {
 	var ret diag.Diagnostics
 	req := api.AgentNetworkProviderRequest{
@@ -272,9 +319,7 @@ func agentNetworkProviderTerraformToRequest(ctx context.Context, data *AgentNetw
 		Enabled:             data.Enabled.ValueBoolPointer(),
 		SkipTlsVerification: data.SkipTlsVerification.ValueBoolPointer(),
 	}
-	if !data.ApiKey.IsNull() && !data.ApiKey.IsUnknown() {
-		req.ApiKey = data.ApiKey.ValueStringPointer()
-	}
+	req.ApiKey = agentNetworkAPIKey(data.ApiKey)
 	if !data.IdentityHeaderUserId.IsNull() && !data.IdentityHeaderUserId.IsUnknown() {
 		req.IdentityHeaderUserId = data.IdentityHeaderUserId.ValueStringPointer()
 	}
@@ -317,23 +362,26 @@ func agentNetworkProviderTerraformToRequest(ctx context.Context, data *AgentNetw
 }
 
 func (r *AgentNetworkProvider) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var data AgentNetworkProviderModel
+	var data agentNetworkProviderResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	apiReq, d := agentNetworkProviderTerraformToRequest(ctx, &data)
+	apiReq, d := agentNetworkProviderTerraformToRequest(ctx, &data.AgentNetworkProviderModel)
+	resp.Diagnostics.Append(d...)
+	key, d := writeOnlySecret(ctx, req.Config, path.Root("api_key_wo"), data.ApiKey, true)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	p, err := r.client.CreateProvider(ctx, apiReq)
+	apiReq.ApiKey = agentNetworkAPIKey(key)
+	p, err := r.client.CreateProvider(withRequestSecrets(ctx, key.ValueString()), apiReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating Agent Network Provider", err)
 		return
 	}
 	r.warnIfAccountUnbootstrapped(ctx, &resp.Diagnostics)
-	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data)...)
+	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data.AgentNetworkProviderModel)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -367,7 +415,7 @@ func (r *AgentNetworkProvider) warnIfAccountUnbootstrapped(ctx context.Context, 
 }
 
 func (r *AgentNetworkProvider) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	var data AgentNetworkProviderModel
+	var data agentNetworkProviderResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -381,7 +429,7 @@ func (r *AgentNetworkProvider) Read(ctx context.Context, req resource.ReadReques
 		addAPIError(&resp.Diagnostics, "Error reading Agent Network Provider", err)
 		return
 	}
-	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data)...)
+	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data.AgentNetworkProviderModel)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -389,23 +437,33 @@ func (r *AgentNetworkProvider) Read(ctx context.Context, req resource.ReadReques
 }
 
 func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data AgentNetworkProviderModel
+	var data agentNetworkProviderResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	var state agentNetworkProviderResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	var liveModels []api.AgentNetworkProviderModel
-	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{ordered: []string{"models"}}, func(live *AgentNetworkProviderModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{ordered: []string{"models"}}, func(live *agentNetworkProviderResourceModel) (diag.Diagnostics, error) {
 		p, err := r.client.GetProvider(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
 		}
 		liveModels = p.Models
-		return agentNetworkProviderAPIToTerraform(ctx, p, live), nil
+		return agentNetworkProviderAPIToTerraform(ctx, p, &live.AgentNetworkProviderModel), nil
 	}) {
 		return
 	}
-	apiReq, d := agentNetworkProviderTerraformToRequest(ctx, &data)
+	apiReq, d := agentNetworkProviderTerraformToRequest(ctx, &data.AgentNetworkProviderModel)
+	resp.Diagnostics.Append(d...)
+	// A request without api_key keeps the key NetBird has
+	// (Provider.FromAPIRequest, v0.84.1 and v0.85.2).
+	key, d := writeOnlySecret(ctx, req.Config, path.Root("api_key_wo"), data.ApiKey,
+		!data.ApiKeyWoVersion.Equal(state.ApiKeyWoVersion))
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -422,12 +480,13 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	if configured.IsNull() {
 		apiReq.Models = &liveModels
 	}
-	p, err := r.client.UpdateProvider(ctx, data.Id.ValueString(), apiReq)
+	apiReq.ApiKey = agentNetworkAPIKey(key)
+	p, err := r.client.UpdateProvider(withRequestSecrets(ctx, key.ValueString()), data.Id.ValueString(), apiReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Agent Network Provider", err)
 		return
 	}
-	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data)...)
+	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data.AgentNetworkProviderModel)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -435,7 +494,7 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 }
 
 func (r *AgentNetworkProvider) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var data AgentNetworkProviderModel
+	var data agentNetworkProviderResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return

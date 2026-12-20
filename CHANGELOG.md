@@ -16,6 +16,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Write-only secrets: `netbird_identity_provider.client_secret_wo` and
+  `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
+  plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
+  when its `*_wo_version` changes, since the provider cannot see a changed value. One of the
+  stored attribute (`client_secret`, `api_key`, now optional) and its write-only variant is
+  required, not both; an empty or blank secret is refused at plan, as NetBird reads an empty
+  client secret as "keep the stored one" and refuses a blank API key only at create. Pass the
+  secret in a variable declared `ephemeral = true` as well as `sensitive = true`: a variable that
+  is only sensitive is stored in a saved plan's variables. To migrate, replace the stored
+  attribute with the write-only one, set the version and remove the stored attribute from
+  `ignore_changes`: the next apply updates in place, sends the secret and removes the old value
+  from the state. A plan that keeps the stored value through `ignore_changes` is refused, as it
+  would send the old value again on the next version bump (#67).
 - Data sources `netbird_setup_keys`, `netbird_posture_checks`, `netbird_nameserver_groups` and
   `netbird_dns_zones`, in the shape of `netbird_policies` and the others (#188): the items have
   the attributes of the singular data source and are sorted by ID, an empty result is not an
@@ -378,6 +391,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Security
 
+- A NetBird error message that repeats a secret the request sent is replaced by a fixed text
+  naming the HTTP status: the identity provider client secret, the Agent Network API key (stored
+  or write-only), and a reverse proxy service's password, pin, header auth values and custom
+  header values, from four characters on. Before, a server echoing the submitted value in a 400
+  put it into the diagnostic (#67).
 - Resources and data sources no longer quote an error's text in their diagnostics unless the
   provider controls it: the API client's errors, NetBird's error answers, and the provider's own
   messages. An answer the client library cannot decode, such as a timestamp of an unexpected form,
