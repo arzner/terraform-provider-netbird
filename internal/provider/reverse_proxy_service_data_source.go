@@ -121,7 +121,7 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 							Computed:            true,
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend IP or domain for this target",
+							MarkdownDescription: "Backend host: the configured one of a `subnet` target, and for a `peer`, `host` or `domain` target the address NetBird looks up and uses (the peer's NetBird IP, the network resource's address or domain).",
 							Computed:            true,
 						},
 						"port": schema.Int64Attribute{

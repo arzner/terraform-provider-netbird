@@ -141,7 +141,7 @@ Read-Only:
 
 - `access_action` (String) Access action once this target's path prefix is selected: inherit, bypass or block
 - `enabled` (Boolean) Whether this target is enabled
-- `host` (String) Backend IP or domain for this target
+- `host` (String) Backend host: the configured one of a `subnet` target, and for a `peer`, `host` or `domain` target the address NetBird looks up and uses (the peer's NetBird IP, the network resource's address or domain).
 - `options` (Attributes) Per-target options (see [below for nested schema](#nestedatt--targets--options))
 - `path` (String) URL path prefix for this target
 - `port` (Number) Backend port for this target

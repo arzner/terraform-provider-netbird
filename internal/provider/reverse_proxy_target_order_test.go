@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -66,12 +67,13 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{orderTarget("b", b, "", false), orderTarget("a", a, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", a, "", true), orderTarget("b", b, "", false)},
 		},
-		// Each configured host stays on its own target: "" and "/" are
-		// different stored paths, so each pairs with its own.
-		"hosts stay on their targets after a disable and a reorder": {
+		// Each target keeps its position after a disable and a reorder: ""
+		// and "/" are different stored paths, so each pairs with its own.
+		// The host is the server's (#51).
+		"targets stay in place after a disable and a reorder": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "one.example", true), orderTarget("a", root, "two.example", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", false)},
-			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "one.example", false), orderTarget("a", root, "two.example", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true)},
 		},
 		// A left-out path and "/" serve alike, but each keeps its spelling.
 		"a left-out path stays left out": {
@@ -118,7 +120,7 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("b", b, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
 			},
 			[]ReverseProxyServiceTargetModel{
-				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("b", b, "b.example", true),
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("b", b, "100.64.0.2", true),
 			},
 		},
 		"a path moved outside Terraform keeps the server order": {
@@ -138,7 +140,7 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", true),
 			},
 			[]ReverseProxyServiceTargetModel{
-				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "one.example", true), orderTarget("a", root, "100.64.0.1", true),
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", true),
 			},
 		},
 		// The same backend serves "" and "/", so their order routes alike
@@ -178,11 +180,30 @@ func Test_swapsRouting_emptyPathAndRoot(t *testing.T) {
 var unknownPath = valPtr("(unknown)")
 
 // applyTarget describes a target for runApply; a nil path is left out.
+// applyTarget is a peer target of runApply. timeout is its planned
+// request_timeout, "" for none: NetBird answers with the duration in Go's
+// spelling ("60s" and "1m" both as "1m0s"), so a planned spelling stays only
+// where the answer pairs with the planned target. A peer target has no
+// configured host (#51).
 type applyTarget struct {
-	id, host string
-	port     int
-	path     *string
-	enabled  bool
+	id, timeout string
+	port        int
+	path        *string
+	enabled     bool
+}
+
+// normalTimeout is a request_timeout as NetBird answers it.
+func normalTimeout(t *testing.T, timeout string) *api.ServiceTargetOptions {
+	t.Helper()
+	if timeout == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := d.String()
+	return &api.ServiceTargetOptions{RequestTimeout: &s}
 }
 
 // runApply runs Create (stored == nil) or Update against a stub server whose
@@ -209,7 +230,7 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 			}
 			out = append(out, api.ServiceTarget{
 				TargetId: tg.id, TargetType: "peer", Host: &host, Port: tg.port,
-				Protocol: "http", Path: tg.path, Enabled: tg.enabled,
+				Protocol: "http", Path: tg.path, Enabled: tg.enabled, Options: normalTimeout(t, tg.timeout),
 			})
 		}
 		return out
@@ -234,6 +255,9 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 		for i := range answered {
 			host := "100.64.0.1"
 			answered[i].Host = &host
+			if o := answered[i].Options; o != nil && o.RequestTimeout != nil {
+				answered[i].Options = normalTimeout(t, *o.RequestTimeout)
+			}
 		}
 		_, _ = io.WriteString(w, service(answered))
 	}))
@@ -262,8 +286,14 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 			}
 			values["target_id"] = tftypes.NewValue(tftypes.String, tg.id)
 			values["target_type"] = tftypes.NewValue(tftypes.String, "peer")
-			if tg.host != "" {
-				values["host"] = tftypes.NewValue(tftypes.String, tg.host)
+			if tg.timeout != "" {
+				optsType, _ := targetType.AttributeTypes["options"].(tftypes.Object)
+				opts := map[string]tftypes.Value{}
+				for n, at := range optsType.AttributeTypes {
+					opts[n] = tftypes.NewValue(at, nil)
+				}
+				opts["request_timeout"] = tftypes.NewValue(tftypes.String, tg.timeout)
+				values["options"] = tftypes.NewValue(optsType, opts)
 			}
 			values["port"] = tftypes.NewValue(tftypes.Number, tg.port)
 			values["protocol"] = tftypes.NewValue(tftypes.String, "http")
@@ -318,11 +348,16 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 	return sent, got, diags
 }
 
-// describeApplied lists targets as "id host enabled".
+// describeApplied lists targets as "id host request_timeout enabled".
 func describeApplied(targets []ReverseProxyServiceTargetModel) []string {
 	var out []string
 	for _, m := range targets {
-		out = append(out, fmt.Sprintf("%s %s %t", m.TargetId.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
+		timeout := ""
+		if !m.Options.IsNull() && !m.Options.IsUnknown() {
+			v, _ := m.Options.Attributes()["request_timeout"].(types.String)
+			timeout = v.ValueString()
+		}
+		out = append(out, fmt.Sprintf("%s %s %s %t", m.TargetId.ValueString(), m.Host.ValueString(), timeout, m.Enabled.ValueBool()))
 	}
 	return out
 }
@@ -333,14 +368,18 @@ func describeApplied(targets []ReverseProxyServiceTargetModel) []string {
 func Test_reverseProxyService_applyPairsByPosition(t *testing.T) {
 	root, b := valPtr("/"), valPtr("/b")
 	planned := []applyTarget{
-		{"a", "one.example", 80, root, true}, {"a", "two.example", 80, root, false}, {"b", "b.example", 80, b, true},
+		{"a", "60s", 80, root, true}, {"a", "1m", 80, root, false}, {"b", "90s", 80, b, true},
 	}
 	inOrder := func(ts []api.ServiceTarget) []api.ServiceTarget { return ts }
-	want := []string{"a one.example true", "a two.example false", "b b.example true"}
+	// In the planned order, with the server's hosts (NetBird looks up the
+	// host of a peer target, #51) and each planned spelling at its own
+	// position: the two A targets share an endpoint and NetBird answers both
+	// timeouts as "1m0s", so only pairing by position keeps "60s" and "1m".
+	want := []string{"a 100.64.0.1 60s true", "a 100.64.0.1 1m false", "b 100.64.0.1 90s true"}
 	for name, stored := range map[string][]applyTarget{
 		"create": nil,
 		// The stored order differs from the planned one.
-		"update": {{"b", "b.example", 80, b, true}, {"a", "two.example", 80, root, false}, {"a", "one.example", 80, root, true}},
+		"update": {{"b", "90s", 80, b, true}, {"a", "1m", 80, root, false}, {"a", "60s", 80, root, true}},
 	} {
 		sent, got, d := runApply(t, planned, stored, inOrder)
 		if d.HasError() {
@@ -366,7 +405,7 @@ func Test_reverseProxyService_applyPairsByPosition(t *testing.T) {
 func Test_reverseProxyService_applyKeepsServerTargetsOnAnotherOrder(t *testing.T) {
 	root, b := valPtr("/"), valPtr("/b")
 	planned := []applyTarget{
-		{"a", "one.example", 80, root, true}, {"a", "two.example", 80, root, false}, {"b", "b.example", 80, b, true},
+		{"a", "60s", 80, root, true}, {"a", "1m", 80, root, false}, {"b", "90s", 80, b, true},
 	}
 	// B first, then the two A targets in reverse.
 	moved := func(ts []api.ServiceTarget) []api.ServiceTarget {
@@ -380,7 +419,7 @@ func Test_reverseProxyService_applyKeepsServerTargetsOnAnotherOrder(t *testing.T
 		if !d.HasError() {
 			t.Fatalf("%s: expected an error for an answer in another order", name)
 		}
-		want := []string{"b 100.64.0.1 true", "a 100.64.0.1 false", "a 100.64.0.1 true"}
+		want := []string{"b 100.64.0.1 1m30s true", "a 100.64.0.1 1m0s false", "a 100.64.0.1 1m0s true"}
 		if g := describeApplied(got); !slices.Equal(g, want) {
 			t.Errorf("%s: expected the server's targets %q in state, found %q", name, want, g)
 		}
@@ -392,11 +431,11 @@ func Test_reverseProxyService_applyKeepsServerTargetsOnAnotherOrder(t *testing.T
 // outside Terraform and B moved first, so A serves "/" now.
 func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T) {
 	// B on "/": A serves "/" now and the server order stands.
-	if got, want := readAmbiguous(t, "/"), []string{"b b.example true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
+	if got, want := readAmbiguous(t, "/"), []string{"b 100.64.0.2 true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
 		t.Errorf("B on /: expected %q, found %q", want, got)
 	}
 	// B on "/b": the stored order routes alike and is restored.
-	if got, want := readAmbiguous(t, "/b"), []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b b.example true"}; !slices.Equal(got, want) {
+	if got, want := readAmbiguous(t, "/b"), []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b 100.64.0.2 true"}; !slices.Equal(got, want) {
 		t.Errorf("B on /b: expected %q, found %q", want, got)
 	}
 }
@@ -471,14 +510,14 @@ func readAmbiguous(t *testing.T, bPath string) []string {
 
 // A planned endpoint not fully known pairs nothing: the answer is checked
 // against the target the request sent, and the position keeps the server's
-// values, the configured host included.
+// values, the spelling of request_timeout included.
 func Test_reverseProxyService_applyUnknownPathCopiesNothing(t *testing.T) {
 	root := valPtr("/")
-	planned := []applyTarget{{"a", "configured.example", 80, unknownPath, true}}
+	planned := []applyTarget{{"a", "2m", 80, unknownPath, true}}
 	inOrder := func(ts []api.ServiceTarget) []api.ServiceTarget { return ts }
 	for name, stored := range map[string][]applyTarget{
 		"create": nil,
-		"update": {{"a", "configured.example", 80, root, true}},
+		"update": {{"a", "2m", 80, root, true}},
 	} {
 		sent, got, d := runApply(t, planned, stored, inOrder)
 		if d.HasError() {
@@ -487,7 +526,7 @@ func Test_reverseProxyService_applyUnknownPathCopiesNothing(t *testing.T) {
 		if len(sent) != 1 || sent[0].Path != nil {
 			t.Fatalf("%s: expected one target sent without a path, found %+v", name, sent)
 		}
-		if g, want := describeApplied(got), []string{"a 100.64.0.1 true"}; !slices.Equal(g, want) {
+		if g, want := describeApplied(got), []string{"a 100.64.0.1 2m0s true"}; !slices.Equal(g, want) {
 			t.Errorf("%s: expected %q in state, found %q", name, want, g)
 		}
 	}

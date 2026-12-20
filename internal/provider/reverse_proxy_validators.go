@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -225,4 +226,168 @@ func headerAuthValueMissing(auth types.Object) diag.Diagnostics {
 		}
 	}
 	return diags
+}
+
+// lookedUpHostProblems refuses a configured host on a peer, host or domain
+// target. NetBird replaces it with the address it looks up (the peer's IP,
+// the resource's address or domain) before it answers or maps the service,
+// in every mode and also with direct_upstream (replaceHostByLookup, v0.85.2
+// and v0.84.1), so it is never used. A target type not known yet is not
+// judged.
+func lookedUpHostProblems(targets types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if targetType.IsNull() || targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host not used",
+			fmt.Sprintf("NetBird replaces the host of a %s target with the address it looks up, %s, in every mode and also with "+
+				"direct_upstream, so a configured host is never used. Remove host; the state shows the address NetBird uses.",
+				targetType.ValueString(), lookedUpFrom(targetType.ValueString())))
+	}
+	return diags
+}
+
+func lookedUpFrom(targetType string) string {
+	switch targetType {
+	case "peer":
+		return "the peer's NetBird IP"
+	case "host":
+		return "the network resource's address"
+	}
+	return "the network resource's domain"
+}
+
+// hostKeptFromAnotherTarget warns about a host of a peer, host or domain
+// target that is planned known while the target is not the current one at
+// that index: only ignore_changes can keep it (the configuration takes no
+// host there), and NetBird answers with the new target's address. A plan
+// against the current service may be the first one of a -replace, whose
+// new service takes the configuration as written, so it is a warning, and
+// Update refuses the write (keptHostProblems).
+func hostKeptFromAnotherTarget(targets types.List, existing []ReverseProxyServiceTargetModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() || i >= len(existing) {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		targetID, _ := attrs["target_id"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		if targetType.Equal(existing[i].TargetType) && sameText(targetID.ValueString(), existing[i].TargetId.ValueString()) {
+			continue
+		}
+		diags.AddAttributeWarning(path.Root("targets").AtListIndex(i).AtName("host"), "Host kept from another target",
+			"This host is the one NetBird uses for the current target at this index, kept by ignore_changes, but the target "+
+				"changes, and NetBird uses the address it looks up for the new one. An in-place update stops before sending the "+
+				"update: remove this host from ignore_changes. A replacement creates the service from the configuration as written.")
+	}
+	return diags
+}
+
+// keptHostProblems refuses, before an update is sent, a host the plan holds
+// for a peer, host or domain target that NetBird will not use for it:
+// NetBird answers with the address it looks up, which would contradict the
+// plan after the write. Only ignore_changes puts such a host in the plan.
+// The live service shows the address of a target it has; for another one,
+// the address is looked up as NetBird does (lookupTargetHost, v0.85.2 and
+// v0.84.1): two targets may share it. A lookup that fails refuses too, as
+// nothing could be checked.
+func (r *ReverseProxyService) keptHostProblems(ctx context.Context, targets types.List, live *api.Service) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() || live == nil {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		targetID, _ := attrs["target_id"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if targetType.IsUnknown() || targetID.IsUnknown() || host.IsNull() || host.IsUnknown() ||
+			!serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		used := ""
+		for _, t := range live.Targets {
+			if sameText(t.TargetId, targetID.ValueString()) && string(t.TargetType) == targetType.ValueString() && t.Host != nil {
+				used = *t.Host
+				break
+			}
+		}
+		at := path.Root("targets").AtListIndex(i).AtName("host")
+		if used == "" {
+			address, err := r.lookUpTargetHost(ctx, targetType.ValueString(), targetID.ValueString())
+			if err != nil {
+				diags.AddAttributeError(at, "Could not check the kept host",
+					"The plan holds a host for this target, kept by ignore_changes, and NetBird uses the address it looks up "+
+						"for the target instead; looking that address up failed, so the update could contradict the plan. "+
+						"Nothing was changed; remove this host from ignore_changes.\n\n"+apiErrorDetail(err))
+				continue
+			}
+			used = address
+		}
+		if !sameText(used, host.ValueString()) {
+			diags.AddAttributeError(at, "Host kept from another target",
+				"The plan holds a host for this target that NetBird does not use for it: it uses the address it looks up, so "+
+					"the update would contradict the plan. The host is kept by ignore_changes from another target or an earlier "+
+					"address. Nothing was changed; remove this host from ignore_changes.")
+		}
+	}
+	return diags
+}
+
+// lookUpTargetHost is the address NetBird uses for a peer, host or domain
+// target: the peer's IP, the host resource's address without its prefix
+// length, or the domain resource's domain.
+func (r *ReverseProxyService) lookUpTargetHost(ctx context.Context, targetType, targetID string) (string, error) {
+	if targetType == "peer" {
+		peer, err := r.client.Peers.Get(ctx, targetID)
+		if err != nil {
+			return "", err
+		}
+		return peer.Ip, nil
+	}
+	networks, err := r.client.Networks.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, n := range networks {
+		if !slices.Contains(n.Resources, targetID) {
+			continue
+		}
+		res, err := r.client.Networks.Resources(n.Id).Get(ctx, targetID)
+		if err != nil {
+			return "", err
+		}
+		if targetType == "domain" {
+			return res.Address, nil
+		}
+		if prefix, err := netip.ParsePrefix(res.Address); err == nil {
+			return prefix.Addr().String(), nil
+		}
+		return res.Address, nil
+	}
+	return "", providerErrorf("no network holds the resource %s", targetID)
 }
