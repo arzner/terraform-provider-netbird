@@ -432,7 +432,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 			planned types.String
 			live    string
 		}{{"name", data.Name, live.Name}, {"email", data.Email, live.Email}} {
-			if !f.planned.IsNull() && !f.planned.IsUnknown() && (strict || f.planned.ValueString() != f.live) {
+			if !f.planned.IsNull() && !f.planned.IsUnknown() && (strict || !sameText(f.planned.ValueString(), f.live)) {
 				resp.Diagnostics.AddAttributeError(path.Root(f.name), "User not fully reported",
 					"NetBird did not report this user's "+f.name+" (#112), so the planned one cannot be checked, and NetBird does not change it. Nothing was written. Leave "+f.name+" out of the configuration (and out of ignore_changes) and plan again until #112 is fixed.")
 			}
@@ -531,7 +531,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		{"name", planned.Name, data.Name}, {"email", planned.Email, data.Email}, {"role", planned.Role, data.Role},
 		{"auto_groups", planned.AutoGroups, data.AutoGroups}, {"is_blocked", planned.IsBlocked, data.IsBlocked},
 	} {
-		if !f.planned.IsNull() && !f.planned.IsUnknown() && !f.got.IsNull() && !f.planned.Equal(f.got) {
+		if !f.planned.IsNull() && !f.planned.IsUnknown() && !f.got.IsNull() && !sameCanonical(ctx, f.planned, f.got) {
 			resp.Diagnostics.AddAttributeError(path.Root(f.name), "User updated, but its "+f.name+" differs",
 				"NetBird took the update, but its answer reports another "+f.name+" than planned: it changed meanwhile (another writer, or the identity provider), or NetBird reported it incompletely before (#112). The state holds the answer; review a fresh plan.")
 		}
@@ -680,7 +680,9 @@ func newUserProblems(config UserModel) diag.Diagnostics {
 func immutableUserChanges(plan, state UserModel) diag.Diagnostics {
 	var d diag.Diagnostics
 	// A value the server never reported (null in state) is not compared.
-	changed := func(p, s attr.Value) bool { return !p.IsNull() && !p.IsUnknown() && !s.IsNull() && !p.Equal(s) }
+	changed := func(p, s attr.Value) bool {
+		return !p.IsNull() && !p.IsUnknown() && !s.IsNull() && !sameCanonical(context.Background(), p, s)
+	}
 	// A user NetBird does not fully report (#112) can read with an empty
 	// name or email; the update refuses it with the reason, so an empty one
 	// is not compared. A value it does report (a service user's name) is.

@@ -73,6 +73,7 @@ func Test_ChangedAfterPlan_MapPerKey(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
 		Steps: []resource.TestStep{
 			{Config: testProviderConfig(rName, `{ x = "1", y = "1" }`, "null"), Check: testRecordID(address, &id)},
 			{
@@ -108,6 +109,7 @@ func Test_ChangedAfterPlan_MapKeysInTwoForms(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
 		Steps: []resource.TestStep{
 			{Config: testProviderConfig(rName, `{ "caf\u00e9" = "1" }`, "null"), Check: testRecordID(address, &id)},
 			{
@@ -160,6 +162,7 @@ func Test_ChangedAfterPlan_DuplicateModelIDs(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
 		Steps: []resource.TestStep{
 			{Config: testProviderConfig(rName, "null", models("0.002", "0.003")), Check: testRecordID(address, &id)},
 			{
@@ -202,6 +205,7 @@ func Test_ChangedAfterPlan_DecomposedModelID(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
 		Steps: []resource.TestStep{
 			{Config: config(rName), Check: testRecordID(address, &id)},
 			{

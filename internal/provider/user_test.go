@@ -1091,3 +1091,68 @@ func Test_user_idpIDPlanModifier(t *testing.T) {
 		}
 	}
 }
+
+// Test_user_updateDecomposedName drives an imported service user whose name
+// NetBird holds in decomposed form ("cafe\u0301") through a role change. The
+// state and the plan hold the name composed, as Terraform normalizes strings,
+// so every comparison with the server's name must be in normal form C: the
+// update is no rename, it is sent, and its answer is no different name.
+func Test_user_updateDecomposedName(t *testing.T) {
+	ctx := context.Background()
+	role := "user"
+	var puts []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			puts = append(puts, body)
+			role, _ = body["role"].(string)
+		}
+		user := `{"id":"u1","name":"cafe\u0301","email":"","role":"` + role + `","status":"active","issued":"api","auto_groups":[],"is_service_user":true,"is_blocked":false}`
+		if r.Method == http.MethodGet {
+			user = "[" + user + "]"
+		}
+		_, _ = io.WriteString(w, user)
+	}))
+	defer srv.Close()
+	r := &User{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	value := func(role string, named bool) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "u1")
+		values["name"] = tftypes.NewValue(tftypes.String, "caf\u00e9")
+		if !named {
+			values["name"] = tftypes.NewValue(tftypes.String, nil)
+		}
+		values["email"] = tftypes.NewValue(tftypes.String, "")
+		values["role"] = tftypes.NewValue(tftypes.String, role)
+		values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+		values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
+		values["issued"] = tftypes.NewValue(tftypes.String, "api")
+		values["status"] = tftypes.NewValue(tftypes.String, "active")
+		values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
+		return tftypes.NewValue(typ, values)
+	}
+	state := tfsdk.State{Schema: sch.Schema, Raw: value("user", true)}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: value("admin", true)},
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: value("admin", false)},
+		State:  state,
+	}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("expected the role change applied, found %v", resp.Diagnostics)
+	}
+	if len(puts) != 1 || puts[0]["role"] != "admin" {
+		t.Errorf("expected one update with the new role, found %v", puts)
+	}
+}

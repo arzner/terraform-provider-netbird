@@ -270,11 +270,20 @@ func (w *leafWalker) settableMembers(p path.Path, et types.ObjectType) []string 
 	return names
 }
 
-// sameObjectElements reports whether two lists of objects hold the same elements in
-// any order, comparing the settable members; an unknown member matches any
-// value.
+// sameObjectElements reports whether two lists of objects hold the same
+// elements in any order, comparing the settable members; an unknown member
+// matches any value. Elements without unknown members are matched first, so
+// one with an unknown member only takes what the known ones left.
 func sameObjectElements(ctx context.Context, a, b []attr.Value, settable []string) bool {
 	if len(a) != len(b) {
+		return false
+	}
+	hasUnknown := func(x attr.Value) bool {
+		for _, name := range settable {
+			if m := member(x, name); m != nil && m.IsUnknown() {
+				return true
+			}
+		}
 		return false
 	}
 	same := func(x, y attr.Value) bool {
@@ -289,12 +298,28 @@ func sameObjectElements(ctx context.Context, a, b []attr.Value, settable []strin
 		}
 		return true
 	}
-	used := make([]bool, len(b))
-	for _, x := range a {
+	usedA, usedB := make([]bool, len(a)), make([]bool, len(b))
+	// Known with known, exactly.
+	for i, x := range a {
+		if hasUnknown(x) {
+			continue
+		}
+		for j, y := range b {
+			if !usedB[j] && !hasUnknown(y) && same(x, y) {
+				usedA[i], usedB[j] = true, true
+				break
+			}
+		}
+	}
+	// What is left, an unknown member matching anything.
+	for i, x := range a {
+		if usedA[i] {
+			continue
+		}
 		found := false
 		for j, y := range b {
-			if !used[j] && same(x, y) {
-				used[j], found = true, true
+			if !usedB[j] && same(x, y) {
+				usedB[j], found = true, true
 				break
 			}
 		}
@@ -395,7 +420,7 @@ func uniqueIDs(v attr.Value) bool {
 		if id.IsNull() || id.IsUnknown() {
 			continue
 		}
-		k := norm.NFC.String(id.ValueString())
+		k := id.ValueString()
 		if seen[k] {
 			return false
 		}
@@ -435,10 +460,9 @@ func isStale(ctx context.Context, before, planned, configured, now attr.Value) b
 	return !sameValue(ctx, now, before) && !sameValue(ctx, now, planned)
 }
 
-// sameValue reports whether two values are equal as the provider plans them:
-// strings, also inside lists, sets and maps and as map keys, after NFC
-// normalization; floats at float64 precision; string lists in any order; a
-// missing value as null.
+// sameValue reports whether two canonical values (canonical) are equal:
+// floats at float64 precision, string lists and sets in any order, a missing
+// value as null.
 func sameValue(ctx context.Context, a, b attr.Value) bool {
 	if isNullOrMissing(a) || isNullOrMissing(b) {
 		return isNullOrMissing(a) && isNullOrMissing(b)
@@ -449,7 +473,7 @@ func sameValue(ctx context.Context, a, b attr.Value) bool {
 	switch va := a.(type) {
 	case types.String:
 		vb, ok := b.(types.String)
-		return ok && norm.NFC.String(va.ValueString()) == norm.NFC.String(vb.ValueString())
+		return ok && va.ValueString() == vb.ValueString()
 	case types.Float64:
 		// A number Terraform holds exactly (0.00015 from the configuration)
 		// is the float64 the API returns for it: the attribute holds no more.
@@ -472,12 +496,9 @@ func sameValue(ctx context.Context, a, b attr.Value) bool {
 		if !ok || len(va.Elements()) != len(vb.Elements()) {
 			return false
 		}
-		other := map[string]attr.Value{}
-		for k, v := range vb.Elements() {
-			other[norm.NFC.String(k)] = v
-		}
+		other := vb.Elements()
 		for k, v := range va.Elements() {
-			w, ok := other[norm.NFC.String(k)]
+			w, ok := other[k]
 			if !ok || !sameValue(ctx, v, w) {
 				return false
 			}

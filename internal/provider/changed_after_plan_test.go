@@ -484,3 +484,22 @@ func Test_changedAfterPlan_ambiguous(t *testing.T) {
 		t.Errorf("the keys must not be shown: %v", diags)
 	}
 }
+
+// Test_sameObjectElements_unknownLast: an unknown planned member matches any
+// value, but only after the known elements found their match, so it cannot
+// take the element a known one needs.
+func Test_sameObjectElements_unknownLast(t *testing.T) {
+	ctx := context.Background()
+	typ := map[string]attr.Type{"v": types.Int64Type}
+	elem := func(v types.Int64) attr.Value {
+		return types.ObjectValueMust(typ, map[string]attr.Value{"v": v})
+	}
+	live := []attr.Value{elem(types.Int64Value(1)), elem(types.Int64Value(2))}
+	planned := []attr.Value{elem(types.Int64Unknown()), elem(types.Int64Value(1))}
+	if !sameObjectElements(ctx, live, planned, []string{"v"}) || !sameObjectElements(ctx, planned, live, []string{"v"}) {
+		t.Error("expected [1, 2] to match [unknown, 1]")
+	}
+	if sameObjectElements(ctx, live, []attr.Value{elem(types.Int64Unknown()), elem(types.Int64Value(3))}, []string{"v"}) {
+		t.Error("expected [1, 2] not to match [unknown, 3]")
+	}
+}

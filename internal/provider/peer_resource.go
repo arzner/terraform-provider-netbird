@@ -594,7 +594,7 @@ func peerRequest(live *api.Peer, plan, config PeerModel) (api.PeerRequest, bool)
 	setBool(config.InactivityExpirationEnabled, plan.InactivityExpirationEnabled, &req.InactivityExpirationEnabled)
 	setBool(config.LoginExpirationEnabled, plan.LoginExpirationEnabled, &req.LoginExpirationEnabled)
 	setBool(config.SshEnabled, plan.SshEnabled, &req.SshEnabled)
-	if !config.Name.IsNull() && !plan.Name.IsUnknown() && plan.Name.ValueString() != live.Name {
+	if !config.Name.IsNull() && !plan.Name.IsUnknown() && !sameText(plan.Name.ValueString(), live.Name) {
 		req.Name = plan.Name.ValueString()
 		changed = true
 	}

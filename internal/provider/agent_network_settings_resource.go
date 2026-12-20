@@ -281,14 +281,14 @@ func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNet
 	current, err := r.client.GetSettings(ctx)
 	switch {
 	case err == nil && current.Endpoint != "":
-		if configured(data.Endpoint) && data.Endpoint.ValueString() != current.Endpoint {
+		if configured(data.Endpoint) && !sameText(data.Endpoint.ValueString(), current.Endpoint) {
 			diags.AddAttributeError(path.Root("endpoint"), "Endpoint is immutable once assigned",
 				fmt.Sprintf("The account's gateway endpoint is %q. Changing it means releasing that endpoint and "+
 					"allocating a new one, which this resource does by replacement; the account's Agent Network "+
 					"providers have to be destroyed first.", current.Endpoint))
 			return
 		}
-		if configured(data.ProxyAddress) && data.ProxyAddress.ValueString() != current.ProxyAddress {
+		if configured(data.ProxyAddress) && !sameText(data.ProxyAddress.ValueString(), current.ProxyAddress) {
 			diags.AddAttributeError(path.Root("proxy_address"), "Proxy address is immutable once assigned",
 				fmt.Sprintf("The account's gateway is served from %q. Changing it means releasing the endpoint and "+
 					"allocating a new one, which this resource does by replacement; the account's Agent Network "+
