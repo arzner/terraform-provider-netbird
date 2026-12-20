@@ -435,3 +435,19 @@ func Test_apiClient_backoff(t *testing.T) {
 		}
 	}
 }
+
+// When the caller's own deadline ends the request, the error does not blame
+// request_timeout.
+func Test_apiClient_callerDeadline(t *testing.T) {
+	srv, _ := countingServer(t, func(_ http.ResponseWriter, r *http.Request, _ int32) { stall(r) })
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = testAPIClient(srv.Client(), time.Minute, 3).Do(req)
+	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "request_timeout") {
+		t.Errorf("expected the caller's deadline without request_timeout, found %v", err)
+	}
+}

@@ -101,20 +101,21 @@ func (c apiClient) try(req *http.Request, attempt int) (resp *http.Response, sen
 	}
 	resp, err = c.client.Do(r)
 	if err != nil {
-		return nil, wrote.Load(), c.attemptError(ctx, err)
+		return nil, wrote.Load(), c.attemptError(req.Context(), ctx, err)
 	}
 	body, err := readBounded(resp.Body, c.limit)
 	if err != nil {
-		return nil, true, c.attemptError(ctx, err)
+		return nil, true, c.attemptError(req.Context(), ctx, err)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return resp, true, nil
 }
 
-// attemptError names request_timeout when the attempt ran out of time, since
-// the bare "context deadline exceeded" does not say which deadline.
-func (c apiClient) attemptError(ctx context.Context, err error) error {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, errResponseTooLarge) {
+// attemptError names request_timeout when the attempt, not the caller, ran
+// out of time, since the bare "context deadline exceeded" does not say which
+// deadline.
+func (c apiClient) attemptError(caller, attempt context.Context, err error) error {
+	if caller.Err() == nil && errors.Is(attempt.Err(), context.DeadlineExceeded) && !errors.Is(err, errResponseTooLarge) {
 		return fmt.Errorf("%w: no complete answer from the management API within request_timeout (%s)", err, c.timeout)
 	}
 	return err
