@@ -38,6 +38,7 @@ func TestProviderUserAgent(t *testing.T) {
 	}))
 	defer server.Close()
 
+	clearConnectionEnv(t, nil)
 	t.Setenv("NB_MANAGEMENT_URL", server.URL)
 	t.Setenv("NB_PAT", "test-token")
 	t.Setenv("NB_ACCOUNT_ID", "") // the server knows only its stand-in account

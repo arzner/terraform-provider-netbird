@@ -50,7 +50,9 @@ func countingServer(t *testing.T, handle func(w http.ResponseWriter, r *http.Req
 }
 
 // send makes a request the way the NetBird client library does: a
-// bytes.Reader body, so the request carries GetBody.
+// bytes.Reader body, so the request carries GetBody. It goes through do, the
+// transport below Do's rewriting of errors and failed answers, which
+// Test_apiClient_Do covers.
 func send(t *testing.T, c apiClient, method, url, body string) (*http.Response, error) {
 	t.Helper()
 	var r io.Reader
@@ -61,7 +63,7 @@ func send(t *testing.T, c apiClient, method, url, body string) (*http.Response, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c.Do(req)
+	return c.do(req)
 }
 
 type releasedKey struct{}

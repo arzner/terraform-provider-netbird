@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/boolvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -110,20 +110,26 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 				MarkdownDescription: "**Unsafe.** Accept any certificate from the Management API, so that " +
 					"anyone on the network path can read and change the requests, including the token. Only " +
 					"for a test server; for a private CA use `ca_certificate`. The provider warns on every run " +
-					"while it is on. Cannot be set with `ca_certificate`. Can be also set through the " +
-					"NB_INSECURE_SKIP_VERIFY environment variable (`true` or `false`); the value in the " +
-					"provider block takes precedence.",
-				Optional:   true,
-				Validators: []validator.Bool{boolvalidator.ConflictsWith(path.MatchRoot("ca_certificate"))},
+					"while it is on. It applies to the Management API alone: an HTTPS proxy's certificate is " +
+					"still checked against the system's CAs, and where the two cannot be told apart by the " +
+					"name the provider connects to (the same host, or both IP addresses) the setting is " +
+					"refused. Cannot be `true` while a CA is set through `ca_certificate` or NB_CA_CERTIFICATE. " +
+					"Can be also set through the NB_INSECURE_SKIP_VERIFY environment variable (`true` or " +
+					"`false`); the value in the provider block takes precedence.",
+				Optional: true,
 			},
 			"headers": schema.MapAttribute{
 				MarkdownDescription: "Extra HTTP headers sent with every request to the Management API, such " +
-					"as the credentials of an authenticating reverse proxy in front of it. Sensitive, and never " +
-					"logged. They are not sent along a redirect to another host. Headers the provider sets " +
-					"itself or that control the connection are refused: `Authorization` (use `token` or " +
-					"`bearer_token`), `Proxy-Authorization` (put a forward proxy's credentials into its URL in " +
-					"HTTPS_PROXY), `Accept`, `Content-Type`, `Content-Length`, `Host`, `User-Agent`, and the " +
-					"hop-by-hop headers.",
+					"as the credentials of an authenticating reverse proxy in front of it. Sensitive: Terraform " +
+					"hides them in its output, and the provider neither logs them nor repeats them in an error, " +
+					"but like every sensitive value they are stored in plain text in a saved plan file, and " +
+					"Go's HTTP/2 debug logging (GODEBUG=http2debug=2) or a capture of the provider protocol " +
+					"(TF_LOG_SDK_PROTO_DATA_DIR) records them. The provider follows no redirect away from the " +
+					"Management API's scheme, host and port. Headers the provider sets itself or that control " +
+					"the connection are refused: `Authorization` (use `token` or `bearer_token`), " +
+					"`Proxy-Authorization` and `Proxy-Authenticate` (put a forward proxy's credentials into its " +
+					"URL in HTTPS_PROXY), `Accept`, `Accept-Encoding`, `Content-Type`, `Content-Length`, `Host`, " +
+					"`User-Agent`, and the hop-by-hop headers.",
 				ElementType: types.StringType,
 				Optional:    true,
 				Sensitive:   true,
@@ -201,14 +207,16 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 		resp.ResourceData = client
 		return
 	}
-	auth := credential(data, &resp.Diagnostics)
+	auth, secret := credential(data, &resp.Diagnostics)
 	requestTimeout := intSetting(data.RequestTimeout, "NB_REQUEST_TIMEOUT", int64(defaultRequestTimeout/time.Second), 1, maxRequestTimeoutSeconds, &resp.Diagnostics)
 	maxRetries := intSetting(data.MaxRetries, "NB_MAX_RETRIES", defaultMaxRetries, 0, maxMaxRetries, &resp.Diagnostics)
 	conn := connection{
-		caPEM:    stringSetting(data.CACertificate, "NB_CA_CERTIFICATE"),
-		insecure: boolSetting(data.InsecureSkipVerify, "NB_INSECURE_SKIP_VERIFY", &resp.Diagnostics),
-		headers:  requestHeaders(ctx, data.Headers, &resp.Diagnostics),
+		managementURL: managementURL,
+		caPEM:         stringSetting(data.CACertificate, "NB_CA_CERTIFICATE"),
+		insecure:      boolSetting(data.InsecureSkipVerify, "NB_INSECURE_SKIP_VERIFY", &resp.Diagnostics),
+		headers:       requestHeaders(ctx, data.Headers, &resp.Diagnostics),
 	}
+	conn.secrets = secretValues(secret, managementURL, conn.headers)
 	if conn.caPEM != "" && conn.insecure {
 		resp.Diagnostics.AddError("Conflicting TLS settings",
 			"insecure_skip_verify (or NB_INSECURE_SKIP_VERIFY) turns off the certificate check that "+
@@ -225,7 +233,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	}
 	httpClient, err := newAPIClient(time.Duration(requestTimeout)*time.Second, int(maxRetries), conn)
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid CA certificate", err.Error())
+		resp.Diagnostics.AddError("Invalid TLS settings", err.Error())
 		return
 	}
 	client := netbird.NewWithOptions(
@@ -277,19 +285,24 @@ func intSetting(configured types.Int64, envVar string, def, minimum, maximum int
 
 // credential picks the personal access token or the bearer token: one set
 // in the provider block, else the one of NB_PAT and NB_BEARER_TOKEN that is
-// set. An empty environment variable counts as unset.
-func credential(data NetBirdProviderModel, diags *diag.Diagnostics) func(*netbird.Client) {
+// set. An empty environment variable counts as unset. It also returns the
+// value, which no error message may repeat.
+func credential(data NetBirdProviderModel, diags *diag.Diagnostics) (func(*netbird.Client), string) {
 	switch {
 	case !data.Token.IsNull() && !data.BearerToken.IsNull():
 		// The schema refuses this; a configuration is validated first.
 		diags.AddError("Conflicting credentials", "Only one of token and bearer_token can be set.")
+		return nil, ""
+	case !data.Token.IsNull() && data.Token.ValueString() == "":
+		diags.AddAttributeError(path.Root("token"), "Empty credential", "token is set but empty.")
+		return nil, ""
+	case !data.BearerToken.IsNull() && data.BearerToken.ValueString() == "":
+		diags.AddAttributeError(path.Root("bearer_token"), "Empty credential", "bearer_token is set but empty.")
+		return nil, ""
 	case !data.Token.IsNull():
-		return netbird.WithPAT(data.Token.ValueString())
+		return netbird.WithPAT(data.Token.ValueString()), data.Token.ValueString()
 	case !data.BearerToken.IsNull():
-		return netbird.WithBearerToken(data.BearerToken.ValueString())
-	}
-	if diags.HasError() {
-		return nil
+		return netbird.WithBearerToken(data.BearerToken.ValueString()), data.BearerToken.ValueString()
 	}
 	pat, bearer := os.Getenv("NB_PAT"), os.Getenv("NB_BEARER_TOKEN")
 	switch {
@@ -297,14 +310,29 @@ func credential(data NetBirdProviderModel, diags *diag.Diagnostics) func(*netbir
 		diags.AddError("Conflicting credentials",
 			"Both NB_PAT and NB_BEARER_TOKEN are set; unset one, or set token or bearer_token in the provider block.")
 	case pat != "":
-		return netbird.WithPAT(pat)
+		return netbird.WithPAT(pat), pat
 	case bearer != "":
-		return netbird.WithBearerToken(bearer)
+		return netbird.WithBearerToken(bearer), bearer
 	default:
 		diags.AddError("Missing credential",
 			"Set token (or NB_PAT) to a personal access token, or bearer_token (or NB_BEARER_TOKEN) to an access token.")
 	}
-	return nil
+	return nil, ""
+}
+
+// secretValues are the configured values an error message must not repeat:
+// the credential, the header values, and a password in management_url.
+func secretValues(credential, managementURL string, headers http.Header) []string {
+	secrets := []string{credential}
+	for _, values := range headers {
+		secrets = append(secrets, values...)
+	}
+	if u, err := url.Parse(managementURL); err == nil {
+		if p, ok := u.User.Password(); ok {
+			secrets = append(secrets, p)
+		}
+	}
+	return secrets
 }
 
 // stringSetting is the provider block's value, else the environment
@@ -335,11 +363,14 @@ func boolSetting(configured types.Bool, envVar string, diags *diag.Diagnostics) 
 }
 
 // reservedHeaders are the headers the headers attribute may not set: the
-// client sets them, Go's transport manages them, or (Proxy-Authorization)
-// Go would send them to the Management API rather than to a forward proxy.
+// client sets them, Go's transport manages them (an explicit Accept-Encoding
+// turns off its transparent decompression), or (Proxy-Authorization,
+// Proxy-Authenticate) Go would send them to the Management API rather than
+// to a forward proxy.
 var reservedHeaders = []string{
-	"Accept", "Authorization", "Connection", "Content-Length", "Content-Type", "Host", "Keep-Alive",
-	"Proxy-Authorization", "Proxy-Connection", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "User-Agent",
+	"Accept", "Accept-Encoding", "Authorization", "Connection", "Content-Length", "Content-Type", "Host",
+	"Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer",
+	"Transfer-Encoding", "Upgrade", "User-Agent",
 }
 
 // requestHeaders checks the configured headers and returns them in canonical
@@ -355,12 +386,14 @@ func requestHeaders(ctx context.Context, configured types.Map, diags *diag.Diagn
 		canonical := http.CanonicalHeaderKey(name)
 		switch {
 		case !httpguts.ValidHeaderFieldName(name):
+			// Not quoted: a pasted "Name: value" would show the value.
 			diags.AddAttributeError(path.Root("headers"), "Invalid header name",
-				fmt.Sprintf("%q is not a valid HTTP header name.", name))
+				"A key of headers is not a valid HTTP header name: it is empty or holds a space, a colon or "+
+					"another character a header name cannot have. A key is the name alone, without a value.")
 		case slices.Contains(reservedHeaders, canonical):
 			diags.AddAttributeError(path.Root("headers"), "Header not allowed",
 				fmt.Sprintf("The provider sets %s itself or leaves it to the HTTP transport.", canonical))
-		case headers.Get(canonical) != "":
+		case len(headers.Values(canonical)) > 0:
 			diags.AddAttributeError(path.Root("headers"), "Duplicate header",
 				fmt.Sprintf("%s is set more than once, in different letter case.", canonical))
 		case !httpguts.ValidHeaderFieldValue(values[name]):

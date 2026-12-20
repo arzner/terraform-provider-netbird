@@ -467,6 +467,17 @@ resource "netbird_group" %q {
 				),
 			},
 			{
+				// An explicit false beside a CA is no conflict; the rule is
+				// applied to the values in effect, from any source.
+				Config:   config(withCA + withHeaders + "  insecure_skip_verify = false\n"),
+				PlanOnly: true,
+			},
+			{
+				Config:      config(withCA + withHeaders + "  insecure_skip_verify = true\n"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Conflicting TLS settings`),
+			},
+			{
 				// insecure_skip_verify reaches the same server without the CA,
 				// and the plan is empty.
 				Config:   config("  insecure_skip_verify = true\n" + withHeaders),
