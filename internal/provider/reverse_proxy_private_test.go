@@ -915,8 +915,10 @@ func Test_hostProblem(t *testing.T) {
 	if !targetHostProblems(unknownType("127.0.0.1"), "http", nil).HasError() {
 		t.Error("loopback with direct_upstream fails for every target type of an HTTP service")
 	}
-	if targetHostProblems(unknownType(""), "http", nil).HasError() {
-		t.Error("an empty host depends on the target type")
+	// No type takes an empty host: a subnet target needs one, and a peer,
+	// host or domain target takes none (#51).
+	if !targetHostProblems(unknownType(""), "http", nil).HasError() {
+		t.Error("an empty host fails for every target type")
 	}
 	if targetHostProblems(unknownType("127.0.0.1"), "tcp", nil).HasError() {
 		t.Error("an L4 subnet target accepts any host, so an unknown type waits")

@@ -280,8 +280,10 @@ func Test_reverseProxyServiceRoundtrip(t *testing.T) {
 	if target.Protocol != origTarget.Protocol {
 		t.Errorf("Target.Protocol mismatch")
 	}
-	if target.Host == nil || *target.Host != *origTarget.Host {
-		t.Errorf("Target.Host mismatch")
+	// NetBird looks the host of a peer target up, so the request leaves
+	// it out (#51).
+	if target.Host != nil {
+		t.Errorf("Target.Host: expected none for a peer target, found %q", *target.Host)
 	}
 	if target.Path == nil || *target.Path != *origTarget.Path {
 		t.Errorf("Target.Path mismatch")
@@ -1001,8 +1003,9 @@ func Test_preserveTargetPlanValues(t *testing.T) {
 	if len(resultModels) != 1 {
 		t.Fatalf("Expected 1 target, got %d", len(resultModels))
 	}
-	if resultModels[0].Host.ValueString() != "10.0.0.1" {
-		t.Errorf("Expected host to be preserved as '10.0.0.1', got %q", resultModels[0].Host.ValueString())
+	// The address NetBird uses for the peer target (#51).
+	if resultModels[0].Host.ValueString() != "100.0.219.86" {
+		t.Errorf("Expected the server's host '100.0.219.86', got %q", resultModels[0].Host.ValueString())
 	}
 	if resultModels[0].Path.ValueString() != "/custom" {
 		t.Errorf("Expected path to be preserved as '/custom', got %q", resultModels[0].Path.ValueString())
@@ -1129,8 +1132,8 @@ func Test_preserveTargetPlanValues_extraAPITarget(t *testing.T) {
 	if len(resultModels) != 2 {
 		t.Fatalf("Expected 2 targets, got %d", len(resultModels))
 	}
-	if resultModels[0].Host.ValueString() != "10.0.0.1" {
-		t.Errorf("Expected peer1 host preserved as '10.0.0.1', got %q", resultModels[0].Host.ValueString())
+	if resultModels[0].Host.ValueString() == "10.0.0.1" {
+		t.Errorf("Expected peer1's host from the server, not the planned '10.0.0.1'")
 	}
 	if resultModels[1].Host.ValueString() != "100.0.34.47" {
 		t.Errorf("Expected peer2 API host '100.0.34.47', got %q", resultModels[1].Host.ValueString())
@@ -1600,8 +1603,9 @@ func Test_preserveTargetPlanValues_samePathPairsOnce(t *testing.T) {
 	}
 	var out []ReverseProxyServiceTargetModel
 	got.ElementsAs(ctx, &out, false)
-	if out[0].Host.ValueString() != "a.example" || out[1].Host.ValueString() != "b.example" {
-		t.Errorf("each planned target pairs once: found %s, %s", out[0].Host.ValueString(), out[1].Host.ValueString())
+	// Each keeps its own server values, the host included (#51).
+	if out[0].Port.ValueInt64() != 80 || out[0].Host.ValueString() != "100.0.0.1" || out[1].Port.ValueInt64() != 81 || out[1].Host.ValueString() != "100.0.0.2" {
+		t.Errorf("each planned target pairs once: found %v:%s, %v:%s", out[0].Port, out[0].Host.ValueString(), out[1].Port, out[1].Host.ValueString())
 	}
 }
 
@@ -2275,7 +2279,9 @@ func Test_preserveTargetPlanValues_disabledKeepsHosts(t *testing.T) {
 	for _, m := range models {
 		found = append(found, fmt.Sprintf("%s %s %t", m.Path.ValueString(), m.Host.ValueString(), m.Enabled.ValueBool()))
 	}
-	if want := []string{" one.example false", "/ two.example true"}; !slices.Equal(found, want) {
+	// The flags and paths pair as planned; the host is the server's, as
+	// NetBird uses the looked-up address of a peer target (#51).
+	if want := []string{" 100.64.0.1 false", "/ 100.64.0.1 true"}; !slices.Equal(found, want) {
 		t.Errorf("expected %q, found %q", want, found)
 	}
 }
