@@ -146,6 +146,11 @@ func (w *specWalk) checkRequest(rm specResource, sm specSchema, attrs map[string
 			// The provider spreads this object's members over the
 			// resource; they are checked as the child schema, which must
 			// be what the property refers to and must itself be checked.
+			if prop.array {
+				// The child schema is checked, the items of the array are not.
+				w.t.Errorf("%s: cannot follow %s: an array or a map on the flattening path; the members of its items or values are checked nowhere", rm.typeName, key)
+				continue
+			}
 			if prop.ref != child {
 				w.t.Errorf("%s: %s refers to schema %q, not the flattened %q; update specResources", rm.typeName, key, prop.ref, child)
 			}
@@ -243,10 +248,25 @@ var specResources = []specResource{
 type attrInfo struct {
 	name         string
 	configurable bool
+	// kind is what the attribute holds: one value or object, a list or set,
+	// or a map.
+	kind attrKind
 	// children are the attributes and blocks of a nested attribute or block;
 	// nil for a plain attribute.
 	children map[string]attrInfo
 }
+
+// attrKind is the container kind of an attribute.
+type attrKind int
+
+const (
+	// attrAnyKind is not compared: a fixture attribute written by hand
+	// without one. Every attribute of a real schema has one of the others.
+	attrAnyKind attrKind = iota
+	attrSingle
+	attrList // a list or set
+	attrMap
+)
 
 // resourceAttributes returns the resource's attributes and blocks, with the
 // members of nested ones.
@@ -265,13 +285,24 @@ func resourceAttributes(t *testing.T, r resource.Resource) map[string]attrInfo {
 func objectMembers(types map[string]attr.Type, configurable bool) map[string]attrInfo {
 	out := map[string]attrInfo{}
 	for name, typ := range types {
-		info := attrInfo{name: name, configurable: configurable}
+		info := attrInfo{name: name, configurable: configurable, kind: typeKind(typ)}
 		if o, ok := objectElem(typ); ok {
 			info.children = objectMembers(o.AttrTypes, configurable)
 		}
 		out[name] = info
 	}
 	return out
+}
+
+// typeKind is the container kind of an attribute type.
+func typeKind(typ attr.Type) attrKind {
+	switch typ.(type) {
+	case basetypes.ListType, basetypes.SetType:
+		return attrList
+	case basetypes.MapType:
+		return attrMap
+	}
+	return attrSingle
 }
 
 // objectElem returns the object type of an object, or of a list, set or map
@@ -293,7 +324,7 @@ func objectElem(typ attr.Type) (basetypes.ObjectType, bool) {
 func schemaMembers(attributes map[string]rschema.Attribute, blocks map[string]rschema.Block) map[string]attrInfo {
 	out := map[string]attrInfo{}
 	for name, a := range attributes {
-		info := attrInfo{name: name, configurable: a.IsRequired() || a.IsOptional()}
+		info := attrInfo{name: name, configurable: a.IsRequired() || a.IsOptional(), kind: typeKind(a.GetType())}
 		switch n := a.(type) {
 		case rschema.SingleNestedAttribute:
 			info.children = schemaMembers(n.Attributes, nil)
@@ -321,13 +352,15 @@ func schemaMembers(attributes map[string]rschema.Attribute, blocks map[string]rs
 		out[name] = info
 	}
 	for name, b := range blocks {
-		info := attrInfo{name: name, configurable: true}
+		info := attrInfo{name: name, configurable: true, kind: attrSingle}
 		switch n := b.(type) {
 		case rschema.SingleNestedBlock:
 			info.children = schemaMembers(n.Attributes, n.Blocks)
 		case rschema.ListNestedBlock:
+			info.kind = attrList
 			info.children = schemaMembers(n.NestedObject.Attributes, n.NestedObject.Blocks)
 		case rschema.SetNestedBlock:
+			info.kind = attrList
 			info.children = schemaMembers(n.NestedObject.Attributes, n.NestedObject.Blocks)
 		}
 		out[name] = info
@@ -397,6 +430,9 @@ type specProperty struct {
 	// object is set when the property is an object, also one without
 	// declared members.
 	object bool
+	// openMap is set when the property is an object whose members are not
+	// named (additionalProperties: true), here or in a part or reference.
+	openMap bool
 	// owner is the outermost component the property was found in when a
 	// schema without a name of its own was resolved, so nested keys and
 	// renames follow the component; empty for members defined inline.
@@ -575,7 +611,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	if d.unmodeled() {
 		return specProperty{}, errKeywords
 	}
-	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0}
+	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0, openMap: d.OpenMap}
 	if d.AdditionalProperties != nil || d.OpenMap {
 		if len(d.Properties) > 0 || d.Items != nil {
 			// Named members or items beside the map's values: one Terraform
@@ -640,6 +676,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		}
 		out.readOnly = out.readOnly || resolved.readOnly
 		out.object = out.object || resolved.object
+		out.openMap = out.openMap || resolved.openMap
 		switch {
 		case resolved.array && out.array:
 			// Items beside a named collection: two item schemas.
@@ -668,6 +705,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		}
 		out.readOnly = out.readOnly || p.readOnly
 		out.object = out.object || p.object
+		out.openMap = out.openMap || p.openMap
 		if len(d.AllOf) == 1 && out.ref == "" {
 			out.ref = p.ref
 		}
@@ -688,6 +726,14 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	}
 	if hasMap && hasNamed {
 		return specProperty{}, errMapNamed
+	}
+	if out.array && hasNamed {
+		// Items in one place and named members in another (beside a reference,
+		// in another allOf part): unless a part requires an array, a value may
+		// be an object with those members, which the items' members stand in
+		// for; even if one does, which of the two the property is cannot be
+		// read without following type through every part.
+		return specProperty{}, cannotFollow("named members beside an array's items")
 	}
 	if d.Type == "array" && !listed {
 		// Nothing says what the array holds, so it would pass for one value,
@@ -825,7 +871,7 @@ func (s openAPISpec) standsFor(written any) (string, bool) {
 // Schemas that mean the same and are written otherwise count as different, on
 // purpose: a difference that is none stops the check where it can be seen,
 // and an equivalence that is none hides a member. Two such spellings are
-// known, tracked in #149: a composition of one part against the part alone,
+// known, tracked in #195: a composition of one part against the part alone,
 // when the part is no reference or is wrapped twice, and parts with members
 // of their own written in another order.
 func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
@@ -846,7 +892,7 @@ func (s openAPISpec) sameSchema(a, b schemaDoc) bool {
 // writes: declarations that differ only in a key the fields do not hold (a
 // description, a requirement, the spelling of an empty composition) are one,
 // and their members are walked once. That keeps a gap of that merge in
-// place, tracked in #149: a requirement is such a key, so two declarations of
+// place, tracked in #195: a requirement is such a key, so two declarations of
 // an object whose list items differ in one alone count as one, and the two
 // item schemas are not compared.
 func (d schemaDoc) decoded() schemaDoc {
@@ -892,6 +938,10 @@ func (s openAPISpec) redeclared(prev, prop specProperty) error {
 	named := func(p specProperty) bool {
 		m := p.members()
 		return !p.array && m != nil && s.declares(*m, 0)
+	}
+	if prev.array && prop.array && prev.isMap != prop.isMap {
+		// Merged, the two would read as one collection of either kind.
+		return cannotFollow("a property declared as an array and again as a map")
 	}
 	for _, pair := range [][2]specProperty{{prev, prop}, {prop, prev}} {
 		switch collection, other := pair[0], pair[1]; {
@@ -1372,6 +1422,11 @@ func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrIn
 	w.t.Helper()
 	leaf, projected := specProjected[key]
 	members := prop.members()
+	if members != nil && prop.openMap && !w.spec.declares(*members, 0) {
+		// An object with values under any name and no named members: nothing
+		// to compare, by reference as inline (sameKind compared the kind).
+		members = nil
+	}
 	var props map[string]specProperty
 	if members != nil {
 		var err error
@@ -1434,18 +1489,52 @@ const specMaxDepth = 12
 // read-only parent makes every member read-only.
 func (w *specWalk) checkNested(typeName, key string, prop specProperty, a attrInfo, depth int) {
 	w.t.Helper()
+	// A list for one object is how the provider models an object one of whose
+	// arrays it spreads over the block (specNestedFlattened): the list holds
+	// that array's items. Without such an array the kinds differ.
+	if a.kind == attrList && a.children != nil && !prop.array && !prop.openMap {
+		if !w.checkNestedVia(typeName, key, key, prop, a, depth, nil) {
+			w.sameKind(typeName, key, prop, a)
+		}
+		return
+	}
+	if !w.sameKind(typeName, key, prop, a) {
+		return
+	}
 	w.checkNestedVia(typeName, key, key, prop, a, depth, nil)
+}
+
+// sameKind reports whether an attribute holds what its spec property holds:
+// one value or object, a list (an array), or a map (an object with values
+// under any name). A list of one kind of member compared with the members of
+// another passes the member comparison, so the container is compared first.
+func (w *specWalk) sameKind(typeName, key string, prop specProperty, a attrInfo) bool {
+	w.t.Helper()
+	spec, want := "a single value or object", attrSingle
+	switch {
+	case prop.isMap || prop.openMap && !prop.array:
+		spec, want = "a map", attrMap
+	case prop.array:
+		spec, want = "an array", attrList
+	}
+	if a.kind == want || a.kind == attrAnyKind {
+		return true
+	}
+	holds := map[attrKind]string{attrSingle: "a single value", attrList: "a list or set", attrMap: "a map"}[a.kind]
+	w.t.Errorf("%s: %s is %s in the spec but %q holds %s", typeName, key, spec, a.name, holds)
+	return false
 }
 
 // checkNestedVia is checkNested; via is the path of flattened properties
 // that led here, which the claims record. claims are the attribute claims of
 // the Terraform object a describes: nil when descending into a new object,
-// the caller's when flattening into the same one.
-func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, a attrInfo, depth int, claims map[string]string) {
+// the caller's when flattening into the same one. It reports whether it
+// spread an array's items over a (specNestedFlattened) at this level.
+func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, a attrInfo, depth int, claims map[string]string) (flattened bool) {
 	w.t.Helper()
 	if a.children == nil {
 		w.checkScalar(typeName, key, prop, a)
-		return
+		return false
 	}
 	parentKey, label := key, key
 	var props map[string]specProperty
@@ -1458,11 +1547,16 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 		label = w.spec.canonical(prop.items)
 		props, err = w.spec.properties(prop.items)
 	case prop.array:
-		// An array of scalars: only its items' read-only flag to check.
+		// An array of scalars: only its items' read-only flag to check, and
+		// members of the attribute's would be compared with nothing.
+		if len(a.children) > 0 {
+			w.t.Errorf("%s: %s is an array of single values in the spec but %q has members", typeName, key, a.name)
+			return false
+		}
 		if prop.itemReadOnly && a.configurable {
 			w.t.Errorf("%s: the items of %s are read-only in the spec but %q is configurable", typeName, key, a.name)
 		}
-		return
+		return false
 	case prop.inline != nil && (len(prop.inline.AllOf) > 0 || prop.inline.Ref != ""):
 		// A composition, or a reference with members of its own beside it:
 		// the union of every part, keyed by the parent.
@@ -1473,11 +1567,16 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 	case prop.inline != nil:
 		props, err = w.spec.propertiesOf(*prop.inline)
 	default:
-		return
+		// A single value, or an object without declared members: the
+		// attribute's members would be compared with nothing.
+		if len(a.children) > 0 {
+			w.t.Errorf("%s: %s has no members in the spec but %q has members", typeName, key, a.name)
+		}
+		return false
 	}
 	if err != nil {
 		w.t.Errorf("%s: nested schema %s of %q does not resolve in the spec: %v", typeName, label, a.name, err)
-		return
+		return false
 	}
 	if prop.array && prop.itemReadOnly && len(props) == 0 {
 		// Items that refer to a read-only component without members: there is
@@ -1488,11 +1587,11 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 			items = "its items refer to " + prop.items + ", which is"
 		}
 		w.t.Errorf("%s: cannot follow %s: %s read-only and without members in the spec, but %q has members", typeName, key, items, a.name)
-		return
+		return false
 	}
 	if depth > specMaxDepth {
 		w.t.Errorf("%s: nested walk reached depth %d at %s; a cycle in the spec or in specNestedFlattened?", typeName, depth, label)
-		return
+		return false
 	}
 	if claims == nil {
 		claims = map[string]string{}
@@ -1515,6 +1614,7 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 				continue
 			}
 			w.expanded[key] = true
+			flattened = true
 			w.checkNestedVia(typeName, key, via+" > "+key, specProperty{readOnly: p.readOnly, items: p.items, inline: p.inline, array: true, itemReadOnly: p.itemReadOnly}, a, depth+1, claims)
 			continue
 		}
@@ -1541,6 +1641,7 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 		claimAttr(w.t, typeName, claims, via+" > "+key, c.name)
 		w.checkNested(typeName, key, p, c, depth+1)
 	}
+	return flattened
 }
 
 // singleValue reports whether a property holds one value: not an array or
@@ -1973,12 +2074,12 @@ schemas:
 	}
 }
 
-// specFixtureCheck runs the comparison of one request schema of a fixture
-// spec, the way Test_SpecConformance runs it for every schema of a resource,
-// and returns its findings.
-func specFixtureCheck(t *testing.T, fixture, schema string, attrs map[string]attrInfo, readOnly bool) []string {
+// specFixtureCheck runs the comparison of the request schema Request of a
+// fixture spec, the way Test_SpecConformance runs it for every schema of a
+// resource, and returns its findings.
+func specFixtureCheck(t *testing.T, fixture string, attrs map[string]attrInfo) []string {
 	t.Helper()
-	return specFixtureCheckFlattened(t, fixture, schema, nil, attrs, readOnly)
+	return specFixtureCheckFlattened(t, fixture, "Request", nil, attrs, false)
 }
 
 // specFixtureCheckFlattened is specFixtureCheck for a request schema with
@@ -3218,7 +3319,7 @@ schemas:
 				specProjected[key] = member
 				defer delete(specProjected, key)
 			}
-			errs := specFixtureCheck(t, tt.fixture, "Request", tt.attrs, false)
+			errs := specFixtureCheck(t, tt.fixture, tt.attrs)
 			if len(errs) != 1 {
 				t.Fatalf("expected one finding, found %d: %v", len(errs), errs)
 			}
@@ -3254,7 +3355,8 @@ func Test_specCheck_followsNeighbours(t *testing.T) {
 	// holderItems is a fixture whose Request declares holder twice. In each
 	// declaration x is declared with a description and then as a reference to
 	// Named with items beside it, which are written one way in the first holder
-	// and another way in the second.
+	// and another way in the second. Items beside named members are refused
+	// (#149), however the two declarations are spelled.
 	holderItems := func(first, second string) string {
 		var b strings.Builder
 		b.WriteString("\nschemas:\n  Request:\n    allOf:\n")
@@ -3485,8 +3587,8 @@ schemas:
 			attrs: specFixtureAttrs(leaf("matrix")),
 		},
 		{
-			// A reference with items beside it, declared again: the members of
-			// the reference and of the items are both compared.
+			// A reference with items beside it, declared again: which of the two
+			// x holds is not compared, so the shape is refused (#149).
 			name: "a reference with items beside it, declared again",
 			fixture: `
 schemas:
@@ -3505,7 +3607,7 @@ schemas:
     properties:
       hidden: {type: string}` + body,
 			attrs: specFixtureAttrs(block("x", leaf("name"))),
-			want:  "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:  "cannot follow named members beside an array's items",
 		},
 		{
 			name: "a property declared twice, the second time with items of an alias",
@@ -4111,49 +4213,50 @@ schemas:
 			attrs:   specFixtureAttrs(leaf("name")),
 		},
 		{
-			// The two declarations of holder spell the items of x differently. The
-			// items are one schema, but the declarations are two: both are walked,
-			// and Named.hidden, which x has beside its items, is compared and missed.
+			// The two declarations of holder spell the items of x differently.
+			// However the items are spelled, x has them beside the members of
+			// Named, which is refused (#149).
 			name:    "an object declared twice with its list items spelled as a oneOf and an anyOf, then an allOf of two",
 			fixture: holderItems(oneAndAny, allOfTwice),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf of two, then a oneOf and an anyOf",
 			fixture: holderItems(allOfTwice, oneAndAny),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf and a oneOf, then an allOf of two",
 			fixture: holderItems(allAndOne, allOfTwice),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf of two, then an allOf and a oneOf",
 			fixture: holderItems(allOfTwice, allAndOne),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as a oneOf and an anyOf, then an allOf and a oneOf",
 			fixture: holderItems(oneAndAny, allAndOne),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf and a oneOf, then a oneOf and an anyOf",
 			fixture: holderItems(allAndOne, oneAndAny),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "Named.hidden (NetBird , inside \"x\") is neither modelled",
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
-			// The same object with Named.hidden modelled.
+			// The same object with Named.hidden modelled: refused all the same.
 			name:    "an object declared twice with its list items spelled two ways, every member modelled",
 			fixture: holderItems(oneAndAny, allOfTwice),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name"), leaf("hidden")))),
+			want:    "cannot follow named members beside an array's items",
 		},
 		{
 			// The second declaration of holder requires x, which the decoded fields
@@ -4225,7 +4328,7 @@ schemas:
 		},
 		{
 			// x is a map of strings, then a reference to Named with items beside it,
-			// then a description: the members of Named are compared.
+			// then a description: items beside named members are refused (#149).
 			name: "a property declared as a map, as a reference with items and with a description, every member modelled",
 			fixture: `
 schemas:
@@ -4252,6 +4355,7 @@ schemas:
       hidden: {type: string}
 `,
 			attrs: specFixtureAttrs(block("x", leaf("hidden"))),
+			want:  "cannot follow named members beside an array's items",
 		},
 		{
 			name: "a property declared as a map, as a reference with items and with a description, a member not modelled",
@@ -4280,7 +4384,7 @@ schemas:
       hidden: {type: string}
 `,
 			attrs: specFixtureAttrs(block("x")),
-			want:  "Named.hidden (NetBird , inside \"x\") is neither modelled nor listed in specUnmodelled",
+			want:  "cannot follow named members beside an array's items",
 		},
 		{
 			// The two declarations of holder differ in the spelling of an empty
@@ -4551,7 +4655,7 @@ schemas:
 		for _, place := range places {
 			t.Run(k.key+" "+place.name, func(t *testing.T) {
 				second := fmt.Sprintf(place.second, k.key+": "+k.value)
-				errs := specFixtureCheck(t, fmt.Sprintf(fixture, place.first, second), "Request", bodies(leaf("name")), false)
+				errs := specFixtureCheck(t, fmt.Sprintf(fixture, place.first, second), bodies(leaf("name")))
 				switch {
 				case k.annotation && len(errs) != 0:
 					t.Errorf("%s is an annotation: expected no finding, found %v", k.key, errs)
@@ -4607,7 +4711,7 @@ schemas:
 	}
 	for _, tt := range nested {
 		t.Run("a description "+tt.name, func(t *testing.T) {
-			if errs := specFixtureCheck(t, fmt.Sprintf(fixture, tt.first, tt.second), "Request", tt.attrs, false); len(errs) != 0 {
+			if errs := specFixtureCheck(t, fmt.Sprintf(fixture, tt.first, tt.second), tt.attrs); len(errs) != 0 {
 				t.Errorf("expected no finding, found %v", errs)
 			}
 		})
