@@ -44,7 +44,7 @@ resource "netbird_network_router" "example" {
 - `masquerade` (Boolean) Indicate if peer should masquerade traffic to this route's prefix
 - `metric` (Number) Route metric number. Lowest number has higher priority
 - `peer` (String) Peer Identifier associated with route. This property can not be set together with peer_groups
-- `peer_groups` (List of String) Peers Group Identifier associated with route. This property can not be set together with peer
+- `peer_groups` (List of String) Peers Group Identifier associated with route. This property can not be set together with peer. NetBird keeps the groups in the order they are given, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one, which an import reads. The apply warns when that happens.
 
 ### Read-Only
 

@@ -68,6 +68,8 @@ func Test_peerAPIToTerraform(t *testing.T) {
 				CityName:                    types.StringValue("Cairo"),
 				SerialNumber:                types.StringValue("1234"),
 				ExtraDnsLabels:              types.ListValueMust(types.StringType, []attr.Value{}),
+				LocalFlags:                  types.ObjectNull(peerLocalFlagsAttrTypes()),
+				NetworkAddresses:            types.ListValueMust(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes}, []attr.Value{}),
 			},
 		},
 		{
@@ -127,6 +129,8 @@ func Test_peerAPIToTerraform(t *testing.T) {
 				CityName:                    types.StringValue("Berlin"),
 				SerialNumber:                types.StringValue("1234"),
 				ExtraDnsLabels:              types.ListValueMust(types.StringType, []attr.Value{types.StringValue("test.example.local")}),
+				LocalFlags:                  types.ObjectNull(peerLocalFlagsAttrTypes()),
+				NetworkAddresses:            types.ListValueMust(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes}, []attr.Value{}),
 			},
 		},
 	}
@@ -141,5 +145,54 @@ func Test_peerAPIToTerraform(t *testing.T) {
 		if !reflect.DeepEqual(out, c.expected) {
 			t.Fatalf("Expected:\n%#v\nFound:\n%#v", c.expected, out)
 		}
+	}
+}
+
+// Test_peerReportedAPIToTerraform maps what the agent reports and the server
+// decides: a flag the server does not report (NetBird 0.84 has no ML-KEM
+// flags) is null, and the interfaces keep the server's order.
+func Test_peerReportedAPIToTerraform(t *testing.T) {
+	yes, no := true, false
+	reason := "pending"
+	peer := &api.Peer{
+		DisapprovalReason: &reason,
+		LocalFlags:        &api.PeerLocalFlags{BlockInbound: &yes, RosenpassEnabled: &no, ServerSshAllowed: &yes},
+		NetworkAddresses:  &[]api.NetworkAddress{{NetIp: "10.0.0.2/24", Mac: "aa:bb"}, {NetIp: "192.168.1.5/24", Mac: "cc:dd"}},
+	}
+	var data PeerModel
+	if d := peerReportedAPIToTerraform(peer, &data); d.HasError() {
+		t.Fatal(d)
+	}
+	if data.DisapprovalReason.ValueString() != "pending" {
+		t.Errorf("disapproval_reason: found %s", data.DisapprovalReason)
+	}
+	flags := data.LocalFlags.Attributes()
+	for name, want := range map[string]types.Bool{
+		"block_inbound": types.BoolValue(true), "rosenpass_enabled": types.BoolValue(false),
+		"server_ssh_allowed": types.BoolValue(true), "pq_mlkem_enabled": types.BoolNull(),
+	} {
+		if !flags[name].Equal(want) {
+			t.Errorf("local_flags.%s: expected %s, found %s", name, want, flags[name])
+		}
+	}
+	if len(flags) != len(peerLocalFlags) {
+		t.Errorf("local_flags: expected %d flags, found %d", len(peerLocalFlags), len(flags))
+	}
+	address := func(netIP, mac string) attr.Value {
+		return types.ObjectValueMust(peerNetworkAddressAttrTypes, map[string]attr.Value{
+			"net_ip": types.StringValue(netIP), "mac": types.StringValue(mac)})
+	}
+	want := types.ListValueMust(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes},
+		[]attr.Value{address("10.0.0.2/24", "aa:bb"), address("192.168.1.5/24", "cc:dd")})
+	if !data.NetworkAddresses.Equal(want) {
+		t.Errorf("network_addresses: expected %s, found %s", want, data.NetworkAddresses)
+	}
+
+	// An approved peer without reported settings or interfaces.
+	if d := peerReportedAPIToTerraform(&api.Peer{}, &data); d.HasError() {
+		t.Fatal(d)
+	}
+	if !data.DisapprovalReason.IsNull() || !data.LocalFlags.IsNull() || data.NetworkAddresses.IsNull() || len(data.NetworkAddresses.Elements()) != 0 {
+		t.Errorf("expected null reason and flags and no interfaces, found %s %s %s", data.DisapprovalReason, data.LocalFlags, data.NetworkAddresses)
 	}
 }

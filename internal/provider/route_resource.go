@@ -199,21 +199,21 @@ func routeAPIToTerraform(ctx context.Context, route *api.Route, data *RouteModel
 	if route.PeerGroups == nil {
 		data.PeerGroups = types.ListNull(types.StringType)
 	} else {
-		data.PeerGroups, d = sortedStringListPointer(ctx, data.PeerGroups, route.PeerGroups)
+		data.PeerGroups, d = apiOrderStringListPointer(ctx, data.PeerGroups, route.PeerGroups)
 		ret.Append(d...)
 	}
 	if route.Domains == nil {
 		data.Domains = types.ListNull(types.StringType)
 	} else {
-		data.Domains, d = sortedStringListPointer(ctx, data.Domains, route.Domains)
+		data.Domains, d = apiOrderStringListPointer(ctx, data.Domains, route.Domains)
 		ret.Append(d...)
 	}
-	data.Groups, d = sortedStringList(ctx, data.Groups, route.Groups)
+	data.Groups, d = apiOrderStringList(ctx, data.Groups, route.Groups)
 	ret.Append(d...)
 	if route.AccessControlGroups == nil {
 		data.AccessControlGroups = types.ListNull(types.StringType)
 	} else {
-		data.AccessControlGroups, d = sortedStringListPointer(ctx, data.AccessControlGroups, route.AccessControlGroups)
+		data.AccessControlGroups, d = apiOrderStringListPointer(ctx, data.AccessControlGroups, route.AccessControlGroups)
 		ret.Append(d...)
 	}
 	data.SkipAutoApply = types.BoolPointerValue(route.SkipAutoApply)
