@@ -168,9 +168,9 @@ planned value, as the plan shows. This applies to the updates of
 `netbird_peer`, `netbird_policy`, `netbird_posture_check`, `netbird_route`,
 `netbird_scim`, `netbird_setup_key` and `netbird_user`, and to `private` and
 `access_groups` of `netbird_reverse_proxy_service`. `netbird_token`,
-`netbird_reverse_proxy_domain` and `netbird_user_invite` have nothing to
-overwrite: they are replaced, not updated (an invite's `expires_in` only
-regenerates it).
+`netbird_reverse_proxy_domain`, `netbird_reverse_proxy_token` and
+`netbird_user_invite` have nothing to overwrite: they are replaced, not
+updated (an invite's `expires_in` only regenerates it).
 
 This protects in-place updates only: a saved plan that destroys or adopts an
 object acts on it as it is then. The NetBird API has no conditional updates
