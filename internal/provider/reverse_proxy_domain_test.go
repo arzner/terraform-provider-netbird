@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -24,6 +25,10 @@ func Test_reverseProxyDomainAPIToTerraform(t *testing.T) {
 				TargetCluster: valPtr("cluster1"),
 				Type:          api.ReverseProxyDomainTypeCustom,
 				Validated:     true,
+				// A custom domain never reports require_subdomain.
+				SupportsCrowdsec:    valPtr(false),
+				SupportsCustomPorts: valPtr(true),
+				SupportsPrivate:     valPtr(true),
 			},
 			expected: ReverseProxyDomainModel{
 				Id:            types.StringValue("dom1"),
@@ -31,6 +36,11 @@ func Test_reverseProxyDomainAPIToTerraform(t *testing.T) {
 				TargetCluster: types.StringValue("cluster1"),
 				Type:          types.StringValue("custom"),
 				Validated:     types.BoolValue(true),
+
+				RequireSubdomain:    types.BoolNull(),
+				SupportsCrowdsec:    types.BoolValue(false),
+				SupportsCustomPorts: types.BoolValue(true),
+				SupportsPrivate:     types.BoolValue(true),
 			},
 		},
 		{
@@ -41,6 +51,11 @@ func Test_reverseProxyDomainAPIToTerraform(t *testing.T) {
 				TargetCluster: nil,
 				Type:          api.ReverseProxyDomainTypeFree,
 				Validated:     false,
+
+				RequireSubdomain:    valPtr(true),
+				SupportsCrowdsec:    valPtr(true),
+				SupportsCustomPorts: valPtr(false),
+				SupportsPrivate:     valPtr(false),
 			},
 			expected: ReverseProxyDomainModel{
 				Id:            types.StringValue("dom2"),
@@ -48,6 +63,33 @@ func Test_reverseProxyDomainAPIToTerraform(t *testing.T) {
 				TargetCluster: types.StringNull(),
 				Type:          types.StringValue("free"),
 				Validated:     types.BoolValue(false),
+
+				RequireSubdomain:    types.BoolValue(true),
+				SupportsCrowdsec:    types.BoolValue(true),
+				SupportsCustomPorts: types.BoolValue(false),
+				SupportsPrivate:     types.BoolValue(false),
+			},
+		},
+		{
+			// No proxy of the cluster has reported its capabilities.
+			name: "unreported capabilities",
+			domain: &api.ReverseProxyDomain{
+				Id:            "dom3",
+				Domain:        "idle.example.com",
+				TargetCluster: valPtr("cluster2"),
+				Type:          api.ReverseProxyDomainTypeCustom,
+			},
+			expected: ReverseProxyDomainModel{
+				Id:            types.StringValue("dom3"),
+				Domain:        types.StringValue("idle.example.com"),
+				TargetCluster: types.StringValue("cluster2"),
+				Type:          types.StringValue("custom"),
+				Validated:     types.BoolValue(false),
+
+				RequireSubdomain:    types.BoolNull(),
+				SupportsCrowdsec:    types.BoolNull(),
+				SupportsCustomPorts: types.BoolNull(),
+				SupportsPrivate:     types.BoolNull(),
 			},
 		},
 	}
@@ -57,23 +99,8 @@ func Test_reverseProxyDomainAPIToTerraform(t *testing.T) {
 			var out ReverseProxyDomainModel
 			reverseProxyDomainAPIToTerraform(c.domain, &out)
 
-			if out.Id.ValueString() != c.expected.Id.ValueString() {
-				t.Errorf("Id mismatch: expected %s, got %s", c.expected.Id.ValueString(), out.Id.ValueString())
-			}
-			if out.Domain.ValueString() != c.expected.Domain.ValueString() {
-				t.Errorf("Domain mismatch: expected %s, got %s", c.expected.Domain.ValueString(), out.Domain.ValueString())
-			}
-			if out.Type.ValueString() != c.expected.Type.ValueString() {
-				t.Errorf("Type mismatch: expected %s, got %s", c.expected.Type.ValueString(), out.Type.ValueString())
-			}
-			if out.Validated.ValueBool() != c.expected.Validated.ValueBool() {
-				t.Errorf("Validated mismatch: expected %v, got %v", c.expected.Validated.ValueBool(), out.Validated.ValueBool())
-			}
-			if out.TargetCluster.IsNull() != c.expected.TargetCluster.IsNull() {
-				t.Errorf("TargetCluster null mismatch: expected null=%v, got null=%v", c.expected.TargetCluster.IsNull(), out.TargetCluster.IsNull())
-			}
-			if !c.expected.TargetCluster.IsNull() && out.TargetCluster.ValueString() != c.expected.TargetCluster.ValueString() {
-				t.Errorf("TargetCluster mismatch: expected %s, got %s", c.expected.TargetCluster.ValueString(), out.TargetCluster.ValueString())
+			if !reflect.DeepEqual(out, c.expected) {
+				t.Fatalf("Expected:\n%#v\nFound:\n%#v", c.expected, out)
 			}
 		})
 	}

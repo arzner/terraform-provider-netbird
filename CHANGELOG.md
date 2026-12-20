@@ -28,6 +28,25 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   transport may still resend a GET the server reports it did not process (#66; upstream
   [#161](https://github.com/netbirdio/terraform-provider-netbird/pull/161) by Kalle Kiviaho, whose
   attribute names this keeps).
+- Read-only attributes for response fields the resources and data sources left out (#101):
+  - `netbird_user` resource and data source, and the items of `netbird_users`: `idp_id` (the
+    identity provider connector encoded in the user's ID, in the form NetBird's embedded
+    identity provider uses), `pending_approval` (null when an external identity provider does not
+    return the user's profile, as for `is_blocked`) and `permissions` (`is_restricted`, and
+    `modules` as a map of module to a map of operation to whether it is allowed). NetBird reports
+    permissions only to a regular user about itself, so they are read with one more request when
+    the provider's own user is read, and are null for every other user, for a service user, and
+    when that request fails, which never fails the read.
+  - `netbird_token` resource and data source: `created_by`, the user who created the token.
+  - `netbird_network` resource and data source: `routing_peers_count`, as NetBird counts it: a
+    peer reached through several of a router's groups, or through several routers, counts each
+    time. It changes with the network's routers and their peer groups, so a read takes the new
+    count without planning a change.
+  - `netbird_reverse_proxy_domain` resource and data source: `require_subdomain`,
+    `supports_crowdsec`, `supports_custom_ports` and `supports_private`, the capabilities the
+    proxies of the domain's cluster report; null while none has reported them, and
+    `require_subdomain` is always null for a custom domain. The resource reads them by listing the
+    domain after creating it, since the answer to the create leaves them out.
 
 ### Changed
 
@@ -67,6 +86,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   of such an account sends no `extra` unless the configuration sets one of the extra settings, so
   it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
   configuration is known after apply while it is null.
+- `netbird_token` data source: `user_id` keeps the configured owner of the token. It used to read
+  the user who created the token, which differs for a token one user creates for another, such as
+  for a service user, and is now `created_by` (#101).
 
 ## [0.2.0] - 2026-12-19
 

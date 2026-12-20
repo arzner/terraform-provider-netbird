@@ -37,6 +37,11 @@ type ReverseProxyDomainModel struct {
 	TargetCluster types.String `tfsdk:"target_cluster"`
 	Type          types.String `tfsdk:"type"`
 	Validated     types.Bool   `tfsdk:"validated"`
+
+	RequireSubdomain    types.Bool `tfsdk:"require_subdomain"`
+	SupportsCrowdsec    types.Bool `tfsdk:"supports_crowdsec"`
+	SupportsCustomPorts types.Bool `tfsdk:"supports_custom_ports"`
+	SupportsPrivate     types.Bool `tfsdk:"supports_private"`
 }
 
 func (r *ReverseProxyDomain) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -73,6 +78,12 @@ func (r *ReverseProxyDomain) Schema(ctx context.Context, req resource.SchemaRequ
 				MarkdownDescription: "Whether the domain has been validated",
 				Computed:            true,
 			},
+			// The capabilities have no UseStateForUnknown: they follow the
+			// proxies connected to the cluster, not this domain.
+			"require_subdomain":     schema.BoolAttribute{MarkdownDescription: reverseProxyDomainRequireSubdomain, Computed: true},
+			"supports_crowdsec":     schema.BoolAttribute{MarkdownDescription: reverseProxyDomainSupportsCrowdsec, Computed: true},
+			"supports_custom_ports": schema.BoolAttribute{MarkdownDescription: reverseProxyDomainSupportsCustomPorts, Computed: true},
+			"supports_private":      schema.BoolAttribute{MarkdownDescription: reverseProxyDomainSupportsPrivate, Computed: true},
 		},
 	}
 }
@@ -94,12 +105,45 @@ func (r *ReverseProxyDomain) Configure(ctx context.Context, req resource.Configu
 	r.client = client
 }
 
+// The capabilities NetBird reports for the proxy cluster behind a domain, the
+// same on the resource and the data source.
+const (
+	reverseProxyDomainUnreported       = " Null while no proxy connected to the cluster has reported it."
+	reverseProxyDomainRequireSubdomain = "Whether the proxy cluster requires a subdomain label in front of this domain, so that the domain cannot be used bare. " +
+		"NetBird reports it for free domains only; a custom domain, the only kind the `netbird_reverse_proxy_domain` resource manages, can always be used bare and reads null." +
+		reverseProxyDomainUnreported
+	reverseProxyDomainSupportsCrowdsec    = "Whether every proxy connected to the cluster has CrowdSec configured." + reverseProxyDomainUnreported
+	reverseProxyDomainSupportsCustomPorts = "Whether the proxy cluster can bind arbitrary TCP and UDP ports." + reverseProxyDomainUnreported
+	reverseProxyDomainSupportsPrivate     = "Whether at least one active proxy of the cluster runs in private mode and can serve private (NetBird-only) services, such as a proxy embedded in a NetBird client or one started in private mode." +
+		reverseProxyDomainUnreported
+)
+
 func reverseProxyDomainAPIToTerraform(domain *api.ReverseProxyDomain, data *ReverseProxyDomainModel) {
 	data.Id = types.StringValue(domain.Id)
 	data.Domain = types.StringValue(domain.Domain)
 	data.TargetCluster = types.StringPointerValue(domain.TargetCluster)
 	data.Type = types.StringValue(string(domain.Type))
 	data.Validated = types.BoolValue(domain.Validated)
+	data.RequireSubdomain = types.BoolPointerValue(domain.RequireSubdomain)
+	data.SupportsCrowdsec = types.BoolPointerValue(domain.SupportsCrowdsec)
+	data.SupportsCustomPorts = types.BoolPointerValue(domain.SupportsCustomPorts)
+	data.SupportsPrivate = types.BoolPointerValue(domain.SupportsPrivate)
+}
+
+// findReverseProxyDomain returns the domain with the given ID, or nil. The API
+// has no single-get endpoint for domains, and only the listing reports the
+// capabilities of the cluster behind one.
+func findReverseProxyDomain(ctx context.Context, client *netbird.Client, id string) (*api.ReverseProxyDomain, error) {
+	domains, err := client.ReverseProxyDomains.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range domains {
+		if d.Id == id {
+			return &d, nil
+		}
+	}
+	return nil, nil //nolint:nilnil // not found is a nil domain, not an error
 }
 
 func (r *ReverseProxyDomain) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -121,6 +165,16 @@ func (r *ReverseProxyDomain) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
+	// The answer to the create leaves out the cluster's capabilities.
+	listed, err := findReverseProxyDomain(ctx, r.client, domain.Id)
+	switch {
+	case err != nil:
+		resp.Diagnostics.AddWarning("Reverse proxy domain capabilities not read",
+			"The domain was created, but listing it to read the capabilities of its proxy cluster failed ("+errorSummary(err)+"), so they are null until the next refresh.")
+	case listed != nil:
+		domain = listed
+	}
+
 	reverseProxyDomainAPIToTerraform(domain, &data)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -133,22 +187,18 @@ func (r *ReverseProxyDomain) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	// The API has no single-get endpoint for domains, so we list and filter.
-	domains, err := r.client.ReverseProxyDomains.List(ctx)
+	domain, err := findReverseProxyDomain(ctx, r.client, data.Id.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error listing reverse proxy domains", err.Error())
 		return
 	}
-
-	for _, d := range domains {
-		if d.Id == data.Id.ValueString() {
-			reverseProxyDomainAPIToTerraform(&d, &data)
-			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			return
-		}
+	if domain == nil {
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
-	resp.State.RemoveResource(ctx)
+	reverseProxyDomainAPIToTerraform(domain, &data)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 func (r *ReverseProxyDomain) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {

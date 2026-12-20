@@ -160,6 +160,9 @@ func (d *UsersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 							MarkdownDescription: "If set to true then user is blocked and can't use the system",
 							Computed:            true,
 						},
+						"idp_id":           schema.StringAttribute{MarkdownDescription: userIdpIdDescription, Computed: true},
+						"pending_approval": schema.BoolAttribute{MarkdownDescription: userPendingApprovalDescription, Computed: true},
+						"permissions":      userPermissionsDataSourceAttribute(),
 					},
 				},
 			},
@@ -308,6 +311,9 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	resp.Diagnostics.Append(di...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	for i := range filtered {
+		withCallerPermissions(ctx, d.client, &filtered[i])
 	}
 
 	resp.Diagnostics.Append(usersAPIToTerraform(ctx, filtered, &data)...)

@@ -393,6 +393,11 @@ func checkUsersMatchAPI(ds string, keep func(api.User) bool, allowNone bool) res
 		if len(want) == 0 && !allowNone {
 			return fmt.Errorf("no API user matches, the case tests nothing")
 		}
+		// Only this endpoint reports permissions, for the caller.
+		me, err := testClient().Users.Current(context.Background())
+		if err != nil {
+			return fmt.Errorf("read the current user: %w", err)
+		}
 		// The data source lists users by ID; auto groups are compared as a set.
 		slices.SortFunc(want, func(a, b api.User) int { return strings.Compare(a.Id, b.Id) })
 		checks := []resource.TestCheckFunc{
@@ -419,13 +424,39 @@ func checkUsersMatchAPI(ds string, keep func(api.User) bool, allowNone bool) res
 				checkOptionalAttr(ds, p+"issued", u.Issued),
 				checkOptionalAttr(ds, p+"is_current", boolString(u.IsCurrent)),
 				checkOptionalAttr(ds, p+"is_service_user", boolString(u.IsServiceUser)),
+				checkOptionalAttr(ds, p+"idp_id", u.IdpId),
+				resource.TestCheckResourceAttr(ds, p+"pending_approval", strconv.FormatBool(u.PendingApproval)),
 			)
+			if u.Id == me.Id {
+				checks = append(checks, checkPermissions(ds, p+"permissions.", me.Permissions))
+			} else {
+				checks = append(checks, resource.TestCheckNoResourceAttr(ds, p+"permissions.is_restricted"))
+			}
 			for _, g := range u.AutoGroups {
 				checks = append(checks, resource.TestCheckTypeSetElemAttr(ds, p+"auto_groups.*", g))
 			}
 		}
 		return resource.ComposeAggregateTestCheckFunc(checks...)(s)
 	}
+}
+
+// checkPermissions expects the permissions under prefix to be exactly want,
+// which must not be empty: an empty want would let the check pass on nothing.
+func checkPermissions(ds, prefix string, want *api.UserPermissions) resource.TestCheckFunc {
+	if want == nil || len(want.Modules) == 0 {
+		return func(*terraform.State) error { return fmt.Errorf("the server reports no permissions to compare") }
+	}
+	checks := []resource.TestCheckFunc{
+		resource.TestCheckResourceAttr(ds, prefix+"is_restricted", strconv.FormatBool(want.IsRestricted)),
+		resource.TestCheckResourceAttr(ds, prefix+"modules.%", strconv.Itoa(len(want.Modules))),
+	}
+	for module, ops := range want.Modules {
+		checks = append(checks, resource.TestCheckResourceAttr(ds, prefix+"modules."+module+".%", strconv.Itoa(len(ops))))
+		for op, allowed := range ops {
+			checks = append(checks, resource.TestCheckResourceAttr(ds, prefix+"modules."+module+"."+op, strconv.FormatBool(allowed)))
+		}
+	}
+	return resource.ComposeAggregateTestCheckFunc(checks...)
 }
 
 // checkOptionalAttr expects key to equal *want, or to be null when want is nil.
