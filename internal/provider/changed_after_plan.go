@@ -46,6 +46,13 @@ type changedAfterPlanOptions struct {
 	// unreported names top-level attributes the server may leave out of
 	// its answer: a null live value there is not a change.
 	unreported []string
+	// listKeys pairs the elements of a top-level list of objects, by its
+	// name, with the key the resource matches them by when they have no
+	// id; false is an element without a key yet.
+	listKeys map[string]func(attr.Value) (string, bool)
+	// listElements maps each element of a top-level list of objects, by its
+	// name, before the comparison, to leave out members the server decides.
+	listElements map[string]func(attr.Value) attr.Value
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -72,7 +79,7 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 			names = append(names, name)
 		}
 	}
-	w := leafWalker{ctx: ctx, schema: prior}
+	w := leafWalker{ctx: ctx, schema: prior, opts: opts}
 	for _, name := range names {
 		p := path.Root(name)
 		var before, planned, configured, now attr.Value
@@ -109,6 +116,7 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 type leafWalker struct {
 	ctx    context.Context
 	schema tfsdk.State
+	opts   changedAfterPlanOptions
 	stale  []staleAttribute
 }
 
@@ -148,8 +156,17 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 // plan's to write. Elements are reported at their index in the plan,
 // or where they are found.
 func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, planned, configured, now attr.Value) {
+	if mapElement := w.opts.listElements[p.String()]; mapElement != nil {
+		before, planned, configured, now = mapElements(before, mapElement), mapElements(planned, mapElement),
+			mapElements(configured, mapElement), mapElements(now, mapElement)
+	}
+	elementKey := w.opts.listKeys[p.String()]
+	if elementKey == nil {
+		elementKey = idKey
+	}
 	_, keyed := et.AttrTypes["id"]
-	if keyed && (!uniqueIDs(before) || !uniqueIDs(planned) || !uniqueIDs(now)) {
+	keyed = keyed || w.opts.listKeys[p.String()] != nil
+	if keyed && (!uniqueKeys(before, elementKey) || !uniqueKeys(planned, elementKey) || !uniqueKeys(now, elementKey)) {
 		// Shared ids name no element, and the read may list the elements
 		// in another order: the list is compared whole, as a multiset.
 		settable := w.settableMembers(p, et)
@@ -178,11 +195,7 @@ func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, pl
 		if !keyed {
 			return fmt.Sprint(i), true
 		}
-		id, _ := member(e, "id").(types.String)
-		if id.IsNull() || id.IsUnknown() {
-			return "", false
-		}
-		return "id:" + id.ValueString(), true
+		return elementKey(e)
 	}
 	configuredElems := elements(configured)
 	beforeElems := elements(before)
@@ -407,26 +420,51 @@ func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []strin
 	return v, ambiguous
 }
 
-// uniqueIDs reports whether no two elements of a list of objects share a
-// known id.
-func uniqueIDs(v attr.Value) bool {
+// uniqueKeys reports whether no two elements of a list of objects share a
+// known key.
+func uniqueKeys(v attr.Value, key func(attr.Value) (string, bool)) bool {
 	l, ok := v.(types.List)
 	if !ok {
 		return true
 	}
 	seen := map[string]bool{}
 	for _, e := range l.Elements() {
-		id, _ := member(e, "id").(types.String)
-		if id.IsNull() || id.IsUnknown() {
+		k, ok := key(e)
+		if !ok {
 			continue
 		}
-		k := id.ValueString()
 		if seen[k] {
 			return false
 		}
 		seen[k] = true
 	}
 	return true
+}
+
+// idKey is the key of an element by its id member.
+func idKey(e attr.Value) (string, bool) {
+	id, _ := member(e, "id").(types.String)
+	if id.IsNull() || id.IsUnknown() {
+		return "", false
+	}
+	return "id:" + id.ValueString(), true
+}
+
+// mapElements applies f to each element of a known list.
+func mapElements(v attr.Value, f func(attr.Value) attr.Value) attr.Value {
+	l, ok := v.(types.List)
+	if !ok || l.IsNull() || l.IsUnknown() {
+		return v
+	}
+	out := make([]attr.Value, len(l.Elements()))
+	for i, e := range l.Elements() {
+		out[i] = f(e)
+	}
+	mapped, d := types.ListValue(l.ElementType(context.Background()), out)
+	if d.HasError() {
+		return v
+	}
+	return mapped
 }
 
 func firstValue(values ...attr.Value) attr.Value {

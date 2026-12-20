@@ -2497,6 +2497,7 @@ func Test_reverseProxyService_updateSendsLiveMode(t *testing.T) {
 	}
 	plan := value(tftypes.NewValue(tftypes.String, tftypes.UnknownValue))
 	state := value(tftypes.NewValue(tftypes.String, nil))
+	state = refreshedServiceState(t, r, sch.Schema, state)
 	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
 	r.Update(ctx, resource.UpdateRequest{
 		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: plan},
@@ -2574,6 +2575,8 @@ func Test_reverseProxyService_updateChecksTargetsForLiveMode(t *testing.T) {
 		methods = nil
 		plan := value(planned)
 		state := value(tftypes.NewValue(tftypes.String, nil))
+		state = refreshedServiceState(t, r, sch.Schema, state)
+		methods = nil
 		resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
 		r.Update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: plan},
@@ -2646,6 +2649,8 @@ func Test_reverseProxyService_updateChecksHTTPTargetProtocol(t *testing.T) {
 		methods = nil
 		plan := value(planned)
 		state := value(tftypes.NewValue(tftypes.String, nil))
+		state = refreshedServiceState(t, r, sch.Schema, state)
+		methods = nil
 		resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
 		r.Update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: plan},
@@ -2727,6 +2732,7 @@ func Test_reverseProxyService_updateWarnsDirectUpstreamForLiveMode(t *testing.T)
 		return tftypes.NewValue(typ, values)
 	}
 	state := value(tftypes.NewValue(tftypes.String, nil))
+	state = refreshedServiceState(t, r, sch.Schema, state)
 	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: state}}
 	r.Update(ctx, resource.UpdateRequest{
 		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: value(tftypes.NewValue(tftypes.String, tftypes.UnknownValue))},
@@ -2810,6 +2816,8 @@ func rpUpdateConfig(t *testing.T, svc string, set, planChange, configChange func
 		configChange(configured)
 		cv = tftypes.NewValue(typ, configured)
 	}
+	// The state a plan starts from: refreshed against the stub.
+	v = refreshedServiceState(t, r, sch.Schema, v)
 	resp := resource.UpdateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: v}}
 	r.Update(ctx, resource.UpdateRequest{
 		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: pv},

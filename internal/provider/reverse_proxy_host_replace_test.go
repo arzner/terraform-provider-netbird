@@ -661,6 +661,10 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
 			state := p.service(tc.mode, true, hostTarget{id: tc.target.id, targetType: tc.target.targetType, host: hostOf("192.168.10.5")})
 			plan := p.service(tc.mode, true, tc.target)
+			// The state a plan starts from: refreshed against the stub. Its
+			// read is not one of the update's requests.
+			state = refreshedServiceState(t, r, p.schema, state)
+			clear(requests)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
 			r.Update(ctx, resource.UpdateRequest{
 				Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},

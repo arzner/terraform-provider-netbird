@@ -1727,10 +1727,6 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
-	// Save prior state to preserve fields the API may override
-	priorAuth := data.Auth
-	priorTargets := data.Targets
-
 	svc, err := r.client.ReverseProxyServices.Get(ctx, data.Id.ValueString())
 	if err != nil {
 		if netbird.IsNotFound(err) {
@@ -1741,26 +1737,71 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
-	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, svc, &data)...)
+	resp.Diagnostics.Append(readServiceOnto(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	auth, authDiags := preserveAuthSecrets(priorAuth, data.Auth)
-	resp.Diagnostics.Append(authDiags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.Auth = auth
-
-	targets, targetDiags := preserveTargetPlanValues(ctx, priorTargets, data.Targets)
-	resp.Diagnostics.Append(targetDiags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	data.Targets = targets
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// readServiceOnto maps svc onto data, which holds the prior state, as a
+// refresh does: the server's values, with the auth secrets NetBird does not
+// return and the stored spelling and order of the targets kept. Read and the
+// changed-after-plan guard of Update use it alike.
+func readServiceOnto(ctx context.Context, svc *api.Service, data *ReverseProxyServiceModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	priorAuth, priorTargets := data.Auth, data.Targets
+	diags.Append(reverseProxyServiceAPIToTerraform(ctx, svc, data)...)
+	if diags.HasError() {
+		return diags
+	}
+	auth, d := preserveAuthSecrets(priorAuth, data.Auth)
+	diags.Append(d...)
+	if diags.HasError() {
+		return diags
+	}
+	data.Auth = auth
+	targets, d := preserveTargetPlanValues(ctx, priorTargets, data.Targets)
+	diags.Append(d...)
+	data.Targets = targets
+	return diags
+}
+
+// serviceChangedAfterPlan are the options of the changed-after-plan guard
+// for a service. Targets have no id: they pair by their endpoint, as the
+// resource pairs them with the server's (endpointOf); targets that share one
+// compare as a whole. The host of a peer, host or domain target is the
+// address NetBird looks up (#51), which changes with the peer or resource,
+// so it is left out.
+var serviceChangedAfterPlan = changedAfterPlanOptions{
+	listKeys: map[string]func(attr.Value) (string, bool){"targets": func(e attr.Value) (string, bool) {
+		var key []string
+		for _, name := range []string{"target_id", "target_type", "protocol", "port", "path"} {
+			v := member(e, name)
+			if v == nil || v.IsUnknown() {
+				return "", false
+			}
+			key = append(key, v.String())
+		}
+		return strings.Join(key, "\x00"), true
+	}},
+	listElements: map[string]func(attr.Value) attr.Value{"targets": func(e attr.Value) attr.Value {
+		o, ok := e.(types.Object)
+		if !ok || o.IsNull() || o.IsUnknown() {
+			return e
+		}
+		attrs := o.Attributes()
+		if t, ok := attrs["target_type"].(types.String); !ok || t.IsUnknown() || !serverResolvesHost(t.ValueString()) {
+			return e
+		}
+		attrs["host"] = types.StringNull()
+		masked, d := types.ObjectValue(o.AttributeTypes(context.Background()), attrs)
+		if d.HasError() {
+			return e
+		}
+		return masked
+	}},
 }
 
 // Update modifies an existing reverse proxy service.
@@ -1806,6 +1847,13 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 			"The service's access settings changed after this plan was made, so applying the plan would overwrite "+
 				"that change although the plan shows the setting unchanged:\n\n"+strings.Join(changed, "\n")+
 				"\n\nNothing was changed. Run plan again.")
+		return
+	}
+	// Every other setting, against the same read the request is built from,
+	// mapped as a refresh maps it.
+	liveModel := prior
+	resp.Diagnostics.Append(readServiceOnto(ctx, live, &liveModel)...)
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "reverse proxy service", req, &liveModel, &resp.Diagnostics, serviceChangedAfterPlan) {
 		return
 	}
 	if serviceReq.Mode == nil && live.Mode != nil && *live.Mode != "" {
