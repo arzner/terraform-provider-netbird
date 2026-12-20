@@ -936,21 +936,51 @@ func Test_ChangedAfterPlan_NullBaseline(t *testing.T) {
 	})
 }
 
-// Test_ChangedAfterPlan_NormalizedDescription: a description in another
-// Unicode normalization form is the same description, and no reason to stop.
+// Test_ChangedAfterPlan_NormalizedDescription: a value in another Unicode
+// normalization form is the same value, and no reason to stop. The
+// decomposed form is stored through the API before the plan, so the state,
+// the plan and the server hold the description in different forms.
 func Test_ChangedAfterPlan_NormalizedDescription(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-	config := func(name, desc string) string {
-		return fmt.Sprintf("resource \"netbird_network\" %q {\n  name        = %q\n  description = %q\n}", rName, name, desc)
+	address := "netbird_agent_network_guardrail." + rName
+	var id string
+	config := func(name string) string {
+		return fmt.Sprintf(`resource "netbird_agent_network_guardrail" %q {
+  name        = %q
+  description = "caf\u00e9"
+  model_allowlist = {
+    enabled = true
+    models  = ["caf\u00e9"]
+  }
+  prompt_capture = {
+    enabled    = true
+    redact_pii = true
+  }
+}`, rName, name)
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: config(rName, "cafe\u0301")},
-			{Config: config(rName+"-b", "caf\u00e9")},
-			{Config: config(rName+"-c", "cafe\u0301")},
+			{Config: config(rName), Check: testRecordID(address, &id)},
+			{
+				PreConfig: func() {
+					g, err := testAgentNetworkClient().GetGuardrail(context.Background(), id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					checks := g.Checks
+					checks.ModelAllowlist.Models = []string{"cafe\u0301"}
+					desc := "cafe\u0301"
+					if _, err := testAgentNetworkClient().UpdateGuardrail(context.Background(), id, api.AgentNetworkGuardrailRequest{
+						Name: g.Name, Description: &desc, Checks: checks,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(rName + "-b"),
+			},
 		},
 	})
 }

@@ -139,22 +139,25 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 - An in-place update no longer overwrites a change made on the server after the plan, or ends
   with "Provider produced inconsistent result after apply" after writing: it reads the object
-  first and stops, writing nothing, when a setting the plan keeps (shows unchanged, or plans from
-  the state because the configuration leaves it out) changed since the plan ("... changed after
-  the plan"; run plan again). A setting the plan changes is written as planned. Nested values
-  are compared value by value (a nameserver's port, a policy rule's `enabled`), rules by their ID,
-  strings after Unicode normalization, and a null value is a baseline like any other; the error
-  names the changed paths, never their values. This covers `netbird_account_settings` (all
-  settings, not only `pq_mlkem_mode`), the `netbird_agent_network_*` resources,
-  `netbird_dns_record`, `netbird_dns_settings`, `netbird_dns_zone`, `netbird_group`,
-  `netbird_identity_provider`, `netbird_nameserver_group`, `netbird_network`,
+  first and stops, writing nothing, when a value the server holds is neither the one the plan was
+  made from nor the planned one ("... changed after the plan"; run plan again). That holds for
+  values the plan keeps and for ones it changes: a plan from A to B stops when the server holds C
+  by then, and applies when it holds A or B. Nested values are compared value by value (a
+  nameserver's port, a policy rule's `enabled`), list elements by their ID where it is unique,
+  strings everywhere after Unicode normalization, numbers at the precision the attribute holds,
+  and a null value is a baseline like any other; the error names the changed attributes (a map as
+  a whole), never their values or keys. This covers `netbird_account_settings` (all settings, not
+  only `pq_mlkem_mode`), the `netbird_agent_network_*` resources, `netbird_dns_record`,
+  `netbird_dns_settings`, `netbird_dns_zone`, `netbird_group`, `netbird_identity_provider`,
+  `netbird_nameserver_group`, `netbird_network`, `netbird_network_resource`,
   `netbird_network_router`, `netbird_policy` (its rules included), `netbird_posture_check`,
-  `netbird_route`, `netbird_scim` and `netbird_setup_key`, next to the existing checks of
-  `netbird_peer`, `netbird_user` and `netbird_network_resource`; such an update makes one more
-  read where it did not read the object before. A `netbird_policy` rule change the plan makes is
-  now written as planned also when the server changed that value meanwhile, as everywhere else.
-  The NetBird API has no conditional updates, so a change made while an apply is writing is still
-  not detected (#74).
+  `netbird_route`, `netbird_scim` and `netbird_setup_key`, with one read before the write where
+  there was none; `netbird_peer` and `netbird_user` keep their checks under the same rule. A plan
+  that changes a peer's name, addresses or flags, or a user's settings, now stops too when the
+  server holds a third value: a peer whose IPv6 address the same apply moves through a new account
+  range needs a second apply. An Agent Network settings update whose gateway was released after
+  the plan asks for a new plan. The NetBird API has no conditional updates, so a change made
+  while an apply is writing is still not detected (#74).
 - An ID that is empty or blank is no longer sent in a request path. Interpolated into a path such
   as `/api/networks//resources`, it let NetBird's router redirect the request to another endpoint,
   an account-wide list say, whose answer the provider then read as the object's. The API client

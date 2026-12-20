@@ -49,8 +49,9 @@ type changedAfterPlanOptions struct {
 // neither the one in the state the plan was made from nor the planned one. It walks each
 // settable top-level attribute and block down to its leaves: objects and maps
 // by member, lists of objects by element, matched by the element's id where
-// it has one (policy rules) and by index otherwise; sets, and lists of
-// primitives, are leaves compared as sets. This holds for leaves the plan
+// it has one and no two elements share it (policy rules), and by index
+// otherwise; sets, lists of primitives and maps are leaves compared whole, so
+// a map is reported without its keys. This holds for leaves the plan
 // keeps and ones it changes alike (isStale). An unknown planned value is the
 // server's to decide, a computed-only leaf is not written, and a server that
 // already holds the planned value loses nothing to the write. A null prior value is a
@@ -102,19 +103,6 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 			w.walk(p.AtName(name), member(before, name), member(planned, name), member(configured, name), member(now, name))
 		}
 		return
-	case types.Map:
-		keys := map[string]bool{}
-		for _, m := range []attr.Value{before, planned, now} {
-			if mv, ok := m.(types.Map); ok {
-				for k := range mv.Elements() {
-					keys[k] = true
-				}
-			}
-		}
-		for k := range keys {
-			w.walk(p.AtMapKey(k), mapElem(before, k), mapElem(planned, k), mapElem(configured, k), mapElem(now, k))
-		}
-		return
 	case types.List:
 		if et, ok := v.ElementType(w.ctx).(types.ObjectType); ok {
 			w.walkObjectList(p, et, before, planned, configured, now)
@@ -136,6 +124,8 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 // or where they are found.
 func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, planned, configured, now attr.Value) {
 	_, keyed := et.AttrTypes["id"]
+	// An id names an element only where no two elements share it.
+	keyed = keyed && uniqueIDs(before) && uniqueIDs(planned) && uniqueIDs(now)
 	type slot struct {
 		index                            int
 		before, planned, configured, now attr.Value
@@ -207,6 +197,28 @@ func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, pl
 	}
 }
 
+// uniqueIDs reports whether no two elements of a list of objects share a
+// known id.
+func uniqueIDs(v attr.Value) bool {
+	l, ok := v.(types.List)
+	if !ok {
+		return true
+	}
+	seen := map[string]bool{}
+	for _, e := range l.Elements() {
+		id, _ := member(e, "id").(types.String)
+		if id.IsNull() || id.IsUnknown() {
+			continue
+		}
+		k := norm.NFC.String(id.ValueString())
+		if seen[k] {
+			return false
+		}
+		seen[k] = true
+	}
+	return true
+}
+
 func firstValue(values ...attr.Value) attr.Value {
 	for _, v := range values {
 		if v != nil {
@@ -219,13 +231,6 @@ func firstValue(values ...attr.Value) attr.Value {
 func member(v attr.Value, name string) attr.Value {
 	if o, ok := v.(types.Object); ok && !o.IsNull() && !o.IsUnknown() {
 		return o.Attributes()[name]
-	}
-	return nil
-}
-
-func mapElem(v attr.Value, key string) attr.Value {
-	if m, ok := v.(types.Map); ok {
-		return m.Elements()[key]
 	}
 	return nil
 }
@@ -245,32 +250,102 @@ func isStale(ctx context.Context, before, planned, configured, now attr.Value) b
 	return !sameValue(ctx, now, before) && !sameValue(ctx, now, planned)
 }
 
-// sameValue reports whether two values are equal: strings after NFC
-// normalization, floats at float64 precision, string lists in any order, a
+// sameValue reports whether two values are equal as the provider plans them:
+// strings, also inside lists, sets and maps and as map keys, after NFC
+// normalization; floats at float64 precision; string lists in any order; a
 // missing value as null.
 func sameValue(ctx context.Context, a, b attr.Value) bool {
 	if isNullOrMissing(a) || isNullOrMissing(b) {
 		return isNullOrMissing(a) && isNullOrMissing(b)
 	}
-	if a.Equal(b) {
+	if a.IsUnknown() || b.IsUnknown() {
+		return a.IsUnknown() && b.IsUnknown()
+	}
+	switch va := a.(type) {
+	case types.String:
+		vb, ok := b.(types.String)
+		return ok && norm.NFC.String(va.ValueString()) == norm.NFC.String(vb.ValueString())
+	case types.Float64:
+		// A number Terraform holds exactly (0.00015 from the configuration)
+		// is the float64 the API returns for it: the attribute holds no more.
+		vb, ok := b.(types.Float64)
+		return ok && va.ValueFloat64() == vb.ValueFloat64()
+	case types.List:
+		vb, ok := b.(types.List)
+		if !ok {
+			return false
+		}
+		if va.ElementType(ctx).Equal(types.StringType) {
+			return sameMultiset(ctx, va.Elements(), vb.Elements())
+		}
+		return sameInOrder(ctx, va.Elements(), vb.Elements())
+	case types.Set:
+		vb, ok := b.(types.Set)
+		return ok && sameMultiset(ctx, va.Elements(), vb.Elements())
+	case types.Map:
+		vb, ok := b.(types.Map)
+		if !ok || len(va.Elements()) != len(vb.Elements()) {
+			return false
+		}
+		other := map[string]attr.Value{}
+		for k, v := range vb.Elements() {
+			other[norm.NFC.String(k)] = v
+		}
+		for k, v := range va.Elements() {
+			w, ok := other[norm.NFC.String(k)]
+			if !ok || !sameValue(ctx, v, w) {
+				return false
+			}
+		}
 		return true
+	case types.Object:
+		vb, ok := b.(types.Object)
+		if !ok {
+			return false
+		}
+		attrsB := vb.Attributes()
+		for k, v := range va.Attributes() {
+			if !sameValue(ctx, v, attrsB[k]) {
+				return false
+			}
+		}
+		return len(va.Attributes()) == len(attrsB)
 	}
-	// A number Terraform holds exactly (0.00015 from the configuration) is
-	// the float64 the API returns for it: the attribute holds no more.
-	if fa, ok := a.(types.Float64); ok {
-		fb, ok := b.(types.Float64)
-		return ok && !fa.IsUnknown() && !fb.IsUnknown() && fa.ValueFloat64() == fb.ValueFloat64()
-	}
-	if sa, ok := a.(types.String); ok {
-		sb, ok := b.(types.String)
-		return ok && !sa.IsUnknown() && !sb.IsUnknown() && norm.NFC.String(sa.ValueString()) == norm.NFC.String(sb.ValueString())
-	}
-	la, okA := a.(types.List)
-	lb, okB := b.(types.List)
-	if !okA || !okB || !la.ElementType(ctx).Equal(types.StringType) {
+	return a.Equal(b)
+}
+
+func sameInOrder(ctx context.Context, a, b []attr.Value) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	return sameStringSet(ctx, la, lb)
+	for i := range a {
+		if !sameValue(ctx, a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// sameMultiset reports whether two collections hold the same elements, as
+// sameValue compares them, in any order.
+func sameMultiset(ctx context.Context, a, b []attr.Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	used := make([]bool, len(b))
+	for _, x := range a {
+		found := false
+		for j, y := range b {
+			if !used[j] && sameValue(ctx, x, y) {
+				used[j], found = true, true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func isNullOrMissing(v attr.Value) bool {

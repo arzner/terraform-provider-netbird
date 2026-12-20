@@ -128,6 +128,8 @@ func testStaleState(t *testing.T, m testStaleModel) tfsdk.State {
 var testLeafSchema = schema.Schema{Attributes: map[string]schema.Attribute{
 	"description": schema.StringAttribute{Optional: true, Computed: true},
 	"groups":      schema.ListAttribute{Optional: true, ElementType: types.StringType},
+	"tags":        schema.SetAttribute{Optional: true, ElementType: types.StringType},
+	"extra":       schema.MapAttribute{Optional: true, Sensitive: true, ElementType: types.StringType},
 	"servers": schema.ListNestedAttribute{Optional: true, NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 		"ip":   schema.StringAttribute{Required: true},
 		"port": schema.Int64Attribute{Optional: true, Computed: true},
@@ -148,6 +150,8 @@ var (
 type testLeafModel struct {
 	Description types.String `tfsdk:"description"`
 	Groups      types.List   `tfsdk:"groups"`
+	Tags        types.Set    `tfsdk:"tags"`
+	Extra       types.Map    `tfsdk:"extra"`
 	Servers     types.List   `tfsdk:"servers"`
 	Rules       types.List   `tfsdk:"rules"`
 }
@@ -176,6 +180,8 @@ func testLeafBase() testLeafModel {
 	return testLeafModel{
 		Description: types.StringValue("d"),
 		Groups:      types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1")}),
+		Tags:        types.SetValueMust(types.StringType, []attr.Value{types.StringValue("t")}),
+		Extra:       types.MapValueMust(types.StringType, map[string]attr.Value{"k": types.StringValue("v")}),
 		Servers:     testServers(53, "1.1.1.1"),
 		Rules:       testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r2", "two", "true", "1"}),
 	}
@@ -252,6 +258,50 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 				m.Rules = testRules([4]string{"r1", "elsewhere", "true", "1"}, [4]string{"r2", "two", "true", "1"})
 			},
 			want: []string{"rules[0].name"}},
+		// Another normalization form inside collections is the same value.
+		"list element, map key and set element in another form": {
+			prior: func(m *testLeafModel) {
+				m.Groups = types.ListValueMust(types.StringType, []attr.Value{types.StringValue("caf\u00e9")})
+				m.Tags = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("caf\u00e9")})
+				m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{"caf\u00e9": types.StringValue("caf\u00e9")})
+			},
+			plan: func(m *testLeafModel) {
+				m.Groups = types.ListValueMust(types.StringType, []attr.Value{types.StringValue("caf\u00e9")})
+				m.Tags = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("caf\u00e9")})
+				m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{"caf\u00e9": types.StringValue("caf\u00e9")})
+			},
+			config: func(m *testLeafModel) {
+				m.Groups = types.ListValueMust(types.StringType, []attr.Value{types.StringValue("caf\u00e9")})
+				m.Tags = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("caf\u00e9")})
+				m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{"caf\u00e9": types.StringValue("caf\u00e9")})
+			},
+			live: func(m *testLeafModel) {
+				m.Groups = types.ListValueMust(types.StringType, []attr.Value{types.StringValue("cafe\u0301")})
+				m.Tags = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("cafe\u0301")})
+				m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{"cafe\u0301": types.StringValue("cafe\u0301")})
+			}},
+		// A changed map is reported as the map: a key can be sensitive.
+		"map key added on the server": {
+			live: func(m *testLeafModel) {
+				m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{"k": types.StringValue("v"), "secret-key": types.StringValue("v")})
+			},
+			want: []string{"extra"}},
+		// Two rules with one id are compared by index, so a change to the
+		// first is not hidden behind the second.
+		"duplicate ids": {
+			prior: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r1", "two", "true", "1"})
+			},
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r1", "two", "true", "1"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "one", "true", "0"}, [4]string{"", "two", "true", "0"})
+			},
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "false", "1"}, [4]string{"r1", "two", "true", "1"})
+			},
+			want: []string{"rules[0].enabled"}},
 		"rules listed in another order by the server": {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r2", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})

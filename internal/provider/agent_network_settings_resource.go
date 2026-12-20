@@ -306,6 +306,12 @@ func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNet
 		}
 		agentNetworkSettingsAPIToTerraform(updated, data)
 
+	case (err == nil || netbird.IsNotFound(err)) && check != nil:
+		// An update planned for a gateway the server no longer has.
+		diags.AddError("Agent Network gateway gone",
+			"The account's Agent Network gateway, which this update was planned for, was released after the plan "+
+				"was made. Nothing was changed. Run plan again: a new plan creates the gateway.")
+
 	case err == nil || netbird.IsNotFound(err):
 		// Not bootstrapped: exactly one of the two addresses picks the shape.
 		if configured(data.Endpoint) == configured(data.ProxyAddress) {
