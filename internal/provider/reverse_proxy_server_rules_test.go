@@ -223,10 +223,11 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", with(func(t *hostTarget) { t.host = hostOf("10.0.0.5") }))
 			}},
-		// A subnet target needs a host and the other types take none, so a
-		// type known only at apply cannot make "" work.
-		{rule: "host no target type takes, type not known yet", source: "service.go:1031 validateSubnetTarget, manager/manager.go:187",
-			check: "modeChecks.hosts (a host on an unknown type is a subnet target's)",
+		// On an HTTP service a subnet or cluster target needs a host and
+		// the other types take none, so a type known only at apply cannot
+		// make "" work.
+		{rule: "host no target type takes, type not known yet", source: "service.go:1031 validateSubnetTarget, service.go:1059 validateClusterTarget, manager/manager.go:187",
+			check: "modeChecks.hosts (a host on an unknown type is a subnet or cluster target's)",
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", unknownType: true, host: hostOf("")})
 			}},

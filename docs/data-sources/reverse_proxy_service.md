@@ -141,12 +141,12 @@ Read-Only:
 
 - `access_action` (String) Access action once this target's path prefix is selected: inherit, bypass or block
 - `enabled` (Boolean) Whether this target is enabled
-- `host` (String) Backend host: the configured one of a `subnet` target, and for a `peer`, `host` or `domain` target the address NetBird looks up and uses (the peer's NetBird IP, the network resource's address or domain).
+- `host` (String) Backend host: the configured one of a `subnet` or `cluster` target, and for a `peer`, `host` or `domain` target the address NetBird looks up and uses (the peer's NetBird IP, the network resource's address or domain).
 - `options` (Attributes) Per-target options (see [below for nested schema](#nestedatt--targets--options))
 - `path` (String) URL path prefix for this target
 - `port` (Number) Backend port for this target
 - `protocol` (String) Protocol to use when connecting to the backend (http, https for HTTP mode; tcp, udp for L4 mode)
-- `target_id` (String) Target ID (resource or peer ID)
+- `target_id` (String) Target ID: the peer ID, the network resource ID, or for a `cluster` target the proxy cluster's address (not dialled: the destination is `host` and `port`)
 - `target_type` (String) Target type: `peer`, `host`, `domain`, `subnet` or `cluster` (a proxy cluster, `target_id` its address)
 
 <a id="nestedatt--targets--options"></a>
@@ -155,7 +155,7 @@ Read-Only:
 Read-Only:
 
 - `custom_headers` (Map of String, Sensitive) Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header.
-- `direct_upstream` (Boolean) Whether the target is set to be dialed through the proxy host's network instead of its embedded NetBird client (honoured for HTTP services; NetBird v0.83 stores but does not apply it for TCP/UDP)
+- `direct_upstream` (Boolean) Whether the target is set to be dialed through the proxy host's network instead of its embedded NetBird client (honoured for HTTP services only: NetBird stores it but does not apply it for TCP, UDP and TLS services, including cluster targets, which must set it in every mode)
 - `path_rewrite` (String) Controls how the request path is rewritten before forwarding (HTTP only)
 - `proxy_protocol` (Boolean) Send PROXY Protocol v2 header to this backend (TCP/TLS only)
 - `request_timeout` (String) Per-target response timeout as a Go duration string

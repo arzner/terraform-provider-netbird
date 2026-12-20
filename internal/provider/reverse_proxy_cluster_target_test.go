@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/client/rest"
 )
@@ -43,6 +45,8 @@ func Test_reverseProxyService_clusterTarget(t *testing.T) {
 		"http, host with a port": {mode: "http", target: cluster(hostOf("10.0.0.5:80"), directOf(true), ""),
 			want: map[string]int{"Host not usable @ targets[0].host": hostError}},
 		"tcp, loopback host":    {mode: "tcp", target: cluster(hostOf("127.0.0.1"), directOf(true), "tcp")},
+		"udp, loopback host":    {mode: "udp", target: cluster(hostOf("127.0.0.1"), directOf(true), "udp")},
+		"tls, loopback host":    {mode: "tls", target: cluster(hostOf("127.0.0.1"), directOf(true), "tcp")},
 		"tcp, host with a port": {mode: "tcp", target: cluster(hostOf("10.0.0.5:80"), directOf(true), "tcp")},
 		"tcp, no host":          {mode: "tcp", target: cluster(nil, directOf(true), "tcp")},
 		// A type known only at apply: a cluster target takes an empty host
@@ -56,61 +60,157 @@ func Test_reverseProxyService_clusterTarget(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
 			config := p.public(p.service(tc.mode, false, tc.target))
+			if tc.mode == "tls" {
+				config = p.set(config, "listen_port", tftypes.NewValue(tftypes.Number, 15443))
+			}
 			checkPlanDiagnostics(t, p.validatedPlan(tftypes.NewValue(p.typ, nil), config, config), tc.want)
 		})
 	}
 }
 
-// Test_reverseProxyService_updateClusterTarget runs Update against a stub: a
-// TCP cluster target's host goes out as NetBird takes it, and one without
-// direct_upstream (an imported service, say) is refused before the PUT, as
-// NetBird would refuse it quoting the host.
+// Test_reverseProxyService_updateClusterTarget runs Update against a stub
+// that reads the PUT it gets: a cluster target's host goes out as planned,
+// and one without direct_upstream (an imported service, say) is refused
+// before the PUT, as NetBird would refuse it quoting the host. A host the
+// plan still holds unknown is refused too: the request would leave it out
+// and NetBird would store none.
 func Test_reverseProxyService_updateClusterTarget(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
 	for name, tc := range map[string]struct {
+		mode    string
 		target  hostTarget
 		refused string
 	}{
-		"host with a port, direct_upstream": {target: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("secret.example:8443"), direct: directOf(true), protocol: "tcp"}},
-		"no direct_upstream": {target: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("secret.example"), protocol: "tcp"},
+		"tcp, host with a port": {mode: "tcp", target: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("secret.example:8443"), direct: directOf(true), protocol: "tcp"}},
+		"udp, host":             {mode: "udp", target: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.8"), direct: directOf(true), protocol: "udp"}},
+		"tls, loopback host":    {mode: "tls", target: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("127.0.0.1"), direct: directOf(true), protocol: "tcp"}},
+		"no direct_upstream": {mode: "tcp", target: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("secret.example"), protocol: "tcp"},
 			refused: "Cluster target needs direct_upstream"},
+		"host not known": {mode: "tcp", target: hostTarget{id: "eu.proxy.example", targetType: "cluster", unknownHost: true, direct: directOf(true), protocol: "tcp"},
+			refused: "Host not known"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
-			puts := 0
+			var sent []map[string]any
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				targets := `[]`
 				if r.Method == http.MethodPut {
-					puts++
-					targets = `[{"target_id":"eu.proxy.example","target_type":"cluster","port":8080,"protocol":"tcp","enabled":true,"host":"` +
-						*tc.target.host + `","options":{"direct_upstream":true}}]`
+					var req struct {
+						Targets json.RawMessage `json:"targets"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+					}
+					if err := json.Unmarshal(req.Targets, &sent); err != nil {
+						t.Error(err)
+					}
+					targets = string(req.Targets)
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"tcp","listen_port":15439,`+
+				_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"`+tc.mode+`","listen_port":15439,`+
 					`"terminated":false,"targets":`+targets+`,"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
 			}))
 			defer srv.Close()
 			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
-			state := p.service("tcp", true)
-			plan := p.service("tcp", true, tc.target)
+			state := p.service(tc.mode, true)
+			plan := p.service(tc.mode, true, tc.target)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
 			r.Update(ctx, resource.UpdateRequest{
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)
 			if tc.refused == "" {
-				if puts != 1 || resp.Diagnostics.HasError() {
-					t.Errorf("expected the update sent once, found %d PUTs and %v", puts, resp.Diagnostics)
+				if resp.Diagnostics.HasError() || len(sent) != 1 {
+					t.Fatalf("expected the update sent once, found %v and %v", sent, resp.Diagnostics)
+				}
+				if host, _ := sent[0]["host"].(string); host != *tc.target.host {
+					t.Errorf("expected the PUT to carry host %q, found %v", *tc.target.host, sent[0]["host"])
 				}
 				return
 			}
-			if puts != 0 || !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != tc.refused {
-				t.Fatalf("expected %q before the PUT, found %d PUTs and %v", tc.refused, puts, resp.Diagnostics)
+			if sent != nil || !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != tc.refused {
+				t.Fatalf("expected %q before the PUT, found PUT %v and %v", tc.refused, sent, resp.Diagnostics)
 			}
 			for _, d := range resp.Diagnostics {
 				if strings.Contains(d.Detail(), "secret") {
 					t.Errorf("the host must not be repeated: %s", d.Detail())
+				}
+			}
+		})
+	}
+}
+
+// Test_reverseProxyService_omittedHostAdopted: a configuration that leaves
+// the host of a subnet or cluster target out plans the host the same target
+// has (same target_type and target_id at that position), so an update does
+// not send an empty one; another target in that place gets none, and a peer
+// target's host stays the address NetBird looks up (unknown).
+func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	for name, tc := range map[string]struct {
+		mode           string
+		stored, config hostTarget
+		want           *string // nil: not known
+		null           bool
+	}{
+		"tcp cluster, same target": {mode: "tcp",
+			stored: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.8"), direct: directOf(true), protocol: "tcp"},
+			config: hostTarget{id: "eu.proxy.example", targetType: "cluster", direct: directOf(true), protocol: "tcp"},
+			want:   hostOf("10.0.0.8")},
+		"tcp cluster, another cluster": {mode: "tcp",
+			stored: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.8"), direct: directOf(true), protocol: "tcp"},
+			config: hostTarget{id: "us.proxy.example", targetType: "cluster", direct: directOf(true), protocol: "tcp"},
+			null:   true},
+		"subnet, same target": {mode: "http",
+			stored: hostTarget{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5")},
+			config: hostTarget{id: "res1", targetType: "subnet"},
+			want:   hostOf("192.168.10.5")},
+		"peer": {mode: "http",
+			stored: hostTarget{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")},
+			config: hostTarget{id: "peer1", targetType: "peer"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			state := p.service(tc.mode, true, tc.stored)
+			config := p.set(p.service(tc.mode, false, tc.config), "name", tftypes.NewValue(tftypes.String, "renamed"))
+			dynamic := func(v tftypes.Value) *tfprotov6.DynamicValue {
+				d, err := tfprotov6.NewDynamicValue(p.typ, v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &d
+			}
+			resp, err := p.server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+				TypeName: "netbird_reverse_proxy_service", PriorState: dynamic(state),
+				ProposedNewState: dynamic(p.proposed(state, config)), Config: dynamic(config),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			planned, err := resp.PlannedState.Unmarshal(p.typ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, _, err := tftypes.WalkAttributePath(planned, tftypes.NewAttributePath().WithAttributeName("targets").WithElementKeyInt(0).WithAttributeName("host"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, _ := v.(tftypes.Value)
+			var got string
+			switch {
+			case tc.want != nil:
+				if !host.IsKnown() || host.IsNull() || host.As(&got) != nil || got != *tc.want {
+					t.Errorf("expected host %q planned, found %v", *tc.want, host)
+				}
+			case tc.null:
+				if !host.IsKnown() || !host.IsNull() {
+					t.Errorf("expected no host planned, found %v", host)
+				}
+			default:
+				if host.IsKnown() {
+					t.Errorf("expected the host planned unknown, found %v", host)
 				}
 			}
 		})

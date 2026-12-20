@@ -4136,6 +4136,173 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_L4ClusterTargetHostKept: a cluster target of a
+// TCP, UDP or TLS service whose configuration leaves the host out keeps the
+// one it has (#219): NetBird checks no host for it, and an update that left
+// the host out would store none, so the proxy would dial ":port". Three
+// services with a host are created, the host is taken out of the
+// configuration (nothing to plan), then each is renamed, and NetBird still
+// holds the host.
+func Test_ReverseProxyService_L4ClusterTargetHostKept(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	modes := []struct {
+		mode, protocol string
+		port           int
+	}{{"tcp", "tcp", 15461}, {"udp", "udp", 15462}, {"tls", "tcp", 15463}}
+	ids := map[string]*string{}
+	for _, m := range modes {
+		ids[m.mode] = new(string)
+	}
+	config := func(suffix, hostLine string) string {
+		var b strings.Builder
+		for _, m := range modes {
+			fmt.Fprintf(&b, `
+resource "netbird_reverse_proxy_service" "%[1]s-%[2]s" {
+  name        = "%[1]s-%[2]s%[3]s"
+  domain      = "%[1]s-%[2]s.%[4]s"
+  mode        = %[2]q
+  listen_port = %[5]d
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = "cluster"
+    port        = 8080
+    protocol    = %[6]q
+    %[7]s
+    options     = { direct_upstream = true }
+  }]
+
+  auth = {}
+}
+`, rName, m.mode, suffix, cluster.Address, m.port, m.protocol, hostLine)
+		}
+		return b.String()
+	}
+	onServer := func(suffix string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			for _, m := range modes {
+				svc, err := testClient().ReverseProxyServices.Get(context.Background(), *ids[m.mode])
+				if err != nil {
+					return err
+				}
+				if svc.Name != rName+"-"+m.mode+suffix || len(svc.Targets) != 1 || svc.Targets[0].Host == nil || *svc.Targets[0].Host != "10.0.0.8" {
+					return fmt.Errorf("expected %s%s with host 10.0.0.8, found %s and %+v", m.mode, suffix, svc.Name, svc.Targets)
+				}
+			}
+			return nil
+		}
+	}
+	var record []resource.TestCheckFunc
+	for _, m := range modes {
+		record = append(record, testRecordID("netbird_reverse_proxy_service."+rName+"-"+m.mode, ids[m.mode]))
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(s *terraform.State) error {
+			for _, m := range modes {
+				if err := testCheckGone(testClient().ReverseProxyServices.Get, ids[m.mode])(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config("", `host        = "10.0.0.8"`),
+				Check:  resource.ComposeAggregateTestCheckFunc(append(record, onServer(""))...),
+			},
+			{
+				// The host taken out of the configuration: kept, nothing to
+				// plan.
+				Config:           config("", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+			{
+				// A rename: the update sends the host the targets have.
+				Config: config("-renamed", ""),
+				Check:  onServer("-renamed"),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_ImportedClusterTargetRename: a TCP service with a
+// cluster target created outside Terraform, imported with a configuration
+// that leaves the host out: nothing to plan, and a rename keeps the host on
+// the server (#219).
+func Test_ReverseProxyService_ImportedClusterTargetRename(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	var createdID string
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name        = %[2]q
+  domain      = %[3]q
+  mode        = "tcp"
+  listen_port = 15464
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = "cluster"
+    port        = 8080
+    protocol    = "tcp"
+    options     = { direct_upstream = true }
+  }]
+
+  auth = {}
+}`, rName, name, domain, cluster.Address)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					mode, port, host, direct := api.ServiceRequestModeTcp, 15464, "10.0.0.8", true
+					svc, err := testClient().ReverseProxyServices.Create(context.Background(), api.ServiceRequest{
+						Name: rName, Domain: domain, Enabled: true, Mode: &mode, ListenPort: &port,
+						Targets: &[]api.ServiceTarget{{TargetId: cluster.Address, TargetType: "cluster", Port: 8080, Protocol: "tcp",
+							Enabled: true, Host: &host, Options: &api.ServiceTargetOptions{DirectUpstream: &direct}}},
+						Auth: &api.ServiceAuthConfig{},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					createdID = svc.Id
+				},
+				Config:             config(rName),
+				ResourceName:       rNameFull,
+				ImportState:        true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return createdID, nil },
+				ImportStatePersist: true,
+			},
+			{
+				Config:           config(rName),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+			{
+				Config: config(rName + "-renamed"),
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					if svc.Name != rName+"-renamed" || len(svc.Targets) != 1 || svc.Targets[0].Host == nil || *svc.Targets[0].Host != "10.0.0.8" {
+						return fmt.Errorf("expected the renamed service to keep host 10.0.0.8, found %s and %+v", svc.Name, svc.Targets)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace
@@ -4222,6 +4389,23 @@ resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
 			),
 		}
 	}
+	// keptHost checks that a service whose configuration leaves the host
+	// out kept the one it has, on the new port: the plan adopts the host of
+	// the same target (#219).
+	keptHost := func(id *string, port int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), *id)
+			if err != nil {
+				return err
+			}
+			if len(svc.Targets) != 1 || svc.Targets[0].Host == nil || *svc.Targets[0].Host != host || svc.Targets[0].Port != port {
+				return fmt.Errorf("expected %s to keep its host on port %d, found %+v", svc.Name, port, svc.Targets)
+			}
+			return nil
+		}
+	}
+	// back sets the services back to the configuration they started with.
+	back := resource.TestStep{Config: unchanged, Check: func(*terraform.State) error { return kept() }}
 	// refused is the apply error of the update, raised by the provider; the
 	// plan's warning has the same summary under "Warning:".
 	refused := func(reason string) *regexp.Regexp {
@@ -4244,12 +4428,12 @@ resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
 				),
 			},
 			{
-				// The host of the HTTP service's subnet target left out: a
-				// warning at plan time, and the update stops.
-				Config:      config("", 8081, hostLine, 5432),
-				ExpectError: refused("a subnet target needs a host"),
+				// The host of the HTTP service's subnet target left out: the
+				// plan keeps the target's host, and only the port changes.
+				Config: config("", 8081, hostLine, 5432),
+				Check:  keptHost(&httpID, 8081),
 			},
-			afterRefusal(),
+			back,
 			{
 				// A URL, which the server would quote in its answer and
 				// its log.
@@ -4259,10 +4443,10 @@ resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
 			afterRefusal(),
 			{
 				// The same for the TCP service.
-				Config:      config(hostLine, 8080, "", 5433),
-				ExpectError: refused("a subnet target needs a host"),
+				Config: config(hostLine, 8080, "", 5433),
+				Check:  keptHost(&tcpID, 5433),
 			},
-			afterRefusal(),
+			back,
 			{
 				// NetBird refuses the requests without a host too, before
 				// it writes: sent to the API directly, both fail and the

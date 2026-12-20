@@ -358,7 +358,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"target_id": schema.StringAttribute{
-							MarkdownDescription: "Target ID (resource or peer ID), not empty",
+							MarkdownDescription: "Target ID, not empty: the peer ID, the network resource ID, or for a `cluster` target the proxy cluster's address. NetBird does not check that the cluster exists, and it does not dial `target_id`: a cluster target's destination is `host` and `port`.",
 							Required:            true,
 							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
@@ -368,7 +368,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet", "cluster")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend host of a `subnet` target, which needs one. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
+							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target with the same `target_type` and `target_id` at the same index, the host stays as stored; on any other target it is planned empty. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -434,7 +434,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 									Validators:          []validator.String{nonNegativeDuration{}},
 								},
 								"direct_upstream": schema.BoolAttribute{
-									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a subnet target of a TCP, UDP or TLS service, where it only requires a host), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns. Defaults to false.",
+									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a TCP, UDP or TLS service: there a subnet target only needs a host, and a cluster target is not checked), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns, also for a cluster target, where NetBird requires the flag in every mode. Defaults to false.",
 									Optional:            true,
 									// The server omits false; reading it as false wherever
 									// options exist keeps an import or a refresh in line with
@@ -1671,6 +1671,10 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		resp.Diagnostics.Append(d...)
 		return
 	}
+	if d := unknownKeptHosts(data.Targets); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
 	svc, err := r.client.ReverseProxyServices.Create(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
@@ -1907,6 +1911,10 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
+	if d := unknownKeptHosts(data.Targets); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
 	svc, err := r.client.ReverseProxyServices.Update(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), data.Id.ValueString(), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
@@ -2120,6 +2128,21 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		otherMode = "http"
 	case !config.Mode.IsNull() && !configPrivate:
 		otherMode = "tcp"
+	}
+	// A host the configuration leaves out on a target whose host NetBird
+	// keeps (subnet, cluster): the current target's when it is the same
+	// target, none otherwise. The checks below see the planned host.
+	if adopted, hosts, d := adoptOmittedHosts(ctx, config.Targets, state.Targets, create); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	} else if len(hosts) > 0 {
+		config.Targets = adopted
+		resp.Diagnostics.Append(planHosts(ctx, hosts, resp)...)
+		// What follows plans from these targets (planOmittedPaths).
+		resp.Diagnostics.Append(resp.Plan.GetAttribute(ctx, path.Root("targets"), &plan.Targets)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 	checks := modeChecks{
 		config:  config,
@@ -3629,4 +3652,115 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 		}
 	}
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+}
+
+// adoptOmittedHosts plans the host of each target whose type keeps a
+// configured host (subnet, cluster) and whose configuration leaves it out:
+// the host of the current target at that position when it is the same
+// target (target_type and target_id), so an update does not send an empty
+// one, which NetBird stores; none otherwise, as a host never moves to
+// another target. A peer, host or domain target's host is the address
+// NetBird looks up (#51) and stays as planned. It returns the configured
+// targets with those hosts in, and the hosts by index.
+func adoptOmittedHosts(ctx context.Context, configured, stored types.List, create bool) (types.List, map[int]types.String, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	hosts := map[int]types.String{}
+	if configured.IsNull() || configured.IsUnknown() {
+		return configured, hosts, diags
+	}
+	var current []ReverseProxyServiceTargetModel
+	if !create && !stored.IsNull() && !stored.IsUnknown() {
+		diags.Append(stored.ElementsAs(ctx, &current, false)...)
+		if diags.HasError() {
+			return configured, hosts, diags
+		}
+	}
+	elements := slices.Clone(configured.Elements())
+	for i, e := range elements {
+		o, ok := e.(types.Object)
+		if !ok || o.IsNull() || o.IsUnknown() {
+			continue
+		}
+		attrs := o.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		targetID, _ := attrs["target_id"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if !host.IsNull() || targetType.IsUnknown() || targetType.IsNull() || serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		planned := types.StringNull()
+		if i < len(current) && !targetID.IsUnknown() && current[i].TargetType.Equal(targetType) &&
+			sameText(current[i].TargetId.ValueString(), targetID.ValueString()) {
+			planned = current[i].Host
+		}
+		hosts[i] = planned
+		attrs["host"] = planned
+		obj, d := types.ObjectValue(o.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		elements[i] = obj
+	}
+	if diags.HasError() || len(hosts) == 0 {
+		return configured, hosts, diags
+	}
+	list, d := types.ListValue(configured.ElementType(ctx), elements)
+	diags.Append(d...)
+	return list, hosts, diags
+}
+
+// planHosts writes hosts into the planned targets, by index, in one write.
+func planHosts(ctx context.Context, hosts map[int]types.String, resp *resource.ModifyPlanResponse) diag.Diagnostics {
+	var diags diag.Diagnostics
+	var planned types.List
+	diags.Append(resp.Plan.GetAttribute(ctx, path.Root("targets"), &planned)...)
+	if diags.HasError() || planned.IsNull() || planned.IsUnknown() {
+		return diags
+	}
+	elements := slices.Clone(planned.Elements())
+	for i, host := range hosts {
+		if i >= len(elements) {
+			continue
+		}
+		o, ok := elements[i].(types.Object)
+		if !ok || o.IsNull() || o.IsUnknown() {
+			continue
+		}
+		attrs := o.Attributes()
+		attrs["host"] = host
+		obj, d := types.ObjectValue(o.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		elements[i] = obj
+	}
+	list, d := types.ListValue(planned.ElementType(ctx), elements)
+	diags.Append(d...)
+	if !diags.HasError() {
+		diags.Append(resp.Plan.SetAttribute(ctx, path.Root("targets"), list)...)
+	}
+	return diags
+}
+
+// unknownKeptHosts refuses, before a write, a target whose host NetBird keeps
+// (subnet, cluster) while the plan holds it unknown: the request would leave
+// it out and NetBird would store none. The plan decides every such host
+// (adoptOmittedHosts), so this only catches a target_type known only at
+// apply.
+func unknownKeptHosts(targets types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		o, ok := e.(types.Object)
+		if !ok || o.IsNull() || o.IsUnknown() {
+			continue
+		}
+		attrs := o.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if host.IsUnknown() && !targetType.IsUnknown() && !serverResolvesHost(targetType.ValueString()) {
+			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host not known",
+				"This target keeps its configured host, but the plan did not know it, so the request would leave it out and "+
+					"NetBird would store none. Nothing was changed. Set host, or plan again now that the target_type is known.")
+		}
+	}
+	return diags
 }
