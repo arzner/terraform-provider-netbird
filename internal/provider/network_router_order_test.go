@@ -33,6 +33,9 @@ func Test_networkRouter_reorderWarning(t *testing.T) {
 		"read fails":         {state: []string{"g1", "g2"}, plan: []string{"g2", "g1"}, wantRead: true},
 		"elements changed":   {state: []string{"g1", "g2"}, plan: []string{"g3", "g1"}, stored: []string{"g1", "g2"}},
 		"order unchanged":    {state: []string{"g1", "g2"}, plan: []string{"g1", "g2"}, stored: []string{"g2", "g1"}},
+		// Changed meanwhile, not a reorder: no warning.
+		"members changed meanwhile":   {state: []string{"g1", "g2"}, plan: []string{"g2", "g1"}, stored: []string{"g1", "g3"}, wantRead: true},
+		"a duplicate added meanwhile": {state: []string{"g1", "g2"}, plan: []string{"g2", "g1"}, stored: []string{"g1", "g2", "g2"}, wantRead: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reads := 0

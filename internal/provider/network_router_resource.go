@@ -280,6 +280,13 @@ func peerGroupOrderNotStored(ctx context.Context, routers *netbird.NetworkRouter
 	if diags.HasError() || slices.Equal(planned, *stored.PeerGroups) {
 		return diags
 	}
+	// Only a reorder: other members, or other counts of one, are a change
+	// made meanwhile, which the next refresh shows.
+	storedList, d := types.ListValueFrom(ctx, types.StringType, *stored.PeerGroups)
+	diags.Append(d...)
+	if diags.HasError() || !sameElements(data.PeerGroups, storedList) {
+		return diags
+	}
 	diags.AddAttributeWarning(path.Root("peer_groups"), "Order of peer_groups not stored",
 		"NetBird does not store a change of the order of a router's peer groups alone, so it keeps the "+
 			"previous order. The state holds the configured order and plans nothing; an import reads "+

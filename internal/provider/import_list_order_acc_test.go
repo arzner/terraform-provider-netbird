@@ -108,6 +108,16 @@ func Test_Route_ImportKeepsListOrder(t *testing.T) {
 				}
 				return nil
 			})
+			read := dataSourceSorted(config, fmt.Sprintf(`
+data "netbird_route" "read" {
+  id = netbird_route.%s.id
+}
+`, rName), "data.netbird_route.read", tc.attrs, first, second)
+			if tc.domains != `null` {
+				// Configured b76, a76; the data source sorts them.
+				read.Check = resource.ComposeAggregateTestCheckFunc(read.Check,
+					checkOrder("data.netbird_route.read", "domains", "a76.example.com", "b76.example.com"))
+			}
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -116,11 +126,7 @@ func Test_Route_ImportKeepsListOrder(t *testing.T) {
 					Config: config,
 					Check:  resource.ComposeAggregateTestCheckFunc(checks...),
 				}}, importThenPlan(config, address, nil)...),
-					dataSourceSorted(config, fmt.Sprintf(`
-data "netbird_route" "read" {
-  id = netbird_route.%s.id
-}
-`, rName), "data.netbird_route.read", tc.attrs, first, second)),
+					read),
 			})
 		})
 	}
