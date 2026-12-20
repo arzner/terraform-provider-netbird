@@ -26,31 +26,33 @@ import (
 // enabled before and after the update, a header value by its canonical
 // header name (preserveExistingAuthSecrets, v0.85.2 and v0.84.1).
 //
-// A secret is sent where "" would keep nothing or the wrong thing. A method
-// NetBird does not hold enabled (live, the service as read just before the
-// update; none on create) gets a new secret: a stored one, or the
-// write-only one with a changed version (any on create); enabling it with ""
-// is refused. A held method sends its write-only secret when the version
-// changed. A header auth sends its write-only value on create, when NetBird
-// holds no enabled header of that name, and when the configuration's version
-// for that name differs from the state's (a version removed is no rotation).
-// Header auths are matched by canonical header name throughout, never by
-// list index: the configuration's to the plan's for the secret and the
-// version, and those to the state's. A disabled method or header carries no
-// write-only secret: NetBird hashes only enabled ones.
+// A secret is sent where "" would keep nothing, and on a rotation. A
+// rotation is a planned version that is known, set and differs from the
+// state's (for a header, the state's header auth of the same canonical
+// name): the plan decides, so ignore_changes on a version keeps the secret,
+// and a version removed is no rotation. A method or header NetBird does not
+// hold enabled (live, the service as read just before the update; none on
+// create) needs a new secret: a stored one, or the write-only one (for a
+// method the state has, with a changed version); enabling it with "" is
+// refused. A disabled method or header carries no write-only secret: NetBird
+// hashes only enabled ones. The secret itself comes from the configuration,
+// the only place write-only values are.
+//
+// The plan holds a header auth's version by list position, and the state
+// records the plan, so the configuration's header auths have to line up
+// with the plan's: the same canonical name at every index. ignore_changes on
+// header names (or above them) with a list reordered or renamed breaks that,
+// and is refused while the configuration's list has a write-only value or
+// version; without one, nothing is taken from it.
 //
 // These checks depend on the state and the live service, so they run here,
 // before the update is sent, and not at plan: the first plan of a -replace
 // is an update plan of the current service that the replacement never
-// applies.
-//
-// What cannot be matched that way is refused rather than guessed, since
-// ignore_changes can make the plan differ from the configuration: header
-// names that repeat in the plan or on the server, a secret to send that the
-// configuration does not hold for that header or method, and a stored
-// secret the plan keeps while the configuration sets its write-only variant,
-// enabled or not. An empty stored header value is the placeholder an import
-// reads, not a stored secret. Diagnostics name list indices, never a value.
+// applies. Also refused: header names that repeat in the plan or on the
+// server, and a stored secret the plan keeps while the configuration sets
+// its write-only variant, enabled or not. An empty stored value is a
+// placeholder (an import reads one), not a stored secret. Diagnostics name
+// list indices, never a value.
 func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types.Object, live *api.Service, req *api.ServiceRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if req.Auth == nil || config.IsUnknown() || plan.IsNull() || plan.IsUnknown() {
@@ -90,6 +92,15 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		diags.Append(d...)
 		return diags
 	}
+	aligned := headersAligned(configured, planned)
+	if !aligned && headersWriteOnly(configured) {
+		diags.AddAttributeError(auth.AtName("header_auths"), "Header auth order",
+			"The plan's header auths do not have the names of the configuration's at the same positions: ignore_changes on their header "+
+				"names (or on an attribute above them) keeps the state's names while the configuration reordered, renamed, added or removed "+
+				"header auths. The plan holds each value_wo_version by position, so the write-only values cannot be matched to the plan. "+
+				"Remove the header names from ignore_changes, or keep the configuration's header auths in the state's order. Nothing was changed.")
+		return diags
+	}
 	liveRepeated := map[string]bool{}
 	if live != nil && live.Auth.HeaderAuths != nil {
 		var liveHeaders []ReverseProxyHeaderAuthModel
@@ -104,10 +115,9 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		h := &headers[i]
 		p := planned[i]
 		at := auth.AtName("header_auths").AtListIndex(i)
-		cfg, found := headerByName(configured, p.Header)
 		wo := types.StringNull()
-		if found {
-			wo = cfg.ValueWo
+		if aligned {
+			wo = configured[i].ValueWo
 		}
 		hasWo := !wo.IsNull() && !wo.IsUnknown()
 		if storedSecret(p.Value) {
@@ -122,20 +132,11 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		if !h.Enabled {
 			continue
 		}
-		// A rotation is the configured version of this name against the
-		// state's version of it: under ignore_changes the plan's elements
-		// can take their versions from other names' configured elements by
-		// index. A version removed is no rotation.
-		send := create || !liveHeaderEnabled(live, h.Header)
-		if !send {
-			before, ok := headerByName(stored, p.Header)
-			version := types.Int64Null()
-			if found {
-				version = cfg.ValueWoVersion
-			}
-			send = !ok || (!version.IsNull() && !version.Equal(before.ValueWoVersion))
-		}
-		if !send {
+		before, inState := headerByName(stored, p.Header)
+		rotate := !inState || !p.ValueWoVersion.Equal(before.ValueWoVersion)
+		rotate = rotate && !p.ValueWoVersion.IsNull() && !p.ValueWoVersion.IsUnknown()
+		held := liveHeaderEnabled(live, h.Header)
+		if !create && held && !rotate {
 			if liveRepeated[http.CanonicalHeaderKey(h.Header)] {
 				diags.AddAttributeError(at, "Header auth names repeat",
 					fmt.Sprintf("The service on the server has more than one header auth with the name of auth.header_auths[%d] (set outside Terraform), "+
@@ -144,16 +145,47 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			}
 			continue
 		}
-		if !hasWo {
-			diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
-				fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed, or NetBird holds no value to keep), "+
-					"but the configuration holds no value_wo for a header auth of that name: ignore_changes keeps another header list or name in the plan. "+
-					"Remove the header auth from ignore_changes, or keep its name and version as they are. Nothing was changed.", i))
+		if hasWo {
+			h.Value = wo.ValueString()
 			continue
 		}
-		h.Value = wo.ValueString()
+		if !held {
+			diags.AddAttributeError(at, "New secret required",
+				fmt.Sprintf("auth.header_auths[%d] is enabled while NetBird holds no enabled header auth of its name, so an empty value would "+
+					"enable it without one. Set value, or set value_wo. Nothing was changed.", i))
+			continue
+		}
+		diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
+			fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed), but the configuration "+
+				"holds no value_wo for it: ignore_changes keeps a value_wo_version the configuration does not have. Remove it from "+
+				"ignore_changes, or keep the version as it is. Nothing was changed.", i))
 	}
 	return diags
+}
+
+// headersAligned reports whether two header auth lists have the same
+// canonical names at the same positions.
+func headersAligned(a, b []ReverseProxyHeaderAuthModel) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameHeaderName(a[i].Header, b[i].Header) {
+			return false
+		}
+	}
+	return true
+}
+
+// headersWriteOnly reports whether a configuration's header auths set a
+// write-only value or version.
+func headersWriteOnly(headers []ReverseProxyHeaderAuthModel) bool {
+	for _, h := range headers {
+		if !h.ValueWo.IsNull() || !h.ValueWoVersion.IsNull() {
+			return true
+		}
+	}
+	return false
 }
 
 // storedSecret reports whether a planned stored secret is one: an empty
@@ -237,29 +269,29 @@ func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string
 	if !enabled {
 		return "", false
 	}
+	// A rotation: the planned version known, set and changed. A version
+	// removed, or kept by ignore_changes, is none.
 	version, _ := planned[name+"_wo_version"].(types.Int64)
 	var before types.Int64
 	beforeObj := objectAttr(prior, method)
 	if beforeObj != nil {
 		before, _ = beforeObj[name+"_wo_version"].(types.Int64)
 	}
-	changed := !version.Equal(before)
+	rotate := !version.IsNull() && !version.IsUnknown() && !version.Equal(before)
 	if !held {
-		if !hasWo || (beforeObj != nil && !changed) {
+		if !hasWo || (beforeObj != nil && !rotate) {
 			diags.AddAttributeError(at, "New secret required", methodNewSecretText(name))
 			return "", false
 		}
 		return wo.ValueString(), true
 	}
-	if !changed {
+	if !rotate {
 		return "", false
 	}
 	if !hasWo {
-		if !version.IsNull() {
-			diags.AddAttributeError(at.AtName(name+"_wo"), "Write-only secret not matched",
-				fmt.Sprintf("%[1]s_wo_version changed, but the configuration holds no %[1]s_wo to send: ignore_changes keeps another value in the plan. "+
-					"Nothing was changed.", name))
-		}
+		diags.AddAttributeError(at.AtName(name+"_wo"), "Write-only secret not matched",
+			fmt.Sprintf("%[1]s_wo_version changed, but the configuration holds no %[1]s_wo to send: ignore_changes keeps another value in the plan. "+
+				"Nothing was changed.", name))
 		return "", false
 	}
 	return wo.ValueString(), true

@@ -279,7 +279,8 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"the value again, it sends it on create, on an update while NetBird holds none to keep (the method or the header was not enabled), " +
 			"and on an update that changes its `*_wo_version`; otherwise the update leaves it out and NetBird keeps the one it has. " +
 			"Changing a write-only value alone plans nothing. Each header auth has its own `value_wo_version`, compared with the state's header " +
-			"auth of the same header name, as NetBird keeps values by header name: reordering the list sends nothing. " +
+			"auth of the same header name, as NetBird keeps values by header name: reordering the list sends nothing. The planned version " +
+			"decides: removing a `*_wo_version`, or keeping it with `ignore_changes`, sends nothing. " +
 			"A replacement creates the service anew and sends every write-only value from the configuration. " +
 			"Pass the secrets in variables declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored " +
 			"in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version " +
@@ -287,11 +288,12 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"service in place, sends the secret and removes the stored one from the state. An update that would keep a stored secret in the state " +
 			"through `ignore_changes` while its write-only variant is set stops before writing anything. " +
 			"`ignore_changes` on an attribute above a write-only one (`auth`, `auth.header_auths`, a header's `header`) makes the plan keep the " +
-			"state's values while the configuration has moved on: the update then reads the write-only values and their versions from the " +
-			"configuration by header name, never by list position, and stops before writing anything when a stored secret would stay in the " +
-			"state, or a secret to send cannot be matched to the planned header or method. A password or PIN method that is new or was disabled " +
-			"(NetBird hashes only enabled ones, so it holds none) is enabled only with a new secret: `password` / `pin`, or the write-only one with " +
-			"a changed version. Removing a `*_wo_version` sends nothing. Header auth names that repeat (without regard to letter case) are " +
+			"state's values while the configuration has moved on. The plan holds each header auth's version by position, so the update stops " +
+			"before writing anything when the planned header auths do not have the configuration's names in the configuration's order while it " +
+			"sets write-only values (a reorder or rename hidden by `ignore_changes`), when a stored secret would stay in the state, or when a " +
+			"secret to send is not configured. A password or PIN method or a header auth that is new or was disabled (NetBird hashes only enabled " +
+			"ones, so it holds none) is enabled only with a new secret: `password` / `pin` / `value`, or the write-only one (for a method, with " +
+			"a changed version). Header auth names that repeat (without regard to letter case) are " +
 			"refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated names, those header " +
 			"auths get no value or version from the state, and the next apply has to set them. The checks that depend on the state run before an " +
 			"update is sent rather than at plan, since a `-replace` first plans an update that it never applies. " +

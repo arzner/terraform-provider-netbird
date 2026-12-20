@@ -37,12 +37,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `auth.pin_auth.pin_wo` and `auth.header_auths[*].value_wo`, each with its `*_wo_version`, send
   the secret to NetBird without storing it in the plan or the state (Terraform 1.11+, OpenTofu
   1.11+). A secret is sent on create, on an update while NetBird holds none to keep (the method or
-  the header was not enabled), and on an update that changes its version; otherwise NetBird keeps
-  the one it has. A header auth's version is compared by header name, so reordering the list
-  sends nothing, and a replacement sends every secret from the configuration. `header_auths[*].value`
-  is now optional: set it or `value_wo`. A plan that keeps a stored secret through
-  `ignore_changes` while its write-only variant is set is refused, and a blank write-only secret
-  is refused at plan (#198).
+  the header was not enabled), and on an update that changes its version (a version removed or
+  kept by `ignore_changes` sends nothing); otherwise NetBird keeps the one it has. A header auth's
+  version is compared by header name, so reordering the list sends nothing, and a replacement
+  sends every secret from the configuration. `header_auths[*].value` is now optional: set it or
+  `value_wo`. A blank write-only secret is refused at plan. The apply refuses, before writing
+  anything, an update that would keep a stored secret through `ignore_changes` while its
+  write-only variant is set, and one whose header auths `ignore_changes` keeps in another order or
+  with other names than the configuration's while that sets write-only values (#198).
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
@@ -184,7 +186,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   value of a name, so a repeated name has no meaning. A password or PIN method that was disabled,
   or is new, is enabled only with a secret (`password` / `pin`, or the write-only one with a changed
   version); NetBird holds none for a disabled method, and an empty one would enable it without a
-  secret. An enabled header auth is checked as the update sends it, also where `ignore_changes`
+  secret. So is a header auth that NetBird does not hold enabled. A new service is checked at plan;
+  an update, which depends on the state and the service on the server, at apply before anything is
+  written. An enabled header auth is checked as the update sends it, also where `ignore_changes`
   keeps it enabled while the configuration disables it (#198).
 - Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
   `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted

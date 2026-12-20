@@ -314,26 +314,6 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			},
 			want: sentSecrets{password: "password-2", pin: "654321", headers: []string{"header-2", "new-1"}},
 		},
-		"update, plan keeps other headers": {
-			// ignore_changes keeps the stored list: the configuration's
-			// element at that index is another header, whose secret is not
-			// sent for this one.
-			live: liveAll,
-			config: struct {
-				password, pin *woSecret
-				headers       []woHeader
-			}{
-				headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-1"), version: v(1)}},
-			},
-			planned: []woHeader{{enabled: true, header: "X-Key", value: s("kept")}},
-			prior: struct {
-				password, pin *woSecret
-				headers       []woHeader
-			}{
-				headers: []woHeader{{enabled: true, header: "X-Key", value: s("kept")}},
-			},
-			want: sentSecrets{headers: []string{"kept"}},
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := woAuth(t, tc.config.password, tc.config.pin, tc.config.headers)
@@ -521,21 +501,20 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 		},
 		"rename hidden by ignore_changes": {
 			// ignore_changes on the header name: the plan keeps X-Old with
-			// X-New's version. The configuration rotates no X-Old, so
-			// NetBird keeps its value.
-			config:  auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value"), version: v(2)}}},
-			planned: auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(2)}}},
-			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(1)}}},
-			want:    sentSecrets{headers: []string{""}},
+			// X-New's version. The plan holds the versions by position, so
+			// the names have to line up.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value"), version: v(2)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(2)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(1)}}},
+			wantError: "Header auth order",
 		},
 		"rename hidden by ignore_changes, nothing held": {
-			// The same while NetBird holds no enabled X-Old: a value has to
-			// be sent, and the configuration has none for that name.
+			// The same while NetBird holds no enabled X-Old.
 			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value"), version: v(2)}}},
 			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(2)}}},
 			prior:     auth{headers: []woHeader{{enabled: false, header: "X-Old", version: v(1)}}},
 			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Old"}}}},
-			wantError: "Write-only secret not matched",
+			wantError: "Header auth order",
 		},
 		"stored value kept by an ignored ancestor": {
 			// ignore_changes on auth.header_auths: the plan keeps the
@@ -620,22 +599,30 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{headers: []string{""}},
 		},
 		"ignored list kept": {
-			// ignore_changes on auth.header_auths with nothing to rotate:
-			// the plan's header keeps its value, matched by name.
-			config:  auth{headers: []woHeader{{enabled: true, header: "X-Other", wo: s("other-value"), version: v(1)}}},
+			// ignore_changes on auth.header_auths while the configuration
+			// has another list with write-only values: refused.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Other", wo: s("other-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			wantError: "Header auth order",
+		},
+		"ignored list, configuration without write-only values": {
+			// Nothing is taken from the configuration's list: the plan's
+			// stored values and versions are sent as they are.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Other", value: s("other-value")}, {enabled: true, header: "X-New", value: s("new-value")}}},
 			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
 			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
 			want:    sentSecrets{headers: []string{""}},
 		},
-		"rotation decided by name, not the planned index": {
+		"reorder hidden by ignore_changes": {
 			// ignore_changes on each header_auths[*].header with the list
 			// reordered: the plan keeps the stored names, but takes the
-			// versions by index, so X-Key's element carries X-Old's bump.
-			// The configuration's element of each name decides.
-			config:  auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("new-value"), version: v(2)}, {enabled: true, header: "X-Key", wo: s("key-value"), version: v(1)}}},
-			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(2)}, {enabled: true, header: "X-Old", version: v(1)}}},
-			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(1)}}},
-			want:    sentSecrets{headers: []string{"", "new-value"}},
+			// versions by position, so X-Key's element carries X-Old's
+			// bump, and the state would record it so. Refused.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("new-value"), version: v(2)}, {enabled: true, header: "X-Key", wo: s("key-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(2)}, {enabled: true, header: "X-Old", version: v(1)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(1)}}},
+			wantError: "Header auth order",
 		},
 		"version removed keeps the header value": {
 			// value_wo and its version replaced by value = "": a version
@@ -664,10 +651,48 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{password: "new-password"},
 		},
 		"matched by name, not index": {
-			config:  auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("old-value"), version: v(1)}, {enabled: true, header: "X-Key", wo: s("key-value"), version: v(2)}}},
+			// The list reordered in the configuration, and so in the plan:
+			// the versions are compared with the state's by name.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("key-value"), version: v(2)}, {enabled: true, header: "X-Old", wo: s("old-value"), version: v(1)}}},
 			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(2)}, {enabled: true, header: "X-Old", version: v(1)}}},
-			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(1)}, {enabled: true, header: "X-Key", version: v(1)}}},
 			want:    sentSecrets{headers: []string{"key-value", ""}},
+		},
+		"ignored header version": {
+			// ignore_changes on value_wo_version: the plan keeps 1, so
+			// nothing rotates, whatever the configuration's version.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("key-value"), version: v(2)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"password version removed": {
+			// A version going to null is no rotation.
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password")}},
+			planned: auth{password: &woSecret{enabled: true}},
+			prior:   auth{password: &woSecret{enabled: true, version: v(1)}},
+		},
+		"password version ignored": {
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(2)}},
+			planned: auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:   auth{password: &woSecret{enabled: true, version: v(1)}},
+		},
+		"header added, live one kept": {
+			// A header the state does not have, with value = "", while the
+			// service on the server has one enabled header of that name
+			// (added after the plan): "" keeps its value.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			prior:   auth{headers: []woHeader{}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"header added, none live": {
+			// "" would enable it without a value.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			prior:     auth{headers: []woHeader{}},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}}},
+			wantError: "New secret required",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

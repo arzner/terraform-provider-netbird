@@ -9,16 +9,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // planPassword is a password_auth object; nil leaves a value out.
@@ -213,5 +216,227 @@ func Test_reverseProxyService_updateChecksSentHeaderAuths(t *testing.T) {
 				t.Errorf("a diagnostic holds a header name or value: %s", text)
 			}
 		})
+	}
+}
+
+// fakeServices is a NetBird management API for one reverse proxy service:
+// GET returns the live service, PUT records the request and stores it the
+// way NetBird answers it, without any secret.
+type fakeServices struct {
+	t      *testing.T
+	live   api.Service
+	bodies []api.ServiceRequest
+}
+
+func (f *fakeServices) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodPut {
+		var req api.ServiceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			f.t.Errorf("decode the request: %v", err)
+		}
+		f.bodies = append(f.bodies, req)
+		f.live.Name, f.live.Domain, f.live.Enabled = req.Name, req.Domain, req.Enabled
+		if req.Targets != nil {
+			f.live.Targets = *req.Targets
+		}
+		f.live.Auth = api.ServiceAuthConfig{}
+		if a := req.Auth; a != nil {
+			if a.PasswordAuth != nil {
+				f.live.Auth.PasswordAuth = &api.PasswordAuthConfig{Enabled: a.PasswordAuth.Enabled}
+			}
+			if a.PinAuth != nil {
+				f.live.Auth.PinAuth = &api.PINAuthConfig{Enabled: a.PinAuth.Enabled}
+			}
+			if a.HeaderAuths != nil {
+				var hs []api.HeaderAuthConfig
+				for _, h := range *a.HeaderAuths {
+					hs = append(hs, api.HeaderAuthConfig{Enabled: h.Enabled, Header: h.Header})
+				}
+				f.live.Auth.HeaderAuths = &hs
+			}
+		}
+	}
+	_ = json.NewEncoder(w).Encode(f.live)
+}
+
+// planPin is a pin_auth object; nil leaves a value out.
+func (p hostPlanner) planPin(enabled bool, wo any, version any) tftypes.Value {
+	objType, _ := p.authType.AttributeTypes["pin_auth"].(tftypes.Object)
+	return tftypes.NewValue(objType, map[string]tftypes.Value{
+		"enabled":        tftypes.NewValue(tftypes.Bool, enabled),
+		"pin":            tftypes.NewValue(tftypes.String, nil),
+		"pin_wo":         tftypes.NewValue(tftypes.String, wo),
+		"pin_wo_version": tftypes.NewValue(tftypes.Number, version),
+	})
+}
+
+// Test_reverseProxyService_writeOnlyAcrossUpdates runs successive updates
+// through Update against a fake NetBird, checking the request bodies and the
+// versions the state records each time:
+//   - a header list reordered while ignore_changes keeps the header names is
+//     refused before any write: the plan holds the versions by position;
+//   - a rename sends no secret;
+//   - a version bump sends that header's secret only;
+//   - a version that ignore_changes keeps sends nothing;
+//   - a version removed (header, password, pin) sends nothing.
+func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	mode := api.ServiceMode("http")
+	fake := &fakeServices{t: t, live: api.Service{
+		Id: "s1", Name: "svc", Domain: "svc.example", Enabled: true, Mode: &mode,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: "peer", Port: 8080, Protocol: "http", Enabled: true}},
+		Auth: api.ServiceAuthConfig{
+			PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+			PinAuth:      &api.PINAuthConfig{Enabled: true},
+			HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}},
+		},
+	}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	hc, err := newAPIClient(5*time.Second, 0, connection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(hc))}
+	peer := hostTarget{id: "peer1", targetType: "peer"}
+	// service is a state, plan or configuration: a new value each time,
+	// since withAuth writes into the value's own map.
+	type secrets struct {
+		pwWo, pinWo   any
+		pwVer, pinVer any
+		headers       []headerRow
+	}
+	service := func(name string, s secrets) tftypes.Value {
+		v := p.set(p.public(p.service("http", true, peer)), "name", tftypes.NewValue(tftypes.String, name))
+		v = p.withAuth(v, "password_auth", p.planPassword(true, nil, s.pwWo, s.pwVer))
+		v = p.withAuth(v, "pin_auth", p.planPin(true, s.pinWo, s.pinVer))
+		return p.withAuth(v, "header_auths", p.headerRows(s.headers...))
+	}
+	// planned drops the write-only values, as the plan holds them.
+	planned := func(s secrets) secrets {
+		out := s
+		out.pwWo, out.pinWo = nil, nil
+		out.headers = nil
+		for _, h := range s.headers {
+			h.wo = nil
+			out.headers = append(out.headers, h)
+		}
+		return out
+	}
+	row := func(header string, wo, version any) headerRow {
+		return headerRow{enabled: true, header: header, wo: wo, woVer: version}
+	}
+	state := service("svc", planned(secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 1), row("X-B", nil, 1)}}))
+	type sent struct {
+		password, pin string
+		headers       []string
+	}
+	for _, step := range []struct {
+		name     string
+		service  string
+		config   secrets
+		plan     *secrets // default: the configuration's, planned
+		refused  string
+		want     sent
+		versions []any // the header versions the state records
+	}{
+		{
+			name:    "reordered under ignored names",
+			service: "svc",
+			config:  secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-B", "b-2", 2), row("X-A", "a-1", 1)}},
+			plan:    &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 2), row("X-B", nil, 1)}},
+			refused: "Header auth order",
+		},
+		{
+			name:     "rename",
+			service:  "renamed",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-1", 1), row("X-B", "b-1", 1)}},
+			want:     sent{headers: []string{"", ""}},
+			versions: []any{int64(1), int64(1)},
+		},
+		{
+			name:     "genuine bump",
+			service:  "renamed",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-2", 2), row("X-B", "b-1", 1)}},
+			want:     sent{headers: []string{"a-2", ""}},
+			versions: []any{int64(2), int64(1)},
+		},
+		{
+			name:     "rename again",
+			service:  "svc",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-2", 2), row("X-B", "b-1", 1)}},
+			want:     sent{headers: []string{"", ""}},
+			versions: []any{int64(2), int64(1)},
+		},
+		{
+			name:     "ignored version",
+			service:  "renamed",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-3", 3), row("X-B", "b-1", 1)}},
+			plan:     &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 2), row("X-B", nil, 1)}},
+			want:     sent{headers: []string{"", ""}},
+			versions: []any{int64(2), int64(1)},
+		},
+		{
+			name:     "versions removed",
+			service:  "svc",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-3", 2), row("X-B", "b-1", nil)}},
+			want:     sent{headers: []string{"", ""}},
+			versions: []any{int64(2), nil},
+		},
+	} {
+		plan := planned(step.config)
+		if step.plan != nil {
+			plan = *step.plan
+		}
+		before := len(fake.bodies)
+		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+		r.Update(ctx, resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, plan)},
+			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, step.config)},
+			State:  tfsdk.State{Schema: p.schema, Raw: state},
+		}, &updated)
+		text := diagText(updated.Diagnostics)
+		if step.refused != "" {
+			if !strings.Contains(text, step.refused) {
+				t.Fatalf("%s: expected %q, found %s", step.name, step.refused, text)
+			}
+			if len(fake.bodies) != before {
+				t.Fatalf("%s: expected nothing sent", step.name)
+			}
+			if strings.Contains(text, "X-A") || strings.Contains(text, "X-B") {
+				t.Errorf("%s: a diagnostic holds a header name: %s", step.name, text)
+			}
+			continue
+		}
+		if updated.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diagnostics: %s", step.name, text)
+		}
+		if len(fake.bodies) != before+1 {
+			t.Fatalf("%s: expected one write, found %d", step.name, len(fake.bodies)-before)
+		}
+		body := fake.bodies[len(fake.bodies)-1]
+		got := sent{password: body.Auth.PasswordAuth.Password, pin: body.Auth.PinAuth.Pin}
+		for _, h := range *body.Auth.HeaderAuths {
+			got.headers = append(got.headers, h.Value)
+		}
+		if !reflect.DeepEqual(got, step.want) {
+			t.Errorf("%s: expected %+v sent, found %+v", step.name, step.want, got)
+		}
+		var headers []ReverseProxyHeaderAuthModel
+		updated.Diagnostics.Append(updated.State.GetAttribute(ctx, path.Root("auth").AtName("header_auths"), &headers)...)
+		var versions []any
+		for _, h := range headers {
+			if h.ValueWoVersion.IsNull() {
+				versions = append(versions, nil)
+			} else {
+				versions = append(versions, h.ValueWoVersion.ValueInt64())
+			}
+		}
+		if !reflect.DeepEqual(versions, step.versions) {
+			t.Errorf("%s: expected the state's versions %v, found %v", step.name, step.versions, versions)
+		}
+		state = updated.State.Raw
 	}
 }

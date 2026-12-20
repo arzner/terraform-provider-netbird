@@ -663,6 +663,163 @@ resource "netbird_reverse_proxy_service" %q {
 	})
 }
 
+// Test_ReverseProxyService_WriteOnlyVersions: the planned versions decide
+// the rotations, and the state records what was sent, through follow-up
+// applies. A header list reordered while ignore_changes keeps the header
+// names is refused before any write (the plan holds the versions by
+// position); a rename then sends nothing, and a real bump of X-A rotates
+// X-A only. ignore_changes on a version keeps the secret over two updates,
+// and removing the versions of the password, the pin and a header sends
+// nothing.
+func Test_ReverseProxyService_WriteOnlyVersions(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	type versions struct{ password, pin, a, b string } // "" leaves one out
+	service := func(name string, v versions, reversed bool, ignored string) string {
+		version := func(attr, v string) string {
+			if v == "" {
+				return ""
+			}
+			return fmt.Sprintf(", %s = %s", attr, v)
+		}
+		a := `{ enabled = true, header = "X-A", value_wo = var.key` + version("value_wo_version", v.a) + ` }`
+		b := `{ enabled = true, header = "X-B", value_wo = var.other` + version("value_wo_version", v.b) + ` }`
+		headers := a + ", " + b
+		if reversed {
+			headers = b + ", " + a
+		}
+		lifecycle := ""
+		if ignored != "" {
+			lifecycle = "\n  lifecycle {\n    ignore_changes = [" + ignored + "]\n  }"
+		}
+		var vars strings.Builder
+		for _, n := range []string{"password", "pin", "key", "other"} {
+			fmt.Fprintf(&vars, "variable %q {\n  type      = string\n  sensitive = true\n  ephemeral = true\n}\n", n)
+		}
+		return fmt.Sprintf(`%s
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = { enabled = true, password_wo = var.password%s }
+    pin_auth      = { enabled = true, pin_wo = var.pin%s }
+    header_auths  = [%s]
+  }%s
+}
+`, vars.String(), rName, name, domain, peerID, version("password_wo_version", v.password), version("pin_wo_version", v.pin), headers, lifecycle)
+	}
+	first, second, third := newRPSecrets("one"), newRPSecrets("two"), newRPSecrets("three")
+	every := append(append(first.all(), second.all()...), third.all()...)
+	// bumpA has X-A's new value; the rest stay the first.
+	bumpA := first
+	bumpA.key = second.key
+	all := []string{"password", "pin", "X-A", "X-B"}
+	ones := versions{"1", "1", "1", "1"}
+	hashes := map[string]string{}
+	var id string
+	versionsAre := func(a, b string) resource.TestCheckFunc {
+		check := func(i int, want string) resource.TestCheckFunc {
+			key := fmt.Sprintf("auth.header_auths.%d.value_wo_version", i)
+			if want == "" {
+				return resource.TestCheckNoResourceAttr(address, key)
+			}
+			return resource.TestCheckResourceAttr(address, key, want)
+		}
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "X-A"),
+			check(0, a), check(1, b),
+		)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config:          service(rName, ones, false, ""),
+				ConfigVariables: first.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					versionsAre("1", "1"),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": first.password, "pin": first.pin, "X-A": first.key, "X-B": first.other,
+					}, nil, hashes),
+				),
+			},
+			{
+				// X-B bumped and moved first while the names are ignored: the
+				// plan has X-A at index 0 with X-B's version.
+				Config: service(rName, versions{"1", "1", "1", "2"}, true,
+					"auth.header_auths[0].header, auth.header_auths[1].header"),
+				ConfigVariables: second.variables(),
+				ExpectError:     regexp.MustCompile(`Header auth order`),
+			},
+			{
+				Config:          service(rName+"-renamed", ones, false, ""),
+				ConfigVariables: first.variables(),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(every...),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(address, "id", &id),
+					versionsAre("1", "1"),
+					testStoredSecrets(t, env, &id, nil, all, hashes),
+				),
+			},
+			{
+				Config:          service(rName+"-renamed", versions{"1", "1", "2", "1"}, false, ""),
+				ConfigVariables: bumpA.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					versionsAre("2", "1"),
+					testStoredSecrets(t, env, &id, map[string]string{"X-A": second.key}, []string{"password", "pin", "X-B"}, hashes),
+				),
+			},
+			{
+				// The version ignore_changes keeps: nothing rotates, also on
+				// the next update.
+				Config:          service(rName, versions{"1", "1", "3", "1"}, false, "auth.header_auths[0].value_wo_version"),
+				ConfigVariables: third.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					versionsAre("2", "1"),
+					testStoredSecrets(t, env, &id, nil, all, hashes),
+				),
+			},
+			{
+				Config:          service(rName+"-renamed", versions{"1", "1", "3", "1"}, false, "auth.header_auths[0].value_wo_version"),
+				ConfigVariables: third.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					versionsAre("2", "1"),
+					testStoredSecrets(t, env, &id, nil, all, hashes),
+				),
+			},
+			{
+				// Versions removed: no rotation.
+				Config:          service(rName, versions{"", "", "2", ""}, false, ""),
+				ConfigVariables: third.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password_wo_version"),
+					resource.TestCheckNoResourceAttr(address, "auth.pin_auth.pin_wo_version"),
+					versionsAre("2", ""),
+					testStoredSecrets(t, env, &id, nil, all, hashes),
+				),
+			},
+		},
+	})
+}
+
 // Test_ReverseProxyService_WriteOnlyValidation: a blank write-only secret,
 // a stored and a write-only secret together, and a header auth with neither
 // value are refused before anything is created.
