@@ -52,15 +52,22 @@ func Test_SetupKey_NullGroupKeepsKey(t *testing.T) {
 				Check:  testRecordID(address, &keyID),
 			},
 			{
+				// Refused while planning, so nothing is applied.
 				Config:      config(rName+"-renamed", fmt.Sprintf("[%q, null]", e2eGroupNotAllID())),
-				ExpectError: regexp.MustCompile(`(?s)auto_groups.*null`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Null List Value`),
 			},
 			{
-				// Nothing was deleted: the original configuration plans no
-				// change, and the server still holds the key.
+				// Nothing was deleted: the server still holds the key under
+				// its original ID (a Check does not run for a PlanOnly step),
+				// and the original configuration plans no change.
+				PreConfig: func() {
+					if err := keyExists(nil); err != nil {
+						t.Fatal(err)
+					}
+				},
 				Config:   config(rName, fmt.Sprintf("[%q]", e2eGroupNotAllID())),
 				PlanOnly: true,
-				Check:    keyExists,
 			},
 		},
 	})

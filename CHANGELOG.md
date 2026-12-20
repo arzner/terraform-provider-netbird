@@ -105,14 +105,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- A list or set attribute with a null element, such as `auto_groups = ["g1", null]`, is refused
-  while planning in every resource (account settings, Agent Network guardrail, policy and provider,
-  DNS settings, group, nameserver group, network router, policy, posture check, route, setup key),
-  nested lists included, and in the filters of `netbird_peers`. Element validators skip nulls, so
-  such a list reached the apply, where it failed or was sent with the element dropped; when another
-  change replaced the object, the old one (a setup key, say) was deleted first and lost. A list
-  left out or holding values known only at apply is still accepted. A unit test walks every
-  resource schema so that a new list attribute cannot leave the check out (#185).
+- A list, set or map attribute with a null element, such as `auto_groups = ["g1", null]` or
+  `extra_values = { review = null }`, is refused while planning in every resource (account
+  settings, Agent Network guardrail, policy and provider, DNS settings, group, nameserver group,
+  network router, policy, including a null inside a list of `authorized_groups`, posture check,
+  route, setup key), nested ones included, and in the filters of `netbird_peers`. Element
+  validators skip nulls, so such a value reached the apply, where it failed or was sent with the
+  element dropped; when another change replaced the object, the old one (a setup key, say) was
+  deleted first and lost. A value left out or holding values known only at apply is still
+  accepted. A unit test walks every resource and data source schema so that a new collection
+  attribute cannot leave the check out (#185).
 - `netbird_route` (`groups`, `peer_groups`, `access_control_groups`, `domains`),
   `netbird_network_router` (`peer_groups`) and `netbird_account_settings` (`jwt_allow_groups`,
   `ipv6_enabled_groups`, `peer_expose_groups`) plan nothing after an import of a configuration that
