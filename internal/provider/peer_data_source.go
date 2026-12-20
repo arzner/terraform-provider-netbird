@@ -103,7 +103,7 @@ func (d *PeerDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 				Computed:            true,
 			},
 			"approval_required": schema.BoolAttribute{
-				MarkdownDescription: "Indicates whether peer needs approval",
+				MarkdownDescription: "Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`.",
 				Computed:            true,
 			},
 			"dns_label": schema.StringAttribute{
