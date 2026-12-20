@@ -363,9 +363,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"target_type": schema.StringAttribute{
-							MarkdownDescription: "Target type (peer, host, domain, subnet)",
+							MarkdownDescription: "Target type: `peer`, `host`, `domain`, `subnet` or `cluster`. A `cluster` target points at a proxy cluster: `target_id` is the cluster's address, `options.direct_upstream` must be true, and NetBird serves it only on a cluster whose every proxy runs in private mode. On an HTTP service a cluster target needs a `host`, which the direct upstream rules apply to; TCP, UDP and TLS services check none.",
 							Required:            true,
-							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet")},
+							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet", "cluster")},
 						},
 						"host": schema.StringAttribute{
 							MarkdownDescription: "Backend host of a `subnet` target, which needs one. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
@@ -1984,6 +1984,7 @@ func (r *ReverseProxyService) ValidateConfig(ctx context.Context, req resource.V
 	}
 	resp.Diagnostics.Append(headerAuthProblems(data.Auth)...)
 	resp.Diagnostics.Append(lookedUpHostProblems(data.Targets)...)
+	resp.Diagnostics.Append(clusterDirectUpstreamProblems(data.Targets)...)
 	private := !data.Private.IsUnknown() && data.Private.ValueBool()
 	// The target checks run in ModifyPlan on the planned targets, which are
 	// what the request sends: with ignore_changes they can differ from the
@@ -3183,8 +3184,10 @@ func targetHostProblems(configured types.List, mode string, stored []ReverseProx
 		}
 		// A target_type the configuration leaves unknown: a peer, host or
 		// domain target takes no host (lookedUpHostProblems, #51), so a host
-		// set here works only for a subnet target, whose rules decide.
-		if targetType.IsUnknown() && !host.IsNull() {
+		// set here works only for a subnet target, or a cluster target
+		// where direct_upstream may be set; one of them has to take it.
+		takesHost := targetType.IsUnknown() && !host.IsNull()
+		if takesHost {
 			targetType = types.StringValue("subnet")
 		}
 		if i < len(stored) {
@@ -3204,6 +3207,9 @@ func targetHostProblems(configured types.List, mode string, stored []ReverseProx
 		switch {
 		case !targetType.IsUnknown():
 			problem = hostProblem(mode, targetType.ValueString(), host.ValueString(), direct)
+			if takesHost && problem != "" && direct != 0 && hostProblem(mode, "cluster", host.ValueString(), direct) == "" {
+				problem = ""
+			}
 		case mode == "http" && direct == 1:
 			// Every target type of an HTTP service checks a direct
 			// upstream host the same way, apart from an empty one.
@@ -3217,8 +3223,8 @@ func targetHostProblems(configured types.List, mode string, stored []ReverseProx
 }
 
 // hostNotUsable is the diagnostic for the host of target i. It names the
-// reason and never the host, and not who refuses: the server takes any host
-// for a cluster target of an L4 service, which the provider still refuses.
+// reason and never the host, which a mistaken value may carry credentials
+// in.
 func hostNotUsable(i int, problem string) diag.Diagnostic {
 	return diag.NewAttributeErrorDiagnostic(path.Root("targets").AtListIndex(i).AtName("host"), "Host not usable",
 		fmt.Sprintf("This target's host is refused: %s.", problem))
@@ -3226,11 +3232,8 @@ func hostNotUsable(i int, problem string) diag.Diagnostic {
 
 // requestHostProblems is the host check on the targets an update request
 // carries, for the service's live mode. Nothing is unknown here: a host the
-// request leaves out is empty to the server. A cluster target, which only an
-// imported service has (the configuration does not take the type), is
-// checked like a peer target: the server validates no host for one on an L4
-// service (v0.85.0, v0.84.1: validateL4Target), so it would store what the
-// plan warned about.
+// request leaves out is empty to the server. A cluster target without
+// direct_upstream is refused too: NetBird refuses it quoting the host.
 func requestHostProblems(req api.ServiceRequest, mode string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i, t := range sentTargets(req) {
@@ -3244,6 +3247,9 @@ func requestHostProblems(req api.ServiceRequest, mode string) diag.Diagnostics {
 		}
 		if problem := hostProblem(mode, string(t.TargetType), host, direct); problem != "" {
 			diags.Append(hostNotUsable(i, problem))
+		}
+		if t.TargetType == "cluster" && direct != 1 {
+			diags.Append(clusterNeedsDirectUpstream(i))
 		}
 	}
 	return diags
@@ -3307,6 +3313,18 @@ func httpTargetProtocolProblems(configured types.List, mode string) diag.Diagnos
 // direct is 1 with direct_upstream, 0 without, -1 when not known.
 func hostProblem(mode, targetType, host string, direct int) string {
 	trimmed := strings.TrimSpace(host)
+	if targetType == "cluster" {
+		// validateClusterTarget on an HTTP service: a host, checked as a
+		// direct upstream (the target needs direct_upstream anyway);
+		// validateL4Target checks none (v0.85.2, v0.84.1, v0.83.2).
+		switch {
+		case mode != "http":
+			return ""
+		case trimmed == "":
+			return "a cluster target needs a host"
+		}
+		return directHostProblem(trimmed, 1)
+	}
 	if targetType != "subnet" {
 		return directHostProblem(trimmed, direct) // the same in every mode
 	}

@@ -4055,6 +4055,85 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_ClusterTarget: a target_type = "cluster" target
+// points at a proxy cluster, its target_id the cluster's address (#144).
+// NetBird keeps its host, requires direct_upstream in every mode and, on an
+// HTTP service, a host; it serves the target only on a cluster whose every
+// proxy runs in private mode, as the harness's does. The plan refuses one
+// without direct_upstream; one with it is created, read back through the
+// API, imported, and its host changes in place.
+func Test_ReverseProxyService_ClusterTarget(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(host, options string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = "%[1]s.%[2]s"
+
+  targets = [{
+    target_id   = %[2]q
+    target_type = "cluster"
+    host        = %[3]q
+    port        = 8080
+    protocol    = "http"
+    %[4]s
+  }]
+
+  auth = {}
+}`, rName, cluster.Address, host, options)
+	}
+	onServer := func(host string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if len(svc.Targets) != 1 {
+				return fmt.Errorf("expected one target, found %+v", svc.Targets)
+			}
+			tg := svc.Targets[0]
+			if string(tg.TargetType) != "cluster" || tg.TargetId != cluster.Address || tg.Host == nil || *tg.Host != host ||
+				tg.Options == nil || tg.Options.DirectUpstream == nil || !*tg.Options.DirectUpstream {
+				return fmt.Errorf("expected a cluster target on %s with host %s and direct_upstream, found %+v", cluster.Address, host, tg)
+			}
+			return nil
+		}
+	}
+	direct := "options = { direct_upstream = true }"
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{Config: config("192.168.10.5", ""), ExpectError: regexp.MustCompile(`Cluster target needs direct_upstream`)},
+			{
+				Config: config("192.168.10.5", direct),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_type", "cluster"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.host", "192.168.10.5"),
+					onServer("192.168.10.5"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				Config: config("192.168.10.6", direct),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.host", "192.168.10.6"),
+					onServer("192.168.10.6"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace

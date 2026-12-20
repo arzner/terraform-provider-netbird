@@ -504,15 +504,12 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 			mode: "tcp", state: []hostTarget{subnet},
 			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}}, want: map[int]int{0: warning},
 		},
-		// An imported cluster target, a type the configuration does not
-		// take, so the plan holds it only through ignore_changes or a
-		// left-out change. The server validates no host for it on an L4
-		// service; the update refuses this one itself.
+		// A cluster target of an L4 service: NetBird checks no host for it
+		// (validateL4Target), so the host is no problem at all (#144).
 		"tcp, stored cluster type, host with a port": {
 			mode:   "tcp",
 			state:  []hostTarget{{id: "cluster.example", targetType: "cluster", host: hostOf("10.0.0.5"), direct: directOf(true)}},
 			config: []hostTarget{{id: "cluster.example", targetType: "cluster", host: hostOf("10.0.0.5:8443"), direct: directOf(true)}},
-			want:   map[int]int{0: warning},
 		},
 		// The stored type with a new host only a subnet target is refused.
 		"stored subnet type, new zoned host": {
@@ -608,10 +605,11 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			target:  hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)},
 			refused: true, summary: "Host kept from another target",
 		},
+		// NetBird takes any host for a cluster target of an L4 service
+		// (validateL4Target), so the update sends it (#144).
 		"tcp cluster, host with a port": {
-			mode:    "tcp",
-			target:  hostTarget{id: "cluster.example", targetType: "cluster", host: hostOf(secret + ".example:8443"), direct: directOf(true)},
-			refused: true,
+			mode:   "tcp",
+			target: hostTarget{id: "cluster.example", targetType: "cluster", host: hostOf(secret + ".example:8443"), direct: directOf(true)},
 		},
 		// What the server takes is sent.
 		"http subnet, host": {

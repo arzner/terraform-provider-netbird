@@ -230,6 +230,15 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", unknownType: true, host: hostOf("")})
 			}},
+		{rule: "cluster target: direct_upstream", source: "manager/manager.go:975 validateTargetReferences",
+			check: "ValidateConfig: clusterDirectUpstreamProblems",
+			probe: func(p hostPlanner) tftypes.Value {
+				return svc(p, "tcp", hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.5"), protocol: "tcp"})
+			}},
+		{rule: "HTTP cluster target: host", source: "service.go:1059 validateClusterTarget", check: "modeChecks.hosts",
+			probe: func(p hostPlanner) tftypes.Value {
+				return svc(p, "http", hostTarget{id: "eu.proxy.example", targetType: "cluster", direct: directOf(true)})
+			}},
 		{rule: "target type known", source: "service.go:1018, service.go:1142", check: "schema: target_type OneOf",
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", targetType: "network"})
@@ -309,8 +318,6 @@ func serverRules() []serverRule {
 				return svc(p, "udp", with(func(t *hostTarget) { t.headers = map[string]string{"X-Env": "test"}; t.protocol = "udp" }))
 			}},
 
-		{rule: "cluster target host and direct upstream", source: "service.go:1059 validateClusterTarget",
-			outOfScope: "the configuration does not take target_type = \"cluster\" (#144); an imported one is checked by Update (requestHostProblems)"},
 		{rule: "no bypass on an Agent Network target", source: "target_access.go:61",
 			outOfScope: "the API does not take the agent network option; the server sets it itself"},
 		{rule: "domain not taken", source: "manager/manager.go:588 checkDomainAvailable", outOfScope: "depends on the other services"},
@@ -319,7 +326,8 @@ func serverRules() []serverRule {
 		{rule: "cluster derived from the domain", source: "manager/manager.go:293", outOfScope: "depends on the clusters and custom domains"},
 		{rule: "subdomain on a bare cluster domain", source: "manager/manager.go:334", outOfScope: "depends on the cluster's capabilities"},
 		{rule: "custom listen ports", source: "manager/manager.go:439", outOfScope: "depends on the cluster's capabilities"},
-		{rule: "direct upstream needs a private cluster", source: "manager/manager.go:410", outOfScope: "depends on the cluster's capabilities"},
+		{rule: "direct upstream or a cluster target needs a private cluster", source: "manager/manager.go:410",
+			outOfScope: "depends on the cluster's capabilities"},
 		{rule: "resource target exists with this type", source: "manager/manager.go:1018", outOfScope: "depends on the account's network resources"},
 	}
 }
