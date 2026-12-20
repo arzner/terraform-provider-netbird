@@ -289,8 +289,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"`ignore_changes` on an attribute above a write-only one (`auth`, `auth.header_auths`, a header's `header`) makes the plan keep the " +
 			"state's values while the configuration has moved on: the update then checks the plan against the configuration by header name and " +
 			"stops before writing anything when a stored secret would stay in the state, or a secret to send cannot be matched to the planned " +
-			"header or method. Header auth names that repeat (without regard to letter case) are refused while one of them is write-only, " +
-			"since NetBird keeps the values by name. An import sets no secret and no version.",
+			"header or method. A password or PIN method that was disabled (NetBird hashes only enabled ones, so it holds none) is enabled only " +
+			"with a new secret: `password` / `pin`, or the write-only one with a changed version. Header auth names that repeat (without regard " +
+			"to letter case) are refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated " +
+			"names, those header auths get no value or version from the state, and the next apply has to set them. An import sets no secret and no version.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -1067,21 +1069,27 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			// Restore the redacted values and the versions by canonical
 			// header name, as NetBird keeps the values: the server may list
 			// the header auths in another order than the state. A name that
-			// repeats is matched occurrence by occurrence.
-			next := map[string][]int{}
-			for i, h := range priorModels {
+			// repeats, in the state or on the server, gets nothing: which
+			// entry is which cannot be told, and the next apply has to
+			// supply the secrets.
+			byName := map[string]ReverseProxyHeaderAuthModel{}
+			ambiguous := map[string]bool{}
+			for _, list := range [][]ReverseProxyHeaderAuthModel{priorModels, curModels} {
+				for _, name := range repeatedHeaderNames(list) {
+					ambiguous[name] = true
+				}
+			}
+			for _, h := range priorModels {
 				if !h.Header.IsNull() && !h.Header.IsUnknown() {
-					name := http.CanonicalHeaderKey(h.Header.ValueString())
-					next[name] = append(next[name], i)
+					byName[http.CanonicalHeaderKey(h.Header.ValueString())] = h
 				}
 			}
 			for i := range curModels {
 				name := http.CanonicalHeaderKey(curModels[i].Header.ValueString())
-				if len(next[name]) == 0 {
+				p, ok := byName[name]
+				if !ok || ambiguous[name] {
 					continue
 				}
-				p := priorModels[next[name][0]]
-				next[name] = next[name][1:]
 				curModels[i].Value = p.Value
 				curModels[i].ValueWoVersion = p.ValueWoVersion
 			}
@@ -2133,6 +2141,19 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	}
 	if create {
 		resp.Diagnostics.Append(headerAuthValueMissing(config.Auth)...)
+	}
+	// Header auth names that repeat in the plan (a name ignore_changes
+	// keeps, for example), and a method enabled without a new secret.
+	resp.Diagnostics.Append(headerAuthRepeatProblems(ctx, plan.Auth, "the plan")...)
+	var stateAuth types.Object
+	if create {
+		stateAuth = types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes)
+	} else {
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("auth"), &stateAuth)...)
+	}
+	resp.Diagnostics.Append(methodEnableProblems(config.Auth, plan.Auth, stateAuth)...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 	// A stored secret that ignore_changes keeps while the configuration sets
 	// its write-only variant.

@@ -27,20 +27,25 @@ import (
 // enabled before and after the update, a header value by its canonical
 // header name (preserveExistingAuthSecrets, v0.85.2 and v0.84.1).
 //
-// A write-only secret is sent where that keeps nothing or the wrong thing:
-// on create, when NetBird holds none (live, the service as read just before
-// the update, has the method or the header not enabled), and when its
-// *_wo_version differs from the state's. Header auths are matched by
-// canonical header name throughout: the configuration's to the plan's, and
-// the plan's to the state's for the version. A method or header that is
-// disabled carries no secret: NetBird hashes only enabled ones.
+// A secret is sent where "" would keep nothing or the wrong thing. A method
+// NetBird does not hold enabled (live, the service as read just before the
+// update; none on create) gets a new secret: a stored one, or the
+// write-only one with a changed version (any on create); enabling it with ""
+// is refused. A held method sends its write-only secret when the version
+// changed. A header auth sends its write-only value on create, when NetBird
+// holds no enabled header of that name, and when its version changed.
+// Header auths are matched by canonical header name throughout: the
+// configuration's to the plan's, and the plan's to the state's for the
+// version. A disabled method or header carries no write-only secret: NetBird
+// hashes only enabled ones.
 //
 // What cannot be matched that way is refused rather than guessed, since
 // ignore_changes can make the plan differ from the configuration: header
-// names that repeat while a write-only value or a keep depends on them, a
-// secret to send that the configuration does not hold for that name or
-// method, and a stored secret the plan keeps while the configuration sets
-// its write-only variant. No secret is quoted.
+// names that repeat in the plan or on the server, a secret to send that the
+// configuration does not hold for that header or method, and a stored
+// secret the plan keeps while the configuration sets its write-only variant,
+// enabled or not. An empty stored header value is the placeholder an import
+// reads, not a stored secret. Diagnostics name list indices, never a value.
 func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types.Object, live *api.Service, req *api.ServiceRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if req.Auth == nil || config.IsUnknown() || plan.IsNull() || plan.IsUnknown() {
@@ -48,15 +53,15 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 	}
 	create := prior.IsNull() || prior.IsUnknown()
 	auth := path.Root("auth")
-	if pw := req.Auth.PasswordAuth; pw != nil && pw.Enabled {
+	if pw := req.Auth.PasswordAuth; pw != nil {
 		held := live != nil && live.Auth.PasswordAuth != nil && live.Auth.PasswordAuth.Enabled
-		if secret, ok := writeOnlyMethodSecret(config, plan, prior, "password_auth", "password", create || !held, &diags); ok {
+		if secret, ok := writeOnlyMethodSecret(config, plan, prior, "password_auth", "password", pw.Enabled, held, &diags); ok {
 			pw.Password = secret
 		}
 	}
-	if pin := req.Auth.PinAuth; pin != nil && pin.Enabled {
+	if pin := req.Auth.PinAuth; pin != nil {
 		held := live != nil && live.Auth.PinAuth != nil && live.Auth.PinAuth.Enabled
-		if secret, ok := writeOnlyMethodSecret(config, plan, prior, "pin_auth", "pin", create || !held, &diags); ok {
+		if secret, ok := writeOnlyMethodSecret(config, plan, prior, "pin_auth", "pin", pin.Enabled, held, &diags); ok {
 			pin.Pin = secret
 		}
 	}
@@ -76,12 +81,19 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 	if len(headers) != len(planned) {
 		return diags
 	}
-	if repeated := repeatedWriteOnlyHeaders(configured, planned); len(repeated) > 0 {
-		diags.AddAttributeError(auth.AtName("header_auths"), "Header auth names repeat",
-			fmt.Sprintf("More than one header auth has the name %s (header names are matched without regard to letter case) while one of them "+
-				"is write-only or keeps its value. NetBird keeps header auth values by name, so it would give each of them the same value. "+
-				"Give each header auth its own name. Nothing was changed.", strings.Join(repeated, ", ")))
+	if d := headerRepeatProblems(planned, "the plan"); d.HasError() {
+		diags.Append(d...)
 		return diags
+	}
+	liveRepeated := map[string]bool{}
+	if live != nil && live.Auth.HeaderAuths != nil {
+		var liveHeaders []ReverseProxyHeaderAuthModel
+		for _, h := range *live.Auth.HeaderAuths {
+			liveHeaders = append(liveHeaders, ReverseProxyHeaderAuthModel{Header: types.StringValue(h.Header)})
+		}
+		for _, name := range repeatedHeaderNames(liveHeaders) {
+			liveRepeated[name] = true
+		}
 	}
 	for i := range headers {
 		h := &headers[i]
@@ -93,12 +105,12 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			wo = cfg.ValueWo
 		}
 		hasWo := !wo.IsNull() && !wo.IsUnknown()
-		if !p.Value.IsNull() {
+		if storedSecret(p.Value) {
 			if hasWo {
 				diags.AddAttributeError(at.AtName("value"), "Stored secret kept",
-					fmt.Sprintf("The configuration sets value_wo for the header auth %s, but the plan keeps its stored value, which ignore_changes on "+
+					fmt.Sprintf("The configuration sets value_wo for auth.header_auths[%d], but the plan keeps its stored value, which ignore_changes on "+
 						"auth.header_auths or an attribute above it does. The stored value would stay in the state. Remove it from ignore_changes. "+
-						"Nothing was changed.", p.Header.ValueString()))
+						"Nothing was changed.", i))
 			}
 			continue
 		}
@@ -111,13 +123,19 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			send = !ok || !p.ValueWoVersion.Equal(before.ValueWoVersion)
 		}
 		if !send {
+			if liveRepeated[http.CanonicalHeaderKey(h.Header)] {
+				diags.AddAttributeError(at, "Header auth names repeat",
+					fmt.Sprintf("The service on the server has more than one header auth with the name of auth.header_auths[%d] (set outside Terraform), "+
+						"so the value NetBird keeps for it may be another entry's. Set a new value: change value_wo_version, or set value. "+
+						"Nothing was changed.", i))
+			}
 			continue
 		}
 		if !hasWo {
 			diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
-				fmt.Sprintf("The update has to send the value of the header auth %s (its value_wo_version changed, or NetBird holds no value to keep), "+
+				fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed, or NetBird holds no value to keep), "+
 					"but the configuration holds no value_wo for a header auth of that name: ignore_changes keeps another header list or name in the plan. "+
-					"Remove the header auth from ignore_changes, or keep its name and version as they are. Nothing was changed.", p.Header.ValueString()))
+					"Remove the header auth from ignore_changes, or keep its name and version as they are. Nothing was changed.", i))
 			continue
 		}
 		h.Value = wo.ValueString()
@@ -125,32 +143,26 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 	return diags
 }
 
-// repeatedWriteOnlyHeaders returns the canonical header names that more
-// than one planned header auth has while a write-only value or a keep
-// depends on name matching: one of them is planned without a stored value,
-// or a configured header auth of that name sets value_wo.
-func repeatedWriteOnlyHeaders(configured, planned []ReverseProxyHeaderAuthModel) []string {
+// storedSecret reports whether a planned stored secret is one: an empty
+// value is what an import reads for a header value, and "" in a request
+// keeps the live secret.
+func storedSecret(v types.String) bool {
+	return !v.IsNull() && !v.IsUnknown() && v.ValueString() != ""
+}
+
+// repeatedHeaderNames returns the canonical header names that more than one
+// of the header auths has; a name not known yet counts as none.
+func repeatedHeaderNames(headers []ReverseProxyHeaderAuthModel) []string {
 	count := map[string]int{}
-	byName := map[string]bool{}
-	for _, list := range [][]ReverseProxyHeaderAuthModel{planned, configured} {
-		seen := map[string]int{}
-		for _, h := range list {
-			if h.Header.IsNull() || h.Header.IsUnknown() {
-				continue
-			}
-			name := http.CanonicalHeaderKey(h.Header.ValueString())
-			seen[name]++
-			if seen[name] > count[name] {
-				count[name] = seen[name]
-			}
-			if h.Value.IsNull() || (!h.ValueWo.IsNull() && !h.ValueWo.IsUnknown()) {
-				byName[name] = true
-			}
+	for _, h := range headers {
+		if h.Header.IsNull() || h.Header.IsUnknown() {
+			continue
 		}
+		count[http.CanonicalHeaderKey(h.Header.ValueString())]++
 	}
 	var out []string
 	for name, n := range count {
-		if n > 1 && byName[name] {
+		if n > 1 {
 			out = append(out, name)
 		}
 	}
@@ -158,13 +170,38 @@ func repeatedWriteOnlyHeaders(configured, planned []ReverseProxyHeaderAuthModel)
 	return out
 }
 
-// writeOnlyMethodSecret returns the write-only secret of a password or pin
-// auth (method, with the attribute name), and whether to send it: when
-// sendAnyway, otherwise when the version changed. A stored secret in the
-// plan is sent as it is, not replaced; one the plan keeps while the
-// configuration sets the write-only variant is refused, and so is a version
-// change without the write-only secret to send.
-func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string, sendAnyway bool, diags *diag.Diagnostics) (string, bool) {
+// headerRepeatProblems refuses header auths whose canonical names repeat,
+// naming their indices (where: "the configuration" or "the plan"), never the
+// names: NetBird keeps only the last nonempty value of a name, so the
+// entries cannot be kept apart.
+func headerRepeatProblems(headers []ReverseProxyHeaderAuthModel, where string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	repeated := repeatedHeaderNames(headers)
+	if len(repeated) == 0 {
+		return diags
+	}
+	var indices []string
+	for i, h := range headers {
+		if !h.Header.IsNull() && !h.Header.IsUnknown() && slices.Contains(repeated, http.CanonicalHeaderKey(h.Header.ValueString())) {
+			indices = append(indices, fmt.Sprint(i))
+		}
+	}
+	diags.AddAttributeError(path.Root("auth").AtName("header_auths"), "Header auth names repeat",
+		fmt.Sprintf("In %s, the header auths at the indices %s share a name (header names are matched without regard to letter case). "+
+			"NetBird keeps only the last nonempty value of a name, so they cannot be told apart. Give each header auth its own name.",
+			where, strings.Join(indices, ", ")))
+	return diags
+}
+
+// writeOnlyMethodSecret returns the secret to put in the request for a
+// password or pin auth (method, with the attribute name), and whether to
+// put it there. A stored secret in the plan is sent as it is; one the plan
+// keeps while the configuration sets the write-only variant is refused,
+// enabled or not. A disabled method carries no write-only secret. An
+// enabled one NetBird does not hold needs a new secret (methodNewSecret);
+// a held one sends the write-only secret when the version changed, and is
+// refused when it changed without one to send.
+func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string, enabled, held bool, diags *diag.Diagnostics) (string, bool) {
 	planned := objectAttr(plan, method)
 	if planned == nil {
 		return "", false
@@ -176,7 +213,7 @@ func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string
 	}
 	hasWo := !wo.IsNull() && !wo.IsUnknown()
 	stored, _ := planned[name].(types.String)
-	if !stored.IsNull() {
+	if storedSecret(stored) {
 		if hasWo {
 			diags.AddAttributeError(at.AtName(name), "Stored secret kept",
 				fmt.Sprintf("The configuration sets %[1]s_wo, but the plan keeps the stored %[1]s, which ignore_changes on %[1]s or an attribute above it does. "+
@@ -184,24 +221,86 @@ func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string
 		}
 		return "", false
 	}
+	if !enabled {
+		return "", false
+	}
 	version, _ := planned[name+"_wo_version"].(types.Int64)
 	var before types.Int64
-	if p := objectAttr(prior, method); p != nil {
-		before, _ = p[name+"_wo_version"].(types.Int64)
+	beforeObj := objectAttr(prior, method)
+	if beforeObj != nil {
+		before, _ = beforeObj[name+"_wo_version"].(types.Int64)
 	}
 	changed := !version.Equal(before)
+	if !held {
+		if !hasWo || (beforeObj != nil && !changed) {
+			diags.AddAttributeError(at, "New secret required", methodNewSecretText(name))
+			return "", false
+		}
+		return wo.ValueString(), true
+	}
+	if !changed {
+		return "", false
+	}
 	if !hasWo {
-		if changed && !version.IsNull() {
+		if !version.IsNull() {
 			diags.AddAttributeError(at.AtName(name+"_wo"), "Write-only secret not matched",
 				fmt.Sprintf("%[1]s_wo_version changed, but the configuration holds no %[1]s_wo to send: ignore_changes keeps another value in the plan. "+
 					"Nothing was changed.", name))
 		}
 		return "", false
 	}
-	if !sendAnyway && !changed {
-		return "", false
-	}
 	return wo.ValueString(), true
+}
+
+func methodNewSecretText(name string) string {
+	return fmt.Sprintf("The %[1]s method is enabled while NetBird holds no %[1]s for it: it hashes only the secrets of enabled methods, and an "+
+		"empty %[1]s would enable it without one. Set %[1]s, or set %[1]s_wo and change %[1]s_wo_version.", name)
+}
+
+// methodEnableProblems refuses, at plan, a password or pin method that the
+// plan enables while the state does not hold it enabled (or the service is
+// new) without a new secret: a stored one, or a write-only one whose
+// version changed (any write-only one where the state has no such method).
+// config is the configuration's auth, plan the plan's, prior the state's.
+func methodEnableProblems(config, plan, prior types.Object) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for _, m := range []struct{ method, name string }{{"password_auth", "password"}, {"pin_auth", "pin"}} {
+		planned := objectAttr(plan, m.method)
+		if planned == nil {
+			continue
+		}
+		enabled, _ := planned["enabled"].(types.Bool)
+		if !enabled.Equal(types.BoolValue(true)) {
+			continue
+		}
+		before := objectAttr(prior, m.method)
+		if before != nil {
+			wasEnabled, _ := before["enabled"].(types.Bool)
+			if !wasEnabled.Equal(types.BoolValue(false)) {
+				continue
+			}
+		}
+		stored, _ := planned[m.name].(types.String)
+		if storedSecret(stored) || stored.IsUnknown() {
+			continue
+		}
+		var wo types.String
+		if cfg := objectAttr(config, m.method); cfg != nil {
+			wo, _ = cfg[m.name+"_wo"].(types.String)
+		}
+		if !wo.IsNull() {
+			version, _ := planned[m.name+"_wo_version"].(types.Int64)
+			var beforeVersion types.Int64
+			if before != nil {
+				beforeVersion, _ = before[m.name+"_wo_version"].(types.Int64)
+			}
+			if before == nil || version.IsUnknown() || !version.Equal(beforeVersion) {
+				continue
+			}
+		}
+		diags.AddAttributeError(path.Root("auth").AtName(m.method), "New secret required", methodNewSecretText(m.name))
+	}
+	return diags
 }
 
 // objectAttr returns the attributes of the object attribute name of auth, or
@@ -266,6 +365,12 @@ func refuseReverseProxyStoredKept(ctx context.Context, config tfsdk.Config, plan
 	}
 	for i := range headers {
 		at := auth.AtName("header_auths").AtListIndex(i)
+		// An empty value is what an import reads, not a stored secret.
+		var planned types.String
+		diags.Append(plan.GetAttribute(ctx, at.AtName("value"), &planned)...)
+		if diags.HasError() || !storedSecret(planned) {
+			continue
+		}
 		refuseStoredKept(ctx, config, plan, at.AtName("value"), at.AtName("value_wo"), diags)
 	}
 }
@@ -344,20 +449,18 @@ func writeOnlyName(name string) bool {
 }
 
 // headerAuthRepeatProblems refuses, at plan, header auths whose canonical
-// names repeat while one of them is write-only: NetBird keeps header auth
-// values by name, so an update would give each of them the same value.
-// Stored values are sent with every update and kept apart.
-func headerAuthRepeatProblems(ctx context.Context, auth types.Object) diag.Diagnostics {
-	var configured []ReverseProxyHeaderAuthModel
-	diags := headerAuthModels(ctx, auth, &configured)
+// names repeat (headerRepeatProblems), in the configuration's auth (or the
+// plan's: where says which).
+func headerAuthRepeatProblems(ctx context.Context, auth types.Object, where ...string) diag.Diagnostics {
+	var headers []ReverseProxyHeaderAuthModel
+	diags := headerAuthModels(ctx, auth, &headers)
 	if diags.HasError() {
 		return diags
 	}
-	if repeated := repeatedWriteOnlyHeaders(configured, nil); len(repeated) > 0 {
-		diags.AddAttributeError(path.Root("auth").AtName("header_auths"), "Header auth names repeat",
-			fmt.Sprintf("More than one header auth has the name %s (header names are matched without regard to letter case) while one of them "+
-				"is write-only. NetBird keeps header auth values by name, so an update would give each of them the same value. "+
-				"Give each header auth its own name.", strings.Join(repeated, ", ")))
+	w := "the configuration"
+	if len(where) > 0 {
+		w = where[0]
 	}
+	diags.Append(headerRepeatProblems(headers, w)...)
 	return diags
 }

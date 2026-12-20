@@ -172,6 +172,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- `netbird_reverse_proxy_service`: header auths whose names repeat (without regard to letter case)
+  are refused at plan and before the update, whether their values are stored or write-only: NetBird
+  keeps only the last nonempty value of a name, so a repeated name has no meaning. A password or PIN
+  method that was disabled, or is new, is enabled only with a secret (`password` / `pin`, or the
+  write-only one with a changed version); NetBird holds none for a disabled method, and an empty one
+  would enable it without a secret (#198).
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)

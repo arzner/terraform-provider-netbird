@@ -290,8 +290,8 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 		},
 		"update, nothing held": {
 			// The methods and the header were disabled or absent on the
-			// server: there is nothing to keep, so the secret is sent
-			// whatever the version.
+			// server: there is nothing to keep. A method enabled again needs
+			// a new version; a header's secret is sent whatever its version.
 			live: &api.Service{Auth: api.ServiceAuthConfig{
 				PasswordAuth: &api.PasswordAuthConfig{Enabled: false},
 				HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}},
@@ -300,8 +300,8 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 				password, pin *woSecret
 				headers       []woHeader
 			}{
-				password: &woSecret{enabled: true, wo: s("password-2"), version: v(1)},
-				pin:      &woSecret{enabled: true, wo: s("654321"), version: v(1)},
+				password: &woSecret{enabled: true, wo: s("password-2"), version: v(2)},
+				pin:      &woSecret{enabled: true, wo: s("654321"), version: v(2)},
 				headers:  []woHeader{{enabled: true, header: "X-Key", wo: s("header-2"), version: v(1)}, {enabled: true, header: "X-New", wo: s("new-1"), version: v(1)}},
 			},
 			prior: struct {
@@ -404,8 +404,9 @@ func Test_withoutWriteOnlyAttrs_dataSourceAuth(t *testing.T) {
 
 // Test_preserveAuthSecrets_headersByName: a refresh restores each header
 // auth's value and version from the state's header auth of the same
-// canonical name, also when the server lists them in another order; a name
-// that repeats is matched occurrence by occurrence.
+// canonical name, also when the server lists them in another order. A name
+// that repeats, on the server or in the state, gets nothing: which entry is
+// which cannot be told, so the next apply has to supply the secrets.
 func Test_preserveAuthSecrets_headersByName(t *testing.T) {
 	v := types.Int64Value
 	s := types.StringValue
@@ -413,11 +414,12 @@ func Test_preserveAuthSecrets_headersByName(t *testing.T) {
 		{enabled: true, header: "X-A", version: v(1)},
 		{enabled: true, header: "X-B", value: s("b-value")},
 		{enabled: true, header: "X-Dup", value: s("first")},
-		{enabled: true, header: "x-dup", value: s("second")},
+		{enabled: false, header: "x-dup", value: s("second")},
 	})
+	// The server lists the duplicates the other way round.
 	read := woAuth(t, nil, nil, []woHeader{
 		{enabled: true, header: "x-b", value: s("")},
-		{enabled: true, header: "X-Dup", value: s("")},
+		{enabled: false, header: "x-dup", value: s("")},
 		{enabled: true, header: "X-A", value: s("")},
 		{enabled: true, header: "X-Dup", value: s("")},
 		{enabled: true, header: "X-New", value: s("")},
@@ -428,13 +430,60 @@ func Test_preserveAuthSecrets_headersByName(t *testing.T) {
 	}
 	want := woAuth(t, nil, nil, []woHeader{
 		{enabled: true, header: "x-b", value: s("b-value")},
-		{enabled: true, header: "X-Dup", value: s("first")},
+		{enabled: false, header: "x-dup", value: s("")},
 		{enabled: true, header: "X-A", version: v(1)},
-		{enabled: true, header: "X-Dup", value: s("second")},
+		{enabled: true, header: "X-Dup", value: s("")},
 		{enabled: true, header: "X-New", value: s("")},
 	})
 	if !got.Equal(want) {
 		t.Errorf("expected\n%v\nfound\n%v", want, got)
+	}
+	// A name the state repeats is not assigned either.
+	single := woAuth(t, nil, nil, []woHeader{{enabled: true, header: "X-Dup", value: s("")}})
+	got, _ = preserveAuthSecrets(prior, single)
+	if !got.Equal(single) {
+		t.Errorf("expected nothing assigned to a name the state repeats, found\n%v", got)
+	}
+}
+
+// Test_methodEnableProblems: a plan that enables a password or pin method
+// that was not enabled (or is new) must carry a new secret, since NetBird
+// holds none to keep: a stored value, or a write-only one whose version
+// changed (on create, any). Enabling it with "" is refused.
+func Test_methodEnableProblems(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	for name, tc := range map[string]struct {
+		config, planned, prior *woSecret
+		create                 bool
+		refused                bool
+	}{
+		"enabled again, no secret":          {config: &woSecret{enabled: true}, planned: &woSecret{enabled: true}, prior: &woSecret{enabled: false}, refused: true},
+		"enabled again, same version":       {config: &woSecret{enabled: true, wo: s("pw"), version: v(1)}, planned: &woSecret{enabled: true, version: v(1)}, prior: &woSecret{enabled: false, version: v(1)}, refused: true},
+		"enabled again, new version":        {config: &woSecret{enabled: true, wo: s("pw"), version: v(2)}, planned: &woSecret{enabled: true, version: v(2)}, prior: &woSecret{enabled: false, version: v(1)}},
+		"enabled again, stored":             {config: &woSecret{enabled: true, stored: s("pw")}, planned: &woSecret{enabled: true, stored: s("pw")}, prior: &woSecret{enabled: false}},
+		"enabled again, stored empty":       {config: &woSecret{enabled: true, stored: s("")}, planned: &woSecret{enabled: true, stored: s("")}, prior: &woSecret{enabled: false}, refused: true},
+		"added enabled, no secret":          {config: &woSecret{enabled: true}, planned: &woSecret{enabled: true}, refused: true},
+		"added enabled, write-only":         {config: &woSecret{enabled: true, wo: s("pw")}, planned: &woSecret{enabled: true}},
+		"created enabled, no secret":        {create: true, config: &woSecret{enabled: true}, planned: &woSecret{enabled: true}, refused: true},
+		"created enabled, write-only":       {create: true, config: &woSecret{enabled: true, wo: s("pw")}, planned: &woSecret{enabled: true}},
+		"created disabled":                  {create: true, config: &woSecret{enabled: false}, planned: &woSecret{enabled: false}},
+		"stays enabled, secret kept":        {config: &woSecret{enabled: true}, planned: &woSecret{enabled: true}, prior: &woSecret{enabled: true}},
+		"enabled again, write-only unknown": {config: &woSecret{enabled: true, wo: types.StringUnknown(), version: v(2)}, planned: &woSecret{enabled: true, version: v(2)}, prior: &woSecret{enabled: false, version: v(1)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes)
+			if !tc.create {
+				prior = woAuth(t, tc.prior, nil, nil)
+			}
+			d := methodEnableProblems(woAuth(t, tc.config, nil, nil), woAuth(t, woPlanned(tc.planned), nil, nil), prior)
+			if d.HasError() != tc.refused {
+				t.Errorf("expected refused %v, found %s", tc.refused, diagText(d))
+			}
+			if d.HasError() && !strings.Contains(diagText(d), "New secret required") {
+				t.Errorf("unexpected diagnostic %s", diagText(d))
+			}
+		})
 	}
 }
 
@@ -456,7 +505,8 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 	for name, tc := range map[string]struct {
 		config, planned, prior auth
 		create                 bool
-		wantError              string // empty: no error
+		live                   *api.Service // default: live
+		wantError              string       // empty: no error
 		want                   sentSecrets
 	}{
 		"repeated header names": {
@@ -501,6 +551,68 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			prior:     auth{password: &woSecret{enabled: true, version: v(1)}},
 			wantError: "Write-only secret not matched",
 		},
+		"repeated stored header names": {
+			// NetBird keeps only the last nonempty value of a name: a
+			// repeated name has no meaning, stored or not.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Sensitive-Name", value: s("a-value")}, {enabled: false, header: "x-sensitive-name", value: s("b-value")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Sensitive-Name", value: s("a-value")}, {enabled: false, header: "x-sensitive-name", value: s("b-value")}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Sensitive-Name", value: s("a-value")}}},
+			wantError: "Header auth names repeat",
+		},
+		"repeated names on the server": {
+			// Set outside Terraform: a keep would get the last value of
+			// the name, which may be the other entry's.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Sensitive-Name", wo: s("a-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Sensitive-Name", version: v(1)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Sensitive-Name", version: v(1)}}},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Sensitive-Name"}, {Enabled: false, Header: "x-sensitive-name"}}}},
+			wantError: "Header auth names repeat",
+		},
+		"stored password of a disabled method kept": {
+			// Disabled does not exempt a method: the stored password would
+			// stay in the state.
+			config:    auth{password: &woSecret{enabled: false, wo: s("new-password"), version: v(1)}},
+			planned:   auth{password: &woSecret{enabled: false, stored: s("old-password")}},
+			prior:     auth{password: &woSecret{enabled: false, stored: s("old-password")}},
+			wantError: "Stored secret kept",
+		},
+		"method enabled again without a new secret": {
+			// NetBird holds no secret of a disabled method: enabling it with
+			// "" would enable it without one.
+			config:    auth{password: &woSecret{enabled: true}},
+			planned:   auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:     auth{password: &woSecret{enabled: false, version: v(1)}},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{Enabled: false}}},
+			wantError: "New secret required",
+		},
+		"method enabled again with an unchanged version": {
+			config:    auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned:   auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:     auth{password: &woSecret{enabled: false, version: v(1)}},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{Enabled: false}}},
+			wantError: "New secret required",
+		},
+		"method enabled again with a new version": {
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(2)}},
+			planned: auth{password: &woSecret{enabled: true, version: v(2)}},
+			prior:   auth{password: &woSecret{enabled: false, version: v(1)}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{Enabled: false}}},
+			want:    sentSecrets{password: "new-password"},
+		},
+		"created enabled without a secret": {
+			create:    true,
+			config:    auth{password: &woSecret{enabled: true}},
+			planned:   auth{password: &woSecret{enabled: true}},
+			wantError: "New secret required",
+		},
+		"imported placeholder is not a stored value": {
+			// An import reads "" for a header value: the plan keeps it
+			// under ignore_changes, and "" keeps the live value.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
 		"ignored list kept": {
 			// ignore_changes on auth.header_auths with nothing to rotate:
 			// the plan's header keeps its value, matched by name.
@@ -521,6 +633,9 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			plan := woAuth(t, tc.planned.password, nil, tc.planned.headers)
 			prior := types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes)
 			l := live
+			if tc.live != nil {
+				l = tc.live
+			}
 			if !tc.create {
 				prior = woAuth(t, tc.prior.password, nil, tc.prior.headers)
 			} else {
@@ -532,6 +647,13 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			for _, secret := range []string{"a-value", "b-value", "new-value", "old-value", "new-password", "old-password", "key-value", "other-value"} {
 				if strings.Contains(text, secret) {
 					t.Fatalf("a diagnostic holds a secret: %s", text)
+				}
+			}
+			// Header names may come from sensitive values too: diagnostics
+			// name list indices only.
+			for _, header := range []string{"X-Key", "x-key", "X-Old", "X-New", "X-Other", "X-Sensitive-Name", "x-sensitive-name"} {
+				if strings.Contains(text, header) {
+					t.Fatalf("a diagnostic holds the header name %s: %s", header, text)
 				}
 			}
 			if tc.wantError != "" {
@@ -550,9 +672,10 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 	}
 }
 
-// Test_headerAuthRepeatProblems: a configuration whose header auth names
-// repeat (without regard to letter case) is refused at plan when one of them
-// is write-only; with stored values only, each is sent and kept apart.
+// Test_headerAuthRepeatProblems: header auths whose names repeat (without
+// regard to letter case) are refused at plan, write-only, stored, enabled or
+// not: NetBird keeps only the last nonempty value of a name. The check runs
+// on the configuration and on the plan; the names stay out of the text.
 func Test_headerAuthRepeatProblems(t *testing.T) {
 	s := types.StringValue
 	for name, tc := range map[string]struct {
@@ -561,13 +684,18 @@ func Test_headerAuthRepeatProblems(t *testing.T) {
 	}{
 		"write-only repeated": {headers: []woHeader{{enabled: true, header: "X-Key", wo: s("a")}, {enabled: true, header: "x-key", value: s("b")}}, refused: true},
 		"unknown write-only":  {headers: []woHeader{{enabled: true, header: "X-Key", wo: types.StringUnknown()}, {enabled: true, header: "X-KEY", wo: s("b")}}, refused: true},
-		"stored repeated":     {headers: []woHeader{{enabled: true, header: "X-Key", value: s("a")}, {enabled: true, header: "x-key", value: s("b")}}},
+		"stored repeated":     {headers: []woHeader{{enabled: true, header: "X-Key", value: s("a")}, {enabled: true, header: "x-key", value: s("b")}}, refused: true},
+		"disabled repeated":   {headers: []woHeader{{enabled: true, header: "X-Key", value: s("a")}, {enabled: false, header: "X-KEY", value: s("b")}}, refused: true},
+		"unknown name":        {headers: []woHeader{{enabled: true, header: "X-Key", value: s("a")}, {enabled: true, header: "", value: s("b")}}},
 		"write-only distinct": {headers: []woHeader{{enabled: true, header: "X-Key", wo: s("a")}, {enabled: true, header: "X-Other", wo: s("b")}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := headerAuthRepeatProblems(context.Background(), woAuth(t, nil, nil, tc.headers))
 			if d.HasError() != tc.refused {
 				t.Errorf("expected refused %v, found %s", tc.refused, diagText(d))
+			}
+			if text := diagText(d); strings.Contains(strings.ToLower(text), "x-key") {
+				t.Errorf("a diagnostic holds the header name: %s", text)
 			}
 		})
 	}

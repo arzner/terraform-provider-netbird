@@ -56,6 +56,7 @@ func (s rpSecrets) all() []string {
 type rpWriteOnly struct {
 	rName, name, domain, peerID string
 	passwordVersion, keyVersion int
+	pinVersion                  int
 	pinEnabled                  bool
 	reversed                    bool // X-Other before X-Key
 }
@@ -103,12 +104,12 @@ resource "netbird_reverse_proxy_service" %q {
     pin_auth = {
       enabled        = %t
       pin_wo         = var.pin
-      pin_wo_version = 1
+      pin_wo_version = %d
     }
     header_auths = [%s]
   }
 }
-`, vars.String(), c.rName, c.name, c.domain, c.peerID, c.passwordVersion, c.pinEnabled, headers)
+`, vars.String(), c.rName, c.name, c.domain, c.peerID, c.passwordVersion, c.pinEnabled, c.pinVersion, headers)
 }
 
 // testStoredServiceAuth reads a reverse proxy service's stored auth from a
@@ -205,7 +206,7 @@ func testStoredSecrets(t *testing.T, env *e2eStack, id *string, want map[string]
 // holds a secret. Changed secrets alone plan nothing; an update for another
 // attribute keeps every stored secret; a version bump sends that secret
 // only, also with the header list reordered; a method enabled again sends
-// its secret with the version unchanged, since NetBird holds none to keep;
+// its secret only with a new version, since NetBird holds none to keep;
 // a replacement sends every secret from the configuration.
 func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
@@ -214,7 +215,7 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 	address := "netbird_reverse_proxy_service." + rName
 	base := rpWriteOnly{
 		rName: rName, name: rName, domain: rName + "." + cluster.Address, peerID: testPeerID(t, "peer1"),
-		passwordVersion: 1, keyVersion: 1, pinEnabled: true,
+		passwordVersion: 1, keyVersion: 1, pinVersion: 1, pinEnabled: true,
 	}
 	renamed := base
 	renamed.name = rName + "-renamed"
@@ -222,6 +223,8 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 	bumped.passwordVersion, bumped.keyVersion, bumped.reversed = 2, 2, true
 	pinOff := bumped
 	pinOff.pinEnabled = false
+	pinOn := bumped
+	pinOn.pinVersion = 2
 	first, second, third, fourth := newRPSecrets("one"), newRPSecrets("two"), newRPSecrets("three"), newRPSecrets("four")
 	every := append(append(append(first.all(), second.all()...), third.all()...), fourth.all()...)
 	hashes := map[string]string{}
@@ -304,8 +307,16 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 			},
 			{
 				// Enabled again with the version unchanged: NetBird holds no
-				// pin to keep, so the configured one is sent.
+				// pin to keep, and the plan carries no new one.
 				Config:          bumped.String(),
+				ConfigVariables: third.variables(),
+				PlanOnly:        true,
+				ExpectError:     regexp.MustCompile(`New secret required`),
+			},
+			{
+				// Enabled again with a new version: the configured pin is
+				// sent.
+				Config:          pinOn.String(),
 				ConfigVariables: third.variables(),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					testExpectUpdateInPlace(address), testPlanLacks(every...),
@@ -316,7 +327,7 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 			{
 				// A replacement creates the service anew from the
 				// configuration, with every secret.
-				Config:          bumped.String(),
+				Config:          pinOn.String(),
 				ConfigVariables: fourth.variables(),
 				Taint:           []string{address},
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -545,6 +556,19 @@ resource "netbird_reverse_proxy_service" %q {
 				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key", value_wo = "a-value" }, { enabled = true, header = "x-key", value = "b-value" }]`),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`Header auth names repeat`),
+			},
+			{
+				// Repeated with stored values too: NetBird keeps only the
+				// last nonempty value of a name.
+				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key", value = "a-value" }, { enabled = false, header = "x-key", value = "b-value" }]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Header auth names repeat`),
+			},
+			{
+				// A method enabled without any secret.
+				Config:      service(`    password_auth = { enabled = true }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`New secret required`),
 			},
 			{
 				Config:      service(`    password_auth = { enabled = true, password_wo_version = 1 }`),
