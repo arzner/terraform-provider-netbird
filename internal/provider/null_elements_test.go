@@ -20,10 +20,9 @@ import (
 )
 
 // nullElementsPending are resources whose own pull requests add the
-// validator and remove themselves from here (#175, #182, #183).
+// validator and remove themselves from here (#175, #182).
 var nullElementsPending = map[string]bool{
 	"netbird_reverse_proxy_service": true,
-	"netbird_user_invite":           true,
 	"netbird_reverse_proxy_token":   true,
 }
 
