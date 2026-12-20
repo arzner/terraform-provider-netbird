@@ -538,7 +538,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							},
 							Optional:   true,
 							Computed:   true,
-							Validators: []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("ports"))},
+							Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("ports"))},
 						},
 						"enabled": schema.BoolAttribute{
 							MarkdownDescription: "Policy Rule Enabled",
@@ -597,7 +597,13 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Computed:            true,
 							// An empty key matches no group, and a peer reads a map
 							// without groups as no restriction at all.
-							Validators:    []validator.Map{mapvalidator.KeysAre(stringvalidator.LengthAtLeast(1))},
+							// A null list, or a null in one, would fail the
+							// conversion to the request.
+							Validators: []validator.Map{
+								mapvalidator.NoNullValues(),
+								mapvalidator.ValueListsAre(listvalidator.NoNullValues()),
+								mapvalidator.KeysAre(stringvalidator.LengthAtLeast(1)),
+							},
 							PlanModifiers: []planmodifier.Map{keepStoredAuthorizedGroups{}},
 						},
 					},

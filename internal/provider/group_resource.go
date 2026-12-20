@@ -76,7 +76,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.List{listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
 				MarkdownDescription: "List of network resource ids",
@@ -84,7 +84,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.List{listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 		},
 	}

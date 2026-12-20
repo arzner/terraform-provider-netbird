@@ -85,7 +85,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				MarkdownDescription: "Distribution group IDs that defines group of peers that will use this nameserver group",
 				ElementType:         types.StringType,
 				Required:            true,
-				Validators:          []validator.List{listvalidator.SizeAtLeast(1), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"domains": schema.ListAttribute{
 				MarkdownDescription: "Match domain list. It should be empty only if primary is true.",
@@ -118,7 +118,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 					},
 				},
 				Required:   true,
-				Validators: []validator.List{listvalidator.SizeBetween(1, 3)},
+				Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeBetween(1, 3)},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Nameserver group status",

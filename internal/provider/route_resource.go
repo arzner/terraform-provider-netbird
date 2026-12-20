@@ -103,7 +103,7 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer",
 				ElementType:         types.StringType,
 				Optional:            true,
-				Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
 			},
 			"network": schema.StringAttribute{
 				MarkdownDescription: "Network range in CIDR format, Conflicts with domains",
@@ -114,7 +114,7 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				MarkdownDescription: "Domain list to be dynamically resolved. Max of 32 domains can be added per route configuration. Conflicts with network",
 				ElementType:         types.StringType,
 				Optional:            true,
-				Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("network")), listvalidator.SizeAtMost(32)},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("network")), listvalidator.SizeAtMost(32)},
 			},
 			"metric": schema.Int32Attribute{
 				MarkdownDescription: "Route metric number. Lowest number has higher priority",
@@ -133,7 +133,7 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				MarkdownDescription: "Group IDs containing routing peers",
 				ElementType:         types.StringType,
 				Required:            true,
-				Validators:          []validator.List{listvalidator.SizeAtLeast(1)},
+				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 			},
 			"keep_route": schema.BoolAttribute{
 				MarkdownDescription: "Indicate if the route should be kept after a domain doesn't resolve that IP anymore",
@@ -145,6 +145,7 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				MarkdownDescription: "Access control group identifier associated with route.",
 				ElementType:         types.StringType,
 				Optional:            true,
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"skip_auto_apply": schema.BoolAttribute{
 				MarkdownDescription: "Indicate if this exit node route (0.0.0.0/0) should skip auto-application for client routing",

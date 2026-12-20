@@ -111,7 +111,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 							},
 						},
 						Optional:   true,
-						Validators: []validator.List{listvalidator.SizeAtLeast(1)},
+						Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
 						Optional:   true,
@@ -124,7 +124,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 					"ranges": schema.ListAttribute{
 						ElementType: types.StringType,
 						Optional:    true,
-						Validators:  []validator.List{listvalidator.SizeAtLeast(1)},
+						Validators:  []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
 						Optional:   true,

@@ -105,7 +105,7 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"warns when that happens.",
 				Optional:    true,
 				ElementType: types.StringType,
-				Validators:  []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
+				Validators:  []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
 			},
 		},
 	}
