@@ -111,12 +111,12 @@ func (r *ReverseProxyToken) Configure(ctx context.Context, req resource.Configur
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -179,7 +179,7 @@ func (r *ReverseProxyToken) Create(ctx context.Context, req resource.CreateReque
 
 	created, err := r.client.ReverseProxyTokens.Create(ctx, createRequest)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating ReverseProxyToken", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating ReverseProxyToken", err)
 		return
 	}
 
@@ -209,7 +209,7 @@ func (r *ReverseProxyToken) Read(ctx context.Context, req resource.ReadRequest, 
 
 	tokens, err := r.client.ReverseProxyTokens.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing ReverseProxyTokens", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing ReverseProxyTokens", err)
 		return
 	}
 
@@ -242,8 +242,8 @@ func (r *ReverseProxyToken) Delete(ctx context.Context, req resource.DeleteReque
 	}
 
 	err := r.client.ReverseProxyTokens.Delete(ctx, data.Id.ValueString())
-	if err != nil && !netbird.IsNotFound(err) {
-		resp.Diagnostics.AddError("Error revoking ReverseProxyToken", err.Error())
+	if err = deleteError(err); err != nil {
+		addAPIError(&resp.Diagnostics, "Error revoking ReverseProxyToken", err)
 	}
 }
 
