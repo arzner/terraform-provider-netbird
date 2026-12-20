@@ -145,6 +145,17 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 	if planned != nil && planned.IsUnknown() {
 		return
 	}
+	switch firstValue(planned, before, now).(type) {
+	case types.Map, types.Object, types.List:
+		// Whether the value is there at all is a leaf of its own, compared
+		// before its members: an object that appears with every member null,
+		// or a map or list of objects that appears empty, holds members the
+		// walk below would find equal to absent ones.
+		if w.settable(p) && presenceStale(before, planned, now) {
+			w.stale = append(w.stale, staleAttribute{path: p.String()})
+			return
+		}
+	}
 	switch v := firstValue(planned, before, now).(type) {
 	case types.Map:
 		if w.mapChanged(before, planned, now) {
@@ -162,12 +173,31 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 			return
 		}
 	}
-	if attribute, d := w.schema.Schema.AttributeAtPath(w.ctx, p); !d.HasError() && !attribute.IsRequired() && !attribute.IsOptional() {
+	if !w.settable(p) {
 		return
 	}
 	if isStale(w.ctx, before, planned, configured, now) {
 		w.stale = append(w.stale, staleAttribute{path: p.String()})
 	}
+}
+
+// settable reports whether the value at p is one the configuration sets: a
+// computed-only attribute is not written. A path that names no attribute
+// (a block, an element) is settable.
+func (w *leafWalker) settable(p path.Path) bool {
+	attribute, d := w.schema.Schema.AttributeAtPath(w.ctx, p)
+	return d.HasError() || attribute.IsRequired() || attribute.IsOptional()
+}
+
+// presenceStale reports whether a value appeared or went away after the
+// plan: it is there on the server, or not, unlike both in the state the plan
+// was made from and in the plan. A missing value (nil) counts as absent.
+func presenceStale(before, planned, now attr.Value) bool {
+	if before != nil && before.IsUnknown() {
+		return false
+	}
+	there := !isNullOrMissing(now)
+	return there != !isNullOrMissing(before) && there != !isNullOrMissing(planned)
 }
 
 // walkObjectList matches list elements by their id when the element type has
