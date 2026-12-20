@@ -5,6 +5,7 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +14,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -61,19 +62,43 @@ func newAPIClient(timeout time.Duration, maxRetries int) apiClient {
 	}
 }
 
+type responseLimitKey struct{}
+
+// withResponseLimit lowers the size limit for the responses of requests made
+// with ctx, so that a caller with a tighter bound does not download more.
+func withResponseLimit(ctx context.Context, limit int64) context.Context {
+	return context.WithValue(ctx, responseLimitKey{}, limit)
+}
+
+// attempt is the outcome of one try. resp keeps the status and headers that
+// arrived even when reading the body failed; body is only set when err is nil.
+type attempt struct {
+	resp *http.Response
+	body []byte
+	err  error
+	// connectFailed is set when the transport reports that opening the
+	// connection failed (the dial or the TLS handshake), before any byte of
+	// the request could be written.
+	connectFailed bool
+}
+
 func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	for attempt := 1; ; attempt++ {
-		resp, sent, err := c.try(req, attempt)
-		if err != nil && ctx.Err() != nil {
-			return nil, err
+	for n := 1; ; n++ {
+		a := c.try(req, n)
+		if a.err != nil && ctx.Err() != nil {
+			return nil, a.err
 		}
-		wait, retry := c.retryWait(req, resp, sent, err, attempt)
-		if !retry || attempt > c.maxRetries {
-			if err != nil && attempt > 1 {
-				err = fmt.Errorf("%w (gave up after %d attempts)", err, attempt)
+		wait, retry := c.retryWait(req, a, n)
+		if !retry || n > c.maxRetries {
+			if a.err != nil {
+				if n > 1 {
+					return nil, fmt.Errorf("%w (gave up after %d attempts)", a.err, n)
+				}
+				return nil, a.err
 			}
-			return resp, err
+			a.resp.Body = io.NopCloser(bytes.NewReader(a.body))
+			return a.resp, nil
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -85,30 +110,63 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// try sends one attempt and returns the response with its body read into
-// memory. sent reports whether any of the request may have reached the
-// server: it stays false only when the request headers were never written.
-func (c apiClient) try(req *http.Request, attempt int) (resp *http.Response, sent bool, err error) {
+// try sends one attempt and reads its whole response.
+func (c apiClient) try(req *http.Request, n int) attempt {
 	ctx, cancel := context.WithTimeout(req.Context(), c.timeout)
 	defer cancel()
-	var wrote atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteHeaders: func() { wrote.Store(true) }})
+	// The trace only records the errors the transport reports; whether the
+	// connection failed is decided by matching the error Do returns, so a
+	// failed dial that raced with a reused connection proves nothing.
+	var mu sync.Mutex
+	var handshakeErrs []error
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			if err != nil {
+				mu.Lock()
+				handshakeErrs = append(handshakeErrs, err)
+				mu.Unlock()
+			}
+		},
+	})
 	r := req.Clone(ctx)
-	if attempt > 1 && hasBody(req) {
-		if r.Body, err = req.GetBody(); err != nil {
-			return nil, false, err
+	if n > 1 && hasBody(req) {
+		body, err := req.GetBody()
+		if err != nil {
+			return attempt{err: err}
+		}
+		r.Body = body
+	}
+	resp, err := c.client.Do(r)
+	if err != nil {
+		mu.Lock()
+		defer mu.Unlock()
+		return attempt{err: c.attemptError(req.Context(), ctx, err), connectFailed: dialFailed(err, handshakeErrs)}
+	}
+	limit := c.limit
+	if l, ok := req.Context().Value(responseLimitKey{}).(int64); ok && l < limit {
+		limit = l
+	}
+	body, err := readBounded(resp.Body, limit)
+	resp.Body = http.NoBody
+	if err != nil {
+		return attempt{resp: resp, err: c.attemptError(req.Context(), ctx, err)}
+	}
+	return attempt{resp: resp, body: body}
+}
+
+// dialFailed reports whether err is the transport's report that the dial or
+// the TLS handshake of the request's connection failed.
+func dialFailed(err error, handshakeErrs []error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	for _, h := range handshakeErrs {
+		if errors.Is(err, h) {
+			return true
 		}
 	}
-	resp, err = c.client.Do(r)
-	if err != nil {
-		return nil, wrote.Load(), c.attemptError(req.Context(), ctx, err)
-	}
-	body, err := readBounded(resp.Body, c.limit)
-	if err != nil {
-		return nil, true, c.attemptError(req.Context(), ctx, err)
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return resp, true, nil
+	return false
 }
 
 // attemptError names request_timeout when the attempt, not the caller, ran
@@ -122,45 +180,50 @@ func (c apiClient) attemptError(caller, attempt context.Context, err error) erro
 }
 
 // retryWait reports whether the attempt is worth repeating and how long to
-// wait first. A request that may have changed something on the server is
-// repeated only when repeating it is harmless (the method is idempotent) or
-// the server provably did not act on it: the headers were never sent, or the
-// answer is 429, which NetBird's rate limiter gives before any handler runs
-// (checkPATFromRequest in management/server/http/middleware, v0.85.0). A 502,
-// 503 or 504 comes from a proxy in front of NetBird that may have passed the
-// request on, so a POST that got one is not repeated.
-func (c apiClient) retryWait(req *http.Request, resp *http.Response, sent bool, err error, attempt int) (time.Duration, bool) {
+// wait first.
+//
+// Only GET, HEAD and DELETE are repeated after the request may have reached
+// the server; a repeated DELETE that finds the object gone counts as done
+// (deleteError). POST, PUT and PATCH are not safe to repeat on NetBird (a PUT
+// of account settings replaces them with what was read before the wait), so
+// they are repeated only when the transport reports that the connection could
+// not be opened, before any of the request was written. Below this, Go's
+// transport replays a request itself only when the server provably did not
+// get it: HTTP/1 on a reused connection where nothing was written, HTTP/2 on
+// REFUSED_STREAM, a GOAWAY that excludes the stream, or an unusable
+// connection.
+func (c apiClient) retryWait(req *http.Request, a attempt, n int) (time.Duration, bool) {
 	if hasBody(req) && req.GetBody == nil {
 		return 0, false
 	}
-	safe := idempotent(req.Method)
-	if err != nil {
-		if errors.Is(err, errResponseTooLarge) {
-			return 0, false
-		}
-		return c.backoff(attempt), transient(err) && (safe || !sent)
-	}
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests:
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		if !safe {
-			return 0, false
-		}
-	default:
+	if errors.Is(a.err, errResponseTooLarge) {
 		return 0, false
 	}
-	if wait, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
-		return wait, wait <= maxRetryAfter
+	if !repeatable(req.Method) {
+		return c.backoff(n), a.resp == nil && a.connectFailed && transient(a.err)
 	}
-	return c.backoff(attempt), true
+	if a.resp == nil {
+		return c.backoff(n), transient(a.err)
+	}
+	switch a.resp.StatusCode {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		if wait, ok := retryAfter(a.resp.Header.Get("Retry-After"), time.Now()); ok {
+			return wait, wait <= maxRetryAfter
+		}
+		return c.backoff(n), true
+	}
+	// A body cut off in a successful answer is a network failure; in any
+	// other answer it changes nothing about the answer.
+	ok := a.resp.StatusCode >= 200 && a.resp.StatusCode < 300
+	return c.backoff(n), ok && a.err != nil && transient(a.err)
 }
 
 // backoff doubles the wait with every attempt up to waitMax, and picks it at
 // random from its upper half so that parallel requests do not retry in step.
-func (c apiClient) backoff(attempt int) time.Duration {
+func (c apiClient) backoff(n int) time.Duration {
 	wait := c.waitMax
-	if attempt < 32 {
-		if w := c.waitMin << (attempt - 1); w > 0 && w < wait {
+	if n < 32 {
+		if w := c.waitMin << (n - 1); w > 0 && w < wait {
 			wait = w
 		}
 	}
@@ -168,11 +231,17 @@ func (c apiClient) backoff(attempt int) time.Duration {
 }
 
 // retryAfter parses a Retry-After header, either seconds or an HTTP date.
+// A number of seconds too large to parse counts as longer than the client
+// waits.
 func retryAfter(header string, now time.Time) (time.Duration, bool) {
 	if header == "" {
 		return 0, false
 	}
-	if secs, err := strconv.ParseInt(header, 10, 64); err == nil {
+	secs, err := strconv.ParseInt(header, 10, 64)
+	if errors.Is(err, strconv.ErrRange) && header[0] != '-' {
+		return maxRetryAfter + time.Second, true
+	}
+	if err == nil {
 		if secs < 0 {
 			return 0, false
 		}
@@ -195,15 +264,20 @@ func transient(err error) bool {
 		return !dnsErr.IsNotFound
 	}
 	var opErr *net.OpError
+	var netErr net.Error
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.EPIPE) || errors.As(err, &opErr)
+		errors.Is(err, syscall.EPIPE) || errors.As(err, &opErr) ||
+		// Go's TLS handshake timeout is a net.Error of its own.
+		errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func idempotent(method string) bool {
+// repeatable reports whether a request may be sent again after it may have
+// reached the server.
+func repeatable(method string) bool {
 	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+	case http.MethodGet, http.MethodHead, http.MethodDelete:
 		return true
 	}
 	return false

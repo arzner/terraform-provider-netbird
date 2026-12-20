@@ -99,14 +99,16 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 				Validators: []validator.Int64{int64validator.Between(1, maxRequestTimeoutSeconds)},
 			},
 			"max_retries": schema.Int64Attribute{
-				MarkdownDescription: "How many times a Management API request that failed for a passing " +
-					"reason is retried: an answer 429, 502, 503 or 504, a connection error, or an attempt that " +
-					"exceeded `request_timeout`. The wait doubles from 1 up to 15 seconds, or follows a " +
-					"`Retry-After` header; an answer that asks to wait more than a minute is returned at once. " +
-					"POST and PATCH requests, which are not safe to repeat, are retried only when the server " +
-					"provably did not act on them: after a 429, or when the request was never sent. Defaults " +
-					"to 4; 0 turns retries off. Can be also set through the NB_MAX_RETRIES environment " +
-					"variable; the value in the provider block takes precedence.",
+				MarkdownDescription: "How many times a failed Management API request is retried. GET and " +
+					"DELETE requests, which read or remove, are retried after an answer 429, 502, 503 or 504, " +
+					"a connection error, or an attempt that exceeded `request_timeout`; a DELETE that finds the " +
+					"object gone on a retry counts as done. Requests that create or change something (POST, " +
+					"PUT and PATCH) are retried only when the connection could not be opened (the connection " +
+					"was refused, the name did not resolve for a passing reason, or the TLS handshake failed " +
+					"or timed out), so they never reach the server twice. The wait doubles from 1 up to 15 " +
+					"seconds, or follows a `Retry-After` header; an answer that asks to wait more than a minute " +
+					"is returned at once. Defaults to 4; 0 turns retries off. Can be also set through the " +
+					"NB_MAX_RETRIES environment variable; the value in the provider block takes precedence.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.Between(0, maxMaxRetries)},
 			},
@@ -190,10 +192,12 @@ func intSetting(configured types.Int64, envVar string, def, minimum, maximum int
 	if !ok || v == "" {
 		return def
 	}
+	// The error does not quote the value: a token put into the wrong variable
+	// would end up in Terraform's output.
 	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil || n < minimum || n > maximum {
 		diags.AddError("Invalid environment variable",
-			fmt.Sprintf("%s must be a whole number from %d to %d, got %q.", envVar, minimum, maximum, v))
+			fmt.Sprintf("%s must be a whole number from %d to %d.", envVar, minimum, maximum))
 		return def
 	}
 	return n

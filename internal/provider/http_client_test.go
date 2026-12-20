@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -85,34 +86,64 @@ func reset(t *testing.T, w http.ResponseWriter) {
 	_ = conn.Close()
 }
 
+// stallTimeout is request_timeout in the cases that let an attempt run out of
+// time; every other case gets healthyTimeout, far above what a slow CI runner
+// needs for a local answer.
+const (
+	stallTimeout   = 100 * time.Millisecond
+	healthyTimeout = 10 * time.Second
+)
+
+// truncated announces a body longer than it sends, so that reading it fails.
+func truncated(w http.ResponseWriter, status int) {
+	w.Header().Set("Content-Length", "1000")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, `{"message":`)
+}
+
 func Test_apiClient_retries(t *testing.T) {
-	for name, tc := range map[string]struct {
+	type tcase struct {
 		method       string
 		maxRetries   int
+		timeout      time.Duration
 		handle       func(t *testing.T, w http.ResponseWriter, r *http.Request, n int32)
 		wantRequests int32
 		wantStatus   int    // 0: an error
 		wantErr      string // part of the error
-	}{
-		"GET that stalls before the answer is retried until it succeeds": {
-			method: http.MethodGet, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
-			handle: func(_ *testing.T, w http.ResponseWriter, r *http.Request, n int32) {
-				if n == 1 {
-					stall(r)
-					return
-				}
-				_, _ = io.WriteString(w, `{}`)
-			},
+	}
+	stallOnce := func(_ *testing.T, w http.ResponseWriter, r *http.Request, n int32) {
+		if n == 1 {
+			stall(r)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}
+	resetOnce := func(t *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
+		if n == 1 {
+			reset(t, w)
+		}
+	}
+	answerOnce := func(status int) func(*testing.T, http.ResponseWriter, *http.Request, int32) {
+		return func(_ *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
+			if n == 1 {
+				w.WriteHeader(status)
+			}
+		}
+	}
+	cases := map[string]tcase{
+		"GET that stalls before the answer is retried": {
+			method: http.MethodGet, maxRetries: 3, timeout: stallTimeout, wantRequests: 2, wantStatus: http.StatusOK,
+			handle: stallOnce,
 		},
 		"GET that always stalls gives up naming request_timeout": {
-			method: http.MethodGet, maxRetries: 2, wantRequests: 3,
-			wantErr: "within request_timeout (50ms) (gave up after 3 attempts)",
+			method: http.MethodGet, maxRetries: 2, timeout: stallTimeout, wantRequests: 3,
+			wantErr: "within request_timeout (100ms) (gave up after 3 attempts)",
 			handle: func(_ *testing.T, _ http.ResponseWriter, r *http.Request, _ int32) {
 				stall(r)
 			},
 		},
 		"GET that stalls in the middle of the body is retried": {
-			method: http.MethodGet, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
+			method: http.MethodGet, maxRetries: 3, timeout: stallTimeout, wantRequests: 2, wantStatus: http.StatusOK,
 			handle: func(_ *testing.T, w http.ResponseWriter, r *http.Request, n int32) {
 				_, _ = io.WriteString(w, `{"partial":`)
 				_ = http.NewResponseController(w).Flush()
@@ -123,42 +154,39 @@ func Test_apiClient_retries(t *testing.T) {
 				_, _ = io.WriteString(w, `1}`)
 			},
 		},
-		"POST that stalls is not retried": {
-			method: http.MethodPost, maxRetries: 3, wantRequests: 1, wantErr: "request_timeout",
-			handle: func(_ *testing.T, _ http.ResponseWriter, r *http.Request, _ int32) {
-				stall(r)
-			},
-		},
 		"GET whose connection is reset is retried": {
-			method: http.MethodGet, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
-			handle: func(t *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
-				if n == 1 {
-					reset(t, w)
-				}
-			},
+			method: http.MethodGet, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK, handle: resetOnce,
 		},
-		"PUT whose connection is reset is retried": {
-			method: http.MethodPut, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
-			handle: func(t *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
-				if n == 1 {
-					reset(t, w)
-				}
-			},
+		"DELETE whose connection is reset is retried": {
+			method: http.MethodDelete, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK, handle: resetOnce,
 		},
-		"POST whose connection is reset after the request arrived is not retried": {
-			method: http.MethodPost, maxRetries: 3, wantRequests: 1, wantErr: "Post ",
-			handle: func(t *testing.T, w http.ResponseWriter, _ *http.Request, _ int32) {
-				reset(t, w)
-			},
-		},
-		"POST that is throttled is retried": {
-			method: http.MethodPost, maxRetries: 3, wantRequests: 3, wantStatus: http.StatusCreated,
+		"GET answered 502, 503 or 504 is retried": {
+			method: http.MethodGet, maxRetries: 3, wantRequests: 4, wantStatus: http.StatusOK,
 			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
-				if n < 3 {
-					w.WriteHeader(http.StatusTooManyRequests)
-					return
+				codes := []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusOK}
+				w.WriteHeader(codes[n-1])
+			},
+		},
+		"GET answered 429 is retried": {
+			method: http.MethodGet, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
+			handle: answerOnce(http.StatusTooManyRequests),
+		},
+		"DELETE answered 503 is retried": {
+			method: http.MethodDelete, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
+			handle: answerOnce(http.StatusServiceUnavailable),
+		},
+		"GET whose successful answer is cut off is retried": {
+			method: http.MethodGet, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
+			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
+				if n == 1 {
+					truncated(w, http.StatusOK)
 				}
-				w.WriteHeader(http.StatusCreated)
+			},
+		},
+		"GET whose 500 is cut off is not retried": {
+			method: http.MethodGet, maxRetries: 3, wantRequests: 1, wantErr: "unexpected EOF",
+			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, _ int32) {
+				truncated(w, http.StatusInternalServerError)
 			},
 		},
 		"throttling that lasts returns the last 429": {
@@ -174,27 +202,6 @@ func Test_apiClient_retries(t *testing.T) {
 				w.WriteHeader(http.StatusTooManyRequests)
 			},
 		},
-		"GET answered 502, 503 or 504 is retried": {
-			method: http.MethodGet, maxRetries: 3, wantRequests: 4, wantStatus: http.StatusOK,
-			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
-				codes := []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusOK}
-				w.WriteHeader(codes[n-1])
-			},
-		},
-		"DELETE answered 503 is retried": {
-			method: http.MethodDelete, maxRetries: 3, wantRequests: 2, wantStatus: http.StatusOK,
-			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, n int32) {
-				if n == 1 {
-					w.WriteHeader(http.StatusServiceUnavailable)
-				}
-			},
-		},
-		"POST answered 503 is not retried": {
-			method: http.MethodPost, maxRetries: 3, wantRequests: 1, wantStatus: http.StatusServiceUnavailable,
-			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, _ int32) {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			},
-		},
 		"GET answered 500 is not retried": {
 			method: http.MethodGet, maxRetries: 3, wantRequests: 1, wantStatus: http.StatusInternalServerError,
 			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, _ int32) {
@@ -207,14 +214,40 @@ func Test_apiClient_retries(t *testing.T) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			},
 		},
-	} {
+	}
+	// A request that creates or changes something reaches the server once,
+	// whatever happens after the connection is open.
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
+		cases[method+" that stalls after connecting is sent once"] = tcase{
+			method: method, maxRetries: 3, timeout: stallTimeout, wantRequests: 1, wantErr: "request_timeout", handle: stallOnce,
+		}
+		cases[method+" whose connection is reset after the request arrived is sent once"] = tcase{
+			method: method, maxRetries: 3, wantRequests: 1, wantErr: method[:1] + strings.ToLower(method[1:]) + " ", handle: resetOnce,
+		}
+		for _, status := range []int{http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+			cases[fmt.Sprintf("%s answered %d is sent once", method, status)] = tcase{
+				method: method, maxRetries: 3, wantRequests: 1, wantStatus: status, handle: answerOnce(status),
+			}
+		}
+		cases[method+" whose successful answer is cut off is sent once"] = tcase{
+			method: method, maxRetries: 3, wantRequests: 1, wantErr: "unexpected EOF",
+			handle: func(_ *testing.T, w http.ResponseWriter, _ *http.Request, _ int32) {
+				truncated(w, http.StatusOK)
+			},
+		}
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, n int32) { tc.handle(t, w, r, n) })
 			var body string
-			if tc.method == http.MethodPost || tc.method == http.MethodPut {
+			if tc.method != http.MethodGet && tc.method != http.MethodDelete {
 				body = `{"name":"x"}`
 			}
-			resp, err := send(t, testAPIClient(srv.Client(), 50*time.Millisecond, tc.maxRetries), tc.method, srv.URL, body)
+			timeout := tc.timeout
+			if timeout == 0 {
+				timeout = healthyTimeout
+			}
+			resp, err := send(t, testAPIClient(srv.Client(), timeout, tc.maxRetries), tc.method, srv.URL, body)
 			if tc.wantStatus == 0 {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("expected an error containing %q, found %v", tc.wantErr, err)
@@ -234,93 +267,155 @@ func Test_apiClient_retries(t *testing.T) {
 	}
 }
 
-// A retried request carries the same body as the first attempt.
-func Test_apiClient_replaysBody(t *testing.T) {
-	const body = `{"name":"group"}`
-	var bodies []string
-	srv, _ := countingServer(t, func(w http.ResponseWriter, r *http.Request, n int32) {
-		b, _ := io.ReadAll(r.Body)
-		bodies = append(bodies, string(b))
-		if n == 1 {
-			w.WriteHeader(http.StatusTooManyRequests)
-		}
-	})
-	if _, err := send(t, testAPIClient(srv.Client(), time.Second, 3), http.MethodPost, srv.URL, body); err != nil {
-		t.Fatal(err)
-	}
-	if len(bodies) != 2 || bodies[0] != body || bodies[1] != body {
-		t.Errorf("expected the body twice, found %q", bodies)
-	}
-}
-
-// A POST whose connection could not be opened never reached the server and
-// is retried.
-func Test_apiClient_retriesPOSTNotSent(t *testing.T) {
-	srv, n := countingServer(t, func(w http.ResponseWriter, _ *http.Request, _ int32) {
-		w.WriteHeader(http.StatusCreated)
-	})
+// dialCounting is a transport whose dials are counted and whose first
+// failDials dials fail as a refused connection would.
+func dialCounting(t *testing.T, failDials int32) (*http.Client, *atomic.Int32) {
+	t.Helper()
 	var dials atomic.Int32
-	base, ok := srv.Client().Transport.(*http.Transport)
+	transport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
-		t.Fatalf("unexpected transport %T", srv.Client().Transport)
+		t.Fatalf("unexpected transport %T", http.DefaultTransport)
 	}
-	transport := base.Clone()
-	dial := transport.DialContext
+	transport = transport.Clone()
+	var d net.Dialer
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if dials.Add(1) == 1 {
+		if dials.Add(1) <= failDials {
 			return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
 		}
-		return dial(ctx, network, addr)
+		return d.DialContext(ctx, network, addr)
 	}
-	c := testAPIClient(&http.Client{Transport: transport}, time.Second, 3)
-	resp, err := send(t, c, http.MethodPost, srv.URL, `{}`)
+	return &http.Client{Transport: transport}, &dials
+}
+
+// A POST whose connection could not be opened never reached the server; it
+// is retried with the same body.
+func Test_apiClient_retriesPOSTNotConnected(t *testing.T) {
+	const body = `{"name":"group"}`
+	var got []string
+	srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+		b, _ := io.ReadAll(r.Body)
+		got = append(got, string(b))
+		w.WriteHeader(http.StatusCreated)
+	})
+	client, dials := dialCounting(t, 2)
+	resp, err := send(t, testAPIClient(client, healthyTimeout, 3), http.MethodPost, srv.URL, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != http.StatusCreated || n.Load() != 1 || dials.Load() != 2 {
-		t.Errorf("expected one request after two dials, found status %d, %d requests, %d dials",
+	if resp.StatusCode != http.StatusCreated || n.Load() != 1 || dials.Load() != 3 {
+		t.Errorf("expected one request after three dials, found status %d, %d requests, %d dials",
 			resp.StatusCode, n.Load(), dials.Load())
+	}
+	if len(got) != 1 || got[0] != body {
+		t.Errorf("expected the body once, found %q", got)
+	}
+}
+
+// A real refused connection: nothing listens on the port.
+func Test_apiClient_retriesPOSTRefused(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	client, dials := dialCounting(t, 0)
+	_, err = send(t, testAPIClient(client, healthyTimeout, 2), http.MethodPost, "http://"+addr, `{}`)
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("expected a refused connection, found %v", err)
+	}
+	if dials.Load() != 3 {
+		t.Errorf("expected 3 dials, found %d", dials.Load())
+	}
+}
+
+// A TLS handshake that times out happens before any of the request is
+// written, so even a POST is retried.
+func Test_apiClient_retriesPOSTHandshakeTimeout(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			// Never answer the handshake; the client closes the connection.
+			go func() { _, _ = io.Copy(io.Discard, conn); _ = conn.Close() }()
+		}
+	}()
+	transport := &http.Transport{TLSHandshakeTimeout: 50 * time.Millisecond}
+	_, err = send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 2), http.MethodPost, "https://"+l.Addr().String(), `{}`)
+	if err == nil || !strings.Contains(err.Error(), "TLS handshake timeout") {
+		t.Fatalf("expected the handshake timeout, found %v", err)
+	}
+	if accepted.Load() != 3 {
+		t.Errorf("expected 3 connections, found %d", accepted.Load())
 	}
 }
 
 func Test_apiClient_honoursRetryAfter(t *testing.T) {
-	var first time.Time
-	var gap time.Duration
-	srv, _ := countingServer(t, func(w http.ResponseWriter, _ *http.Request, n int32) {
-		if n == 1 {
-			first = time.Now()
+	for name, answer := range map[string]func(http.ResponseWriter){
+		"complete answer": func(w http.ResponseWriter) {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)
-			return
-		}
-		gap = time.Since(first)
-	})
-	if _, err := send(t, testAPIClient(srv.Client(), time.Second, 3), http.MethodGet, srv.URL, ""); err != nil {
-		t.Fatal(err)
-	}
-	if gap < time.Second {
-		t.Errorf("expected the retry after at least 1s, found %s", gap)
+		},
+		// The status and header arrived; the body did not.
+		"cut-off answer": func(w http.ResponseWriter) {
+			w.Header().Set("Retry-After", "1")
+			truncated(w, http.StatusServiceUnavailable)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var first time.Time
+			var gap time.Duration
+			srv, _ := countingServer(t, func(w http.ResponseWriter, _ *http.Request, n int32) {
+				if n == 1 {
+					first = time.Now()
+					answer(w)
+					return
+				}
+				gap = time.Since(first)
+			})
+			if _, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), http.MethodGet, srv.URL, ""); err != nil {
+				t.Fatal(err)
+			}
+			if gap < time.Second {
+				t.Errorf("expected the retry after at least 1s, found %s", gap)
+			}
+		})
 	}
 }
 
-// Cancelling the request (Ctrl-C in Terraform) stops the backoff at once.
+// Cancelling the request (Ctrl-C in Terraform) during the wait stops it at
+// once.
 func Test_apiClient_cancelDuringBackoff(t *testing.T) {
+	answered := make(chan struct{})
 	srv, n := countingServer(t, func(w http.ResponseWriter, _ *http.Request, _ int32) {
 		w.Header().Set("Retry-After", "30")
 		w.WriteHeader(http.StatusTooManyRequests)
+		close(answered)
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		<-answered
+		cancel()
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	_, err = testAPIClient(srv.Client(), time.Second, 3).Do(req)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("expected the request's own deadline, found %v", err)
+	_, err = testAPIClient(srv.Client(), healthyTimeout, 3).Do(req)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected the cancellation, found %v", err)
 	}
-	if took := time.Since(start); took > 5*time.Second {
+	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("expected the client to stop when the request is cancelled, it took %s", took)
 	}
 	if n.Load() != 1 {
@@ -365,7 +460,7 @@ func Test_apiClient_releasesEveryBody(t *testing.T) {
 				bodies = append(bodies, b)
 				return &http.Response{StatusCode: tc.statuses[len(bodies)-1], Body: b, Header: http.Header{}, Request: r}, nil
 			})
-			c := testAPIClient(&http.Client{Transport: rt}, time.Second, 3)
+			c := testAPIClient(&http.Client{Transport: rt}, healthyTimeout, 3)
 			c.limit = tc.limit
 			resp, err := send(t, c, http.MethodGet, "http://management.invalid/api/groups", "")
 			if !errors.Is(err, tc.wantErr) {
@@ -394,7 +489,7 @@ func Test_apiClient_errorResponseTooLarge(t *testing.T) {
 		_, _ = io.WriteString(w, `{"message":"`+strings.Repeat("x", 4096)+`"}`)
 	}))
 	defer srv.Close()
-	c := testAPIClient(srv.Client(), time.Second, 3)
+	c := testAPIClient(srv.Client(), healthyTimeout, 3)
 	c.limit = 1024
 	nb := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(c))
 	_, err := nb.Accounts.List(t.Context())
@@ -415,6 +510,8 @@ func Test_retryAfter(t *testing.T) {
 		"-1":                            {0, false},
 		"soon":                          {0, false},
 		"99999999999999999":             {maxRetryAfter + time.Second, true},
+		"99999999999999999999":          {maxRetryAfter + time.Second, true},
+		"-99999999999999999999":         {0, false},
 		"Sun, 20 Dec 2026 12:00:30 GMT": {30 * time.Second, true},
 		"Sun, 20 Dec 2026 11:00:00 GMT": {0, true},
 	} {
@@ -440,7 +537,7 @@ func Test_apiClient_backoff(t *testing.T) {
 // request_timeout.
 func Test_apiClient_callerDeadline(t *testing.T) {
 	srv, _ := countingServer(t, func(_ http.ResponseWriter, r *http.Request, _ int32) { stall(r) })
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), stallTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
 	if err != nil {
@@ -450,4 +547,36 @@ func Test_apiClient_callerDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "request_timeout") {
 		t.Errorf("expected the caller's deadline without request_timeout, found %v", err)
 	}
+}
+
+// A caller's tighter limit applies inside the attempt, so that no more than
+// it is downloaded.
+func Test_apiClient_callerResponseLimit(t *testing.T) {
+	var read atomic.Int64
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := &countingReader{Reader: strings.NewReader(strings.Repeat("x", 1<<20)), n: &read}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(body), Header: http.Header{}, Request: r}, nil
+	})
+	c := testAPIClient(&http.Client{Transport: rt}, healthyTimeout, 3)
+	req, err := http.NewRequestWithContext(withResponseLimit(t.Context(), 1024), http.MethodGet, "http://management.invalid/api/accounts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Do(req); !errors.Is(err, errResponseTooLarge) {
+		t.Fatalf("expected the size limit error, found %v", err)
+	}
+	if got := read.Load(); got > 64<<10 {
+		t.Errorf("read %d bytes for a limit of 1024", got)
+	}
+}
+
+type countingReader struct {
+	io.Reader
+	n *atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n.Add(int64(n))
+	return n, err
 }

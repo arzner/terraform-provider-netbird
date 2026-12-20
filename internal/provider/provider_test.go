@@ -109,10 +109,10 @@ func TestConfigure_requestSettings(t *testing.T) {
 			env:    map[string]string{"NB_MAX_RETRIES": "0"}, wantCalls: 2,
 		},
 		"invalid max_retries in the environment": {
-			env: map[string]string{"NB_MAX_RETRIES": "-1"}, wantErr: `NB_MAX_RETRIES must be a whole number from 0 to 100, got "-1"`,
+			env: map[string]string{"NB_MAX_RETRIES": "-1"}, wantErr: `NB_MAX_RETRIES must be a whole number from 0 to 100.`,
 		},
 		"invalid request_timeout in the environment": {
-			env: map[string]string{"NB_REQUEST_TIMEOUT": "30s"}, wantErr: `NB_REQUEST_TIMEOUT must be a whole number from 1 to 86400, got "30s"`,
+			env: map[string]string{"NB_REQUEST_TIMEOUT": "nbp_SECRET"}, wantErr: `NB_REQUEST_TIMEOUT must be a whole number from 1 to 86400.`,
 		},
 		"zero request_timeout in the environment": {
 			env: map[string]string{"NB_REQUEST_TIMEOUT": "0"}, wantErr: "NB_REQUEST_TIMEOUT must be a whole number",
@@ -163,6 +163,9 @@ func TestConfigure_requestSettings(t *testing.T) {
 			}
 			if !strings.Contains(got, tt.wantErr) {
 				t.Fatalf("Configure diagnostics %q do not contain %q", got, tt.wantErr)
+			}
+			if strings.Contains(got, "SECRET") {
+				t.Errorf("the diagnostics quote the environment value: %s", got)
 			}
 			if n := calls.Load(); n != int32(tt.wantCalls) {
 				t.Errorf("expected %d requests, found %d", tt.wantCalls, n)
