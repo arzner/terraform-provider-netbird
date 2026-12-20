@@ -490,5 +490,5 @@ func (r *SetupKey) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 }
 
 func (r *SetupKey) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
