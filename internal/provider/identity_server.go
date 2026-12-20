@@ -120,13 +120,13 @@ func (s *nfcIDServer) importResourceState(ctx context.Context, req *tfprotov6.Im
 	value, err := req.Identity.IdentityData.Unmarshal(identityType(req.TypeName))
 	var given map[string]tftypes.Value
 	if err != nil || value.As(&given) != nil {
-		return refuse("The import identity does not match the identity schema of " + req.TypeName + "."), nil
+		return refuse("The import identity does not match the identity schema of " + req.TypeName + "."), nil //nolint:nilerr // reported to Terraform as a diagnostic
 	}
 	ids := map[string]string{}
 	for _, p := range parts {
 		var id string
 		if v, ok := given[p.name]; !ok || !v.IsKnown() || v.IsNull() || v.As(&id) != nil || id == "" {
-			return refuse("The import identity needs " + p.name + "."), nil
+			return refuse("The import identity needs " + p.name + "."), nil //nolint:nilerr // reported to Terraform as a diagnostic
 		}
 		ids[p.name] = id
 	}
@@ -137,7 +137,7 @@ func (s *nfcIDServer) importResourceState(ctx context.Context, req *tfprotov6.Im
 	typ, err := s.typeOf(ctx, "resource", req.TypeName)
 	obj, isObject := typ.(tftypes.Object)
 	if err != nil || !isObject {
-		return refuse("The provider could not read the schema of " + req.TypeName + "."), nil
+		return refuse("The provider could not read the schema of " + req.TypeName + "."), nil //nolint:nilerr // reported to Terraform as a diagnostic
 	}
 	values := map[string]tftypes.Value{}
 	for name, at := range obj.AttributeTypes {
@@ -148,7 +148,7 @@ func (s *nfcIDServer) importResourceState(ctx context.Context, req *tfprotov6.Im
 	}
 	state, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, values))
 	if err != nil {
-		return refuse(fmt.Sprintf("The provider could not build the state of %s to import.", req.TypeName)), nil
+		return refuse(fmt.Sprintf("The provider could not build the state of %s to import.", req.TypeName)), nil //nolint:nilerr // reported to Terraform as a diagnostic
 	}
 	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: req.TypeName, State: &state}}}, nil
 }
@@ -170,11 +170,11 @@ func (s *nfcIDServer) UpgradeResourceIdentity(_ context.Context, req *tfprotov6.
 	typ := identityType(req.TypeName)
 	value, err := req.RawIdentity.Unmarshal(typ)
 	if err != nil {
-		return refuse("The stored identity of " + req.TypeName + " does not match its identity schema."), nil
+		return refuse("The stored identity of " + req.TypeName + " does not match its identity schema."), nil //nolint:nilerr // reported to Terraform as a diagnostic
 	}
 	dv, err := tfprotov6.NewDynamicValue(typ, value)
 	if err != nil {
-		return refuse("The stored identity of " + req.TypeName + " could not be encoded."), nil
+		return refuse("The stored identity of " + req.TypeName + " could not be encoded."), nil //nolint:nilerr // reported to Terraform as a diagnostic
 	}
 	return &tfprotov6.UpgradeResourceIdentityResponse{UpgradedIdentity: &tfprotov6.ResourceIdentityData{IdentityData: &dv}}, nil
 }

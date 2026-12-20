@@ -75,7 +75,6 @@ func Test_identity_everyImportableResource(t *testing.T) {
 type identityFake struct {
 	tfprotov6.ProviderServer
 	readState, applyState, plannedState *tfprotov6.DynamicValue
-	importedID                          string
 	readReq                             *tfprotov6.ReadResourceRequest
 	planReq                             *tfprotov6.PlanResourceChangeRequest
 	applyReq                            *tfprotov6.ApplyResourceChangeRequest
@@ -154,7 +153,7 @@ func fakeState(t *testing.T, typeName string, set map[string]string) *tfprotov6.
 }
 
 // identityOf decodes an identity into its parts, "" for a null one.
-func identityOf(t *testing.T, s *nfcIDServer, typeName string, ident *tfprotov6.ResourceIdentityData) map[string]string {
+func identityOf(t *testing.T, typeName string, ident *tfprotov6.ResourceIdentityData) map[string]string {
 	t.Helper()
 	if ident == nil || ident.IdentityData == nil {
 		return nil
@@ -222,7 +221,7 @@ func Test_identityServer_derivesFromState(t *testing.T) {
 
 	fake.readState = fakeState(t, "test_child", map[string]string{"parent_id": "p", "id": "c1", "name": "n"})
 	read, _ := s.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "test_child", CurrentState: fake.readState, CurrentIdentity: stored})
-	if got := identityOf(t, s, "test_child", read.NewIdentity); got["parent_id"] != "p" || got["id"] != "c1" {
+	if got := identityOf(t, "test_child", read.NewIdentity); got["parent_id"] != "p" || got["id"] != "c1" {
 		t.Errorf("read: expected the identity p/c1, found %v", got)
 	}
 	if fake.readReq.CurrentIdentity != nil {
@@ -232,13 +231,13 @@ func Test_identityServer_derivesFromState(t *testing.T) {
 	fake.applyState = fake.readState
 	null := protocolValue(t, identityFakeSchemas()["test_child"].ValueType(), nil)
 	created, _ := s.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_child", PriorState: null, PlannedState: fake.readState})
-	if got := identityOf(t, s, "test_child", created.NewIdentity); got["id"] != "c1" {
+	if got := identityOf(t, "test_child", created.NewIdentity); got["id"] != "c1" {
 		t.Errorf("create: expected the identity c1, found %v", got)
 	}
 	// Retargeted: the identity follows the new ID, also on update.
 	fake.applyState = fakeState(t, "test_child", map[string]string{"parent_id": "p", "id": "c2"})
 	updated, _ := s.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_child", PriorState: fake.readState, PlannedState: fake.applyState, PlannedIdentity: stored})
-	if got := identityOf(t, s, "test_child", updated.NewIdentity); got["id"] != "c2" {
+	if got := identityOf(t, "test_child", updated.NewIdentity); got["id"] != "c2" {
 		t.Errorf("update: expected the identity c2, found %v", got)
 	}
 	if fake.applyReq.PlannedIdentity != nil {
@@ -247,7 +246,7 @@ func Test_identityServer_derivesFromState(t *testing.T) {
 
 	fake.plannedState = fake.applyState
 	plan, _ := s.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "test_child", PriorState: fake.readState, PriorIdentity: stored})
-	if got := identityOf(t, s, "test_child", plan.PlannedIdentity); got["id"] != "c2" {
+	if got := identityOf(t, "test_child", plan.PlannedIdentity); got["id"] != "c2" {
 		t.Errorf("plan: expected the identity c2, found %v", got)
 	}
 	if fake.planReq.PriorIdentity != nil {
@@ -258,7 +257,7 @@ func Test_identityServer_derivesFromState(t *testing.T) {
 		"parent_id": tftypes.NewValue(tftypes.String, "p"), "id": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
 	})
 	createPlan, _ := s.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "test_child", PriorState: null})
-	if got := identityOf(t, s, "test_child", createPlan.PlannedIdentity); got != nil {
+	if got := identityOf(t, "test_child", createPlan.PlannedIdentity); got != nil {
 		t.Errorf("create plan: expected a null identity, found %v", got)
 	}
 }
@@ -271,7 +270,7 @@ func Test_identityServer_readRemoved(t *testing.T) {
 	s, fake := identityTestServer(t)
 	fake.readState = protocolValue(t, identityFakeSchemas()["test_type"].ValueType(), nil)
 	read, _ := s.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "test_type", CurrentState: fakeState(t, "test_type", map[string]string{"id": "g1"})})
-	if got := identityOf(t, s, "test_type", read.NewIdentity); got["id"] != "g1" {
+	if got := identityOf(t, "test_type", read.NewIdentity); got["id"] != "g1" {
 		t.Errorf("expected the identity g1 of the state read, found %v", got)
 	}
 }
@@ -286,7 +285,7 @@ func Test_identityServer_importByIdentity(t *testing.T) {
 	if fake.importReq == nil || fake.importReq.ID != "g1" || fake.importReq.Identity != nil {
 		t.Fatalf("single part: expected the resource asked for g1 without an identity, found %+v", fake.importReq)
 	}
-	if len(single.ImportedResources) != 1 || identityOf(t, s, "test_type", single.ImportedResources[0].Identity)["id"] != "g1" {
+	if len(single.ImportedResources) != 1 || identityOf(t, "test_type", single.ImportedResources[0].Identity)["id"] != "g1" {
 		t.Errorf("single part: expected one object with the identity g1, found %+v", single.ImportedResources)
 	}
 	fake.importReq = nil
@@ -322,7 +321,7 @@ func Test_identityServer_upgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := identityOf(t, s, "test_child", resp.UpgradedIdentity); got["parent_id"] != "p" || got["id"] != "c1" {
+	if got := identityOf(t, "test_child", resp.UpgradedIdentity); got["parent_id"] != "p" || got["id"] != "c1" {
 		t.Errorf("expected the identity p/c1, found %v (%v)", got, resp.Diagnostics)
 	}
 	later, _ := s.UpgradeResourceIdentity(ctx, &tfprotov6.UpgradeResourceIdentityRequest{
@@ -352,7 +351,7 @@ func Test_identityServer_refusalShowsNoID(t *testing.T) {
 			t.Errorf("a diagnostic shows the ID: %s: %s", d.Summary, d.Detail)
 		}
 	}
-	if got := identityOf(t, s, "test_type", read.NewIdentity); got["id"] != "g1" {
+	if got := identityOf(t, "test_type", read.NewIdentity); got["id"] != "g1" {
 		t.Errorf("expected the identity g1 kept, found %v", got)
 	}
 }
