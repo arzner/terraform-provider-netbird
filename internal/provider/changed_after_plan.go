@@ -55,10 +55,13 @@ type changedAfterPlanOptions struct {
 	// its length, a legacy spelling as what it stands for), after the
 	// canonical form and before any comparison.
 	normalize map[string]func(attr.Value) attr.Value
-	// compare replaces the walk of a top-level attribute, by its name, for
-	// one whose elements the server identifies in its own way: it returns
-	// the stale paths, given the normalized values.
-	compare map[string]func(ctx context.Context, before, planned, configured, now attr.Value) []string
+	// pair matches the elements of a top-level list, by its name, for one
+	// whose elements the server identifies in its own way: it returns which
+	// prior, planned and live elements belong together, each pair then
+	// compared leaf by leaf as any other value, and stale paths it finds
+	// itself (such as an order that matters). fits reports whether a
+	// candidate pair holds no stale leaf, for a search among candidates.
+	pair map[string]func(ctx context.Context, before, planned, now attr.Value, fits func(before, planned, now attr.Value) bool) ([]elementPair, []string)
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -118,12 +121,21 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 		if f := opts.normalize[name]; f != nil {
 			before, planned, configured, now = normalized(f, before), normalized(f, planned), normalized(f, configured), normalized(f, now)
 		}
-		if f := opts.compare[name]; f != nil {
+		if f := opts.pair[name]; f != nil {
 			if planned != nil && planned.IsUnknown() {
 				continue
 			}
-			for _, stale := range f(ctx, before, planned, configured, now) {
-				w.stale = append(w.stale, staleAttribute{path: stale})
+			fits := func(b, pl, n attr.Value) bool {
+				probe := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered}
+				probe.walk(p.AtListIndex(0), b, pl, nil, n)
+				return len(probe.stale) == 0
+			}
+			pairs, stale := f(ctx, before, planned, now, fits)
+			for _, s := range stale {
+				w.stale = append(w.stale, staleAttribute{path: s})
+			}
+			for _, e := range pairs {
+				w.walk(p.AtListIndex(e.index), e.before, e.planned, nil, e.now)
 			}
 			continue
 		}
@@ -616,4 +628,11 @@ func normalized(f func(attr.Value) attr.Value, v attr.Value) attr.Value {
 		return nil
 	}
 	return f(v)
+}
+
+// elementPair is a prior, a planned and a live element that belong
+// together (nil where one is not there), reported at index.
+type elementPair struct {
+	index                int
+	before, planned, now attr.Value
 }

@@ -131,6 +131,7 @@ type liveTarget struct {
 	id, path, action, host, timeout string
 	port                            int
 	disabled                        bool
+	headers                         map[string]string
 }
 
 func liveTargetsJSON(targets ...liveTarget) string {
@@ -148,9 +149,17 @@ func liveTargetsJSON(targets ...liveTarget) string {
 		if action == "" {
 			action = "inherit"
 		}
-		options := ""
+		var opts []string
 		if t.timeout != "" {
-			options = `,"options":{"request_timeout":"` + t.timeout + `"}`
+			opts = append(opts, `"request_timeout":"`+t.timeout+`"`)
+		}
+		if t.headers != nil {
+			h, _ := json.Marshal(t.headers)
+			opts = append(opts, `"custom_headers":`+string(h))
+		}
+		options := ""
+		if len(opts) > 0 {
+			options = `,"options":{` + strings.Join(opts, ",") + `}`
 		}
 		out = append(out, `{"target_id":"`+t.id+`","target_type":"peer","port":`+itoa(port)+`,"protocol":"http","enabled":`+
 			strconv.FormatBool(!t.disabled)+`,"access_action":"`+action+`","host":"`+host+`","path":"`+t.path+`"`+options+`}`)
@@ -173,6 +182,7 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 	}
 	withTimeout := func(tg hostTarget, timeout string) hostTarget { tg.requestTimeout = timeout; return tg }
 	disabled := func(tg hostTarget) hostTarget { tg.disabled = true; return tg }
+	withHeaders := func(tg hostTarget, h map[string]string) hostTarget { tg.headers = h; return tg }
 	planOf := func(tgs ...hostTarget) []hostTarget {
 		// An update plans the computed host unknown.
 		out := make([]hostTarget, len(tgs))
@@ -227,13 +237,70 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 			stored:  []hostTarget{at("peer1", "/stay"), disabled(at("peer2", "/gone"))},
 			plan:    []hostTarget{{id: "peer1", targetType: "peer", path: hostOf("/stay"), unknownHost: true, action: "inherit"}},
 			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/stay"}, liveTarget{id: "peer2", path: "/gone", action: "block", disabled: true}),
-			refused: "Reverse proxy service changed after the plan", stalePath: "targets (the access action of a path)",
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[1].access_action",
 		},
 		// The action of each target, not only of the first one on a path.
 		"the second target on a path got an action": {
 			stored:  []hostTarget{disabled(at("peer1", "/p")), at("peer2", "/p")},
 			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/p", disabled: true}, liveTarget{id: "peer2", path: "/p", action: "block"}),
 			refused: "Reverse proxy service changed after the plan", stalePath: "targets[1].access_action",
+		},
+		// Round 3. A left-out action exempts that leaf only: the disabled
+		// member's timeout changed and the PUT would restore it.
+		"a group with left-out actions, a member's timeout changed": {
+			stored: []hostTarget{withTimeout(at("peer1", "/dup"), "2m"), disabled(withTimeout(at("peer1", "/dup"), "1m"))},
+			plan: []hostTarget{
+				{id: "peer1", targetType: "peer", path: hostOf("/dup"), unknownHost: true, unknownAction: true, requestTimeout: "2m"},
+				{id: "peer1", targetType: "peer", path: hostOf("/dup"), unknownHost: true, unknownAction: true, requestTimeout: "1m", disabled: true},
+			},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "2m0s"},
+				liveTarget{id: "peer1", path: "/dup", timeout: "4m0s", disabled: true}),
+			refused: "Reverse proxy service changed after the plan",
+		},
+		// A target the plan removes must hold its prior values: the removal
+		// would discard the action it got meanwhile.
+		"a removed target got an action": {
+			stored:  []hostTarget{at("peer1", "/p"), disabled(at("peer2", "/p"))},
+			plan:    []hostTarget{{id: "peer1", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit"}},
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/p"}, liveTarget{id: "peer2", path: "/p", action: "block", disabled: true}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[1].access_action",
+		},
+		// The plan moves the path from A to B and raises B's timeout; the
+		// server made the switch only. Each target holds its own prior or
+		// planned values.
+		"the serving target switched, its timeout not yet": {
+			stored: []hostTarget{withTimeout(at("peer1", "/p"), "1m"), disabled(withTimeout(at("peer2", "/p"), "2m"))},
+			plan: []hostTarget{
+				{id: "peer1", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit", requestTimeout: "1m", disabled: true},
+				{id: "peer2", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit", requestTimeout: "3m"},
+			},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/p", timeout: "1m0s", disabled: true},
+				liveTarget{id: "peer2", path: "/p", timeout: "2m0s"}),
+		},
+		// Targets sharing an endpoint: each member holds its prior or planned
+		// values, leaf by leaf, not the group as a whole.
+		"a group sharing an endpoint, the plan done in part": {
+			stored: []hostTarget{withTimeout(at("peer1", "/dup"), "2m"), disabled(withTimeout(at("peer1", "/dup"), "5m"))},
+			plan: []hostTarget{
+				{id: "peer1", targetType: "peer", path: hostOf("/dup"), unknownHost: true, action: "inherit", requestTimeout: "3m", pathRewrite: "preserve"},
+				{id: "peer1", targetType: "peer", path: hostOf("/dup"), unknownHost: true, action: "inherit", requestTimeout: "5m", disabled: true},
+			},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"},
+				liveTarget{id: "peer1", path: "/dup", timeout: "5m0s", disabled: true}),
+		},
+		// Each header on its own.
+		"custom headers by key": {
+			stored: []hostTarget{withHeaders(at("peer1", "/a"), map[string]string{"X-A": "a1", "X-B": "b1"})},
+			plan: []hostTarget{{id: "peer1", targetType: "peer", path: hostOf("/a"), unknownHost: true, action: "inherit",
+				headers: map[string]string{"X-A": "a2", "X-B": "b2"}}},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "a2", "X-B": "b1"}}),
+		},
+		// More targets on one endpoint than the guard matches by trying every
+		// order: refused, as no match can be proven.
+		"seven targets sharing an endpoint": {
+			stored:  []hostTarget{withTimeout(at("peer1", "/dup"), "1m"), withTimeout(at("peer1", "/dup"), "2m"), withTimeout(at("peer1", "/dup"), "3m"), withTimeout(at("peer1", "/dup"), "4m"), withTimeout(at("peer1", "/dup"), "5m"), withTimeout(at("peer1", "/dup"), "6m"), withTimeout(at("peer1", "/dup"), "7m")},
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "2m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "4m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "5m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "6m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "7m0s"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets (targets that share an endpoint)",
 		},
 		// Each option leaf holds its prior or its planned value.
 		"options compared one by one": {

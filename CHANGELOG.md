@@ -287,14 +287,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   while an apply is writing is still not detected (#74).
 - `netbird_reverse_proxy_service` follows the same rule: an in-place update stops before writing
   when a setting changed on the server after the plan, checked against the read the update is
-  built from. Targets are compared value by value the way NetBird uses them: each by its
-  endpoint (target, type, protocol, port and path) with every option on its own, targets that
-  share an endpoint as a group of their own; the access action of each target and of each path,
-  also of a path the plan removes; and, for each path, the target that serves it (the last
-  enabled one) with all its values, so a reversed order on one path counts and one across paths
-  does not. Durations compare by length (`2m` and `2m0s`), and the `mode` an older version
-  stored as `""` as HTTP. The host of a `peer`, `host` or `domain` target, which NetBird looks up,
-  `meta` and the auth secrets NetBird does not return are left out (#204).
+  built from. Every value of a target is compared on its own, each option and each custom
+  header too. Targets are matched by their endpoint (target, type, protocol, port and path);
+  targets that share one are matched member by member in whichever order fits; a target the plan
+  removes must still hold its values (its access action passes to a planned target on its path
+  that leaves its own out, as NetBird does); and for each path the target that serves it (the
+  last enabled one) must be the prior or the planned one, so a reversed order on one path counts
+  and one across paths does not. More than six targets on one endpoint stop the update, as no
+  match is proven. Durations compare by length (`2m` and `2m0s`), an option left out as NetBird's
+  default, and the `mode` an older version stored as `""` as HTTP. The host of a `peer`, `host` or
+  `domain` target, which NetBird looks up, `meta` and the auth secrets NetBird does not return
+  are left out (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after
