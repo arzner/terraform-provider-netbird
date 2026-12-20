@@ -477,7 +477,7 @@ func (r *UserInvite) Delete(ctx context.Context, req resource.DeleteRequest, res
 }
 
 func (r *UserInvite) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // intPointer returns the value as the API's *int, nil when null.

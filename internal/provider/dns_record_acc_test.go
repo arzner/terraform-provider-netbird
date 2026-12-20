@@ -44,6 +44,8 @@ func Test_DNSRecord_Create(t *testing.T) {
 				ImportStateIdFunc: testDNSRecordImportStateIdFunc(rNameFull),
 				ImportStateVerify: true,
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 		},
 	})
 }
@@ -89,7 +91,7 @@ func Test_DNSRecord_Update(t *testing.T) {
 				ResourceName:      rNameFull,
 				ImportState:       true,
 				ImportStateVerify: true,
-				ImportStateIdFunc: testDNSRecordImportStateIdFunc(rNameFull),
+				ImportStateIdFunc: testDNSRecordImportStateIdFuncSep(rNameFull, ":"), // deprecated, still taken
 			},
 			{
 				Config: testDNSRecordResource(zoneName, "test.local", rName, "www", "A", "192.168.1.1", 600),
@@ -221,6 +223,12 @@ data "netbird_dns_record" "%s" {
 }
 
 func testDNSRecordImportStateIdFunc(resourceName string) resource.ImportStateIdFunc {
+	return testDNSRecordImportStateIdFuncSep(resourceName, "/")
+}
+
+// testDNSRecordImportStateIdFuncSep joins the zone's and the record's IDs
+// with sep: "/", or the deprecated ":" (#209).
+func testDNSRecordImportStateIdFuncSep(resourceName, sep string) resource.ImportStateIdFunc {
 	return func(s *terraform.State) (string, error) {
 		rs, ok := s.RootModule().Resources[resourceName]
 		if !ok {
@@ -234,6 +242,6 @@ func testDNSRecordImportStateIdFunc(resourceName string) resource.ImportStateIdF
 			return "", fmt.Errorf("zone_id or id is not set")
 		}
 
-		return fmt.Sprintf("%s:%s", zoneId, id), nil
+		return zoneId + sep + id, nil
 	}
 }

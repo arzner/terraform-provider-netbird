@@ -122,22 +122,40 @@ func isNull(state *tfprotov6.DynamicValue, typ tftypes.Type) bool {
 }
 
 func (s *nfcIDServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
-	resp, err := s.ProviderServer.ReadResource(ctx, req)
+	inner := *req
+	inner.CurrentIdentity = nil // the framework knows no identities
+	resp, err := s.ProviderServer.ReadResource(ctx, &inner)
 	if err == nil && resp != nil {
 		if diags := s.check(ctx, "resource", req.TypeName, resp.NewState, false); len(diags) > 0 {
 			// Nothing new reaches the state: it keeps what it held.
 			resp.NewState = req.CurrentState
 			resp.Diagnostics = append(resp.Diagnostics, diags...)
 		}
+		// The identity of what the state holds; for an object the read
+		// dropped, the one it had, or that of the state read (#209).
+		identity := s.identityOf(ctx, req.TypeName, resp.NewState)
+		if identity == nil {
+			identity = req.CurrentIdentity
+		}
+		if identity == nil {
+			identity = s.identityOf(ctx, req.TypeName, req.CurrentState)
+		}
+		resp.NewIdentity = s.emitIdentity(req.TypeName, identity, &resp.Diagnostics)
 	}
 	return resp, err
 }
 
 func (s *nfcIDServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	resp, err := s.ProviderServer.ApplyResourceChange(ctx, req)
+	inner := *req
+	inner.PlannedIdentity = nil // the framework knows no identities
+	resp, err := s.ProviderServer.ApplyResourceChange(ctx, &inner)
 	if err != nil || resp == nil {
 		return resp, err
 	}
+	// The identity of what the state holds, once the state is settled.
+	defer func() {
+		resp.NewIdentity = s.emitIdentity(req.TypeName, s.identityOf(ctx, req.TypeName, resp.NewState), &resp.Diagnostics)
+	}()
 	typ, _ := s.typeOf(ctx, "resource", req.TypeName)
 	// Without a type, a prior state that is there cannot be read; only one
 	// that is absent is known to be a create.
@@ -157,7 +175,7 @@ func (s *nfcIDServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.Ap
 }
 
 func (s *nfcIDServer) ImportResourceState(ctx context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
-	resp, err := s.ProviderServer.ImportResourceState(ctx, req)
+	resp, err := s.importResourceState(ctx, req)
 	if err == nil && resp != nil {
 		var diags []*tfprotov6.Diagnostic
 		for _, imported := range resp.ImportedResources {
@@ -166,6 +184,9 @@ func (s *nfcIDServer) ImportResourceState(ctx context.Context, req *tfprotov6.Im
 		if len(diags) > 0 {
 			resp.ImportedResources = nil
 			resp.Diagnostics = append(resp.Diagnostics, diags...)
+		}
+		for _, imported := range resp.ImportedResources {
+			imported.Identity = s.emitIdentity(imported.TypeName, s.identityOf(ctx, imported.TypeName, imported.State), &resp.Diagnostics)
 		}
 	}
 	return resp, err

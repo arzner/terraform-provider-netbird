@@ -364,5 +364,5 @@ func (r *Route) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 }
 
 func (r *Route) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }

@@ -16,6 +16,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).
+  An `import` block can name the object by its identity instead of an import ID (Terraform and
+  OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID
+  too (`zone_id` of `netbird_dns_record`, `network_id` of `netbird_network_resource` and
+  `netbird_network_router`, `user_id` of `netbird_token`). Import IDs keep working; each
+  resource's documentation shows both forms. Identities go through the check for IDs outside
+  Unicode normal form C like states do.
 - Ephemeral resources `netbird_setup_key` and `netbird_token` (Terraform 1.10+, OpenTofu
   1.11+) create a setup key or a personal access token for one run, without storing it in the
   plan or the state: Open creates it, and Close revokes and deletes the setup key or deletes the
@@ -196,6 +203,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
   key with one NetBird refuses to create.
 
+- Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
+  `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
+  with a warning for one minor release and removed in the next (#209).
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)

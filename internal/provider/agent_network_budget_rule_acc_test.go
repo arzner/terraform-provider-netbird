@@ -145,6 +145,8 @@ data "netbird_agent_network_budget_rule" "by_name" {
 					}),
 				),
 			},
+			// Import by identity (#209).
+			{ResourceName: address, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 			{ResourceName: address, ImportState: true, ImportStateVerify: true},
 			{
 				// budget_limit is left out again: the rule keeps the cap from

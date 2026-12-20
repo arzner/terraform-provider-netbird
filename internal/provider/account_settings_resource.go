@@ -602,8 +602,14 @@ const currentAccountID = "current"
 // dashboard does not show account IDs. "current" needs the token to see
 // exactly one account, so it never guesses between several.
 func (r *AccountSettings) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	if req.ID != currentAccountID {
-		resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	id := req.ID
+	if id == "" && req.Identity != nil {
+		var v types.String
+		resp.Diagnostics.Append(req.Identity.GetAttribute(ctx, path.Root("id"), &v)...)
+		id = v.ValueString()
+	}
+	if id != currentAccountID {
+		importPassthrough(ctx, req, resp)
 		return
 	}
 	accounts, err := r.client.Accounts.List(ctx)
