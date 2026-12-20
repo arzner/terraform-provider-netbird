@@ -274,7 +274,10 @@ func settingsCreateRequest(data *AgentNetworkSettingsModel) api.AgentNetworkSett
 // An empty endpoint on the read is the server's not-bootstrapped signal. In that
 // state only the create endpoint works — the update refuses with not-found — so
 // the two are not interchangeable.
-func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNetworkSettingsModel, diags *diag.Diagnostics) {
+// applySettings writes the settings. An update passes check, which runs on the
+// settings read for the write, so the comparison with the plan and the write
+// use the same read; it reports whether the update must stop.
+func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNetworkSettingsModel, diags *diag.Diagnostics, check func(*api.AgentNetworkSettings) bool) {
 	current, err := r.client.GetSettings(ctx)
 	switch {
 	case err == nil && current.Endpoint != "":
@@ -293,6 +296,9 @@ func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNet
 			return
 		}
 
+		if check != nil && check(current) {
+			return
+		}
 		updated, err := r.client.UpdateSettings(ctx, settingsUpdateRequest(data, current))
 		if err != nil {
 			addAPIError(diags, "Error applying Agent Network Settings", err)
@@ -331,7 +337,7 @@ func (r *AgentNetworkSettings) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	r.applySettings(ctx, &data, &resp.Diagnostics)
+	r.applySettings(ctx, &data, &resp.Diagnostics, nil)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -372,17 +378,15 @@ func (r *AgentNetworkSettings) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "Agent Network settings", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkSettingsModel) (diag.Diagnostics, error) {
-		s, err := r.client.GetSettings(ctx)
-		if err != nil {
-			return nil, err
+	r.applySettings(ctx, &data, &resp.Diagnostics, func(current *api.AgentNetworkSettings) bool {
+		var live AgentNetworkSettingsModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &live)...)
+		if resp.Diagnostics.HasError() {
+			return true
 		}
-		agentNetworkSettingsAPIToTerraform(s, live)
-		return nil, nil
-	}) {
-		return
-	}
-	r.applySettings(ctx, &data, &resp.Diagnostics)
+		agentNetworkSettingsAPIToTerraform(current, &live)
+		return guardChangedAfterPlan(ctx, "Agent Network settings", req, &live, &resp.Diagnostics, changedAfterPlanOptions{})
+	})
 	if resp.Diagnostics.HasError() {
 		return
 	}

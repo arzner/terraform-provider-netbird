@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -730,6 +731,205 @@ func Test_ChangedAfterPlan_AgentNetworkPolicy(t *testing.T) {
 		},
 		outside: func(id string) error {
 			return update(id, func(r *api.AgentNetworkPolicyRequest) { r.Enabled = ptr(false) })
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_NameserverPort compares leaves, not the whole
+// nameserver: the plan changes the IP, and the port changing on the server
+// after the plan stops the apply instead of being written back. With the port
+// in ignore_changes and unchanged since the plan, the planned IP is written.
+func Test_ChangedAfterPlan_NameserverPort(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_nameserver_group." + rName
+	var id string
+	config := func(ip, port, lifecycle string) string {
+		return fmt.Sprintf(`resource "netbird_nameserver_group" %q {
+  name        = %q
+  enabled     = true
+  primary     = true
+  nameservers = [{ ip = %q, ns_type = "udp", port = %s }]
+  groups      = [%q]
+%s}`, rName, rName, ip, port, e2eGroupAllID(), lifecycle)
+	}
+	onServer := func(ip string, port int) error {
+		ns, err := testClient().DNS.GetNameserverGroup(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		if len(ns.Nameservers) != 1 || ns.Nameservers[0].Ip != ip || ns.Nameservers[0].Port != port {
+			return fmt.Errorf("on the server: expected %s:%d, found %+v", ip, port, ns.Nameservers)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config("1.1.1.1", "53", ""), Check: testRecordID(address, &id)},
+			{
+				Config: config("1.0.0.1", "53", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(func() error {
+						ns, err := testClient().DNS.GetNameserverGroup(context.Background(), id)
+						if err != nil {
+							return err
+						}
+						ns.Nameservers[0].Port = 5353
+						_, err = testClient().DNS.UpdateNameserverGroup(context.Background(), id, api.NameserverGroupRequest{
+							Name: ns.Name, Description: ns.Description, Enabled: ns.Enabled, Groups: ns.Groups,
+							Nameservers: ns.Nameservers, Primary: ns.Primary, Domains: ns.Domains,
+							SearchDomainsEnabled: ns.SearchDomainsEnabled,
+						})
+						return err
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`nameservers\[0\]\.port`),
+			},
+			{
+				PreConfig: func() {
+					if err := onServer("1.1.1.1", 5353); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config:           config("1.0.0.1", "54", "  lifecycle {\n    ignore_changes = [nameservers[0].port]\n  }\n"),
+				ConfigPlanChecks: updatesInPlace(address),
+				Check:            func(*terraform.State) error { return onServer("1.0.0.1", 5353) },
+			},
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_PolicyRule: rules are compared like any value. The
+// plan changes the policy's description, the rule is disabled on the server
+// after the plan: the apply stops, and the rule stays disabled.
+func Test_ChangedAfterPlan_PolicyRule(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_policy." + rName
+	var id string
+	config := func(desc string) string {
+		return testPolicyResourceGroups(rName, rName, desc, "accept", "tcp", e2eGroupAllID(), e2eGroupNotAllID(), "443")
+	}
+	ruleEnabled := func() (bool, error) {
+		p, err := testClient().Policies.Get(context.Background(), id)
+		if err != nil {
+			return false, err
+		}
+		return p.Rules[0].Enabled, nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config("first"), Check: testRecordID(address, &id)},
+			{
+				Config: config("second"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(func() error {
+						p, err := testClient().Policies.Get(context.Background(), id)
+						if err != nil {
+							return err
+						}
+						rules := make([]api.PolicyRuleUpdate, 0, len(p.Rules))
+						for _, r := range p.Rules {
+							rules = append(rules, api.PolicyRuleUpdate{
+								Id: r.Id, Name: r.Name, Description: r.Description, Enabled: false,
+								Action: api.PolicyRuleUpdateAction(r.Action), Bidirectional: r.Bidirectional,
+								Protocol: api.PolicyRuleUpdateProtocol(r.Protocol),
+								Ports:    r.Ports, Sources: groupIDs(r.Sources), Destinations: groupIDs(r.Destinations),
+							})
+						}
+						_, err = testClient().Policies.Update(context.Background(), id, api.PolicyCreate{
+							Name: p.Name, Description: p.Description, Enabled: p.Enabled, Rules: rules,
+						})
+						return err
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`rule\[0\]\.enabled`),
+			},
+			{
+				PreConfig: func() {
+					if on, err := ruleEnabled(); err != nil || on {
+						t.Fatalf("the rule was enabled again (%v)", err)
+					}
+				},
+				// The next plan shows the rule enabled again, as configured.
+				Config:           config("second"),
+				ConfigPlanChecks: updatesInPlace(address),
+				Check: func(*terraform.State) error {
+					if on, err := ruleEnabled(); err != nil || !on {
+						return fmt.Errorf("expected the rule enabled as configured (%v)", err)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_NullBaseline: an account setting the server reports as
+// null is a baseline like any value. peer_expose_groups is left out and has
+// no value; an expose group is added on the server after the plan, and the
+// apply stops instead of ending in an inconsistent result after the write.
+func Test_ChangedAfterPlan_NullBaseline(t *testing.T) {
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_account_settings." + rName
+	keys := []string{"peer_expose_groups", "peer_login_expiration"}
+	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, keys); err != nil {
+			t.Errorf("could not restore the account settings: %v", err)
+		}
+	})
+	if err := restoreAccountSettingsRaw(env.AccountID, map[string]json.RawMessage{}, []string{"peer_expose_groups"}); err != nil {
+		t.Fatalf("could not clear the expose groups: %v", err)
+	}
+	config := func(expiration int) string {
+		return fmt.Sprintf("resource \"netbird_account_settings\" %q {\n  peer_login_expiration = %d\n}", rName, expiration)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(86400)},
+			{
+				Config: config(90000),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(func() error {
+						groups, _ := json.Marshal([]string{e2eGroupNotAllID()})
+						return restoreAccountSettingsRaw(env.AccountID, map[string]json.RawMessage{"peer_expose_groups": groups}, []string{"peer_expose_groups"})
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`peer_expose_groups`),
+			},
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_NormalizedDescription: a description in another
+// Unicode normalization form is the same description, and no reason to stop.
+func Test_ChangedAfterPlan_NormalizedDescription(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	config := func(name, desc string) string {
+		return fmt.Sprintf("resource \"netbird_network\" %q {\n  name        = %q\n  description = %q\n}", rName, name, desc)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(rName, "cafe\u0301")},
+			{Config: config(rName+"-b", "caf\u00e9")},
+			{Config: config(rName+"-c", "cafe\u0301")},
 		},
 	})
 }

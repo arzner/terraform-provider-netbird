@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -30,58 +32,47 @@ import (
 // changed. A change made while the apply writes, after this read, is not
 // caught.
 
-// staleAttribute is an attribute that changed on the server after the plan.
+// staleAttribute is a leaf, by its path, that changed on the server after
+// the plan.
 type staleAttribute struct {
-	name       string
-	prior, now attr.Value
-	// show reports whether the values can be shown: not for a sensitive
-	// attribute, and not for collections, whose rendering says little.
-	show bool
+	path string
 }
 
 // changedAfterPlanOptions adjusts the comparison for a resource.
 type changedAfterPlanOptions struct {
-	// skipNullPrior leaves out an attribute whose prior value is null: a
-	// state written before the attribute existed has no baseline for it.
-	skipNullPrior bool
-	// skip names attributes the resource checks itself, with rules of its
-	// own (policy rules).
+	// skip names top-level attributes the resource leaves out of the
+	// comparison.
 	skip []string
 }
 
-// changedAfterPlan lists the settable attributes (and blocks) the plan keeps
-// whose value on the server differs from the state the plan was made from.
-// An attribute the plan changes to its configured value is not listed: the
-// plan shows the new value, and that is what the update writes. A planned
-// value that is not the configured one (ignore_changes keeping part of a
-// list) counts as kept. An unknown planned value is the server's to decide,
-// and a server that already holds the planned value loses nothing to the
-// write. String lists are compared as sets, so an order only the server
-// changed is no change.
+// changedAfterPlan lists the settable leaves the plan keeps whose value on the
+// server differs from the state the plan was made from. It walks each
+// settable top-level attribute and block down to its leaves: objects and maps
+// by member, lists of objects by element, matched by the element's id where
+// it has one (policy rules) and by index otherwise; sets, and lists of
+// primitives, are leaves compared as sets. A leaf the plan changes to its
+// configured value is not listed: the plan shows the new value, and that is
+// what the update writes. A planned value that is not the configured one
+// (ignore_changes) counts as kept. An unknown planned value is the server's
+// to decide, a computed-only leaf is not written, and a server that already
+// holds the planned value loses nothing to the write. A null prior value is a
+// baseline like any other. Strings compare after NFC normalization.
 func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, config tfsdk.Config, live tfsdk.State, opts changedAfterPlanOptions) ([]staleAttribute, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	var stale []staleAttribute
-	type settable struct {
-		name      string
-		sensitive bool
-	}
-	var names []settable
+	var names []string
 	for name, a := range prior.Schema.GetAttributes() {
-		if slices.Contains(opts.skip, name) {
-			continue
-		}
-		if a.IsRequired() || a.IsOptional() {
-			names = append(names, settable{name, a.IsSensitive()})
+		if !slices.Contains(opts.skip, name) && (a.IsRequired() || a.IsOptional()) {
+			names = append(names, name)
 		}
 	}
 	for name := range prior.Schema.GetBlocks() {
 		if !slices.Contains(opts.skip, name) {
-			names = append(names, settable{name: name})
+			names = append(names, name)
 		}
 	}
-	sort.Slice(names, func(i, j int) bool { return names[i].name < names[j].name })
-	for _, n := range names {
-		p := path.Root(n.name)
+	w := leafWalker{ctx: ctx, schema: prior}
+	for _, name := range names {
+		p := path.Root(name)
 		var before, planned, configured, now attr.Value
 		diags.Append(prior.GetAttribute(ctx, p, &before)...)
 		diags.Append(plan.GetAttribute(ctx, p, &planned)...)
@@ -90,29 +81,191 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 		if diags.HasError() {
 			return nil, diags
 		}
-		if isStale(ctx, before, planned, configured, now, opts) {
-			stale = append(stale, staleAttribute{name: n.name, prior: before, now: now, show: !n.sensitive && isScalar(before)})
-		}
+		w.walk(p, before, planned, configured, now)
 	}
-	return stale, diags
+	sort.Slice(w.stale, func(i, j int) bool { return w.stale[i].path < w.stale[j].path })
+	return w.stale, diags
 }
 
-// isStale is the rule for one attribute: the plan keeps it (an unknown
-// planned value is the server's, and a planned value other than the
-// configured one counts as kept), and the server holds neither the prior nor
-// the planned value.
-func isStale(ctx context.Context, before, planned, configured, now attr.Value, opts changedAfterPlanOptions) bool {
-	changedByPlan := !sameValue(ctx, planned, before) && planned.Equal(configured)
-	if planned.IsUnknown() || changedByPlan || before.IsUnknown() || opts.skipNullPrior && before.IsNull() {
+type leafWalker struct {
+	ctx    context.Context
+	schema tfsdk.State
+	stale  []staleAttribute
+}
+
+// walk compares the values at p; a nil value stands for a missing element.
+func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Value) {
+	if planned != nil && planned.IsUnknown() {
+		return
+	}
+	switch v := firstValue(planned, before, now).(type) {
+	case types.Object:
+		for name := range v.AttributeTypes(w.ctx) {
+			w.walk(p.AtName(name), member(before, name), member(planned, name), member(configured, name), member(now, name))
+		}
+		return
+	case types.Map:
+		keys := map[string]bool{}
+		for _, m := range []attr.Value{before, planned, now} {
+			if mv, ok := m.(types.Map); ok {
+				for k := range mv.Elements() {
+					keys[k] = true
+				}
+			}
+		}
+		for k := range keys {
+			w.walk(p.AtMapKey(k), mapElem(before, k), mapElem(planned, k), mapElem(configured, k), mapElem(now, k))
+		}
+		return
+	case types.List:
+		if et, ok := v.ElementType(w.ctx).(types.ObjectType); ok {
+			w.walkObjectList(p, et, before, planned, configured, now)
+			return
+		}
+	}
+	if attribute, d := w.schema.Schema.AttributeAtPath(w.ctx, p); !d.HasError() && !attribute.IsRequired() && !attribute.IsOptional() {
+		return
+	}
+	if isStale(w.ctx, before, planned, configured, now) {
+		w.stale = append(w.stale, staleAttribute{path: p.String()})
+	}
+}
+
+// walkObjectList matches list elements by their id when the element type has
+// one, by index otherwise. A planned element whose id is unknown is the prior
+// element at its index; one beyond the prior elements is new, and is the
+// plan's to write. Elements are reported at their index in the plan,
+// or where they are found.
+func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, planned, configured, now attr.Value) {
+	_, keyed := et.AttrTypes["id"]
+	type slot struct {
+		index                            int
+		before, planned, configured, now attr.Value
+	}
+	var order []string
+	slots := map[string]*slot{}
+	at := func(key string, index int) *slot {
+		s, ok := slots[key]
+		if !ok {
+			s = &slot{index: index}
+			slots[key] = s
+			order = append(order, key)
+		}
+		return s
+	}
+	elements := func(v attr.Value) []attr.Value {
+		if l, ok := v.(types.List); ok {
+			return l.Elements()
+		}
+		return nil
+	}
+	key := func(e attr.Value, i int) (string, bool) {
+		if !keyed {
+			return fmt.Sprint(i), true
+		}
+		id, _ := member(e, "id").(types.String)
+		if id.IsNull() || id.IsUnknown() {
+			return "", false
+		}
+		return "id:" + id.ValueString(), true
+	}
+	configuredElems := elements(configured)
+	beforeElems := elements(before)
+	for i, e := range elements(planned) {
+		k, ok := key(e, i)
+		if !ok && i < len(beforeElems) {
+			// A computed id the plan leaves unknown (the element changes)
+			// is the id of the prior element at its index.
+			k, ok = key(beforeElems[i], i)
+		}
+		if !ok {
+			continue
+		}
+		s := at(k, i)
+		s.planned = e
+		if i < len(configuredElems) {
+			s.configured = configuredElems[i]
+		}
+	}
+	for i, e := range elements(before) {
+		if k, ok := key(e, i); ok {
+			at(k, i).before = e
+		}
+	}
+	for i, e := range elements(now) {
+		if k, ok := key(e, i); ok {
+			at(k, i).now = e
+		}
+	}
+	plannedKnown := planned != nil && !planned.IsNull()
+	for _, k := range order {
+		s := slots[k]
+		configuredElem := s.configured
+		if s.planned == nil && plannedKnown {
+			// Not in the plan: the update drops it.
+			configuredElem = nil
+		}
+		w.walk(p.AtListIndex(s.index), s.before, s.planned, configuredElem, s.now)
+	}
+}
+
+func firstValue(values ...attr.Value) attr.Value {
+	for _, v := range values {
+		if v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func member(v attr.Value, name string) attr.Value {
+	if o, ok := v.(types.Object); ok && !o.IsNull() && !o.IsUnknown() {
+		return o.Attributes()[name]
+	}
+	return nil
+}
+
+func mapElem(v attr.Value, key string) attr.Value {
+	if m, ok := v.(types.Map); ok {
+		return m.Elements()[key]
+	}
+	return nil
+}
+
+// isStale is the rule for one leaf: the plan keeps it (an unknown planned
+// value is the server's, and a planned value other than the configured one
+// counts as kept), and the server holds neither the prior nor the planned
+// value.
+func isStale(ctx context.Context, before, planned, configured, now attr.Value) bool {
+	if planned != nil && planned.IsUnknown() || before != nil && before.IsUnknown() {
+		return false
+	}
+	changedByPlan := !sameValue(ctx, planned, before) && sameValue(ctx, planned, configured)
+	if changedByPlan {
 		return false
 	}
 	return !sameValue(ctx, now, before) && !sameValue(ctx, now, planned)
 }
 
-// sameValue reports whether two values are equal, string lists in any order.
+// sameValue reports whether two values are equal: strings after NFC
+// normalization, floats at float64 precision, string lists in any order, a
+// missing value as null.
 func sameValue(ctx context.Context, a, b attr.Value) bool {
+	if isNullOrMissing(a) || isNullOrMissing(b) {
+		return isNullOrMissing(a) && isNullOrMissing(b)
+	}
 	if a.Equal(b) {
 		return true
+	}
+	// A number Terraform holds exactly (0.00015 from the configuration) is
+	// the float64 the API returns for it: the attribute holds no more.
+	if fa, ok := a.(types.Float64); ok {
+		fb, ok := b.(types.Float64)
+		return ok && !fa.IsUnknown() && !fb.IsUnknown() && fa.ValueFloat64() == fb.ValueFloat64()
+	}
+	if sa, ok := a.(types.String); ok {
+		sb, ok := b.(types.String)
+		return ok && !sa.IsUnknown() && !sb.IsUnknown() && norm.NFC.String(sa.ValueString()) == norm.NFC.String(sb.ValueString())
 	}
 	la, okA := a.(types.List)
 	lb, okB := b.(types.List)
@@ -122,39 +275,18 @@ func sameValue(ctx context.Context, a, b attr.Value) bool {
 	return sameStringSet(ctx, la, lb)
 }
 
-func isScalar(v attr.Value) bool {
-	switch v.(type) {
-	case types.String, types.Bool, types.Int64, types.Int32, types.Float64, types.Number:
-		return true
-	}
-	return false
+func isNullOrMissing(v attr.Value) bool {
+	return v == nil || v.IsNull()
 }
 
-// shortValue renders a scalar for a diagnostic, cut to a readable length.
-func shortValue(v attr.Value) string {
-	s := v.String()
-	if len(s) > 80 {
-		s = s[:77] + "..."
-	}
-	return s
-}
-
-// changedAfterPlanDetail explains the stale attributes; values are shown only
-// where they can be (staleAttribute.show).
+// changedAfterPlanDetail explains the stale leaves by their paths. Values are
+// never shown: a configuration can mark any value sensitive with sensitive().
 func changedAfterPlanDetail(noun string, stale []staleAttribute) string {
 	lines := make([]string, 0, len(stale))
 	for _, s := range stale {
-		lines = append(lines, changedAfterPlanLine(s))
+		lines = append(lines, "- "+s.path)
 	}
 	return changedAfterPlanText(noun, lines)
-}
-
-// changedAfterPlanLine renders one stale attribute.
-func changedAfterPlanLine(s staleAttribute) string {
-	if !s.show {
-		return "- " + s.name
-	}
-	return fmt.Sprintf("- %s: %s when planned, now %s", s.name, shortValue(s.prior), shortValue(s.now))
 }
 
 // changedAfterPlanText is the detail of the error for the rendered lines;
@@ -187,13 +319,13 @@ func guardChangedAfterPlan(ctx context.Context, noun string, req resource.Update
 	return true
 }
 
-// staleNames lists the names of stale attributes, for tests.
+// staleNames lists the paths of stale leaves.
 func staleNames(stale []staleAttribute) []string {
 	names := make([]string, 0, len(stale))
 	for _, s := range stale {
-		names = append(names, s.name)
+		names = append(names, s.path)
 	}
-	return slices.Clip(names)
+	return names
 }
 
 // changedAfterPlanSummary is the summary of the error: "Peer changed after the

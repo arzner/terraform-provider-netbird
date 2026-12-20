@@ -1086,14 +1086,15 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 			addAPIError(&resp.Diagnostics, "Error reading Policy", getErr)
 			return
 		}
-		// The rules are checked by checkStoredRuleValues, which knows which
-		// of their values an update sends as the server has them.
+		// The rules are compared by rule ID. An authorized_groups map the
+		// plan leaves unknown on a netbird-ssh rule is the server's, and
+		// keepLiveAuthorizedGroups sends it as the server has it.
 		liveModel := prior
 		resp.Diagnostics.Append(policyAPIToTerraform(ctx, live, &liveModel)...)
-		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "policy", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{skip: []string{"rule"}}) {
+		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "policy", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
 			return
 		}
-		resp.Diagnostics.Append(checkStoredRuleValues(ctx, data, prior, live)...)
+		resp.Diagnostics.Append(checkDroppedAuthorizedGroups(data, prior, liveModel)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -1189,58 +1190,27 @@ func liveRuleByID(live *api.Policy, id types.String) *api.PolicyRule {
 	return nil
 }
 
-// checkedRuleValues are the rule attributes an update rewrites in full, also
-// where the configuration does not set them: kept from the state by a plan
-// modifier or by ignore_changes.
-var checkedRuleValues = []string{"sources", "source_resource", "destinations", "destination_resource", "authorized_groups"}
-
-// checkStoredRuleValues stops an update that would overwrite a change made
-// on the server after the plan: the live rule, found by the stored rule ID and
-// mapped as Read maps it, must still hold the stored value of each checked
-// attribute, whether or not the plan changes it. An authorized_groups map the
-// plan leaves unknown on a netbird-ssh rule is sent as the server has it, so
-// it is not checked.
-func checkStoredRuleValues(ctx context.Context, plan, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+// checkDroppedAuthorizedGroups is the one special case of authorized_groups:
+// a map the plan leaves unknown is the server's, which the guard does not
+// compare, but on a rule the update sends with another protocol than
+// netbird-ssh the request drops it. A map the server holds that differs from
+// the stored one would then be lost without the plan having shown it, so the
+// update stops. live is the policy as Read maps it from the prior state.
+func checkDroppedAuthorizedGroups(plan, prior, live PolicyModel) diag.Diagnostics {
 	var diags diag.Diagnostics
-	if plan.Rules.IsNull() || plan.Rules.IsUnknown() || prior.Rules.IsNull() || prior.Rules.IsUnknown() {
-		return diags
-	}
-	n := min(len(plan.Rules.Elements()), len(prior.Rules.Elements()))
+	n := min(len(plan.Rules.Elements()), len(prior.Rules.Elements()), len(live.Rules.Elements()))
 	for i := range n {
-		priorRule := listElementObject(prior.Rules, i)
-		at := path.Root("rule").AtListIndex(i)
-		id := objectStringAttr(priorRule, "id")
-		liveRule := liveRuleByID(live, id)
-		if liveRule == nil {
-			diags.AddAttributeError(at, "Policy rule changed after the plan",
-				fmt.Sprintf("The server has no rule with the stored ID %s, so this plan was made from a rule the server no longer has. Nothing was changed. Run plan again.", id))
+		planned := listElementObject(plan.Rules, i).Attributes()
+		groups, _ := planned["authorized_groups"].(types.Map)
+		protocol, _ := planned["protocol"].(types.String)
+		if !groups.IsUnknown() || protocol.ValueString() == string(api.PolicyRuleProtocolNetbirdSsh) {
 			continue
 		}
-		mapped := PolicyModel{
-			Description:         prior.Description,
-			SourcePostureChecks: prior.SourcePostureChecks,
-			Rules:               types.ListValueMust(priorRule.Type(ctx), []attr.Value{priorRule}),
-		}
-		d := policyAPIToTerraform(ctx, &api.Policy{Id: live.Id, Rules: []api.PolicyRule{*liveRule}}, &mapped)
-		diags.Append(d...)
-		if d.HasError() {
-			continue
-		}
-		liveAttrs := listElementObject(mapped.Rules, 0).Attributes()
-		plannedAttrs := listElementObject(plan.Rules, i).Attributes()
-		for _, name := range checkedRuleValues {
-			// A map the plan leaves unknown on a rule sent as netbird-ssh is
-			// not written from the plan: keepLiveAuthorizedGroups sends the
-			// live one. For any other protocol the request drops the map.
-			protocol, _ := plannedAttrs["protocol"].(types.String)
-			if v, ok := plannedAttrs[name].(types.Map); ok && v.IsUnknown() &&
-				protocol.ValueString() == string(api.PolicyRuleProtocolNetbirdSsh) {
-				continue
-			}
-			if !liveAttrs[name].Equal(priorRule.Attributes()[name]) {
-				diags.AddAttributeError(at.AtName(name), "Policy rule changed after the plan",
-					fmt.Sprintf("The rule's %s changed on the server after this plan was made, and applying the plan would overwrite that change. Nothing was changed. Run plan again.", name))
-			}
+		before := listElementObject(prior.Rules, i).Attributes()["authorized_groups"]
+		now := listElementObject(live.Rules, i).Attributes()["authorized_groups"]
+		if !sameValue(context.Background(), before, now) {
+			diags.AddAttributeError(path.Root("rule").AtListIndex(i).AtName("authorized_groups"), "Policy rule changed after the plan",
+				"The rule's authorized_groups changed on the server after this plan was made, and the update, which sends the rule with another protocol than netbird-ssh, would drop it. Nothing was changed. Run plan again.")
 		}
 	}
 	return diags
@@ -1267,8 +1237,9 @@ func keepLiveAuthorizedGroups(ssh []int, rules []api.PolicyRuleUpdate, plan, pri
 		if liveRule.AuthorizedGroups != nil && len(*liveRule.AuthorizedGroups) > 0 {
 			liveGroups = *liveRule.AuthorizedGroups
 		}
-		// checkStoredRuleValues has stopped an update whose live map is no
-		// longer the stored one, so a planned map is sent as planned.
+		// The changed-after-plan guard has stopped an update whose live map
+		// the plan keeps but the server changed, so a planned map is sent as
+		// planned.
 		planned, _ := listElementObject(plan.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if !planned.IsUnknown() {
 			continue

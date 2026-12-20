@@ -167,7 +167,7 @@ func Test_peerChangedSincePlan(t *testing.T) {
 				t.Fatalf("expected %v, found %v", tc.want, got)
 			}
 			for i, w := range tc.want {
-				if !strings.HasPrefix(got[i], "- "+w+":") {
+				if got[i] != "- "+w {
 					t.Errorf("expected %s at %d, found %q", w, i, got[i])
 				}
 			}
@@ -626,7 +626,7 @@ func Test_peerRetargetKeepsPrior(t *testing.T) {
 				t.Fatalf("expected %v, found %v", tc.want, got)
 			}
 			for i, w := range tc.want {
-				if !strings.HasPrefix(got[i], "- "+w+":") {
+				if got[i] != "- "+w {
 					t.Errorf("expected %s at %d, found %q", w, i, got[i])
 				}
 			}
@@ -819,9 +819,11 @@ func Test_applyPeer_ipv4(t *testing.T) {
 // Test_peerIPv4Guards: the stale-plan check and the check for a new id cover
 // the IPv4 address like the other configurable attributes.
 func Test_peerIPv4Guards(t *testing.T) {
-	prior := PeerModel{Name: types.StringValue("a"), Ip: types.StringValue("100.64.0.7"), Ipv6: types.StringNull()}
+	prior := PeerModel{Name: types.StringValue("a"), Ip: types.StringValue("100.64.0.7"), Ipv6: types.StringNull(),
+		SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
+		InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: types.BoolValue(false)}
 	live := &api.Peer{Name: "a", Ip: "100.64.0.8"}
-	if got := peerChangedSincePlan(prior, prior, live); len(got) != 1 || !strings.HasPrefix(got[0], "- ip:") {
+	if got := peerChangedSincePlan(prior, prior, live); len(got) != 1 || got[0] != "- ip" {
 		t.Errorf("moved outside Terraform after the plan: expected ip, found %v", got)
 	}
 	// After a new id, ignore_changes keeps the previous peer's address.
@@ -830,7 +832,7 @@ func Test_peerIPv4Guards(t *testing.T) {
 		ApprovalRequired: types.BoolUnknown()})
 	config := PeerModel{Name: types.StringNull(), Ip: types.StringNull(), Ipv6: types.StringNull(), SshEnabled: types.BoolNull(),
 		LoginExpirationEnabled: types.BoolNull(), InactivityExpirationEnabled: types.BoolNull(), ApprovalRequired: types.BoolNull()}
-	if got := peerRetargetKeepsPrior(plan, config, live); len(got) != 1 || !strings.HasPrefix(got[0], "- ip:") {
+	if got := peerRetargetKeepsPrior(plan, config, live); len(got) != 1 || got[0] != "- ip" {
 		t.Errorf("a new id with the previous peer's address: expected ip, found %v", got)
 	}
 }

@@ -4,6 +4,8 @@ package provider
 
 import (
 	"context"
+	"math/big"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -77,9 +79,6 @@ func Test_changedAfterPlan(t *testing.T) {
 		"string list changed on the server":   {live: func(m *testStaleModel) { m.Tags = tags("x", "z") }, want: []string{"tags"}},
 		"computed only":                       {live: func(m *testStaleModel) { m.Count = types.Int64Value(2) }},
 		"sensitive":                           {live: func(m *testStaleModel) { m.Secret = types.StringValue("other") }, want: []string{"secret"}},
-		"null prior, skipped": {
-			plan: func(m *testStaleModel) { m.Description = types.StringNull() }, config: func(m *testStaleModel) { m.Description = types.StringNull() },
-			live: func(m *testStaleModel) { m.Description = types.StringValue("e") }, opts: changedAfterPlanOptions{skipNullPrior: true}},
 		"checked by the resource": {
 			live: func(m *testStaleModel) { m.OwnRules = types.StringValue("q") }, opts: changedAfterPlanOptions{skip: []string{"own_rules"}}},
 		"several, sorted": {
@@ -87,9 +86,6 @@ func Test_changedAfterPlan(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			prior, plan, config, live := testStaleBase(), testStaleBase(), testStaleBase(), testStaleBase()
-			if name == "null prior, skipped" {
-				prior.Description = types.StringNull()
-			}
 			for _, f := range []struct {
 				fn func(*testStaleModel)
 				m  *testStaleModel
@@ -120,4 +116,206 @@ func testStaleState(t *testing.T, m testStaleModel) tfsdk.State {
 		t.Fatal(d)
 	}
 	return s
+}
+
+// testLeafSchema has a list of objects keyed by a computed id (as policy
+// rules), one without an id (as nameservers), a string list and a description.
+var testLeafSchema = schema.Schema{Attributes: map[string]schema.Attribute{
+	"description": schema.StringAttribute{Optional: true, Computed: true},
+	"groups":      schema.ListAttribute{Optional: true, ElementType: types.StringType},
+	"servers": schema.ListNestedAttribute{Optional: true, NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+		"ip":   schema.StringAttribute{Required: true},
+		"port": schema.Int64Attribute{Optional: true, Computed: true},
+	}}},
+	"rules": schema.ListNestedAttribute{Optional: true, NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+		"id":      schema.StringAttribute{Computed: true},
+		"name":    schema.StringAttribute{Required: true},
+		"enabled": schema.BoolAttribute{Optional: true, Computed: true},
+		"hits":    schema.Int64Attribute{Computed: true},
+	}}},
+}}
+
+var (
+	testServerType = types.ObjectType{AttrTypes: map[string]attr.Type{"ip": types.StringType, "port": types.Int64Type}}
+	testRuleType   = types.ObjectType{AttrTypes: map[string]attr.Type{"id": types.StringType, "name": types.StringType, "enabled": types.BoolType, "hits": types.Int64Type}}
+)
+
+type testLeafModel struct {
+	Description types.String `tfsdk:"description"`
+	Groups      types.List   `tfsdk:"groups"`
+	Servers     types.List   `tfsdk:"servers"`
+	Rules       types.List   `tfsdk:"rules"`
+}
+
+func testServers(port int64, ip string) types.List {
+	return types.ListValueMust(testServerType, []attr.Value{types.ObjectValueMust(testServerType.AttrTypes,
+		map[string]attr.Value{"ip": types.StringValue(ip), "port": types.Int64Value(port)})})
+}
+
+// testRules builds rules from id:name:enabled:hits.
+func testRules(rules ...[4]string) types.List {
+	elems := make([]attr.Value, 0, len(rules))
+	for _, r := range rules {
+		id := types.StringValue(r[0])
+		if r[0] == "?" {
+			id = types.StringUnknown()
+		}
+		hits, _ := strconv.ParseInt(r[3], 10, 64)
+		elems = append(elems, types.ObjectValueMust(testRuleType.AttrTypes, map[string]attr.Value{
+			"id": id, "name": types.StringValue(r[1]), "enabled": types.BoolValue(r[2] == "true"), "hits": types.Int64Value(hits)}))
+	}
+	return types.ListValueMust(testRuleType, elems)
+}
+
+func testLeafBase() testLeafModel {
+	return testLeafModel{
+		Description: types.StringValue("d"),
+		Groups:      types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1")}),
+		Servers:     testServers(53, "1.1.1.1"),
+		Rules:       testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r2", "two", "true", "1"}),
+	}
+}
+
+func testLeafState(t *testing.T, m testLeafModel) tfsdk.State {
+	t.Helper()
+	s := tfsdk.State{Schema: testLeafSchema, Raw: tftypes.NewValue(testLeafSchema.Type().TerraformType(context.Background()), nil)}
+	if d := s.Set(context.Background(), m); d.HasError() {
+		t.Fatal(d)
+	}
+	return s
+}
+
+// Test_changedAfterPlan_leaves: the guard compares leaves, not whole nested
+// values; strings after NFC normalization; rules by their id; a null prior is
+// a baseline like any value; computed-only leaves never count.
+func Test_changedAfterPlan_leaves(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		prior, plan, config, live func(*testLeafModel)
+		want                      []string
+	}{
+		// Only the IP is planned; the port changed after the plan and would
+		// be written back.
+		"nested leaf changed, sibling planned": {
+			plan:   func(m *testLeafModel) { m.Servers = testServers(53, "2.2.2.2") },
+			config: func(m *testLeafModel) { m.Servers = testServers(53, "2.2.2.2") },
+			live:   func(m *testLeafModel) { m.Servers = testServers(5353, "1.1.1.1") },
+			want:   []string{"servers[0].port"}},
+		// ignore_changes keeps the port (the configuration says 54) and it
+		// did not change: the planned IP is no reason to stop.
+		"ignored leaf unchanged, sibling planned": {
+			plan:   func(m *testLeafModel) { m.Servers = testServers(53, "2.2.2.2") },
+			config: func(m *testLeafModel) { m.Servers = testServers(54, "2.2.2.2") }},
+		"description, other normalization form": {
+			prior:  func(m *testLeafModel) { m.Description = types.StringValue("cafe\u0301") },
+			plan:   func(m *testLeafModel) { m.Description = types.StringValue("cafe\u0301") },
+			config: func(m *testLeafModel) { m.Description = types.StringValue("caf\u00e9") },
+			live:   func(m *testLeafModel) { m.Description = types.StringValue("caf\u00e9") }},
+		"rule disabled after the plan, another rule renamed by it": {
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r2", "renamed", "true", "1"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "one", "true", "0"}, [4]string{"", "renamed", "true", "0"})
+			},
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "false", "1"}, [4]string{"r2", "two", "true", "1"})
+			},
+			want: []string{"rules[0].enabled"}},
+		// The plan changes the rule, so its computed id is unknown there.
+		"rule changed by the plan and disabled after it": {
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"?", "renamed", "true", "1"}, [4]string{"r2", "two", "true", "1"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "renamed", "true", "0"}, [4]string{"", "two", "true", "0"})
+			},
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "false", "1"}, [4]string{"r2", "two", "true", "1"})
+			},
+			want: []string{"rules[0].enabled"}},
+		"rules listed in another order by the server": {
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r2", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})
+			}},
+		"rule deleted after the plan": {
+			live: func(m *testLeafModel) { m.Rules = testRules([4]string{"r1", "one", "true", "1"}) },
+			want: []string{"rules[1].enabled", "rules[1].name"}},
+		"new rule planned": {
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r2", "two", "true", "1"}, [4]string{"?", "three", "true", "0"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "one", "true", "0"}, [4]string{"", "two", "true", "0"}, [4]string{"", "three", "true", "0"})
+			}},
+		"computed-only leaf": {
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "one", "true", "9"}, [4]string{"r2", "two", "true", "9"})
+			}},
+		"null prior is a baseline": {
+			prior:  func(m *testLeafModel) { m.Groups = types.ListNull(types.StringType) },
+			plan:   func(m *testLeafModel) { m.Groups = types.ListNull(types.StringType) },
+			config: func(m *testLeafModel) { m.Groups = types.ListNull(types.StringType) },
+			live: func(m *testLeafModel) {
+				m.Groups = types.ListValueMust(types.StringType, []attr.Value{types.StringValue("x")})
+			},
+			want: []string{"groups"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior, plan, config, live := testLeafBase(), testLeafBase(), testLeafBase(), testLeafBase()
+			for _, f := range []struct {
+				fn func(*testLeafModel)
+				m  *testLeafModel
+			}{{tc.prior, &prior}, {tc.plan, &plan}, {tc.config, &config}, {tc.live, &live}} {
+				if f.fn != nil {
+					f.fn(f.m)
+				}
+			}
+			if tc.prior != nil && tc.live == nil {
+				live = prior
+			}
+			stale, diags := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, plan)),
+				tfsdk.Config(testLeafState(t, config)), testLeafState(t, live), changedAfterPlanOptions{})
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := strings.Join(staleNames(stale), ","); got != strings.Join(tc.want, ",") {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_changedAfterPlanDetail_noValues: the message names paths only, also
+// for a value the configuration marks sensitive with sensitive().
+func Test_changedAfterPlanDetail_noValues(t *testing.T) {
+	ctx := context.Background()
+	prior, live := testLeafBase(), testLeafBase()
+	live.Description = types.StringValue("literal-from-sensitive")
+	stale, _ := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, prior)),
+		tfsdk.Config(testLeafState(t, prior)), testLeafState(t, live), changedAfterPlanOptions{})
+	detail := changedAfterPlanDetail("thing", stale)
+	if strings.Contains(detail, "literal-from-sensitive") || strings.Contains(detail, `"d"`) || !strings.Contains(detail, "- description") {
+		t.Errorf("expected the path only, found %s", detail)
+	}
+}
+
+// Test_sameValue_float: a number Terraform holds exactly (0.00015 from the
+// configuration) is the float64 the API returns for it.
+func Test_sameValue_float(t *testing.T) {
+	ctx := context.Background()
+	exact, _, err := big.ParseFloat("0.00015", 10, 512, big.ToNearestEven)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromConfig := types.Float64Value(0)
+	if v, d := types.Float64Type.ValueFromTerraform(ctx, tftypes.NewValue(tftypes.Number, exact)); d == nil {
+		fromConfig, _ = v.(types.Float64)
+	}
+	if !sameValue(ctx, fromConfig, types.Float64Value(0.00015)) {
+		t.Errorf("expected %v and 0.00015 the same", fromConfig)
+	}
+	if sameValue(ctx, fromConfig, types.Float64Value(0.00016)) {
+		t.Error("expected 0.00015 and 0.00016 to differ")
+	}
 }

@@ -188,9 +188,8 @@ func (e *settingsChangedError) Error() string {
 // raised to strict; keeping the server's would end the apply with a result
 // that contradicts the plan, after the other settings were written. A setting
 // the plan changes to its configured value is written as the plan shows,
-// whatever the server holds. A setting the prior state does not hold (a state
-// from before the attribute existed, a server that did not report it) has no
-// baseline and is not checked.
+// whatever the server holds. A null prior value is a baseline like any other:
+// the refreshed state holds what the server reported.
 func settingsChangedSincePlan(ctx context.Context, base settingsBaseline, live *api.Account) ([]string, error) {
 	var sch resource.SchemaResponse
 	(&AccountSettings{}).Schema(ctx, resource.SchemaRequest{}, &sch)
@@ -209,7 +208,7 @@ func settingsChangedSincePlan(ctx context.Context, base settingsBaseline, live *
 	if diags.HasError() {
 		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}
-	stale, diags := changedAfterPlan(ctx, prior, plan, config, liveState, changedAfterPlanOptions{skipNullPrior: true})
+	stale, diags := changedAfterPlan(ctx, prior, plan, config, liveState, changedAfterPlanOptions{})
 	if diags.HasError() {
 		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}

@@ -474,12 +474,27 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 				accounts = stubAccountsWithMode(t, tc.live)
 			}
 			srv, put := settingsServer(t, accounts)
-			plan, config := pqMlkemPlan(tc.planned), pqMlkemPlan(tc.configured)
-			// The plan was made from the stub's account (86400) and changes
-			// peer_login_expiration to 3600, so the update has a change to
-			// send whatever the mode does.
+			// The plan was made from the stub's account, as a refresh maps it,
+			// with the prior mode; it keeps every setting the configuration
+			// leaves out, and changes peer_login_expiration from 86400 to 3600,
+			// so the update has a change to send whatever the mode does.
+			var stub []api.Account
+			if err := json.Unmarshal([]byte(stubAccountsWithMode(t, "off")), &stub); err != nil {
+				t.Fatal(err)
+			}
 			prior := pqMlkemPlan(tc.prior)
-			prior.PeerLoginExpiration = types.Int32Value(86400)
+			if d := accountAPIToTerraform(context.Background(), &stub[0], &prior); d.HasError() {
+				t.Fatal(d)
+			}
+			prior.PqMlkemMode = tc.prior
+			plan, config := prior, pqMlkemPlan(tc.configured)
+			plan.PeerLoginExpiration = types.Int32Value(3600)
+			plan.PqMlkemMode = tc.planned
+			if tc.prior.IsNull() && tc.configured.IsNull() {
+				// UseNonNullStateForUnknown leaves a mode with no prior value
+				// unknown.
+				plan.PqMlkemMode = types.StringUnknown()
+			}
 			base := &settingsBaseline{prior: prior, planned: plan, config: config}
 			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", nullUnconfigured(plan, config), base)
 			if tc.stops || tc.wantErr != "" {

@@ -488,22 +488,20 @@ func (r *Peer) ImportState(ctx context.Context, req resource.ImportStateRequest,
 func peerChangedSincePlan(prior, plan PeerModel, live *api.Peer) []string {
 	var changed []string
 	ctx := context.Background()
-	check := func(name string, prior, plan, live attr.Value, opts changedAfterPlanOptions) {
+	check := func(name string, prior, plan, live attr.Value) {
 		// The configured value is the planned one: the plan of a peer
 		// keeps no value through ignore_changes that differs from it.
-		if isStale(ctx, prior, plan, plan, live, opts) {
-			changed = append(changed, changedAfterPlanLine(staleAttribute{name: name, prior: prior, now: live, show: true}))
+		if isStale(ctx, prior, plan, plan, live) {
+			changed = append(changed, "- "+name)
 		}
 	}
-	// A boolean the prior state does not hold has no baseline.
-	boolean := changedAfterPlanOptions{skipNullPrior: true}
-	check("name", prior.Name, plan.Name, types.StringValue(live.Name), changedAfterPlanOptions{})
-	check("ip", prior.Ip, plan.Ip, types.StringValue(live.Ip), changedAfterPlanOptions{})
-	check("ipv6", prior.Ipv6, plan.Ipv6, types.StringPointerValue(live.Ipv6), changedAfterPlanOptions{})
-	check("ssh_enabled", prior.SshEnabled, plan.SshEnabled, types.BoolValue(live.SshEnabled), boolean)
-	check("login_expiration_enabled", prior.LoginExpirationEnabled, plan.LoginExpirationEnabled, types.BoolValue(live.LoginExpirationEnabled), boolean)
-	check("inactivity_expiration_enabled", prior.InactivityExpirationEnabled, plan.InactivityExpirationEnabled, types.BoolValue(live.InactivityExpirationEnabled), boolean)
-	check("approval_required", prior.ApprovalRequired, plan.ApprovalRequired, types.BoolValue(live.ApprovalRequired), boolean)
+	check("name", prior.Name, plan.Name, types.StringValue(live.Name))
+	check("ip", prior.Ip, plan.Ip, types.StringValue(live.Ip))
+	check("ipv6", prior.Ipv6, plan.Ipv6, types.StringPointerValue(live.Ipv6))
+	check("ssh_enabled", prior.SshEnabled, plan.SshEnabled, types.BoolValue(live.SshEnabled))
+	check("login_expiration_enabled", prior.LoginExpirationEnabled, plan.LoginExpirationEnabled, types.BoolValue(live.LoginExpirationEnabled))
+	check("inactivity_expiration_enabled", prior.InactivityExpirationEnabled, plan.InactivityExpirationEnabled, types.BoolValue(live.InactivityExpirationEnabled))
+	check("approval_required", prior.ApprovalRequired, plan.ApprovalRequired, types.BoolValue(live.ApprovalRequired))
 	return changed
 }
 
@@ -522,7 +520,7 @@ func peerRetargetKeepsPrior(plan, config PeerModel, live *api.Peer) []string {
 			expected = configured
 		}
 		if !planned.IsUnknown() && !expected.IsUnknown() && !planned.Equal(expected) {
-			kept = append(kept, fmt.Sprintf("- %s: planned %s, expected %s", name, planned, expected))
+			kept = append(kept, "- "+name)
 		}
 	}
 	check("name", plan.Name, config.Name, types.StringValue(live.Name))

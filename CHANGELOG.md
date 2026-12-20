@@ -135,15 +135,20 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   with "Provider produced inconsistent result after apply" after writing: it reads the object
   first and stops, writing nothing, when a setting the plan keeps (shows unchanged, or plans from
   the state because the configuration leaves it out) changed since the plan ("... changed after
-  the plan"; run plan again). A setting the plan changes is written as planned. This covers
-  `netbird_account_settings` (all settings, not only `pq_mlkem_mode`), the
-  `netbird_agent_network_*` resources, `netbird_dns_record`, `netbird_dns_settings`,
-  `netbird_dns_zone`, `netbird_group`, `netbird_identity_provider`, `netbird_nameserver_group`,
-  `netbird_network`, `netbird_network_router`, `netbird_policy` (its top-level settings; its rules
-  had a check of their own), `netbird_posture_check`, `netbird_route`, `netbird_scim` and
-  `netbird_setup_key`, next to the existing checks of `netbird_peer`, `netbird_user` and
-  `netbird_network_resource`; such an update makes one more read. The NetBird API has no
-  conditional updates, so a change made while an apply is writing is still not detected (#74).
+  the plan"; run plan again). A setting the plan changes is written as planned. Nested values
+  are compared value by value (a nameserver's port, a policy rule's `enabled`), rules by their ID,
+  strings after Unicode normalization, and a null value is a baseline like any other; the error
+  names the changed paths, never their values. This covers `netbird_account_settings` (all
+  settings, not only `pq_mlkem_mode`), the `netbird_agent_network_*` resources,
+  `netbird_dns_record`, `netbird_dns_settings`, `netbird_dns_zone`, `netbird_group`,
+  `netbird_identity_provider`, `netbird_nameserver_group`, `netbird_network`,
+  `netbird_network_router`, `netbird_policy` (its rules included), `netbird_posture_check`,
+  `netbird_route`, `netbird_scim` and `netbird_setup_key`, next to the existing checks of
+  `netbird_peer`, `netbird_user` and `netbird_network_resource`; such an update makes one more
+  read where it did not read the object before. A `netbird_policy` rule change the plan makes is
+  now written as planned also when the server changed that value meanwhile, as everywhere else.
+  The NetBird API has no conditional updates, so a change made while an apply is writing is still
+  not detected (#74).
 - An ID that is empty or blank is no longer sent in a request path. Interpolated into a path such
   as `/api/networks//resources`, it let NetBird's router redirect the request to another endpoint,
   an account-wide list say, whose answer the provider then read as the object's. The API client
