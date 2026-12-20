@@ -72,9 +72,6 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			pin.Pin = secret
 		}
 	}
-	if req.Auth.HeaderAuths == nil {
-		return diags
-	}
 	var configured, planned, stored []ReverseProxyHeaderAuthModel
 	diags.Append(headerAuthModels(ctx, config, &configured)...)
 	diags.Append(headerAuthModels(ctx, plan, &planned)...)
@@ -84,21 +81,29 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 	if diags.HasError() {
 		return diags
 	}
+	// The two shapes an update's header auths may have: the plan follows
+	// the configuration, or keeps the state's list unchanged (unchanged in
+	// the configuration, or auth.header_auths ignored as a whole). Partial
+	// ignore_changes inside the list mixes the state's leaves with the
+	// configuration's by position, so write-only values and versions cannot
+	// be matched to the plan.
+	followsConfig := headersFollowConfig(configured, planned)
+	if !create && !followsConfig && !objectListAttr(plan, "header_auths").Equal(objectListAttr(prior, "header_auths")) {
+		diags.AddAttributeError(auth.AtName("header_auths"), "Header auths partly ignored",
+			"ignore_changes on individual header_auths fields is not supported; ignore auth.header_auths as a whole or not at all. "+
+				"The plan's header auths are neither the configuration's nor the state's, so their write-only values and versions "+
+				"cannot be matched. Nothing was changed.")
+		return diags
+	}
+	if req.Auth.HeaderAuths == nil {
+		return diags
+	}
 	headers := *req.Auth.HeaderAuths
 	if len(headers) != len(planned) {
 		return diags
 	}
 	if d := headerRepeatProblems(planned, "the plan"); d.HasError() {
 		diags.Append(d...)
-		return diags
-	}
-	aligned := headersAligned(configured, planned)
-	if !aligned && headersWriteOnly(configured) {
-		diags.AddAttributeError(auth.AtName("header_auths"), "Header auth order",
-			"The plan's header auths do not have the names of the configuration's at the same positions: ignore_changes on their header "+
-				"names (or on an attribute above them) keeps the state's names while the configuration reordered, renamed, added or removed "+
-				"header auths. The plan holds each value_wo_version by position, so the write-only values cannot be matched to the plan. "+
-				"Remove the header names from ignore_changes, or keep the configuration's header auths in the state's order. Nothing was changed.")
 		return diags
 	}
 	liveRepeated := map[string]bool{}
@@ -115,13 +120,19 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		h := &headers[i]
 		p := planned[i]
 		at := auth.AtName("header_auths").AtListIndex(i)
+		// The configuration's write-only value of this element, when the
+		// plan follows the configuration; a list kept from the state takes
+		// nothing from it.
 		wo := types.StringNull()
-		if aligned {
+		if followsConfig {
 			wo = configured[i].ValueWo
 		}
 		hasWo := !wo.IsNull() && !wo.IsUnknown()
 		if storedSecret(p.Value) {
-			if hasWo {
+			// A stored value the plan keeps while the configuration's
+			// element at this index sets value_wo (the list ignored as a
+			// whole): it would stay in the state.
+			if i < len(configured) && !configured[i].ValueWo.IsNull() {
 				diags.AddAttributeError(at.AtName("value"), "Stored secret kept",
 					fmt.Sprintf("The configuration sets value_wo for auth.header_auths[%d], but the plan keeps its stored value, which ignore_changes on "+
 						"auth.header_auths or an attribute above it does. The stored value would stay in the state. Remove it from ignore_changes. "+
@@ -133,8 +144,7 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			continue
 		}
 		before, inState := headerByName(stored, p.Header)
-		rotate := !inState || !p.ValueWoVersion.Equal(before.ValueWoVersion)
-		rotate = rotate && !p.ValueWoVersion.IsNull() && !p.ValueWoVersion.IsUnknown()
+		rotate := !p.ValueWoVersion.IsNull() && !p.ValueWoVersion.IsUnknown() && (!inState || !p.ValueWoVersion.Equal(before.ValueWoVersion))
 		held := liveHeaderEnabled(live, h.Header)
 		if !create && held && !rotate {
 			if liveRepeated[http.CanonicalHeaderKey(h.Header)] {
@@ -145,47 +155,39 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			}
 			continue
 		}
-		if hasWo {
-			h.Value = wo.ValueString()
-			continue
-		}
-		if !held {
+		if !held && (!hasWo || (inState && !rotate)) {
+			// NetBird holds no usable value: a header the state has needs a
+			// changed version, as a password or pin method does.
 			diags.AddAttributeError(at, "New secret required",
-				fmt.Sprintf("auth.header_auths[%d] is enabled while NetBird holds no enabled header auth of its name, so an empty value would "+
-					"enable it without one. Set value, or set value_wo. Nothing was changed.", i))
+				fmt.Sprintf("auth.header_auths[%d] is enabled while NetBird holds no enabled header auth of its name, so it needs a new value: "+
+					"set value, or set value_wo and change value_wo_version. An empty value would enable it without one. Nothing was changed.", i))
 			continue
 		}
-		diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
-			fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed), but the configuration "+
-				"holds no value_wo for it: ignore_changes keeps a value_wo_version the configuration does not have. Remove it from "+
-				"ignore_changes, or keep the version as it is. Nothing was changed.", i))
+		if !hasWo {
+			diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
+				fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed), but the configuration "+
+					"holds no value_wo for it. Nothing was changed.", i))
+			continue
+		}
+		h.Value = wo.ValueString()
 	}
 	return diags
 }
 
-// headersAligned reports whether two header auth lists have the same
-// canonical names at the same positions.
-func headersAligned(a, b []ReverseProxyHeaderAuthModel) bool {
-	if len(a) != len(b) {
+// headersFollowConfig reports whether the plan's header auths are the
+// configuration's: the same number, and at every index the same values of
+// every attribute but the write-only value.
+func headersFollowConfig(configured, planned []ReverseProxyHeaderAuthModel) bool {
+	if len(configured) != len(planned) {
 		return false
 	}
-	for i := range a {
-		if !sameHeaderName(a[i].Header, b[i].Header) {
+	for i, c := range configured {
+		p := planned[i]
+		if !c.Enabled.Equal(p.Enabled) || !c.Header.Equal(p.Header) || !c.Value.Equal(p.Value) || !c.ValueWoVersion.Equal(p.ValueWoVersion) {
 			return false
 		}
 	}
 	return true
-}
-
-// headersWriteOnly reports whether a configuration's header auths set a
-// write-only value or version.
-func headersWriteOnly(headers []ReverseProxyHeaderAuthModel) bool {
-	for _, h := range headers {
-		if !h.ValueWo.IsNull() || !h.ValueWoVersion.IsNull() {
-			return true
-		}
-	}
-	return false
 }
 
 // storedSecret reports whether a planned stored secret is one: an empty

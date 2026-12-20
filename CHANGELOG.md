@@ -41,10 +41,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   kept by `ignore_changes` sends nothing); otherwise NetBird keeps the one it has. A header auth's
   version is compared by header name, so reordering the list sends nothing, and a replacement
   sends every secret from the configuration. `header_auths[*].value` is now optional: set it or
-  `value_wo`. A blank write-only secret is refused at plan. The apply refuses, before writing
-  anything, an update that would keep a stored secret through `ignore_changes` while its
-  write-only variant is set, and one whose header auths `ignore_changes` keeps in another order or
-  with other names than the configuration's while that sets write-only values (#198).
+  `value_wo`. A blank write-only secret is refused at plan. `ignore_changes` on individual
+  `header_auths` fields is not supported: ignore `auth.header_auths` as a whole or not at all. The
+  apply refuses, before writing anything, an update whose planned header auths are neither the
+  configuration's nor the state's unchanged, one that would keep a stored secret through
+  `ignore_changes` while its write-only variant is set, and one whose kept header auths changed on
+  the server after the plan (#198).
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
@@ -186,7 +188,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   value of a name, so a repeated name has no meaning. A password or PIN method that was disabled,
   or is new, is enabled only with a secret (`password` / `pin`, or the write-only one with a changed
   version); NetBird holds none for a disabled method, and an empty one would enable it without a
-  secret. So is a header auth that NetBird does not hold enabled. A new service is checked at plan;
+  secret. So is a header auth that NetBird does not hold enabled, with a changed `value_wo_version`
+  for one the state has. A new service is checked at plan;
   an update, which depends on the state and the service on the server, at apply before anything is
   written. An enabled header auth is checked as the update sends it, also where `ignore_changes`
   keeps it enabled while the configuration disables it (#198).

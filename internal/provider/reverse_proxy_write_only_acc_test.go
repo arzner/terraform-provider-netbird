@@ -665,12 +665,13 @@ resource "netbird_reverse_proxy_service" %q {
 
 // Test_ReverseProxyService_WriteOnlyVersions: the planned versions decide
 // the rotations, and the state records what was sent, through follow-up
-// applies. A header list reordered while ignore_changes keeps the header
-// names is refused before any write (the plan holds the versions by
-// position); a rename then sends nothing, and a real bump of X-A rotates
-// X-A only. ignore_changes on a version keeps the secret over two updates,
-// and removing the versions of the password, the pin and a header sends
-// nothing.
+// applies. Partial ignore_changes inside header_auths is refused before any
+// write: a reorder under ignored header names, stored values swapped under
+// ignored names, a reorder under ignored versions. Ignoring the list as a
+// whole keeps it. A rename then sends nothing, and a real bump of X-A
+// rotates X-A only. ignore_changes on a version keeps the secret over two
+// updates, removing the versions of the password, the pin and a header
+// sends nothing, and a header enabled again needs a new version.
 func Test_ReverseProxyService_WriteOnlyVersions(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -678,20 +679,20 @@ func Test_ReverseProxyService_WriteOnlyVersions(t *testing.T) {
 	address := "netbird_reverse_proxy_service." + rName
 	domain := rName + "." + cluster.Address
 	peerID := testPeerID(t, "peer1")
-	type versions struct{ password, pin, a, b string } // "" leaves one out
-	service := func(name string, v versions, reversed bool, ignored string) string {
-		version := func(attr, v string) string {
-			if v == "" {
-				return ""
-			}
-			return fmt.Sprintf(", %s = %s", attr, v)
+	type versions struct{ password, pin string } // "" leaves one out
+	version := func(attr, v string) string {
+		if v == "" {
+			return ""
 		}
-		a := `{ enabled = true, header = "X-A", value_wo = var.key` + version("value_wo_version", v.a) + ` }`
-		b := `{ enabled = true, header = "X-B", value_wo = var.other` + version("value_wo_version", v.b) + ` }`
-		headers := a + ", " + b
-		if reversed {
-			headers = b + ", " + a
-		}
+		return fmt.Sprintf(", %s = %s", attr, v)
+	}
+	// wo is a header auth with a write-only value from variable; off
+	// disables it.
+	wo := func(header, variable, v string, off bool) string {
+		return fmt.Sprintf(`{ enabled = %t, header = %q, value_wo = var.%s%s }`, !off, header, variable, version("value_wo_version", v))
+	}
+	list := func(headers ...string) string { return strings.Join(headers, ", ") }
+	service := func(name string, v versions, headers, ignored string) string {
 		lifecycle := ""
 		if ignored != "" {
 			lifecycle = "\n  lifecycle {\n    ignore_changes = [" + ignored + "]\n  }"
@@ -721,13 +722,19 @@ resource "netbird_reverse_proxy_service" %q {
 }
 `, vars.String(), rName, name, domain, peerID, version("password_wo_version", v.password), version("pin_wo_version", v.pin), headers, lifecycle)
 	}
-	first, second, third := newRPSecrets("one"), newRPSecrets("two"), newRPSecrets("three")
-	every := append(append(first.all(), second.all()...), third.all()...)
+	first, second, third, fourth := newRPSecrets("one"), newRPSecrets("two"), newRPSecrets("three"), newRPSecrets("four")
+	every := append(append(append(first.all(), second.all()...), third.all()...), fourth.all()...)
 	// bumpA has X-A's new value; the rest stay the first.
 	bumpA := first
 	bumpA.key = second.key
+	enableA := first
+	enableA.key = fourth.key
 	all := []string{"password", "pin", "X-A", "X-B"}
-	ones := versions{"1", "1", "1", "1"}
+	ones := versions{"1", "1"}
+	names := "auth.header_auths[0].header, auth.header_auths[1].header"
+	// Stored values, in the other order; their own secrets.
+	aCred, bCred := "a-cred-"+acctest.RandString(12), "b-cred-"+acctest.RandString(12)
+	swapped := fmt.Sprintf(`{ enabled = true, header = "X-B", value = %q }, { enabled = true, header = "X-A", value = %q }`, bCred, aCred)
 	hashes := map[string]string{}
 	var id string
 	versionsAre := func(a, b string) resource.TestCheckFunc {
@@ -749,7 +756,7 @@ resource "netbird_reverse_proxy_service" %q {
 		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
 		Steps: []resource.TestStep{
 			{
-				Config:          service(rName, ones, false, ""),
+				Config:          service(rName, ones, list(wo("X-A", "key", "1", false), wo("X-B", "other", "1", false)), ""),
 				ConfigVariables: first.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(address, &id),
@@ -762,13 +769,30 @@ resource "netbird_reverse_proxy_service" %q {
 			{
 				// X-B bumped and moved first while the names are ignored: the
 				// plan has X-A at index 0 with X-B's version.
-				Config: service(rName, versions{"1", "1", "1", "2"}, true,
-					"auth.header_auths[0].header, auth.header_auths[1].header"),
+				Config:          service(rName, ones, list(wo("X-B", "other", "2", false), wo("X-A", "key", "1", false)), names),
 				ConfigVariables: second.variables(),
-				ExpectError:     regexp.MustCompile(`Header auth order`),
+				ExpectError:     regexp.MustCompile(`Header auths partly ignored`),
 			},
 			{
-				Config:          service(rName+"-renamed", ones, false, ""),
+				// Stored values in the other order while the names are
+				// ignored: the plan pairs X-A with X-B's value.
+				Config:          service(rName, ones, swapped, names),
+				ConfigVariables: second.variables(),
+				ExpectError:     regexp.MustCompile(`Header auths partly ignored`),
+			},
+			{
+				// The same with auth.header_auths ignored as a whole: the
+				// state's list is kept.
+				Config:          service(rName+"-renamed", ones, swapped, "auth.header_auths"),
+				ConfigVariables: second.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					versionsAre("1", "1"),
+					testStateLacks(append(every, aCred, bCred)...),
+					testStoredSecrets(t, env, &id, nil, all, hashes),
+				),
+			},
+			{
+				Config:          service(rName, ones, list(wo("X-A", "key", "1", false), wo("X-B", "other", "1", false)), ""),
 				ConfigVariables: first.variables(),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					testExpectUpdateInPlace(address), testPlanLacks(every...),
@@ -780,7 +804,7 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{
-				Config:          service(rName+"-renamed", versions{"1", "1", "2", "1"}, false, ""),
+				Config:          service(rName+"-renamed", ones, list(wo("X-A", "key", "2", false), wo("X-B", "other", "1", false)), ""),
 				ConfigVariables: bumpA.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
@@ -790,7 +814,7 @@ resource "netbird_reverse_proxy_service" %q {
 			{
 				// The version ignore_changes keeps: nothing rotates, also on
 				// the next update.
-				Config:          service(rName, versions{"1", "1", "3", "1"}, false, "auth.header_auths[0].value_wo_version"),
+				Config:          service(rName, ones, list(wo("X-A", "key", "3", false), wo("X-B", "other", "1", false)), "auth.header_auths[0].value_wo_version"),
 				ConfigVariables: third.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
@@ -798,22 +822,50 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{
-				Config:          service(rName+"-renamed", versions{"1", "1", "3", "1"}, false, "auth.header_auths[0].value_wo_version"),
+				Config:          service(rName+"-renamed", ones, list(wo("X-A", "key", "3", false), wo("X-B", "other", "1", false)), "auth.header_auths[0].value_wo_version"),
 				ConfigVariables: third.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
 					testStoredSecrets(t, env, &id, nil, all, hashes),
 				),
+			},
+			{
+				// Reordered while the versions are ignored: the names line
+				// up, the versions are the state's by position.
+				Config: service(rName, ones, list(wo("X-B", "other", "1", false), wo("X-A", "key", "2", false)),
+					"auth.header_auths[0].value_wo_version, auth.header_auths[1].value_wo_version"),
+				ConfigVariables: third.variables(),
+				ExpectError:     regexp.MustCompile(`Header auths partly ignored`),
 			},
 			{
 				// Versions removed: no rotation.
-				Config:          service(rName, versions{"", "", "2", ""}, false, ""),
+				Config:          service(rName, versions{}, list(wo("X-A", "key", "2", false), wo("X-B", "other", "", false)), ""),
 				ConfigVariables: third.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password_wo_version"),
 					resource.TestCheckNoResourceAttr(address, "auth.pin_auth.pin_wo_version"),
 					versionsAre("2", ""),
 					testStoredSecrets(t, env, &id, nil, all, hashes),
+				),
+			},
+			{
+				Config:          service(rName, versions{}, list(wo("X-A", "key", "2", true), wo("X-B", "other", "", false)), ""),
+				ConfigVariables: third.variables(),
+				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.0.enabled", "false"),
+			},
+			{
+				// Enabled again with the same version: NetBird holds no usable
+				// value for a disabled header.
+				Config:          service(rName, versions{}, list(wo("X-A", "key", "2", false), wo("X-B", "other", "", false)), ""),
+				ConfigVariables: enableA.variables(),
+				ExpectError:     regexp.MustCompile(`New secret required`),
+			},
+			{
+				Config:          service(rName, versions{}, list(wo("X-A", "key", "3", false), wo("X-B", "other", "", false)), ""),
+				ConfigVariables: enableA.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					versionsAre("3", ""),
+					testStoredSecrets(t, env, &id, map[string]string{"X-A": fourth.key}, []string{"password", "pin", "X-B"}, hashes),
 				),
 			},
 		},

@@ -148,10 +148,10 @@ func (p hostPlanner) headerRows(rows ...headerRow) tftypes.Value {
 
 // Test_reverseProxyService_updateChecksSentHeaderAuths: the validation of
 // the configuration skips a disabled header auth, but ignore_changes on its
-// enabled keeps it enabled in the plan, and the update sends it so. Before
-// the update, the header auths as sent are checked: NetBird would answer an
-// invalid name with a 400 that quotes it. Nothing is sent, and the
-// diagnostic names the index only.
+// enabled keeps it enabled in the plan, and the update would send it so.
+// Partial ignore_changes inside header_auths is refused before the update;
+// NetBird would answer an invalid name with a 400 that quotes it. Nothing is
+// sent, and the diagnostic names no header.
 func Test_reverseProxyService_updateChecksSentHeaderAuths(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
@@ -206,7 +206,7 @@ func Test_reverseProxyService_updateChecksSentHeaderAuths(t *testing.T) {
 				State:  tfsdk.State{Schema: p.schema, Raw: state},
 			}, &updated)
 			text := diagText(updated.Diagnostics)
-			if !strings.Contains(text, "Header auth not usable") {
+			if !strings.Contains(text, "Header auths partly ignored") {
 				t.Errorf("expected the header auth refused, found %s", text)
 			}
 			if n := writes.Load(); n != 0 {
@@ -312,6 +312,9 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		v := p.set(p.public(p.service("http", true, peer)), "name", tftypes.NewValue(tftypes.String, name))
 		v = p.withAuth(v, "password_auth", p.planPassword(true, nil, s.pwWo, s.pwVer))
 		v = p.withAuth(v, "pin_auth", p.planPin(true, s.pinWo, s.pinVer))
+		if s.headers == nil {
+			return p.withAuth(v, "header_auths", tftypes.NewValue(p.authType.AttributeTypes["header_auths"], nil))
+		}
 		return p.withAuth(v, "header_auths", p.headerRows(s.headers...))
 	}
 	// planned drops the write-only values, as the plan holds them.
@@ -319,6 +322,9 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		out := s
 		out.pwWo, out.pinWo = nil, nil
 		out.headers = nil
+		if s.headers != nil {
+			out.headers = []headerRow{}
+		}
 		for _, h := range s.headers {
 			h.wo = nil
 			out.headers = append(out.headers, h)
@@ -327,6 +333,12 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 	}
 	row := func(header string, wo, version any) headerRow {
 		return headerRow{enabled: true, header: header, wo: wo, woVer: version}
+	}
+	off := func(header string, wo, version any) headerRow {
+		return headerRow{header: header, wo: wo, woVer: version}
+	}
+	stored := func(header, value string) headerRow {
+		return headerRow{enabled: true, header: header, value: value}
 	}
 	state := service("svc", planned(secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 1), row("X-B", nil, 1)}}))
 	type sent struct {
@@ -339,6 +351,7 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		config   secrets
 		plan     *secrets // default: the configuration's, planned
 		refused  string
+		live     func(*api.Service) // a change on the server after the plan
 		want     sent
 		versions []any // the header versions the state records
 	}{
@@ -347,7 +360,26 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			service: "svc",
 			config:  secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-B", "b-2", 2), row("X-A", "a-1", 1)}},
 			plan:    &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 2), row("X-B", nil, 1)}},
-			refused: "Header auth order",
+			refused: "Header auths partly ignored",
+		},
+		{
+			// Stored values in the other order while each header name is
+			// ignored: the plan pairs X-A with X-B's value.
+			name:    "stored values swapped under ignored names",
+			service: "svc",
+			config:  secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{stored("X-B", "b-cred"), stored("X-A", "a-cred")}},
+			plan:    &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{stored("X-A", "b-cred"), stored("X-B", "a-cred")}},
+			refused: "Header auths partly ignored",
+		},
+		{
+			// The same configuration with auth.header_auths ignored as a
+			// whole: the state's list is kept, nothing is taken from it.
+			name:     "whole list ignored",
+			service:  "renamed",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{stored("X-B", "b-cred"), stored("X-A", "a-cred")}},
+			plan:     &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 1), row("X-B", nil, 1)}},
+			want:     sent{headers: []string{"", ""}},
+			versions: []any{int64(1), int64(1)},
 		},
 		{
 			name:     "rename",
@@ -379,13 +411,65 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			versions: []any{int64(2), int64(1)},
 		},
 		{
+			// Reordered while each value_wo_version is ignored: the names
+			// line up, the versions are the state's by position.
+			name:    "reordered under ignored versions",
+			service: "renamed",
+			config:  secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-B", "b-1", 1), row("X-A", "a-3", 2)}},
+			plan:    &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-B", nil, 2), row("X-A", nil, 1)}},
+			refused: "Header auths partly ignored",
+		},
+		{
 			name:     "versions removed",
 			service:  "svc",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-3", 2), row("X-B", "b-1", nil)}},
 			want:     sent{headers: []string{"", ""}},
 			versions: []any{int64(2), nil},
 		},
+		{
+			name:     "header disabled",
+			service:  "svc",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{off("X-A", "a-3", 2), row("X-B", "b-1", nil)}},
+			want:     sent{headers: []string{"", ""}},
+			versions: []any{int64(2), nil},
+		},
+		{
+			// NetBird holds no usable value for a disabled header.
+			name:    "enabled again, same version",
+			service: "svc",
+			config:  secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-4", 2), row("X-B", "b-1", nil)}},
+			refused: "New secret required",
+		},
+		{
+			name:     "enabled again, new version",
+			service:  "svc",
+			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-4", 3), row("X-B", "b-1", nil)}},
+			want:     sent{headers: []string{"a-4", ""}},
+			versions: []any{int64(3), nil},
+		},
+		{
+			name:    "headers removed",
+			service: "svc",
+			config:  secrets{pwWo: "pw-1", pinWo: "111111"},
+			want:    sent{},
+		},
+		{
+			// auth.header_auths ignored with none in the state: a header
+			// added on the server after the plan would be removed by the
+			// update, which sends none.
+			name:    "header added on the server after the plan",
+			service: "renamed",
+			config:  secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-C", "c-1", 1)}},
+			plan:    &secrets{},
+			live: func(s *api.Service) {
+				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-C"}}
+			},
+			refused: "changed after the plan",
+		},
 	} {
+		if step.live != nil {
+			step.live(&fake.live)
+		}
 		plan := planned(step.config)
 		if step.plan != nil {
 			plan = *step.plan
@@ -418,8 +502,10 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		}
 		body := fake.bodies[len(fake.bodies)-1]
 		got := sent{password: body.Auth.PasswordAuth.Password, pin: body.Auth.PinAuth.Pin}
-		for _, h := range *body.Auth.HeaderAuths {
-			got.headers = append(got.headers, h.Value)
+		if body.Auth.HeaderAuths != nil {
+			for _, h := range *body.Auth.HeaderAuths {
+				got.headers = append(got.headers, h.Value)
+			}
 		}
 		if !reflect.DeepEqual(got, step.want) {
 			t.Errorf("%s: expected %+v sent, found %+v", step.name, step.want, got)
@@ -438,5 +524,25 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			t.Errorf("%s: expected the state's versions %v, found %v", step.name, step.versions, versions)
 		}
 		state = updated.State.Raw
+	}
+}
+
+// Test_requestHeaderAuthProblems: the header auths a request sends are
+// checked as NetBird checks them, enabled ones only, naming indices.
+func Test_requestHeaderAuthProblems(t *testing.T) {
+	long := strings.Repeat("v", maxCustomHeaderValLen+1)
+	req := api.ServiceRequest{Auth: &api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{
+		{Enabled: true, Header: "X-Key", Value: "ok"},
+		{Enabled: true, Header: "Bad Sensitive Name", Value: "ok"},
+		{Enabled: true, Header: "X-Long", Value: long},
+		{Enabled: false, Header: "Also Bad", Value: long},
+	}}}
+	d := requestHeaderAuthProblems(req)
+	if n := d.ErrorsCount(); n != 2 {
+		t.Errorf("expected 2 errors, found %s", diagText(d))
+	}
+	text := diagText(d)
+	if strings.Contains(text, "Sensitive") || strings.Contains(text, "X-Long") || strings.Contains(text, long) {
+		t.Errorf("a diagnostic holds a header name or value: %s", text)
 	}
 }

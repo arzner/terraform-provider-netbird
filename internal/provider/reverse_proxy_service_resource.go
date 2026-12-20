@@ -288,12 +288,14 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"service in place, sends the secret and removes the stored one from the state. An update that would keep a stored secret in the state " +
 			"through `ignore_changes` while its write-only variant is set stops before writing anything. " +
 			"`ignore_changes` on an attribute above a write-only one (`auth`, `auth.header_auths`, a header's `header`) makes the plan keep the " +
-			"state's values while the configuration has moved on. The plan holds each header auth's version by position, so the update stops " +
-			"before writing anything when the planned header auths do not have the configuration's names in the configuration's order while it " +
-			"sets write-only values (a reorder or rename hidden by `ignore_changes`), when a stored secret would stay in the state, or when a " +
-			"secret to send is not configured. A password or PIN method or a header auth that is new or was disabled (NetBird hashes only enabled " +
-			"ones, so it holds none) is enabled only with a new secret: `password` / `pin` / `value`, or the write-only one (for a method, with " +
-			"a changed version). Header auth names that repeat (without regard to letter case) are " +
+			"state's values while the configuration has moved on. `ignore_changes` on individual `header_auths` fields (such as " +
+			"`auth.header_auths[0].header` or a `value_wo_version`) is not supported: ignore `auth.header_auths` as a whole or not at all. " +
+			"The plan would mix the state's values with the configuration's by position, so the update stops before writing anything unless " +
+			"the planned list is the configuration's or the state's unchanged; ignored as a whole, the list keeps what NetBird has and takes " +
+			"nothing from the configuration, and an update stops when a header auth was added, removed, renamed or switched on the server after " +
+			"the plan. The update also stops when a stored secret would stay in the state. A password or PIN method or a header auth that is new " +
+			"or was disabled (NetBird hashes only enabled ones, so it holds none) is enabled only with a new secret: `password` / `pin` / " +
+			"`value`, or the write-only one (for one the state has, with a changed version). Header auth names that repeat (without regard to letter case) are " +
 			"refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated names, those header " +
 			"auths get no value or version from the state, and the next apply has to set them. The checks that depend on the state run before an " +
 			"update is sent rather than at plan, since a `-replace` first plans an update that it never applies. " +
@@ -3701,6 +3703,45 @@ func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *a
 		}
 		if !sameStrings(was, now) {
 			changed = append(changed, fmt.Sprintf("- access_groups: %v when planned, now %v", sortedCopy(was), sortedCopy(now)))
+		}
+	}
+	changed = append(changed, headerAuthsChangedSincePlan(prior.Auth, plan.Auth, live)...)
+	return changed
+}
+
+// headerAuthsChangedSincePlan compares the header auths of the state with
+// the live service's when the plan keeps them as they are (unchanged, or
+// ignored as a whole): the update sends the state's list, which would undo
+// a header auth added, removed, renamed or switched on the server after the
+// plan. Presence is compared first, then each header auth by position (the
+// state keeps the server's order); the names are not printed, since they may
+// be sensitive.
+func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service) []string {
+	was := objectListAttr(prior, "header_auths")
+	if !objectListAttr(plan, "header_auths").Equal(was) || was.IsUnknown() {
+		return nil
+	}
+	var now []api.HeaderAuthConfig
+	if live.Auth.HeaderAuths != nil {
+		now = *live.Auth.HeaderAuths
+	}
+	elems := was.Elements()
+	if len(elems) != len(now) {
+		return []string{fmt.Sprintf("- auth.header_auths: %d header auths when planned, now %d", len(elems), len(now))}
+	}
+	var changed []string
+	for i, e := range elems {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		header, _ := obj.Attributes()["header"].(types.String)
+		enabled, _ := obj.Attributes()["enabled"].(types.Bool)
+		if !header.IsUnknown() && http.CanonicalHeaderKey(header.ValueString()) != http.CanonicalHeaderKey(now[i].Header) {
+			changed = append(changed, fmt.Sprintf("- auth.header_auths[%d].header: changed", i))
+		}
+		if !enabled.IsUnknown() && enabled.ValueBool() != now[i].Enabled {
+			changed = append(changed, fmt.Sprintf("- auth.header_auths[%d].enabled: %t when planned, now %t", i, enabled.ValueBool(), now[i].Enabled))
 		}
 	}
 	return changed

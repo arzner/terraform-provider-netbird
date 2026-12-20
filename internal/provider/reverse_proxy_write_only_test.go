@@ -289,9 +289,9 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			want: sentSecrets{password: "password-2", headers: []string{"header-2"}},
 		},
 		"update, nothing held": {
-			// The methods and the header were disabled or absent on the
-			// server: there is nothing to keep. A method enabled again needs
-			// a new version; a header's secret is sent whatever its version.
+			// The methods and the headers were disabled or absent on the
+			// server: there is nothing to keep. Enabled again, each needs a
+			// new version.
 			live: &api.Service{Auth: api.ServiceAuthConfig{
 				PasswordAuth: &api.PasswordAuthConfig{Enabled: false},
 				HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}},
@@ -302,7 +302,7 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			}{
 				password: &woSecret{enabled: true, wo: s("password-2"), version: v(2)},
 				pin:      &woSecret{enabled: true, wo: s("654321"), version: v(2)},
-				headers:  []woHeader{{enabled: true, header: "X-Key", wo: s("header-2"), version: v(1)}, {enabled: true, header: "X-New", wo: s("new-1"), version: v(1)}},
+				headers:  []woHeader{{enabled: true, header: "X-Key", wo: s("header-2"), version: v(2)}, {enabled: true, header: "X-New", wo: s("new-1"), version: v(2)}},
 			},
 			prior: struct {
 				password, pin *woSecret
@@ -506,7 +506,7 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value"), version: v(2)}}},
 			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(2)}}},
 			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(1)}}},
-			wantError: "Header auth order",
+			wantError: "Header auths partly ignored",
 		},
 		"rename hidden by ignore_changes, nothing held": {
 			// The same while NetBird holds no enabled X-Old.
@@ -514,7 +514,7 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(2)}}},
 			prior:     auth{headers: []woHeader{{enabled: false, header: "X-Old", version: v(1)}}},
 			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Old"}}}},
-			wantError: "Header auth order",
+			wantError: "Header auths partly ignored",
 		},
 		"stored value kept by an ignored ancestor": {
 			// ignore_changes on auth.header_auths: the plan keeps the
@@ -599,12 +599,54 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{headers: []string{""}},
 		},
 		"ignored list kept": {
-			// ignore_changes on auth.header_auths while the configuration
-			// has another list with write-only values: refused.
-			config:    auth{headers: []woHeader{{enabled: true, header: "X-Other", wo: s("other-value"), version: v(1)}}},
+			// ignore_changes on auth.header_auths as a whole: the plan is
+			// the state's list, which keeps its values; nothing is taken
+			// from the configuration's.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Other", wo: s("other-value"), version: v(1)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"stored values swapped under ignored names": {
+			// ignore_changes on each header_auths[*].header while the
+			// configuration moved to stored values in the other order: the
+			// plan pairs A with B's value. Refused.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Old", value: s("b-value")}, {enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("b-value")}, {enabled: true, header: "X-Old", value: s("a-value")}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(1)}}},
+			wantError: "Header auths partly ignored",
+		},
+		"reorder under ignored versions": {
+			// ignore_changes on each value_wo_version with the list
+			// reordered: the names line up, the versions are the state's
+			// by position. Refused.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("b-value"), version: v(2)}, {enabled: true, header: "X-Key", wo: s("a-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(1)}, {enabled: true, header: "X-Key", version: v(2)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(2)}}},
+			wantError: "Header auths partly ignored",
+		},
+		"header enabled again with the same version": {
+			// NetBird holds no usable value for a disabled header: enabling
+			// it needs a changed version.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:     auth{headers: []woHeader{{enabled: false, header: "X-Key", version: v(1)}}},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}}},
+			wantError: "New secret required",
+		},
+		"header enabled again with a new version": {
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(2)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(2)}}},
+			prior:   auth{headers: []woHeader{{enabled: false, header: "X-Key", version: v(1)}}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}}},
+			want:    sentSecrets{headers: []string{"new-value"}},
+		},
+		"header gone from the server, same version": {
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
 			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
 			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
-			wantError: "Header auth order",
+			live:      &api.Service{Auth: api.ServiceAuthConfig{}},
+			wantError: "New secret required",
 		},
 		"ignored list, configuration without write-only values": {
 			// Nothing is taken from the configuration's list: the plan's
@@ -622,7 +664,7 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			config:    auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("new-value"), version: v(2)}, {enabled: true, header: "X-Key", wo: s("key-value"), version: v(1)}}},
 			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(2)}, {enabled: true, header: "X-Old", version: v(1)}}},
 			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(1)}}},
-			wantError: "Header auth order",
+			wantError: "Header auths partly ignored",
 		},
 		"version removed keeps the header value": {
 			// value_wo and its version replaced by value = "": a version
@@ -633,12 +675,12 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{headers: []string{""}},
 		},
 		"repeated names in the plan only": {
-			// ignore_changes on header_auths[1].header keeps a stored name
-			// that the configuration gives another element: the request
-			// would send the name twice.
+			// auth.header_auths ignored as a whole while the state holds a
+			// name twice (read from the server): the request would send it
+			// twice.
 			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Other", value: s("b-value")}}},
 			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "x-key", value: s("b-value")}}},
-			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Old", value: s("a-value")}, {enabled: true, header: "x-key", value: s("b-value")}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "x-key", value: s("b-value")}}},
 			wantError: "Header auth names repeat",
 		},
 		"password placeholder is not a stored value": {

@@ -194,10 +194,9 @@ func headerAuthProblems(auth types.Object) diag.Diagnostics {
 
 // requestHeaderAuthProblems is headerAuthProblems on the header auths a
 // create or update sends: the plan's, with the write-only values put in.
-// ignore_changes can make them differ from the configuration that
-// ValidateConfig checks (an enabled kept from the state with a configured
-// name, for one), and NetBird quotes a refused header name in its answer.
-// Diagnostics name list indices only.
+// The update sends the configuration's list or the state's, both checked
+// already; this keeps a header name NetBird would refuse, and quote in its
+// answer, from ever being sent. Diagnostics name list indices only.
 func requestHeaderAuthProblems(req api.ServiceRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if req.Auth == nil || req.Auth.HeaderAuths == nil {
