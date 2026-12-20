@@ -632,33 +632,56 @@ resource "netbird_agent_network_policy" %[1]q {
 	})
 }
 
-// An imported key has no expiry_seconds. A configured value the key's expiry
-// date contradicts replaces the key, since an update cannot send it: a key
-// without an expiry configured with a lifetime, and a key expiring later
-// than the configured lifetime allows.
+// An imported key has no expiry_seconds. A configured value the key's
+// timestamps contradict replaces the key, since an update cannot send it: a
+// lifetime for a key without an expiry, and one shorter than the key's expiry
+// date minus its updated_at (it existed by then). So does a value known only
+// at apply, which cannot be checked at plan time.
 func Test_Adopted_SetupKeyExpiryImportContradicted(t *testing.T) {
 	testE2E(t)
-	for name, createdWith := range map[string]int{"no expiry": 0, "longer lifetime": 7200} {
+	for name, tc := range map[string]struct {
+		createdWith, configured int
+		wait                    time.Duration
+		unknown                 bool
+	}{
+		"no expiry":                {createdWith: 0, configured: 1800},
+		"longer lifetime":          {createdWith: 7200, configured: 1800},
+		"shorter than its history": {createdWith: 75, configured: 5, wait: 13 * time.Second},
+		"known only at apply":      {createdWith: 1800, configured: 1800, unknown: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 			address := "netbird_setup_key." + rName
 			key, err := testClient().SetupKeys.Create(context.Background(), api.CreateSetupKeyRequest{
-				Name: rName, Type: "reusable", ExpiresIn: createdWith, AutoGroups: []string{},
+				Name: rName, Type: "reusable", ExpiresIn: tc.createdWith, AutoGroups: []string{},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = testClient().SetupKeys.Delete(context.Background(), key.Id) })
-			config := func(extra string) string {
-				return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  %s\n}", rName, rName, extra)
+			config := func(withExpiry bool) string {
+				expiry, extra := "", ""
+				if withExpiry {
+					expiry = fmt.Sprintf("expiry_seconds = %d", tc.configured)
+					if tc.unknown {
+						expiry = "expiry_seconds = terraform_data.v.output"
+						extra = fmt.Sprintf("resource \"terraform_data\" \"v\" {\n  input = %d\n}\n", tc.configured)
+					}
+				}
+				return extra + fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  %s\n}", rName, rName, expiry)
 			}
+			var applied time.Time
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				Steps: []resource.TestStep{
-					{Config: config(""), ResourceName: address, ImportState: true, ImportStateId: key.Id, ImportStatePersist: true},
+					{Config: config(false), ResourceName: address, ImportState: true, ImportStateId: key.Id, ImportStatePersist: true},
 					{
-						Config: config("expiry_seconds = 1800"),
+						PreConfig: func() {
+							time.Sleep(tc.wait)
+							applied = time.Now()
+						},
+						Config: config(true),
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 							plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
 						}},
@@ -671,17 +694,55 @@ func Test_Adopted_SetupKeyExpiryImportContradicted(t *testing.T) {
 							if err != nil {
 								return err
 							}
-							if k.Expires.IsZero() || time.Until(k.Expires) > 1900*time.Second {
-								return fmt.Errorf("new key expires at %v, expected in about 1800s", k.Expires)
+							// The new key has the configured lifetime, from
+							// the apply on.
+							lifetime := time.Duration(tc.configured) * time.Second
+							if k.Expires.Before(applied.Add(lifetime-5*time.Second)) || k.Expires.After(time.Now().Add(lifetime+5*time.Second)) {
+								return fmt.Errorf("new key expires at %v, expected %v after %v", k.Expires, lifetime, applied)
 							}
 							return nil
 						},
 					},
-					{Config: config("expiry_seconds = 1800"), PlanOnly: true},
 				},
 			})
 		})
 	}
+}
+
+// A negative lifetime is refused at plan time, before a replacement could
+// delete the key NetBird would then refuse to create again.
+func Test_SetupKey_NegativeExpiryRefused(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	key, err := testClient().SetupKeys.Create(context.Background(), api.CreateSetupKeyRequest{
+		Name: rName, Type: "reusable", AutoGroups: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testClient().SetupKeys.Delete(context.Background(), key.Id) })
+	config := func(expiry string) string {
+		return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  %s\n}", rName, rName, expiry)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(""), ResourceName: address, ImportState: true, ImportStateId: key.Id, ImportStatePersist: true},
+			{Config: config("expiry_seconds = -1"), ExpectError: regexp.MustCompile(`(?s)expiry_seconds.*at least 0`)},
+			{
+				Config: config(""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "id", key.Id),
+					func(*terraform.State) error {
+						_, err := testClient().SetupKeys.Get(context.Background(), key.Id)
+						return err
+					},
+				),
+			},
+		},
+	})
 }
 
 // A configuration that contradicts itself is refused at plan time, but its
