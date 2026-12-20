@@ -166,7 +166,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"revoked": schema.BoolAttribute{
-				MarkdownDescription: "Set to true to revoke setup key",
+				MarkdownDescription: "Set to true to revoke setup key. NetBird creates a key unrevoked, so a key created with `revoked = true` is revoked by an update in the same apply",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -304,6 +304,9 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 		UsageLimit:          int(data.UsageLimit.ValueInt32()),
 	}
 
+	// The mapping below overwrites the plan with NetBird's answer.
+	wantRevoked := data.Revoked.ValueBool()
+
 	setupKey, err := r.client.SetupKeys.Create(ctx, createRequest)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating SetupKey", err)
@@ -333,8 +336,52 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 		return
 	}
 
+	// NetBird ignores revoked on create, so a key configured as revoked is
+	// revoked by an update right away, in the same apply.
+	if wantRevoked && !setupKey.Revoked {
+		resp.Diagnostics.Append(r.revokeCreated(ctx, setupKey.Id, &data)...)
+		if resp.Diagnostics.HasError() {
+			// The key exists; the state records it as NetBird holds it.
+			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			return
+		}
+	}
+
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// revokeCreated revokes a key just created, keeping its auto groups, and
+// maps the answer into data, keeping the key value the create returned. If
+// the update fails, the key is read back: it exists unrevoked (or revoked,
+// if the update took effect without an answer), data records what NetBird
+// holds, and the error leaves the key tainted, so the next apply replaces
+// it with a revoked one.
+func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	key := data.Key
+	revoked, err := r.client.SetupKeys.Update(ctx, id, api.SetupKeyRequest{
+		AutoGroups: stringListDefault(ctx, data.AutoGroups, []string{}),
+		Revoked:    true,
+	})
+	if err != nil {
+		detail := "NetBird does not revoke a key when it creates it, so the provider revokes it with an update, " +
+			"which failed: " + apiErrorDetail(err) + " The key was created and may still be usable; the state " +
+			"records it as NetBird holds it, and the next apply replaces it."
+		if current, getErr := r.client.SetupKeys.Get(ctx, id); getErr == nil {
+			diags.Append(setupKeyAPIToTerraform(ctx, current, data)...)
+			data.Key = key
+		} else {
+			// Not known either way; the create's answer stands, unrevoked.
+			data.Revoked = types.BoolValue(false)
+			detail += " Reading the key back failed too: " + apiErrorDetail(getErr)
+		}
+		diags.AddError("Setup key created but not revoked", detail)
+		return diags
+	}
+	diags.Append(setupKeyAPIToTerraform(ctx, revoked, data)...)
+	data.Key = key
+	return diags
 }
 
 func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {

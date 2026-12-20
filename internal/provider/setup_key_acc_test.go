@@ -342,3 +342,53 @@ func testSetupKeyResource(rName, expiry, skType, allowExtraDNS, groups, ephemera
 }
 `, rName, rName, expiry, skType, allowExtraDNS, groups, ephemeral, revoked, usageLimit)
 }
+
+// Test_SetupKey_CreateRevoked: NetBird ignores revoked on create, so a key
+// configured as revoked is revoked by an update in the same apply (#192). It
+// used to be created usable while the apply failed with an inconsistent
+// result.
+func Test_SetupKey_CreateRevoked(t *testing.T) {
+	testE2E(t)
+	rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	var keyID string
+	config := fmt.Sprintf(`resource "netbird_setup_key" %[1]q {
+  name           = %[1]q
+  type           = "reusable"
+  expiry_seconds = 86400
+  revoked        = true
+  auto_groups    = [%[2]q]
+}
+`, rName, e2eGroupNotAllID())
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().SetupKeys.Get, &keyID),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &keyID),
+					resource.TestCheckResourceAttr(address, "revoked", "true"),
+					resource.TestCheckResourceAttrSet(address, "key"),
+					func(*terraform.State) error {
+						key, err := testClient().SetupKeys.Get(context.Background(), keyID)
+						if err != nil {
+							return err
+						}
+						if !key.Revoked || key.Valid || len(key.AutoGroups) != 1 || key.AutoGroups[0] != e2eGroupNotAllID() {
+							return fmt.Errorf("the server holds revoked %t, valid %t, auto groups %v", key.Revoked, key.Valid, key.AutoGroups)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				ResourceName:            address,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"key", "expiry_seconds"},
+			},
+		},
+	})
+}
