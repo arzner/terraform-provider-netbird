@@ -44,7 +44,7 @@ resource "netbird_setup_key" "example" {
 - `allow_extra_dns_labels` (Boolean) Allow extra DNS labels to be added to the peer
 - `auto_groups` (List of String) List of groups to automatically assign to peers created through this setup key
 - `ephemeral` (Boolean) Indicate that the peer will be ephemeral or not, ephemeral peers are deleted after 10 minutes of inactivity
-- `expiry_seconds` (Number) Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says.
+- `expiry_seconds` (Number) Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced.
 - `revoked` (Boolean) Set to true to revoke setup key. NetBird creates a key unrevoked, so a key created with `revoked = true` is revoked by an update in the same apply
 - `type` (String) Setup Key type (one-off or reusable). Left out of the configuration, a new object gets `one-off` and an existing one keeps the value it has.
 - `usage_limit` (Number) Maximum number of times SetupKey can be used (0 for unlimited). A one-off key is always limited to 1 by the server, so leave this unset for one-off keys.

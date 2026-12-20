@@ -15,7 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -87,11 +86,10 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"expiry_seconds": schema.Int32Attribute{
-				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says.",
+				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int32default.StaticInt32(0),
-				PlanModifiers:       []planmodifier.Int32{expirySecondsPlanModifier{}},
+				PlanModifiers:       []planmodifier.Int32{adoptInt32(0), expirySecondsPlanModifier{}},
 			},
 			"updated_at": schema.StringAttribute{
 				MarkdownDescription: "Creation timestamp",

@@ -20,7 +20,7 @@ import (
 // keptDefaults are the attributes that keep a schema Default (#212): fields
 // of a nested element defined wholly by its configuration and matched to
 // the state by position, which the API requires and NetBird has no default
-// for, and expiry_seconds, which cannot be read back.
+// for.
 var keptDefaults = map[string]bool{
 	"netbird_nameserver_group.nameservers.ns_type":                  true,
 	"netbird_nameserver_group.nameservers.port":                     true,
@@ -30,7 +30,6 @@ var keptDefaults = map[string]bool{
 	"netbird_policy.rule.enabled":                                   true,
 	"netbird_reverse_proxy_service.targets.enabled":                 true,
 	"netbird_reverse_proxy_service.targets.options.direct_upstream": true,
-	"netbird_setup_key.expiry_seconds":                              true,
 }
 
 // Test_noResettingDefaults: an attribute left out of the configuration keeps

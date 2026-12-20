@@ -171,8 +171,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   nameserver groups, DNS zones, policies, reverse proxy services and the agent network provider,
   policy and budget rule; router and route `metric`, `masquerade` and `keep_route`; DNS record
   `ttl`; DNS zone `enable_search_domain`; nameserver group `domains` and `search_domains_enabled`;
-  setup key `type` (an imported reusable key whose configuration leaves `type` out is no longer
-  planned for replacement); the agent network provider's `skip_tls_verification`, the policy's
+  setup key `type` and `expiry_seconds` (a key whose configuration leaves them out is no longer
+  planned for replacement: before, an imported reusable key without `type`, or a key created with
+  an expiry whose configuration dropped `expiry_seconds`, was replaced by a new key); the agent network provider's `skip_tls_verification`, the policy's
   `guardrail_ids`, the budget rule's `target_groups` and `target_users`, the guardrail's
   `model_allowlist.enabled`, `prompt_capture.enabled` and `redact_pii`, and the fields of
   `token_limit` and `budget_limit`; and the reverse proxy service's `pass_host_header` and

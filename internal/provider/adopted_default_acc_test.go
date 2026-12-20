@@ -444,3 +444,29 @@ func Test_Adopted_SetupKeyType(t *testing.T) {
 		},
 	})
 }
+
+// A key whose configuration leaves expiry_seconds out keeps the expiry it was
+// created with instead of being replaced by one with 0 (#212).
+func Test_Adopted_SetupKeyExpiry(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	config := func(extra string) string {
+		return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  %s\n}", rName, rName, extra)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config("expiry_seconds = 1800")},
+			// revoked updates in place (ephemeral would replace the key).
+			{
+				Config: config("revoked = true"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.TestCheckResourceAttr(address, "expiry_seconds", "1800"),
+			},
+		},
+	})
+}
