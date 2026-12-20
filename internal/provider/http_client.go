@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -88,7 +89,7 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 	if err == nil && resp.StatusCode > 299 {
 		// do read the whole body into memory.
 		body, _ := io.ReadAll(resp.Body)
-		body, err = c.errorBody(resp.StatusCode, body)
+		body, err = c.errorBody(resp.StatusCode, body, requestSecrets(req.Context()))
 		var denial netbirdDenial
 		if errors.As(err, &denial) {
 			return nil, denial
@@ -382,13 +383,13 @@ const maxErrorMessage = 1000
 // sent it, and carried in the error's type: a 403 NetBird denies the request
 // with becomes a netbirdDenial. Only then is the message made printable
 // (printableMessage).
-func (c apiClient) errorBody(status int, body []byte) ([]byte, error) {
+func (c apiClient) errorBody(status int, body []byte, carried []string) ([]byte, error) {
 	fixed := fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
 	original, ok := netbirdErrorMessage(status, body)
 	if !ok {
 		return nil, safeError(fixed + ", in a form that is not NetBird's")
 	}
-	msg := c.printableMessage(status, original, fixed)
+	msg := c.printableMessage(status, original, fixed, carried)
 	if status == http.StatusForbidden && isNetBirdDenial(original) {
 		return nil, netbirdDenial{msg: msg}
 	}
@@ -417,12 +418,16 @@ func netbirdErrorMessage(status int, body []byte) (string, bool) {
 }
 
 // printableMessage is NetBird's message as serverText makes it printable,
-// or fixed when it answers a rejected credential or serverText withholds it.
-func (c apiClient) printableMessage(status int, msg, fixed string) string {
+// or fixed when it answers a rejected credential, serverText withholds it, or
+// it repeats a secret the request carried (carried, see withRequestSecrets).
+func (c apiClient) printableMessage(status int, msg, fixed string, carried []string) string {
 	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired {
 		return fixed
 	}
-	if text, ok := serverText(c.secrets, msg); ok {
+	if repeatsCarried(carried, msg) {
+		return fixed
+	}
+	if text, ok := serverText(c.secrets, msg); ok && !repeatsCarried(carried, text) {
 		return text
 	}
 	return fixed
@@ -474,6 +479,71 @@ func repeatsSecret(secrets []string, s string) bool {
 		}
 	}
 	return false
+}
+
+type requestSecretsKey struct{}
+
+// withRequestSecrets marks the secrets a request made with ctx carries in its
+// body, such as a password or an API key from the configuration, so that an
+// error message repeating one of them is withheld like one repeating the
+// provider's credential. A server that echoes the submitted value back in a
+// 400 would otherwise put it in a diagnostic. Empty values are skipped.
+func withRequestSecrets(ctx context.Context, secrets ...string) context.Context {
+	carried := slices.Clone(requestSecrets(ctx))
+	for _, s := range secrets {
+		if s != "" {
+			carried = append(carried, s)
+		}
+	}
+	return context.WithValue(ctx, requestSecretsKey{}, carried)
+}
+
+// requestSecrets are the secrets withRequestSecrets marked on ctx.
+func requestSecrets(ctx context.Context) []string {
+	s, _ := ctx.Value(requestSecretsKey{}).([]string)
+	return s
+}
+
+// minCarriedSecretLength is the length from which a value a request carried
+// counts for repeatsCarried. It is lower than minSecretLength, since
+// withholding costs only the text of the one error of the request that sent
+// it, and a reverse proxy pin has 6 digits. A shorter value, such as a custom
+// header "/" or "on", would withhold nearly every message of the request.
+const minCarriedSecretLength = 4
+
+// repeatsCarried reports whether s holds a secret the request carried, in
+// any form the request can carry it in (carriedForms).
+func repeatsCarried(carried []string, s string) bool {
+	for _, secret := range carried {
+		if len(secret) < minCarriedSecretLength {
+			continue
+		}
+		for _, form := range carriedForms(secret) {
+			if strings.Contains(s, form) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// carriedForms are the forms a request can carry a secret in, which a server
+// echoing the request may repeat: as written, inside a JSON string with and
+// without HTML escaping (& < > as \u0026 \u003c \u003e, as Go's encoder
+// writes the request body), and escaped for a query or a path.
+func carriedForms(secret string) []string {
+	forms := []string{secret, url.QueryEscape(secret), url.PathEscape(secret)}
+	if html, err := json.Marshal(secret); err == nil {
+		forms = append(forms, string(html[1:len(html)-1]))
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(secret) == nil {
+		plain := strings.TrimSuffix(b.String(), "\n")
+		forms = append(forms, plain[1:len(plain)-1])
+	}
+	return forms
 }
 
 // retryWait reports whether the attempt is worth repeating and how long to

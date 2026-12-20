@@ -193,6 +193,10 @@ func logTail(log string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
+// e2eStoreEncryptionKey is the management store's field encryption key in the
+// test deployment: 32 bytes, base64-encoded, and only ever used there.
+const e2eStoreEncryptionKey = "bmItZTJlLXN0b3JlLWtleS0wMTIzNDU2Nzg5YWJjZGU="
+
 // bootstrapE2E starts the deployment, activates the account through the
 // product's own onboarding, and creates every fixture through the public API.
 func bootstrapE2E(ctx context.Context) (*e2eStack, error) {
@@ -209,6 +213,10 @@ func bootstrapE2E(ctx context.Context) (*e2eStack, error) {
 	if os.Getenv("NB_E2E_DISABLE_GEOLOCATION") != "1" {
 		opts = append(opts, harness.WithGeolocation())
 	}
+	// A known store encryption key lets the write-only tests decrypt the
+	// Agent Network API key the server seals at rest and check it is the one
+	// configured; the server otherwise generates one into its config.
+	opts = append(opts, harness.WithServerEnv(map[string]string{"NB_STORE_ENCRYPTION_KEY": e2eStoreEncryptionKey}))
 	srv, err := harness.StartCombined(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("start the netbird deployment "+
