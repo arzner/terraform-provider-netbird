@@ -14,11 +14,11 @@ if ! [[ $NB_VERSION =~ $release ]]; then
   exit 1
 fi
 pinned=$(go list -m -f '{{.Version}}' "$module")
+# A pre-release or pseudo-version pin (a canary) cannot be ordered against a
+# release by sort -V, so the check is left to the build there.
 if ! [[ $pinned =~ $release ]]; then
-  echo "::error::go.mod pins $module at $pinned, not a release, so netbird_version cannot be compared with it"
-  exit 1
-fi
-if [[ $(printf '%s\n%s\n' "$pinned" "$NB_VERSION" | sort -V | head -1) != "$pinned" ]]; then
+  echo "::warning::go.mod pins $module at $pinned, not a plain release, so whether $NB_VERSION is older is not checked"
+elif [[ $(printf '%s\n%s\n' "$pinned" "$NB_VERSION" | sort -V | head -1) != "$pinned" ]]; then
   echo "::error::netbird_version $NB_VERSION is older than the pinned $pinned, and the provider does not build against an older library. The previous-minor acceptance job, which runs on every push and pull request, tests an older server with the pinned library."
   exit 1
 fi
