@@ -64,6 +64,11 @@ func TestProviderUserAgent(t *testing.T) {
 			"account_id":      tftypes.NewValue(tftypes.String, nil),
 			"request_timeout": tftypes.NewValue(tftypes.Number, nil),
 			"max_retries":     tftypes.NewValue(tftypes.Number, nil),
+
+			"bearer_token":         tftypes.NewValue(tftypes.String, nil),
+			"ca_certificate":       tftypes.NewValue(tftypes.String, nil),
+			"insecure_skip_verify": tftypes.NewValue(tftypes.Bool, nil),
+			"headers":              tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
 		}),
 		Schema: schemaResp.Schema,
 	}

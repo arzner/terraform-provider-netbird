@@ -16,6 +16,21 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Provider: connection settings for a self-hosted Management API behind a private CA or an
+  authenticating proxy (#157). `ca_certificate` (or `NB_CA_CERTIFICATE`) takes PEM certificates the
+  server's chain may end in, besides the system's; `insecure_skip_verify` (or
+  `NB_INSECURE_SKIP_VERIFY`) turns certificate checks off, is documented as unsafe and warns on every
+  run, and cannot be combined with `ca_certificate`. `headers`, a sensitive map, adds headers to
+  every request, never logged and not sent along a redirect to another host; headers the provider
+  sets itself (`Authorization`, `Accept`, `Content-Type`, `User-Agent`, ...), `Proxy-Authorization`
+  and the hop-by-hop ones are refused. `bearer_token` (or `NB_BEARER_TOKEN`) authenticates with an
+  access token (JWT) from NetBird's identity provider instead of a personal access token; only one
+  of `token` and `bearer_token` can be set, a value in the provider block wins over either
+  environment variable, and setting both `NB_PAT` and `NB_BEARER_TOKEN` is an error. While any of
+  these is unknown during planning, the provider sends no request, as for `management_url`. A
+  certificate the provider does not trust is now named as such when the startup check fails. An
+  empty `NB_PAT` now counts as unset, like an empty `NB_BEARER_TOKEN`, instead of sending an empty
+  token.
 - Provider: `request_timeout` (or `NB_REQUEST_TIMEOUT`, default 30 seconds) bounds each attempt
   of a Management API request, from connecting to reading the whole answer, and `max_retries`
   (or `NB_MAX_RETRIES`, default 4) retries failed requests with exponential backoff, or as long

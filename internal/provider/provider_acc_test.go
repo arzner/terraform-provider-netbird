@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -141,7 +142,7 @@ data "netbird_groups" "all" {
 }
 `,
 				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`management_url,\s+token\s+or\s+tenant_account\s+is\s+not\s+known\s+until\s+apply`),
+				ExpectError: regexp.MustCompile(`management_url,\s+token,\s+bearer_token,\s+tenant_account,\s+headers,\s+ca_certificate\s+or\s+insecure_skip_verify\s+is\s+not\s+known\s+until\s+apply`),
 			},
 			{
 				// A resource needs no request while planning; the apply, with the
@@ -373,4 +374,109 @@ resource "netbird_group" %[3]q {
 			},
 		},
 	})
+}
+
+// A Management API behind an authenticating reverse proxy with a private CA:
+// the provider refuses the proxy's certificate until ca_certificate names its
+// CA, is turned away by the proxy until headers carries the proxy's
+// credential, and then manages objects through it. The proxy here serves
+// HTTPS with httptest's own CA and answers 401 to a request without its
+// header, as an access gateway does.
+func Test_Provider_PrivateCAAndHeaders(t *testing.T) {
+	env := testE2E(t)
+	rName := "tf_" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_group." + rName
+	// Valid only for this stub proxy, so it may stand in the configuration.
+	credential := acctest.RandString(24)
+	u, err := url.Parse(env.ManagementURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forward := httputil.NewSingleHostReverseProxy(u)
+	var mu sync.Mutex
+	passed, refused := 0, 0
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		ok := r.Header.Get("X-Proxy-Auth") == credential
+		if ok {
+			passed++
+		} else {
+			refused++
+		}
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"proxy authentication required","code":401}`)
+			return
+		}
+		r.Header.Del("X-Proxy-Auth")
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: proxy.Certificate().Raw}))
+	config := func(settings string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %q
+%s
+}
+
+resource "netbird_group" %q {
+  name = %q
+}
+`, proxy.URL, settings, rName, rName)
+	}
+	withHeaders := fmt.Sprintf("  headers = { \"X-Proxy-Auth\" = %q }\n", credential)
+	withCA := fmt.Sprintf("  ca_certificate = %q\n", ca)
+	throughProxy := func(*terraform.State) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if passed == 0 {
+			return fmt.Errorf("no request passed the proxy")
+		}
+		return nil
+	}
+	var groupID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &groupID),
+		Steps: []resource.TestStep{
+			{
+				Config:      config(withHeaders),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)certificate is not trusted.*ca_certificate`),
+			},
+			{
+				Config:      config(withCA),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)rejected the token \(HTTP 401\)`),
+			},
+			{
+				Config: config(withCA + withHeaders),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &groupID),
+					throughProxy,
+					func(*terraform.State) error {
+						group, err := testClient().Groups.Get(context.Background(), groupID)
+						if err != nil {
+							return err
+						}
+						return matchPairs(map[string][]any{"name": {rName, group.Name}})
+					},
+				),
+			},
+			{
+				// insecure_skip_verify reaches the same server without the CA,
+				// and the plan is empty.
+				Config:   config("  insecure_skip_verify = true\n" + withHeaders),
+				PlanOnly: true,
+			},
+		},
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if refused == 0 {
+		t.Error("the proxy refused no request; the step without headers tested nothing")
+	}
 }

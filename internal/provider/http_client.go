@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,7 +45,10 @@ var errResponseTooLarge = errors.New("management API response exceeds the size l
 // body counts against the attempt. Transient failures are retried with
 // backoff; see retryWait for which ones.
 type apiClient struct {
-	client     *http.Client
+	client *http.Client
+	// headers are added to every request, and dropped from a redirect to
+	// another host: they can carry a proxy's credentials.
+	headers    http.Header
 	limit      int64
 	timeout    time.Duration
 	maxRetries int
@@ -53,15 +57,66 @@ type apiClient struct {
 	onWait     func() // called when a wait before a retry starts; for tests
 }
 
-func newAPIClient(timeout time.Duration, maxRetries int) apiClient {
+// connection holds how the provider reaches the management API besides the
+// URL and the credential.
+type connection struct {
+	// caPEM holds certificates the server's chain may end in, besides the
+	// system's.
+	caPEM string
+	// insecure turns off the verification of the server's certificate.
+	insecure bool
+	headers  http.Header
+}
+
+func newAPIClient(timeout time.Duration, maxRetries int, conn connection) (apiClient, error) {
+	client, err := conn.httpClient()
+	if err != nil {
+		return apiClient{}, err
+	}
 	return apiClient{
-		client:     http.DefaultClient,
+		client:     client,
+		headers:    conn.headers,
 		limit:      maxResponseBody,
 		timeout:    timeout,
 		maxRetries: maxRetries,
 		waitMin:    retryWaitMin,
 		waitMax:    retryWaitMax,
+	}, nil
+}
+
+// errNoCACertificate reports a CA bundle without a certificate. It does not
+// quote the value.
+var errNoCACertificate = errors.New("ca_certificate (or NB_CA_CERTIFICATE) holds no PEM certificate")
+
+// httpClient is http.DefaultClient unless the connection changes how the
+// server's certificate is checked; then it is a copy of Go's default
+// transport, with its proxy settings, connection pooling and HTTP/2, and
+// a TLS configuration of its own.
+func (conn connection) httpClient() (*http.Client, error) {
+	if conn.caPEM == "" && !conn.insecure {
+		return http.DefaultClient, nil
 	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if conn.insecure {
+		cfg.InsecureSkipVerify = true //nolint:gosec // opted into with insecure_skip_verify, documented as unsafe
+	}
+	if conn.caPEM != "" {
+		pool, err := x509.SystemCertPool()
+		if err != nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM([]byte(conn.caPEM)) {
+			return nil, errNoCACertificate
+		}
+		cfg.RootCAs = pool
+	}
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("http.DefaultTransport is not an *http.Transport")
+	}
+	t := transport.Clone()
+	t.TLSClientConfig = cfg
+	return &http.Client{Transport: t}, nil
 }
 
 type responseLimitKey struct{}
@@ -82,6 +137,9 @@ type attempt struct {
 
 func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	if len(c.headers) > 0 {
+		req = withHeaders(req, c.headers)
+	}
 	if !repeatable(req.Method) {
 		req = sendOnce(req)
 	}
@@ -167,6 +225,20 @@ func sendOnce(req *http.Request) *http.Request {
 	return r
 }
 
+// withHeaders returns req with the configured headers added. It replaces
+// none the request already has: the client library sets only the ones
+// reservedHeader refuses.
+func withHeaders(req *http.Request, headers http.Header) *http.Request {
+	r := req.Clone(req.Context())
+	for name, values := range headers {
+		if _, set := r.Header[name]; set {
+			continue
+		}
+		r.Header[name] = slices.Clone(values)
+	}
+	return r
+}
+
 type emptyBody struct{}
 
 func (emptyBody) Read([]byte) (int, error) { return 0, io.EOF }
@@ -181,6 +253,14 @@ func (c apiClient) httpClient() *http.Client {
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if !repeatable(via[0].Method) {
 			return http.ErrUseLastResponse
+		}
+		// http.Client forwards every header but its own sensitive ones to
+		// any host; the configured ones go only where the provider sends
+		// its requests.
+		if req.URL.Host != via[0].URL.Host || req.URL.Scheme != via[0].URL.Scheme {
+			for name := range c.headers {
+				req.Header.Del(name)
+			}
 		}
 		if inner != nil {
 			return inner(req, via)
@@ -370,8 +450,10 @@ func readBounded(body io.ReadCloser, limit int64) ([]byte, error) {
 }
 
 // errProviderConfigUnknown is what every request returns while a provider value
-// that decides where requests go or what they carry is known only at apply.
-var errProviderConfigUnknown = errors.New("management_url, token or tenant_account is not known until apply, " +
+// that decides where requests go, what they carry or whom they trust is known
+// only at apply.
+var errProviderConfigUnknown = errors.New("management_url, token, bearer_token, tenant_account, headers, " +
+	"ca_certificate or insecure_skip_verify is not known until apply, " +
 	"so the provider sends no request to the NetBird Management API while planning; apply what the value " +
 	"depends on first (for example with -target), or use a value that is known while planning")
 

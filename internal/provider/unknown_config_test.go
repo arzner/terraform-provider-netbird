@@ -149,7 +149,7 @@ func TestConfigure_unknownConfigDataSourceRead(t *testing.T) {
 	}, &readResp)
 
 	got := diagText(readResp.Diagnostics)
-	if want := "management_url, token or tenant_account is not known until apply"; !strings.Contains(got, want) {
+	if want := "ca_certificate or insecure_skip_verify is not known until apply"; !strings.Contains(got, want) {
 		t.Errorf("read diagnostics %q do not contain %q", got, want)
 	}
 	if seen := srv.seen(); len(seen) != 0 {
