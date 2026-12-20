@@ -5,11 +5,13 @@ package provider
 import (
 	"context"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -586,6 +588,58 @@ func Test_changedAfterPlan_orderedList(t *testing.T) {
 				t.Fatal(diags)
 			}
 			if got := strings.Join(staleNames(stale), ","); got != strings.Join(tc.want, ",") {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_changedAfterPlan_idsByBytes: an ID registered in idAttributes is
+// compared on its bytes, before the guard normalizes strings to NFC: an ID
+// in another Unicode form names another object for NetBird, so a group's
+// peer ID changed to one is a change, while a name in another form is not.
+func Test_changedAfterPlan_idsByBytes(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	group := func(name string, peers ...string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "g1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		list := make([]tftypes.Value, len(peers))
+		for i, p := range peers {
+			list[i] = tftypes.NewValue(tftypes.String, p)
+		}
+		values["peers"] = tftypes.NewValue(typ.AttributeTypes["peers"], list)
+		return tftypes.NewValue(typ, values)
+	}
+	state := func(v tftypes.Value) tfsdk.State { return tfsdk.State{Schema: sch.Schema, Raw: v} }
+	for name, tc := range map[string]struct {
+		live tftypes.Value
+		want []string
+	}{
+		"a peer ID in another Unicode form": {live: group("caf\u00e9", "p\u00e9er"), want: []string{"peers"}},
+		"the name in another Unicode form":  {live: group("cafe\u0301", "p\u00e9er")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := group("caf\u00e9", "p\u00e9er")
+			plan := group("caf\u00e9-renamed", "p\u00e9er")
+			if name == "a peer ID in another Unicode form" {
+				tc.live = group("caf\u00e9", "pe\u0301er")
+			}
+			stale, diags := changedAfterPlan(ctx, state(prior), tfsdk.Plan(state(plan)), tfsdk.Config(state(plan)), state(tc.live),
+				changedAfterPlanOptions{typeName: "netbird_group"})
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := staleNames(stale); !slices.Equal(got, tc.want) {
 				t.Errorf("expected %v, found %v", tc.want, got)
 			}
 		})

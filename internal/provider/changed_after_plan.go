@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // The NetBird API has no conditional updates, so an update that writes the
@@ -40,6 +41,9 @@ type staleAttribute struct {
 
 // changedAfterPlanOptions adjusts the comparison for a resource.
 type changedAfterPlanOptions struct {
+	// typeName is the resource's type name, which idAttributes keys its IDs
+	// by: they are compared on their bytes (rawIDChanges).
+	typeName string
 	// skip names top-level attributes the resource leaves out of the
 	// comparison.
 	skip []string
@@ -100,6 +104,11 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 		diags.Append(live.GetAttribute(ctx, p, &now)...)
 		if diags.HasError() {
 			return nil, diags
+		}
+		// An ID in another Unicode form names another object for NetBird,
+		// so IDs are compared on their bytes before anything is normalized.
+		for _, stale := range rawIDChanges(ctx, opts.typeName, name, before, planned, now) {
+			w.stale = append(w.stale, staleAttribute{path: stale})
 		}
 		// Everything below compares canonical values only.
 		var ambiguous []string
@@ -558,7 +567,8 @@ const changedAfterPlanHint = "The change can also come from another resource in 
 // resource's model of the object as its Read maps it from a copy of the prior
 // state, and adds the error; noun names the object ("group", "DNS record").
 // It reports whether the update must stop.
-func guardChangedAfterPlan(ctx context.Context, noun string, req resource.UpdateRequest, live any, diags *diag.Diagnostics, opts changedAfterPlanOptions) bool {
+func guardChangedAfterPlan(ctx context.Context, typeName, noun string, req resource.UpdateRequest, live any, diags *diag.Diagnostics, opts changedAfterPlanOptions) bool {
+	opts.typeName = typeName
 	liveState := tfsdk.State{Schema: req.State.Schema, Raw: req.State.Raw.Copy()}
 	if d := liveState.Set(ctx, live); d.HasError() {
 		diags.Append(d...)
@@ -595,7 +605,7 @@ func changedAfterPlanSummary(noun string) string {
 // does, onto a copy of the prior state, and runs guardChangedAfterPlan; read
 // fetches the object and maps it onto live. It reports whether the update
 // must stop.
-func guardFromRead[M any](ctx context.Context, noun string, req resource.UpdateRequest, diags *diag.Diagnostics, opts changedAfterPlanOptions, read func(live *M) (diag.Diagnostics, error)) bool {
+func guardFromRead[M any](ctx context.Context, typeName, noun string, req resource.UpdateRequest, diags *diag.Diagnostics, opts changedAfterPlanOptions, read func(live *M) (diag.Diagnostics, error)) bool {
 	var live M
 	diags.Append(req.State.Get(ctx, &live)...)
 	if diags.HasError() {
@@ -610,7 +620,7 @@ func guardFromRead[M any](ctx context.Context, noun string, req resource.UpdateR
 	if diags.HasError() {
 		return true
 	}
-	return guardChangedAfterPlan(ctx, noun, req, &live, diags, opts)
+	return guardChangedAfterPlan(ctx, typeName, noun, req, &live, diags, opts)
 }
 
 // diagSummaries joins the summaries and details of the error diagnostics.
@@ -635,4 +645,75 @@ func normalized(f func(attr.Value) attr.Value, v attr.Value) attr.Value {
 type elementPair struct {
 	index                int
 	before, planned, now attr.Value
+}
+
+// rawIDChanges lists the IDs of a top-level attribute, by their declaration
+// in idAttributes, whose live bytes are neither the prior nor the planned
+// ones while they read the same in NFC: the comparison after normalization
+// would take them for the same, though NetBird keeps IDs as they come and
+// one in another form names another object. IDs compare as a multiset per
+// declared attribute; one the plan leaves unknown is the server's.
+func rawIDChanges(ctx context.Context, typeName, name string, before, planned, now attr.Value) []string {
+	if typeName == "" {
+		return nil
+	}
+	collect := func(v attr.Value) (map[string][]string, map[string]bool) {
+		ids, unknown := map[string][]string{}, map[string]bool{}
+		if v == nil {
+			return ids, unknown
+		}
+		tv, err := v.ToTerraformValue(ctx)
+		if err != nil {
+			return ids, unknown
+		}
+		_ = tftypes.Walk(tv, func(rel *tftypes.AttributePath, x tftypes.Value) (bool, error) {
+			steps := append([]tftypes.AttributePathStep{tftypes.AttributeName(name)}, rel.Steps()...)
+			last := -1
+			for i, step := range steps {
+				if _, ok := step.(tftypes.AttributeName); ok {
+					last = i
+				}
+			}
+			key := strings.TrimPrefix(schemaPath(typeName, steps[:last+1]), typeName+".")
+			if _, declared := idAttributes[typeName+"."+key]; declared && !x.IsKnown() {
+				unknown[key] = true
+				return true, nil
+			}
+			if id, _, ok := idAt(typeName, tftypes.NewAttributePathWithSteps(steps), x); ok {
+				ids[key] = append(ids[key], id)
+			}
+			return true, nil
+		})
+		return ids, unknown
+	}
+	b, _ := collect(before)
+	p, unknown := collect(planned)
+	n, _ := collect(now)
+	same := func(a, b []string, f func(string) string) bool {
+		x, y := make([]string, len(a)), make([]string, len(b))
+		for i, s := range a {
+			x[i] = f(s)
+		}
+		for i, s := range b {
+			y[i] = f(s)
+		}
+		slices.Sort(x)
+		slices.Sort(y)
+		return slices.Equal(x, y)
+	}
+	raw := func(s string) string { return s }
+	var stale []string
+	for _, key := range unionKeys(b, p, n) {
+		if unknown[key] {
+			continue
+		}
+		if same(n[key], b[key], raw) || same(n[key], p[key], raw) {
+			continue
+		}
+		// A change in NFC too is the walk's to report.
+		if same(n[key], b[key], norm.NFC.String) || same(n[key], p[key], norm.NFC.String) {
+			stale = append(stale, key)
+		}
+	}
+	return stale
 }

@@ -352,7 +352,7 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "Agent Network policy", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkPolicyModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_agent_network_policy", "Agent Network policy", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkPolicyModel) (diag.Diagnostics, error) {
 		p, err := r.client.GetPolicy(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

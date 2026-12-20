@@ -218,7 +218,7 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "identity provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *IdentityProviderModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_identity_provider", "identity provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *IdentityProviderModel) (diag.Diagnostics, error) {
 		idp, err := r.client.IdentityProviders.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

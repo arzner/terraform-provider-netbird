@@ -205,7 +205,7 @@ func (r *DNSRecord) Update(ctx context.Context, req resource.UpdateRequest, resp
 		return
 	}
 
-	if guardFromRead(ctx, "DNS record", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSRecordModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_dns_record", "DNS record", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSRecordModel) (diag.Diagnostics, error) {
 		record, err := r.client.DNSZones.GetRecord(ctx, live.ZoneId.ValueString(), live.Id.ValueString())
 		if err != nil {
 			return nil, err

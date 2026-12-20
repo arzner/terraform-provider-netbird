@@ -2141,7 +2141,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	// mapped as a refresh maps it.
 	liveModel := prior
 	resp.Diagnostics.Append(readServiceOnto(ctx, live, &liveModel)...)
-	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "reverse proxy service", req, &liveModel, &resp.Diagnostics, serviceChangedAfterPlan) {
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_reverse_proxy_service", "reverse proxy service", req, &liveModel, &resp.Diagnostics, serviceChangedAfterPlan) {
 		return
 	}
 	if serviceReq.Mode == nil && live.Mode != nil && *live.Mode != "" {

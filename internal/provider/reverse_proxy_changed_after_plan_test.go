@@ -129,6 +129,8 @@ func refreshedServiceState(t *testing.T, r *ReverseProxyService, sch schema.Sche
 // liveTarget is a target of the stub's live service.
 type liveTarget struct {
 	id, path, action, host, timeout string
+	targetType                      string // peer when empty
+	direct                          bool
 	port                            int
 	disabled                        bool
 	headers                         map[string]string
@@ -153,6 +155,9 @@ func liveTargetsJSON(targets ...liveTarget) string {
 		if t.timeout != "" {
 			opts = append(opts, `"request_timeout":"`+t.timeout+`"`)
 		}
+		if t.direct {
+			opts = append(opts, `"direct_upstream":true`)
+		}
 		if t.headers != nil {
 			h, _ := json.Marshal(t.headers)
 			opts = append(opts, `"custom_headers":`+string(h))
@@ -161,7 +166,11 @@ func liveTargetsJSON(targets ...liveTarget) string {
 		if len(opts) > 0 {
 			options = `,"options":{` + strings.Join(opts, ",") + `}`
 		}
-		out = append(out, `{"target_id":"`+t.id+`","target_type":"peer","port":`+itoa(port)+`,"protocol":"http","enabled":`+
+		targetType := t.targetType
+		if targetType == "" {
+			targetType = "peer"
+		}
+		out = append(out, `{"target_id":"`+t.id+`","target_type":"`+targetType+`","port":`+itoa(port)+`,"protocol":"http","enabled":`+
 			strconv.FormatBool(!t.disabled)+`,"access_action":"`+action+`","host":"`+host+`","path":"`+t.path+`"`+options+`}`)
 	}
 	return strings.Join(out, ",")
@@ -294,6 +303,29 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 			plan: []hostTarget{{id: "peer1", targetType: "peer", path: hostOf("/a"), unknownHost: true, action: "inherit",
 				headers: map[string]string{"X-A": "a2", "X-B": "b2"}}},
 			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "a2", "X-B": "b1"}}),
+		},
+		// An ID is compared on its bytes: a target ID changed to another
+		// Unicode form names another object for NetBird.
+		"a target ID in another Unicode form": {
+			stored:  []hostTarget{at("caf\u00e9", "/a")},
+			live:    liveTargetsJSON(liveTarget{id: "cafe\u0301", path: "/a"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets.target_id",
+		},
+		// Two cluster targets on one endpoint with left-out actions: the
+		// host one got on the server is no leaf the plan leaves unknown.
+		"cluster targets sharing an endpoint, a host changed": {
+			stored: []hostTarget{
+				{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.1"), direct: directOf(true), path: hostOf("/dup"), action: "inherit"},
+				{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.2"), direct: directOf(true), path: hostOf("/dup"), action: "inherit", disabled: true},
+			},
+			plan: []hostTarget{
+				{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.1"), direct: directOf(true), path: hostOf("/dup"), unknownAction: true},
+				{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.2"), direct: directOf(true), path: hostOf("/dup"), unknownAction: true, disabled: true},
+			},
+			live: liveTargetsJSON(
+				liveTarget{id: "eu.proxy.example", targetType: "cluster", host: "10.0.0.1", direct: true, path: "/dup"},
+				liveTarget{id: "eu.proxy.example", targetType: "cluster", host: "10.0.0.9", direct: true, path: "/dup", disabled: true}),
+			refused: "Reverse proxy service changed after the plan",
 		},
 		// More targets on one endpoint than the guard matches by trying every
 		// order: refused, as no match can be proven.
