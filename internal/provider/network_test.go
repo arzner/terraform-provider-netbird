@@ -32,6 +32,8 @@ func Test_networkAPIToTerraform(t *testing.T) {
 				Resources:   types.ListValueMust(types.StringType, []attr.Value{}),
 				Routers:     types.ListValueMust(types.StringType, []attr.Value{}),
 				Policies:    types.ListValueMust(types.StringType, []attr.Value{}),
+
+				RoutingPeersCount: types.Int64Value(0),
 			},
 		},
 		{
@@ -51,6 +53,8 @@ func Test_networkAPIToTerraform(t *testing.T) {
 				Resources:   types.ListValueMust(types.StringType, []attr.Value{types.StringValue("r1")}),
 				Routers:     types.ListValueMust(types.StringType, []attr.Value{types.StringValue("ro1")}),
 				Policies:    types.ListValueMust(types.StringType, []attr.Value{types.StringValue("p1")}),
+
+				RoutingPeersCount: types.Int64Value(3),
 			},
 		},
 	}

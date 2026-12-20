@@ -58,6 +58,115 @@ func Test_userAPIToTerraform(t *testing.T) {
 				Email:         types.StringValue("me@me.com"),
 				Role:          types.StringValue("admin"),
 				Status:        types.StringValue(string(api.UserStatusActive)),
+
+				IdpId:           types.StringNull(),
+				PendingApproval: types.BoolValue(false),
+				Permissions:     types.ObjectNull(userPermissionsAttrTypes),
+			},
+		},
+		{
+			// Only GET /users/current reports permissions, and only a user
+			// of the embedded identity provider has an idp_id.
+			resource: &api.User{
+				Id:              "r2",
+				AutoGroups:      []string{},
+				Name:            "Alice",
+				Email:           "alice@example.com",
+				Role:            "user",
+				Status:          api.UserStatusInvited,
+				Issued:          valPtr("integration"),
+				IsServiceUser:   valPtr(false),
+				IdpId:           valPtr("local"),
+				PendingApproval: true,
+				Permissions: &api.UserPermissions{
+					IsRestricted: true,
+					Modules:      map[string]map[string]bool{"peers": {"read": true, "delete": false}},
+				},
+			},
+			expected: UserModel{
+				Id:            types.StringValue("r2"),
+				Name:          types.StringValue("Alice"),
+				AutoGroups:    types.ListValueMust(types.StringType, []attr.Value{}),
+				LastLogin:     types.StringNull(),
+				IsBlocked:     types.BoolValue(false),
+				IsCurrent:     types.BoolNull(),
+				IsServiceUser: types.BoolValue(false),
+				Issued:        types.StringValue("integration"),
+				Email:         types.StringValue("alice@example.com"),
+				Role:          types.StringValue("user"),
+				Status:        types.StringValue(string(api.UserStatusInvited)),
+
+				IdpId:           types.StringValue("local"),
+				PendingApproval: types.BoolValue(true),
+				Permissions: types.ObjectValueMust(userPermissionsAttrTypes, map[string]attr.Value{
+					"is_restricted": types.BoolValue(true),
+					"modules": types.MapValueMust(userPermissionsModulesType.ElemType, map[string]attr.Value{
+						"peers": types.MapValueMust(types.BoolType, map[string]attr.Value{
+							"read":   types.BoolValue(true),
+							"delete": types.BoolValue(false),
+						}),
+					}),
+				}),
+			},
+		},
+		{
+			// NetBird's fallback for a regular user its external identity
+			// provider does not return (#112): no issue method, and false
+			// for the flags it does not know, pending approval included.
+			resource: &api.User{
+				Id:            "r3",
+				AutoGroups:    []string{},
+				Email:         "bob@example.com",
+				Role:          "user",
+				Status:        api.UserStatusActive,
+				IsCurrent:     valPtr(false),
+				IsServiceUser: valPtr(false),
+			},
+			expected: UserModel{
+				Id:            types.StringValue("r3"),
+				Name:          types.StringValue(""),
+				AutoGroups:    types.ListValueMust(types.StringType, []attr.Value{}),
+				LastLogin:     types.StringNull(),
+				IsBlocked:     types.BoolValue(false),
+				IsCurrent:     types.BoolValue(false),
+				IsServiceUser: types.BoolValue(false),
+				Issued:        types.StringNull(),
+				Email:         types.StringValue("bob@example.com"),
+				Role:          types.StringValue("user"),
+				Status:        types.StringValue(string(api.UserStatusActive)),
+
+				IdpId:           types.StringNull(),
+				PendingApproval: types.BoolNull(),
+				Permissions:     types.ObjectNull(userPermissionsAttrTypes),
+			},
+		},
+		{
+			// The same fallback for a service user, which is never pending.
+			resource: &api.User{
+				Id:            "r4",
+				AutoGroups:    []string{},
+				Name:          "ci",
+				Role:          "user",
+				Status:        api.UserStatusActive,
+				IsCurrent:     valPtr(false),
+				IsServiceUser: valPtr(true),
+			},
+			expected: UserModel{
+				Id:            types.StringValue("r4"),
+				Name:          types.StringValue("ci"),
+				AutoGroups:    types.ListValueMust(types.StringType, []attr.Value{}),
+				LastLogin:     types.StringNull(),
+				IsBlocked:     types.BoolValue(false),
+				IsCurrent:     types.BoolValue(false),
+				IsServiceUser: types.BoolValue(true),
+				Issued:        types.StringNull(),
+				Email:         types.StringValue(""),
+				Role:          types.StringValue("user"),
+				Status:        types.StringValue(string(api.UserStatusActive)),
+
+				IdpId:           types.StringNull(),
+				PendingApproval: types.BoolValue(false),
+				Permissions:     types.ObjectNull(userPermissionsAttrTypes),
 			},
 		},
 	}
@@ -72,6 +181,67 @@ func Test_userAPIToTerraform(t *testing.T) {
 		if !reflect.DeepEqual(out, c.expected) {
 			t.Fatalf("Expected:\n%#v\nFound:\n%#v", c.expected, out)
 		}
+	}
+}
+
+// Test_withCallerPermissions: NetBird reports permissions only on
+// GET /users/current, so they are read there for the caller and for no other
+// user. It refuses that endpoint to service users, so they are not asked, and
+// a failed request leaves the permissions out instead of failing the read.
+func Test_withCallerPermissions(t *testing.T) {
+	ctx := context.Background()
+	var calls int
+	refuse := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/api/users/current" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if refuse {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"message":"permission denied","code":403}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"me","permissions":{"is_restricted":false,"modules":{"users":{"read":true}}}}`)
+	}))
+	defer srv.Close()
+	client := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))
+
+	for name, u := range map[string]api.User{
+		"another user":                 {Id: "other", IsCurrent: valPtr(false), IsServiceUser: valPtr(false)},
+		"a user without is_current":    {Id: "me", IsServiceUser: valPtr(false)},
+		"a service user as the caller": {Id: "me", IsCurrent: valPtr(true), IsServiceUser: valPtr(true)},
+		"a caller of unreported kind":  {Id: "me", IsCurrent: valPtr(true)},
+	} {
+		withCallerPermissions(ctx, client, &u)
+		if u.Permissions != nil {
+			t.Fatalf("%s: expected no permissions, found %#v", name, u.Permissions)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("expected no request for users other than a regular caller, found %d", calls)
+	}
+
+	me := api.User{Id: "me", IsCurrent: valPtr(true), IsServiceUser: valPtr(false)}
+	withCallerPermissions(ctx, client, &me)
+	if me.Permissions == nil || !me.Permissions.Modules["users"]["read"] || calls != 1 {
+		t.Fatalf("expected the caller's permissions from one request, found %#v after %d", me.Permissions, calls)
+	}
+
+	// A caller that changed between the listing and this read (another
+	// token) does not lend its permissions.
+	stale := api.User{Id: "was-me", IsCurrent: valPtr(true), IsServiceUser: valPtr(false)}
+	withCallerPermissions(ctx, client, &stale)
+	if stale.Permissions != nil {
+		t.Fatalf("another caller: expected no permissions, found %#v", stale.Permissions)
+	}
+
+	refuse = true
+	denied := api.User{Id: "me", IsCurrent: valPtr(true), IsServiceUser: valPtr(false)}
+	withCallerPermissions(ctx, client, &denied)
+	if denied.Permissions != nil {
+		t.Fatalf("a refused request: expected no permissions, found %#v", denied.Permissions)
 	}
 }
 
@@ -651,6 +821,11 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			answer := ""
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && r.URL.Path == "/api/users/current" {
+					// The caller's permissions, read after the write.
+					_, _ = io.WriteString(w, `{"id":"u1","permissions":{"is_restricted":false,"modules":{"peers":{"read":true}}}}`)
+					return
+				}
 				if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
 					switch {
 					case len(bodies) == 0:
@@ -850,6 +1025,51 @@ func Test_user_isBlockedPlanModifier(t *testing.T) {
 		resp := &planmodifier.BoolResponse{PlanValue: req.PlanValue}
 		for _, m := range a.PlanModifiers {
 			m.PlanModifyBool(ctx, req, resp)
+		}
+		if !resp.PlanValue.Equal(c.want) {
+			t.Errorf("%s: expected %s planned, found %s", name, c.want, resp.PlanValue)
+		}
+	}
+}
+
+// Test_user_idpIDPlanModifier: a known idp_id is kept through the plan, but a
+// null one is not. A state from a provider without the attribute, or from a
+// create whose read-back failed, holds null for a user that has one; keeping
+// it would plan null, and the update's answer would contradict the plan.
+func Test_user_idpIDPlanModifier(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&User{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	a, ok := sch.Schema.Attributes["idp_id"].(resourceschema.StringAttribute)
+	if !ok {
+		t.Fatal("idp_id is not a string attribute")
+	}
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	for name, c := range map[string]struct{ state, want types.String }{
+		"stored":         {types.StringValue("local"), types.StringValue("local")},
+		"legacy or null": {types.StringNull(), types.StringUnknown()},
+	} {
+		// An existing user with a planned change (role), so the computed
+		// attribute starts out unknown in the plan.
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "u1")
+		if !c.state.IsNull() {
+			values["idp_id"] = tftypes.NewValue(tftypes.String, c.state.ValueString())
+		}
+		req := planmodifier.StringRequest{
+			Path: path.Root("idp_id"), ConfigValue: types.StringNull(), PlanValue: types.StringUnknown(), StateValue: c.state,
+			State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)},
+			Plan:  tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)},
+		}
+		resp := &planmodifier.StringResponse{PlanValue: req.PlanValue}
+		for _, m := range a.PlanModifiers {
+			m.PlanModifyString(ctx, req, resp)
 		}
 		if !resp.PlanValue.Equal(c.want) {
 			t.Errorf("%s: expected %s planned, found %s", name, c.want, resp.PlanValue)

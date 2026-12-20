@@ -84,6 +84,9 @@ func (d *UserDataSource) Schema(ctx context.Context, req datasource.SchemaReques
 				MarkdownDescription: "If set to true then user is blocked and can't use the system; null when NetBird does not report it (#112, see `status`).",
 				Computed:            true,
 			},
+			"idp_id":           schema.StringAttribute{MarkdownDescription: userIdpIdDescription, Computed: true},
+			"pending_approval": schema.BoolAttribute{MarkdownDescription: userPendingApprovalDescription, Computed: true},
+			"permissions":      userPermissionsDataSourceAttribute(),
 		},
 	}
 }
@@ -149,6 +152,7 @@ func (d *UserDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		return
 	}
 
+	withCallerPermissions(ctx, d.client, user)
 	resp.Diagnostics.Append(userAPIToTerraform(ctx, user, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -162,4 +166,17 @@ func (d *UserDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// userPermissionsDataSourceAttribute is the permissions attribute of the
+// netbird_user data source and the items of netbird_users.
+func userPermissionsDataSourceAttribute() schema.SingleNestedAttribute {
+	return schema.SingleNestedAttribute{
+		MarkdownDescription: userPermissionsDescription,
+		Computed:            true,
+		Attributes: map[string]schema.Attribute{
+			"is_restricted": schema.BoolAttribute{MarkdownDescription: userPermissionsRestrictedDescription, Computed: true},
+			"modules":       schema.MapAttribute{MarkdownDescription: userPermissionsModulesDescription, ElementType: userPermissionsModulesType.ElemType, Computed: true},
+		},
+	}
 }

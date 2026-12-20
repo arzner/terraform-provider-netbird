@@ -45,5 +45,6 @@ data "netbird_token" "example" {
 ### Read-Only
 
 - `created_at` (String) Creation timestamp
+- `created_by` (String) ID of the user who created the token, which differs from `user_id` when one user creates a token for another, such as for a service user
 - `expiration_date` (String) Token Expiration Date
 - `last_used` (String) Last usage time
