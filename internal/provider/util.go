@@ -101,7 +101,7 @@ func matchString(a string, b types.String) int {
 	return -1000
 }
 
-// matchName is matchString for names and emails, compared in Unicode
+// matchName is matchString for names, emails and domains, compared in Unicode
 // normal form C: Terraform normalizes configured strings to it, while
 // NetBird keeps the spelling the API or the identity provider supplied, so
 // "Cafe\u0301" from the server must match the configured "Café".

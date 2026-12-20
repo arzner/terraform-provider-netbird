@@ -95,8 +95,12 @@ Check usage in [docs](./docs/index.md).
 To look up several objects at once, use the [`netbird_groups`](./docs/data-sources/groups.md),
 [`netbird_users`](./docs/data-sources/users.md), [`netbird_policies`](./docs/data-sources/policies.md),
 [`netbird_networks`](./docs/data-sources/networks.md),
-[`netbird_network_resources`](./docs/data-sources/network_resources.md) and
-[`netbird_routes`](./docs/data-sources/routes.md) data sources.
+[`netbird_network_resources`](./docs/data-sources/network_resources.md),
+[`netbird_routes`](./docs/data-sources/routes.md),
+[`netbird_setup_keys`](./docs/data-sources/setup_keys.md),
+[`netbird_posture_checks`](./docs/data-sources/posture_checks.md),
+[`netbird_nameserver_groups`](./docs/data-sources/nameserver_groups.md) and
+[`netbird_dns_zones`](./docs/data-sources/dns_zones.md) data sources.
 
 ### Where to get it
 
