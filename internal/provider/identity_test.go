@@ -75,6 +75,8 @@ func Test_identity_everyImportableResource(t *testing.T) {
 type identityFake struct {
 	tfprotov6.ProviderServer
 	readState, applyState, plannedState *tfprotov6.DynamicValue
+	moveState                           *tfprotov6.DynamicValue
+	applyErr                            bool // the apply answers its state with an error
 	readReq                             *tfprotov6.ReadResourceRequest
 	planReq                             *tfprotov6.PlanResourceChangeRequest
 	applyReq                            *tfprotov6.ApplyResourceChangeRequest
@@ -112,7 +114,15 @@ func (f *identityFake) PlanResourceChange(_ context.Context, req *tfprotov6.Plan
 
 func (f *identityFake) ApplyResourceChange(_ context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
 	f.applyReq = req
-	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.applyState}, nil
+	resp := &tfprotov6.ApplyResourceChangeResponse{NewState: f.applyState}
+	if f.applyErr {
+		resp.Diagnostics = []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityError, Summary: "written halfway"}}
+	}
+	return resp, nil
+}
+
+func (f *identityFake) MoveResourceState(context.Context, *tfprotov6.MoveResourceStateRequest) (*tfprotov6.MoveResourceStateResponse, error) {
+	return &tfprotov6.MoveResourceStateResponse{TargetState: f.moveState}, nil
 }
 
 func (f *identityFake) ImportResourceState(_ context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
@@ -124,6 +134,9 @@ func (f *identityFake) ImportResourceState(_ context.Context, req *tfprotov6.Imp
 		values[n] = tftypes.NewValue(at, nil)
 	}
 	values["id"] = tftypes.NewValue(tftypes.String, req.ID)
+	if parent, id, ok := strings.Cut(req.ID, "/"); ok && req.TypeName == "test_child" {
+		values["parent_id"], values["id"] = tftypes.NewValue(tftypes.String, parent), tftypes.NewValue(tftypes.String, id)
+	}
 	state, _ := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, values))
 	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: req.TypeName, State: &state}}}, nil
 }
@@ -275,9 +288,11 @@ func Test_identityServer_readRemoved(t *testing.T) {
 	}
 }
 
-// Test_identityServer_importByIdentity: an identity of one part imports as
-// its ID, through the resource; one of several parts builds the state from
-// them as they are (a part may hold "/"), without parsing an import ID.
+// Test_identityServer_importByIdentity: an import by identity goes through
+// the resource as the import ID the identity stands for, its parts joined
+// with "/", so the resource's own import (and the provider's deferral while
+// its configuration is unknown) applies; a part that holds "/" cannot be
+// joined and is refused.
 func Test_identityServer_importByIdentity(t *testing.T) {
 	ctx := context.Background()
 	s, fake := identityTestServer(t)
@@ -289,24 +304,68 @@ func Test_identityServer_importByIdentity(t *testing.T) {
 		t.Errorf("single part: expected one object with the identity g1, found %+v", single.ImportedResources)
 	}
 	fake.importReq = nil
-	composite, _ := s.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "test_child", Identity: identityValue(t, "test_child", map[string]string{"parent_id": "a/b", "id": "c1"})})
-	if fake.importReq != nil {
-		t.Error("several parts: the resource was asked to parse an import ID")
+	composite, _ := s.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "test_child", Identity: identityValue(t, "test_child", map[string]string{"parent_id": "p", "id": "c1"})})
+	if fake.importReq == nil || fake.importReq.ID != "p/c1" || fake.importReq.Identity != nil {
+		t.Fatalf("several parts: expected the resource asked for p/c1 without an identity, found %+v", fake.importReq)
 	}
 	if len(composite.ImportedResources) != 1 {
-		t.Fatalf("several parts: expected one object, found %+v", composite)
+		t.Fatalf("several parts: expected the resource's answer, found %+v", composite)
 	}
-	state, err := composite.ImportedResources[0].State.Unmarshal(identityFakeSchemas()["test_child"].ValueType())
-	if err != nil {
-		t.Fatal(err)
+	fake.importReq = nil
+	slashed, _ := s.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "test_child", Identity: identityValue(t, "test_child", map[string]string{"parent_id": "a/b", "id": "c1"})})
+	if fake.importReq != nil || len(slashed.Diagnostics) != 1 || !strings.Contains(slashed.Diagnostics[0].Detail, "parent_id") {
+		t.Errorf("a part with \"/\": expected a refusal naming parent_id before the resource is asked, found %+v", slashed.Diagnostics)
 	}
-	var m map[string]tftypes.Value
-	_ = state.As(&m)
-	var parent, id string
-	_ = m["parent_id"].As(&parent)
-	_ = m["id"].As(&id)
-	if parent != "a/b" || id != "c1" {
-		t.Errorf("several parts: expected the state a/b and c1, found %s and %s", parent, id)
+}
+
+// Test_identityServer_everyIdentityChecked: an identity the server returns
+// in an ID not in NFC is refused wherever it comes from, an upgrade and a
+// move included, without showing the ID (#203).
+func Test_identityServer_everyIdentityChecked(t *testing.T) {
+	ctx := context.Background()
+	s, fake := identityTestServer(t)
+	idAttributes["test_child.parent_id"], idAttributes["test_child.id"] = idValues, idValues
+	defer delete(idAttributes, "test_child.parent_id")
+	defer delete(idAttributes, "test_child.id")
+	refused := func(t *testing.T, what string, diags []*tfprotov6.Diagnostic, ident *tfprotov6.ResourceIdentityData) {
+		t.Helper()
+		found := false
+		for _, d := range diags {
+			found = found || d.Summary == "ID not in Unicode normal form C"
+			if strings.Contains(d.Summary+d.Detail, "Jose") {
+				t.Errorf("%s: a diagnostic shows the ID", what)
+			}
+		}
+		if !found || identityOf(t, "test_child", ident) != nil {
+			t.Errorf("%s: expected the identity refused, found %+v and %v", what, diags, identityOf(t, "test_child", ident))
+		}
+	}
+	upgraded, _ := s.UpgradeResourceIdentity(ctx, &tfprotov6.UpgradeResourceIdentityRequest{
+		TypeName: "test_child", RawIdentity: &tfprotov6.RawState{JSON: []byte(`{"parent_id":"p","id":"` + decomposed + `"}`)},
+	})
+	refused(t, "upgrade", upgraded.Diagnostics, upgraded.UpgradedIdentity)
+	fake.moveState = fakeState(t, "test_child", map[string]string{"parent_id": decomposed, "id": "c1"})
+	moved, _ := s.MoveResourceState(ctx, &tfprotov6.MoveResourceStateRequest{TargetTypeName: "test_child"})
+	refused(t, "move", moved.Diagnostics, moved.TargetIdentity)
+}
+
+// Test_identityServer_failedApply: an apply that fails after it wrote,
+// returning what it has with an error, still gives that state its identity,
+// on create and on update.
+func Test_identityServer_failedApply(t *testing.T) {
+	ctx := context.Background()
+	s, fake := identityTestServer(t)
+	fake.applyErr = true
+	fake.applyState = fakeState(t, "test_child", map[string]string{"parent_id": "p", "id": "c1"})
+	null := protocolValue(t, identityFakeSchemas()["test_child"].ValueType(), nil)
+	for name, prior := range map[string]*tfprotov6.DynamicValue{"create": null, "update": fake.applyState} {
+		resp, _ := s.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_child", PriorState: prior, PlannedState: fake.applyState})
+		if len(resp.Diagnostics) == 0 {
+			t.Errorf("%s: expected the error kept", name)
+		}
+		if got := identityOf(t, "test_child", resp.NewIdentity); got["id"] != "c1" {
+			t.Errorf("%s: expected the identity of the partial state, found %v", name, got)
+		}
 	}
 }
 

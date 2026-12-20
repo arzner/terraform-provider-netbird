@@ -133,13 +133,14 @@ func (s *nfcIDServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResou
 		}
 		// The identity of what the state holds; for an object the read
 		// dropped, the one it had, or that of the state read (#209).
-		resp.NewIdentity = s.identityOf(ctx, req.TypeName, resp.NewState)
-		if resp.NewIdentity == nil {
-			resp.NewIdentity = req.CurrentIdentity
+		identity := s.identityOf(ctx, req.TypeName, resp.NewState)
+		if identity == nil {
+			identity = req.CurrentIdentity
 		}
-		if resp.NewIdentity == nil {
-			resp.NewIdentity = s.identityOf(ctx, req.TypeName, req.CurrentState)
+		if identity == nil {
+			identity = s.identityOf(ctx, req.TypeName, req.CurrentState)
 		}
+		resp.NewIdentity = s.emitIdentity(req.TypeName, identity, &resp.Diagnostics)
 	}
 	return resp, err
 }
@@ -152,7 +153,9 @@ func (s *nfcIDServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.Ap
 		return resp, err
 	}
 	// The identity of what the state holds, once the state is settled.
-	defer func() { resp.NewIdentity = s.identityOf(ctx, req.TypeName, resp.NewState) }()
+	defer func() {
+		resp.NewIdentity = s.emitIdentity(req.TypeName, s.identityOf(ctx, req.TypeName, resp.NewState), &resp.Diagnostics)
+	}()
 	typ, _ := s.typeOf(ctx, "resource", req.TypeName)
 	// Without a type, a prior state that is there cannot be read; only one
 	// that is absent is known to be a create.
@@ -183,7 +186,7 @@ func (s *nfcIDServer) ImportResourceState(ctx context.Context, req *tfprotov6.Im
 			resp.Diagnostics = append(resp.Diagnostics, diags...)
 		}
 		for _, imported := range resp.ImportedResources {
-			imported.Identity = s.identityOf(ctx, imported.TypeName, imported.State)
+			imported.Identity = s.emitIdentity(imported.TypeName, s.identityOf(ctx, imported.TypeName, imported.State), &resp.Diagnostics)
 		}
 	}
 	return resp, err

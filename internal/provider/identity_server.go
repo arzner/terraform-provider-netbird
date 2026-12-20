@@ -5,9 +5,12 @@ package provider
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"golang.org/x/text/unicode/norm"
 )
 
 // The protocol server derives resource identities (#209), see identity.go:
@@ -85,6 +88,45 @@ func (s *nfcIDServer) identityOf(ctx context.Context, typeName string, state *tf
 	return &tfprotov6.ResourceIdentityData{IdentityData: &dv}
 }
 
+// emitIdentity is the one way an identity leaves the server: it is checked
+// for IDs not in NFC like a state is (#203), and a refused one is not
+// returned. Every answer that carries an identity sets it through here.
+func (s *nfcIDServer) emitIdentity(typeName string, identity *tfprotov6.ResourceIdentityData, diags *[]*tfprotov6.Diagnostic) *tfprotov6.ResourceIdentityData {
+	if identity == nil || identity.IdentityData == nil {
+		return identity
+	}
+	value, err := identity.IdentityData.Unmarshal(identityType(typeName))
+	if err != nil {
+		*diags = append(*diags, uncheckedResult("resource identity", typeName, "the identity does not decode against its schema"))
+		return nil
+	}
+	if value.IsNull() {
+		return identity
+	}
+	var parts map[string]tftypes.Value
+	if value.As(&parts) != nil {
+		*diags = append(*diags, uncheckedResult("resource identity", typeName, "the identity does not decode against its schema"))
+		return nil
+	}
+	refused := false
+	names := make([]string, 0, len(parts))
+	for name := range parts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		var id string
+		if parts[name].As(&id) == nil && !norm.NFC.IsNormalString(id) {
+			*diags = append(*diags, nonNFCDiagnostic("resource identity", typeName, tftypes.NewAttributePath().WithAttributeName(name), false))
+			refused = true
+		}
+	}
+	if refused {
+		return nil
+	}
+	return identity
+}
+
 func (s *nfcIDServer) PlanResourceChange(ctx context.Context, req *tfprotov6.PlanResourceChangeRequest) (*tfprotov6.PlanResourceChangeResponse, error) {
 	inner := *req
 	inner.PriorIdentity = nil
@@ -92,19 +134,20 @@ func (s *nfcIDServer) PlanResourceChange(ctx context.Context, req *tfprotov6.Pla
 	if err == nil && resp != nil {
 		// What the planned state names, or what the state named while its
 		// ID is unknown in the plan; a create's is null until it applies.
-		resp.PlannedIdentity = s.identityOf(ctx, req.TypeName, resp.PlannedState)
+		planned := s.identityOf(ctx, req.TypeName, resp.PlannedState)
 		typ, typeErr := s.typeOf(ctx, "resource", req.TypeName)
-		if resp.PlannedIdentity == nil && typeErr == nil && !isNull(resp.PlannedState, typ) {
-			resp.PlannedIdentity = req.PriorIdentity
+		if planned == nil && typeErr == nil && !isNull(resp.PlannedState, typ) {
+			planned = req.PriorIdentity
 		}
+		resp.PlannedIdentity = s.emitIdentity(req.TypeName, planned, &resp.Diagnostics)
 	}
 	return resp, err
 }
 
-// importResourceState imports by import ID through the resource. An import
-// by identity is translated: an identity of one part is that ID; one of
-// several parts (a record within its zone) builds the state from them as
-// they are, so a part that holds "/" is not split.
+// importResourceState imports through the resource, also by identity: the
+// identity is translated into the import ID it stands for, so the resource's
+// import, and what the framework does around it (deferral while the
+// provider's configuration is unknown, private data), apply alike.
 func (s *nfcIDServer) importResourceState(ctx context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
 	inner := *req
 	inner.Identity = nil
@@ -130,27 +173,18 @@ func (s *nfcIDServer) importResourceState(ctx context.Context, req *tfprotov6.Im
 		}
 		ids[p.name] = id
 	}
-	if len(parts) == 1 {
-		inner.ID = ids[parts[0].name]
-		return s.ProviderServer.ImportResourceState(ctx, &inner)
+	// The import ID the identity stands for, through the resource's own
+	// import: the parts joined with "/" in their order. A part that holds
+	// "/" would split elsewhere, so it is refused.
+	joined := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(parts) > 1 && strings.Contains(ids[p.name], "/") {
+			return refuse(fmt.Sprintf("The import identity's %s holds \"/\", which the import ID of %s cannot carry.", p.name, req.TypeName)), nil
+		}
+		joined = append(joined, ids[p.name])
 	}
-	typ, err := s.typeOf(ctx, "resource", req.TypeName)
-	obj, isObject := typ.(tftypes.Object)
-	if err != nil || !isObject {
-		return refuse("The provider could not read the schema of " + req.TypeName + "."), nil //nolint:nilerr // reported to Terraform as a diagnostic
-	}
-	values := map[string]tftypes.Value{}
-	for name, at := range obj.AttributeTypes {
-		values[name] = tftypes.NewValue(at, nil)
-	}
-	for name, id := range ids {
-		values[name] = tftypes.NewValue(tftypes.String, id)
-	}
-	state, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, values))
-	if err != nil {
-		return refuse(fmt.Sprintf("The provider could not build the state of %s to import.", req.TypeName)), nil //nolint:nilerr // reported to Terraform as a diagnostic
-	}
-	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: req.TypeName, State: &state}}}, nil
+	inner.ID = strings.Join(joined, "/")
+	return s.ProviderServer.ImportResourceState(ctx, &inner)
 }
 
 // UpgradeResourceIdentity reads a stored identity back: version 0 is the
@@ -176,7 +210,9 @@ func (s *nfcIDServer) UpgradeResourceIdentity(_ context.Context, req *tfprotov6.
 	if err != nil {
 		return refuse("The stored identity of " + req.TypeName + " could not be encoded."), nil //nolint:nilerr // reported to Terraform as a diagnostic
 	}
-	return &tfprotov6.UpgradeResourceIdentityResponse{UpgradedIdentity: &tfprotov6.ResourceIdentityData{IdentityData: &dv}}, nil
+	resp := &tfprotov6.UpgradeResourceIdentityResponse{}
+	resp.UpgradedIdentity = s.emitIdentity(req.TypeName, &tfprotov6.ResourceIdentityData{IdentityData: &dv}, &resp.Diagnostics)
+	return resp, nil
 }
 
 // MoveResourceState moves without the identity, which the framework does
@@ -186,7 +222,7 @@ func (s *nfcIDServer) MoveResourceState(ctx context.Context, req *tfprotov6.Move
 	inner.SourceIdentity = nil
 	resp, err := s.ProviderServer.MoveResourceState(ctx, &inner)
 	if err == nil && resp != nil {
-		resp.TargetIdentity = s.identityOf(ctx, req.TargetTypeName, resp.TargetState)
+		resp.TargetIdentity = s.emitIdentity(req.TargetTypeName, s.identityOf(ctx, req.TargetTypeName, resp.TargetState), &resp.Diagnostics)
 	}
 	return resp, err
 }

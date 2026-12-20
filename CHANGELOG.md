@@ -170,8 +170,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 ### Changed
 
 - Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
-  `zone_id/record_id`; the `zone_id:record_id` of earlier versions still works with a warning and
-  is deprecated, to be removed in a later minor release (#209).
+  `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
+  with a warning for one minor release and removed in the next (#209).
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)
