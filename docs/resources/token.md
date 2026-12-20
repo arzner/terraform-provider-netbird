@@ -4,7 +4,7 @@ page_title: "netbird_token Resource - netbird"
 subcategory: ""
 description: |-
   Create and Manage Personal Access Tokens, see NetBird Docs https://docs.netbird.io/how-to/access-netbird-public-api#creating-an-access-token for more information.
-  Personal Access Tokens can only be created for current user if the current user is a Service User.
+  A user whose role may create tokens can create one for itself, a regular user included. A token for another user needs an admin or owner, and that user must be a service user of the same account.
   The plaintext token is stored in the state. For a token needed only during one run, such as one for a second provider configuration, the netbird_token ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 Create and Manage Personal Access Tokens, see [NetBird Docs](https://docs.netbird.io/how-to/access-netbird-public-api#creating-an-access-token) for more information.
 
-Personal Access Tokens can only be created for current user if the current user is a Service User.
+A user whose role may create tokens can create one for itself, a regular user included. A token for another user needs an admin or owner, and that user must be a service user of the same account.
 
 The plaintext `token` is stored in the state. For a token needed only during one run, such as one for a second provider configuration, the `netbird_token` ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.
 

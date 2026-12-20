@@ -76,6 +76,9 @@ func (r *SetupKeyEphemeral) Schema(_ context.Context, _ ephemeral.SchemaRequest,
 			"see [NetBird Docs](https://docs.netbird.io/how-to/register-machines-using-setup-keys) for more information.\n\n" +
 			fmt.Sprintf(ephemeralLifecycle, "setup key", "the provider revokes and deletes it",
 				"for a machine that boots and registers after the apply", "netbird_setup_key") +
+			"\n\nPass the key to the machine without writing it to a disk or a command line, as the example does with `local-exec`, " +
+			"an environment variable and `netbird up --setup-key-file /dev/stdin` over ssh: `remote-exec` uploads its inline commands as a script, " +
+			"which stays on the machine when a command fails, and a command-line argument is visible to every process on the machine." +
 			"\n\nPeers registered with the key stay registered after it is deleted. " +
 			"If the provider cannot revoke or delete the key, the run warns with the key's ID; the key then expires after `expires_in`.",
 		Attributes: map[string]schema.Attribute{

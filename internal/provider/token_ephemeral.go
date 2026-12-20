@@ -62,9 +62,10 @@ func (r *TokenEphemeral) Schema(_ context.Context, _ ephemeral.SchemaRequest, re
 			"\n\nIf the provider cannot delete the token, the run warns with the token's ID; the token then expires after `expiration_days`.",
 		Attributes: map[string]schema.Attribute{
 			"user_id": schema.StringAttribute{
-				MarkdownDescription: "ID of the user the token belongs to: the provider's own user or a service user",
-				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+				MarkdownDescription: "ID of the user the token belongs to. A user whose role may create tokens can create one for itself, a regular user included. " +
+					"A token for another user needs an admin or owner, and that user must be a service user of the same account.",
+				Required:   true,
+				Validators: []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Token name",

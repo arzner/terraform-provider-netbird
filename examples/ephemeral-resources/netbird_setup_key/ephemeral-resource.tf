@@ -11,14 +11,17 @@ ephemeral "netbird_setup_key" "bootstrap" {
 }
 
 resource "terraform_data" "enroll" {
-  # The key reaches the provisioner without being stored in the plan or the
-  # state; a provisioner's connection may use ephemeral values.
-  connection {
-    host = var.host
-    user = "admin"
-  }
+  triggers_replace = [var.host]
 
-  provisioner "remote-exec" {
-    inline = ["netbird up --setup-key '${ephemeral.netbird_setup_key.bootstrap.key}'"]
+  # The key never touches a disk or a command line: it reaches the local
+  # shell in an environment variable, printf (a shell builtin) writes it to
+  # ssh's standard input, and netbird reads it from there. A remote-exec
+  # inline command would upload a script holding the key, which stays on the
+  # machine when the command fails. Assumes passwordless sudo on the host.
+  provisioner "local-exec" {
+    command = "printf '%s' \"$NB_SETUP_KEY\" | ssh admin@${var.host} 'sudo netbird up --setup-key-file /dev/stdin'"
+    environment = {
+      NB_SETUP_KEY = ephemeral.netbird_setup_key.bootstrap.key
+    }
   }
 }

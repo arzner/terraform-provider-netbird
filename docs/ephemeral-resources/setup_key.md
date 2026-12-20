@@ -4,7 +4,8 @@ page_title: "netbird_setup_key Ephemeral Resource - netbird"
 subcategory: ""
 description: |-
   A setup key that exists only during a Terraform run, so the key never reaches the state, see NetBird Docs https://docs.netbird.io/how-to/register-machines-using-setup-keys for more information.
-  Terraform opens an ephemeral resource in every run that uses it, plan included, and closes it when the run is done: each plan and each apply creates a new setup key, and the provider revokes and deletes it when the run ends. Its values are never stored in the plan or the state. Use it where the setup key is needed only during the run, such as a provider configuration, a write-only attribute or a provisioner of a resource that finishes in the same run. For a setup key that has to outlive the run, for example for a machine that boots and registers after the apply, use the netbird_setup_key resource. Needs Terraform 1.10+ or OpenTofu 1.11+.
+  Terraform opens an ephemeral resource in every run that uses it, plan included, and closes it when the run is done: each plan and each apply creates a new setup key, and the provider revokes and deletes it when the run ends. While an argument is not known yet, for example the ID of an object the same run creates, Terraform defers opening it until the apply, so a plan creates no setup key then. Its values are never stored in the plan or the state. Use it where the setup key is needed only during the run, such as a provider configuration, a write-only attribute or a provisioner of a resource that finishes in the same run. For a setup key that has to outlive the run, for example for a machine that boots and registers after the apply, use the netbird_setup_key resource. Needs Terraform 1.10+ or OpenTofu 1.11+.
+  Pass the key to the machine without writing it to a disk or a command line, as the example does with local-exec, an environment variable and netbird up --setup-key-file /dev/stdin over ssh: remote-exec uploads its inline commands as a script, which stays on the machine when a command fails, and a command-line argument is visible to every process on the machine.
   Peers registered with the key stay registered after it is deleted. If the provider cannot revoke or delete the key, the run warns with the key's ID; the key then expires after expires_in.
 ---
 
@@ -12,7 +13,9 @@ description: |-
 
 A setup key that exists only during a Terraform run, so the key never reaches the state, see [NetBird Docs](https://docs.netbird.io/how-to/register-machines-using-setup-keys) for more information.
 
-Terraform opens an ephemeral resource in every run that uses it, `plan` included, and closes it when the run is done: each `plan` and each `apply` creates a new setup key, and the provider revokes and deletes it when the run ends. Its values are never stored in the plan or the state. Use it where the setup key is needed only during the run, such as a provider configuration, a write-only attribute or a provisioner of a resource that finishes in the same run. For a setup key that has to outlive the run, for example for a machine that boots and registers after the apply, use the `netbird_setup_key` resource. Needs Terraform 1.10+ or OpenTofu 1.11+.
+Terraform opens an ephemeral resource in every run that uses it, `plan` included, and closes it when the run is done: each `plan` and each `apply` creates a new setup key, and the provider revokes and deletes it when the run ends. While an argument is not known yet, for example the ID of an object the same run creates, Terraform defers opening it until the apply, so a `plan` creates no setup key then. Its values are never stored in the plan or the state. Use it where the setup key is needed only during the run, such as a provider configuration, a write-only attribute or a provisioner of a resource that finishes in the same run. For a setup key that has to outlive the run, for example for a machine that boots and registers after the apply, use the `netbird_setup_key` resource. Needs Terraform 1.10+ or OpenTofu 1.11+.
+
+Pass the key to the machine without writing it to a disk or a command line, as the example does with `local-exec`, an environment variable and `netbird up --setup-key-file /dev/stdin` over ssh: `remote-exec` uploads its inline commands as a script, which stays on the machine when a command fails, and a command-line argument is visible to every process on the machine.
 
 Peers registered with the key stay registered after it is deleted. If the provider cannot revoke or delete the key, the run warns with the key's ID; the key then expires after `expires_in`.
 
@@ -32,15 +35,18 @@ ephemeral "netbird_setup_key" "bootstrap" {
 }
 
 resource "terraform_data" "enroll" {
-  # The key reaches the provisioner without being stored in the plan or the
-  # state; a provisioner's connection may use ephemeral values.
-  connection {
-    host = var.host
-    user = "admin"
-  }
+  triggers_replace = [var.host]
 
-  provisioner "remote-exec" {
-    inline = ["netbird up --setup-key '${ephemeral.netbird_setup_key.bootstrap.key}'"]
+  # The key never touches a disk or a command line: it reaches the local
+  # shell in an environment variable, printf (a shell builtin) writes it to
+  # ssh's standard input, and netbird reads it from there. A remote-exec
+  # inline command would upload a script holding the key, which stays on the
+  # machine when the command fails. Assumes passwordless sudo on the host.
+  provisioner "local-exec" {
+    command = "printf '%s' \"$NB_SETUP_KEY\" | ssh admin@${var.host} 'sudo netbird up --setup-key-file /dev/stdin'"
+    environment = {
+      NB_SETUP_KEY = ephemeral.netbird_setup_key.bootstrap.key
+    }
   }
 }
 ```
