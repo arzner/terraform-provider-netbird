@@ -91,6 +91,7 @@ func Test_expirySecondsPlanModifier_imported(t *testing.T) {
 		values["id"] = tftypes.NewValue(tftypes.String, "k1")
 		values["expires"] = tftypes.NewValue(tftypes.String, expires.Format(time.RFC3339))
 		values["updated_at"] = tftypes.NewValue(tftypes.String, updated.Format(time.RFC3339))
+		values["last_used"] = tftypes.NewValue(tftypes.String, time.Time{}.Format(time.RFC3339))
 		return tftypes.NewValue(typ, values)
 	}
 	for name, tc := range map[string]struct {
