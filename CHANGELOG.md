@@ -8,6 +8,12 @@ it is based on.
 
 ## [Unreleased]
 
+### Changed
+
+- Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
+  against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
+  the provider is unchanged.
+
 ### Fixed
 
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
