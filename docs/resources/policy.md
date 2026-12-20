@@ -90,7 +90,7 @@ Optional:
 - `ports` (List of String) Policy Rule Ports (mutually exclusive with port_ranges)
 - `protocol` (String) Policy Rule Protocol (tcp|udp|icmp|all|netbird-ssh)
 - `source_resource` (Object) Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. (see [below for nested schema](#nestedatt--rule--source_resource))
-- `sources` (List of String) Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.
+- `sources` (List of String) Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed.
 
 Read-Only:
 
