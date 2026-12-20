@@ -381,22 +381,55 @@ func Test_reverseProxyService_serverRulesRefusedAtPlan(t *testing.T) {
 	}
 }
 
-// withoutWriteOnly nulls every attribute whose name ends in _wo, as
-// Terraform does in a proposed state.
-func withoutWriteOnly(t *testing.T, v tftypes.Value) tftypes.Value {
+// checkWriteOnlyNull fails when a planned value holds a write-only
+// attribute (a name ending in _wo) that is not null: Terraform refuses such a
+// plan.
+func checkWriteOnlyNull(t *testing.T, v tftypes.Value) {
 	t.Helper()
-	out, err := tftypes.Transform(v, func(p *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
+	for _, p := range writeOnlyHeld(v) {
+		t.Errorf("the plan holds the write-only %s", p)
+	}
+}
+
+// writeOnlyHeld returns the paths of the write-only attributes (names
+// ending in _wo) of v that are not null.
+func writeOnlyHeld(v tftypes.Value) []string {
+	var held []string
+	_ = tftypes.Walk(v, func(p *tftypes.AttributePath, v tftypes.Value) (bool, error) {
 		steps := p.Steps()
 		if len(steps) == 0 {
-			return v, nil
+			return true, nil
 		}
-		if name, ok := steps[len(steps)-1].(tftypes.AttributeName); ok && strings.HasSuffix(string(name), "_wo") {
-			return tftypes.NewValue(v.Type(), nil), nil
+		if name, ok := steps[len(steps)-1].(tftypes.AttributeName); ok && strings.HasSuffix(string(name), "_wo") && !v.IsNull() {
+			held = append(held, p.String())
 		}
-		return v, nil
+		return true, nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	return held
+}
+
+// Test_reverseProxyService_planNullsWriteOnly plans a new service whose
+// password and header auth value are write-only, with the proposal holding
+// them as Terraform sends it: the plan passes and returns them as null
+// (checkWriteOnlyNull, which plan runs on every planned state).
+func Test_reverseProxyService_planNullsWriteOnly(t *testing.T) {
+	p := newHostPlanner(t)
+	config := p.public(p.service("http", false, hostTarget{id: "peer1", targetType: "peer"}))
+	config = p.withAuth(config, "header_auths", p.headerAuthWo("X-Token", "a-header-value"))
+	objType, _ := p.authType.AttributeTypes["password_auth"].(tftypes.Object)
+	config = p.withAuth(config, "password_auth", tftypes.NewValue(objType, map[string]tftypes.Value{
+		"enabled":             tftypes.NewValue(tftypes.Bool, true),
+		"password":            tftypes.NewValue(tftypes.String, nil),
+		"password_wo":         tftypes.NewValue(tftypes.String, "a-password"),
+		"password_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	}))
+	for _, d := range p.validatedPlan(tftypes.NewValue(p.typ, nil), config, config) {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Errorf("unexpected error %s: %s (%s)", d.Summary, d.Detail, d.Attribute)
+		}
 	}
-	return out
+	// The check itself finds the write-only values of the proposal.
+	if held := writeOnlyHeld(config); len(held) != 2 {
+		t.Errorf("expected the two write-only values of the proposal, found %v", held)
+	}
 }
