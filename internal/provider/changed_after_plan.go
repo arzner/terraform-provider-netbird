@@ -63,7 +63,9 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 	var diags diag.Diagnostics
 	var names []string
 	for name, a := range prior.Schema.GetAttributes() {
-		if !slices.Contains(opts.skip, name) && (a.IsRequired() || a.IsOptional()) {
+		// A write-only attribute is null in every plan and state, so the
+		// server's value cannot be compared with it (writeOnlySecret).
+		if !slices.Contains(opts.skip, name) && (a.IsRequired() || a.IsOptional()) && !a.IsWriteOnly() {
 			names = append(names, name)
 		}
 	}

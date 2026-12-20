@@ -390,3 +390,40 @@ func Test_writeOnlyStoredKept(t *testing.T) {
 		})
 	}
 }
+
+// Test_writeOnlyNotGuarded: the changed-after-plan guard leaves write-only
+// attributes out. They are null in the plan and the state, so a value there
+// could only come from the configuration; comparing it would refuse the
+// update or name the secret's attribute for nothing.
+func Test_writeOnlyNotGuarded(t *testing.T) {
+	ctx := context.Background()
+	r := &IdentityProvider{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	model := func(wo types.String, version int64) IdentityProviderModel {
+		return IdentityProviderModel{
+			Id: types.StringValue("idp1"), Name: types.StringValue("n"), Type: types.StringValue("oidc"),
+			ClientId: types.StringValue("c"), Issuer: types.StringValue("https://issuer.example.com"),
+			ClientSecret: types.StringNull(), ClientSecretWo: wo, ClientSecretWoVersion: types.Int64Value(version),
+		}
+	}
+	set := func(v any) tfsdk.State {
+		s := tfsdk.State{Schema: sch.Schema}
+		if err := diagErr(s.Set(ctx, v)); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	prior := set(model(types.StringNull(), 1))
+	plan := tfsdk.Plan(set(model(types.StringNull(), 2)))
+	config := tfsdk.Config(set(model(types.StringValue("new-secret"), 2)))
+	// A live value no plan or state can hold.
+	live := set(model(types.StringValue("other-secret"), 1))
+	stale, diags := changedAfterPlan(ctx, prior, plan, config, live, changedAfterPlanOptions{})
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if len(stale) != 0 {
+		t.Errorf("expected no stale attribute, found %v", staleNames(stale))
+	}
+}
