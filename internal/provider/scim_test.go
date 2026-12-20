@@ -124,9 +124,12 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 	ctx := context.Background()
 	var bodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		bodies = append(bodies, body)
+		// The writes only; an update reads the integration first.
+		if r.Method != http.MethodGet {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			bodies = append(bodies, body)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":7,"provider":"okta","prefix":"p","enabled":true,"group_prefixes":[],"user_group_prefixes":[],"auth_token":"t","last_synced_at":"2026-01-01T00:00:00Z","connector_id":"dex-okta"}`)
 	}))
@@ -143,6 +146,11 @@ func Test_scim_connectorIDRequests(t *testing.T) {
 		for n, at := range typ.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
 		}
+		// As a refresh leaves them: the server reports both lists and the
+		// flag.
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		values["group_prefixes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
+		values["user_group_prefixes"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
 		if groups != nil {
 			list := []tftypes.Value{}
 			for _, g := range groups {
@@ -419,9 +427,11 @@ func Test_scim_updatePrefix(t *testing.T) {
 		wantSent bool
 		wantErr  bool
 	}{
-		"unknown, left out":                {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), false, false},
-		"unchanged, answer differs, fails": {tftypes.NewValue(tftypes.String, "old"), false, true},
-		"changed, set in place":            {tftypes.NewValue(tftypes.String, "changed-meanwhile"), true, false},
+		"unknown, left out": {tftypes.NewValue(tftypes.String, tftypes.UnknownValue), false, false},
+		// The plan keeps a prefix the server no longer has: the update
+		// stops before anything is written (changedAfterPlan).
+		"unchanged, changed meanwhile, fails": {tftypes.NewValue(tftypes.String, "old"), false, true},
+		"changed, set in place":               {tftypes.NewValue(tftypes.String, "changed-meanwhile"), true, false},
 	} {
 		var put map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -435,11 +445,13 @@ func Test_scim_updatePrefix(t *testing.T) {
 		var sch resource.SchemaResponse
 		r.Schema(ctx, resource.SchemaRequest{}, &sch)
 		set := map[string]tftypes.Value{
-			"id":            tftypes.NewValue(tftypes.String, "7"),
-			"provider_name": tftypes.NewValue(tftypes.String, "okta"),
-			"prefix":        tftypes.NewValue(tftypes.String, "old"),
-			"enabled":       tftypes.NewValue(tftypes.Bool, false),
-			"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
+			"id":                  tftypes.NewValue(tftypes.String, "7"),
+			"provider_name":       tftypes.NewValue(tftypes.String, "okta"),
+			"prefix":              tftypes.NewValue(tftypes.String, "old"),
+			"enabled":             tftypes.NewValue(tftypes.Bool, false),
+			"auth_token":          tftypes.NewValue(tftypes.String, "full-token"),
+			"group_prefixes":      tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
+			"user_group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
 		}
 		state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
 		// enabled changes too, so the update has a PUT to send, as Terraform
@@ -455,6 +467,12 @@ func Test_scim_updatePrefix(t *testing.T) {
 		}
 		if tc.wantErr && !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "prefix") {
 			t.Errorf("%s: expected the error to name the prefix, found %v", name, resp.Diagnostics)
+		}
+		if tc.wantErr {
+			if put != nil {
+				t.Errorf("%s: expected nothing written, found %v", name, put)
+			}
+			continue
 		}
 		if put["enabled"] != true {
 			t.Errorf("%s: expected enabled sent, found %v", name, put)
@@ -542,6 +560,9 @@ func Test_scim_updateKeepsNullPrefix(t *testing.T) {
 			"provider_name": tftypes.NewValue(tftypes.String, "okta"),
 			"enabled":       tftypes.NewValue(tftypes.Bool, false),
 			"auth_token":    tftypes.NewValue(tftypes.String, "full-token"),
+			// As a refresh leaves them, from the server's answer.
+			"group_prefixes":      tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
+			"user_group_prefixes": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
 		}
 		state := tfsdk.State{Schema: sch.Schema, Raw: scimValue(t, sch, set)}
 		set["enabled"] = tftypes.NewValue(tftypes.Bool, true)
@@ -695,9 +716,12 @@ func Test_scim_disableWithOptions(t *testing.T) {
 	ctx := context.Background()
 	var bodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		bodies = append(bodies, body)
+		// The writes only; an update reads the integration first.
+		if r.Method != http.MethodGet {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			bodies = append(bodies, body)
+		}
 		userPrefixes, token, enabled := `["created-"]`, "full-token", true
 		if r.Method == http.MethodPut {
 			userPrefixes, token, enabled = `["changed-"]`, "nbs_****", false

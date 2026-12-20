@@ -91,7 +91,7 @@ func (r *DNSZone) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"distribution_groups": schema.SetAttribute{
-				MarkdownDescription: "Group IDs that define groups of peers that will resolve this zone. Needed to create the zone, also when a new domain replaces it. Left out on an existing zone, the update sends the groups from the state, so a change made on the server since the last refresh is overwritten.",
+				MarkdownDescription: "Group IDs that define groups of peers that will resolve this zone. Needed to create the zone, also when a new domain replaces it. Left out on an existing zone, the plan keeps the groups from the state; a change made on the server after the plan stops the apply before it writes anything (run plan again).",
 				Validators:          []validator.Set{setvalidator.SizeAtLeast(1), setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 				ElementType:         types.StringType,
 				Optional:            true,
@@ -215,6 +215,16 @@ func (r *DNSZone) Update(ctx context.Context, req resource.UpdateRequest, resp *
 
 	if data.Id.ValueString() == "" {
 		r.Create(ctx, resource.CreateRequest{Config: req.Config, Plan: req.Plan, ProviderMeta: req.ProviderMeta}, (*resource.CreateResponse)(resp))
+		return
+	}
+
+	if guardFromRead(ctx, "DNS zone", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSZoneModel) (diag.Diagnostics, error) {
+		zone, err := r.client.DNSZones.GetZone(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return dnsZoneAPIToTerraform(ctx, zone, live), nil
+	}) {
 		return
 	}
 

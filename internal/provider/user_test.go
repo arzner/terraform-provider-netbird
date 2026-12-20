@@ -443,6 +443,7 @@ func Test_user_updateRefusesResolvedRename(t *testing.T) {
 		values["email"] = tftypes.NewValue(tftypes.String, "")
 		values["role"] = tftypes.NewValue(tftypes.String, "user")
 		values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+		values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
 		values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
 		return tftypes.NewValue(typ, values)
 	}
@@ -519,9 +520,11 @@ func Test_staleUserPlan(t *testing.T) {
 		// config is the configuration; unset, the plan's.
 		config *UserModel
 	}{
-		"unchanged everywhere":          {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false, nil},
-		"changed on the server only":    {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
-		"planned change wins":           {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), false, nil},
+		"unchanged everywhere":       {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false, nil},
+		"changed on the server only": {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
+		// The plan changes the role, the server holds a third one by then.
+		"planned change, third value":   {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
+		"planned change, already held":  {user("auditor", groups("a")), user("user", groups("a")), user("auditor", groups("a")), false, nil},
 		"groups changed on the server":  {user("user", groups("a")), user("user", groups("a")), user("user", groups("a", "b")), true, nil},
 		"groups in another order":       {user("user", groups("a", "b")), user("user", groups("a", "b")), user("user", groups("b", "a")), false, nil},
 		"unknown planned value is left": {user("user", types.ListUnknown(types.StringType)), user("user", groups("a")), user("user", groups("b")), false, nil},
@@ -535,6 +538,18 @@ func Test_staleUserPlan(t *testing.T) {
 		"partly ignored list in another order": {user("user", groups("a", "b", "d")), user("user", groups("a", "b", "c")), user("user", groups("x", "b", "c")), true,
 			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
 				Role: types.StringValue("user"), AutoGroups: groups("b", "a", "d"), IsBlocked: types.BoolValue(false)}},
+		// An imported name in decomposed form, configured composed, with a
+		// role change: the same name, no reason to stop.
+		"name in another Unicode form, role changed": {
+			UserModel{Name: types.StringValue("cafe\u0301"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("auditor"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)},
+			UserModel{Name: types.StringValue("cafe\u0301"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)},
+			UserModel{Name: types.StringValue("caf\u00e9"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("user"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)},
+			false,
+			&UserModel{Name: types.StringValue("caf\u00e9"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
+				Role: types.StringValue("auditor"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)}},
 		// The server already holds the planned groups: nothing is lost.
 		"server already holds the plan": {user("user", groups("a", "c")), user("user", groups("a", "b")), user("user", groups("a", "c")), false,
 			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
@@ -1074,5 +1089,70 @@ func Test_user_idpIDPlanModifier(t *testing.T) {
 		if !resp.PlanValue.Equal(c.want) {
 			t.Errorf("%s: expected %s planned, found %s", name, c.want, resp.PlanValue)
 		}
+	}
+}
+
+// Test_user_updateDecomposedName drives an imported service user whose name
+// NetBird holds in decomposed form ("cafe\u0301") through a role change. The
+// state and the plan hold the name composed, as Terraform normalizes strings,
+// so every comparison with the server's name must be in normal form C: the
+// update is no rename, it is sent, and its answer is no different name.
+func Test_user_updateDecomposedName(t *testing.T) {
+	ctx := context.Background()
+	role := "user"
+	var puts []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			puts = append(puts, body)
+			role, _ = body["role"].(string)
+		}
+		user := `{"id":"u1","name":"cafe\u0301","email":"","role":"` + role + `","status":"active","issued":"api","auto_groups":[],"is_service_user":true,"is_blocked":false}`
+		if r.Method == http.MethodGet {
+			user = "[" + user + "]"
+		}
+		_, _ = io.WriteString(w, user)
+	}))
+	defer srv.Close()
+	r := &User{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	value := func(role string, named bool) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "u1")
+		values["name"] = tftypes.NewValue(tftypes.String, "caf\u00e9")
+		if !named {
+			values["name"] = tftypes.NewValue(tftypes.String, nil)
+		}
+		values["email"] = tftypes.NewValue(tftypes.String, "")
+		values["role"] = tftypes.NewValue(tftypes.String, role)
+		values["is_service_user"] = tftypes.NewValue(tftypes.Bool, true)
+		values["is_blocked"] = tftypes.NewValue(tftypes.Bool, false)
+		values["issued"] = tftypes.NewValue(tftypes.String, "api")
+		values["status"] = tftypes.NewValue(tftypes.String, "active")
+		values["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{})
+		return tftypes.NewValue(typ, values)
+	}
+	state := tfsdk.State{Schema: sch.Schema, Raw: value("user", true)}
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: value("admin", true)},
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: value("admin", false)},
+		State:  state,
+	}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("expected the role change applied, found %v", resp.Diagnostics)
+	}
+	if len(puts) != 1 || puts[0]["role"] != "admin" {
+		t.Errorf("expected one update with the new role, found %v", puts)
 	}
 }

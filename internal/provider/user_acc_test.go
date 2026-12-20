@@ -409,7 +409,7 @@ import {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					testExpectUpdateInPlace(rNameFull), userChangedOutside{id: createdID, role: "admin", groups: []string{}, blocked: true},
 				}},
-				ExpectError: regexp.MustCompile(`(?s)User changed after the plan.*user's\s+auto_groups\s+changed`),
+				ExpectError: regexp.MustCompile(`(?s)User changed after the plan.*- auto_groups`),
 			},
 			{
 				Config:           config,

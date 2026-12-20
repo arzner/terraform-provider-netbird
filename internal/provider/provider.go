@@ -75,7 +75,11 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"when the same configuration creates the server, the provider sends no request at all: the check " +
 			"is skipped, and a data source read, refresh or import that needs the API fails until the value " +
 			"is known, while resources it only creates are planned as usual. A Terraform that supports " +
-			"deferred actions defers all of them instead.",
+			"deferred actions defers all of them instead.\n\n" +
+			"An in-place update reads the object before it writes and stops, writing nothing, when a setting " +
+			"the plan keeps changed on the server after the plan was made (\"... changed after the plan\"; run " +
+			"plan again). The NetBird API has no conditional updates, so a change made while an apply is " +
+			"writing, after that read, is not detected.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
 				MarkdownDescription: "NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence",

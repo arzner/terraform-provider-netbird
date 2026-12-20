@@ -109,7 +109,7 @@ func matchName(a string, b types.String) int {
 	if b.IsNull() || b.IsUnknown() {
 		return 0
 	}
-	if norm.NFC.String(b.ValueString()) == norm.NFC.String(a) {
+	if sameText(b.ValueString(), a) {
 		return 1
 	}
 	return -1000
@@ -470,4 +470,20 @@ func errorSummary(err error) string {
 	default:
 		return "the request failed"
 	}
+}
+
+// sameText reports whether a configured or planned string and one the server
+// returned are the same: in Unicode normal form C, to which Terraform
+// normalizes configured strings, while NetBird keeps the spelling it was
+// given.
+func sameText(a, b string) bool {
+	return norm.NFC.String(a) == norm.NFC.String(b)
+}
+
+// sameCanonical is sameText for any value: both are put in the canonical form
+// the changed-after-plan guard compares (canonical), then compared.
+func sameCanonical(ctx context.Context, a, b attr.Value) bool {
+	ca, _ := canonical(ctx, path.Empty(), a, nil)
+	cb, _ := canonical(ctx, path.Empty(), b, nil)
+	return sameValue(ctx, ca, cb)
 }
