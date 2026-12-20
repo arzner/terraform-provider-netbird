@@ -84,6 +84,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_peer`: a new `id` that adopts another peer no longer ends with "Provider produced
+  inconsistent result after apply" when the peers differ in an attribute left out of the
+  configuration (`name`, `ipv6`, `ssh_enabled`, `login_expiration_enabled`,
+  `inactivity_expiration_enabled`, `approval_required`). The plan kept the previous peer's values;
+  now those attributes are known after apply and take the new peer's values, so they no longer
+  have to be set or the peer adopted from scratch. Plans that keep the `id` are unchanged. An
+  attribute in `ignore_changes` still plans the previous peer's value; when that value differs from
+  the configured one or, if the attribute is left out, from the new peer's, the apply refuses
+  before it writes anything, instead of carrying it over to the new peer (#170).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target
@@ -125,10 +134,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   peer's approval through `approval_required = true` (and the self-hosted Community server treats
   every peer as approved), so an apply that sets `true` on a peer the server reports as approved
   now fails before it changes anything. The server evaluates approval again whenever it reports a
-  peer, so an apply whose result differs from the plan fails, also when nothing had to be sent (a
-  new `id` that adopts a pending peer with `approval_required` left out); on an update the state
-  keeps what the server reported, and a failed adoption keeps managing the previous peer or saves
-  nothing. The attribute's description in the resource and the `netbird_peer` data source says
+  peer, so an apply whose result differs from the plan fails, also when nothing had to be sent; on
+  an update the state keeps what the server reported, and a failed adoption keeps managing the
+  previous peer or saves nothing. The attribute's description in the resource and the `netbird_peer` data source says
   what it reports and that peer approval is available on NetBird Cloud and licensed self-hosted
   Enterprise; in `netbird_peers` it is described as the selector it is (#75).
 - `netbird_token` data source: `user_id` keeps the configured owner of the token. It used to read
