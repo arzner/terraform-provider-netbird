@@ -93,7 +93,7 @@ func Test_deleteNotFound(t *testing.T) {
 			t.Run(name+"/"+meta.TypeName, func(t *testing.T) {
 				if c, ok := r.(resource.ResourceWithConfigure); ok {
 					var cr resource.ConfigureResponse
-					c.Configure(ctx, resource.ConfigureRequest{ProviderData: client}, &cr)
+					c.Configure(ctx, resource.ConfigureRequest{ProviderData: &providerData{client: client}}, &cr)
 					if cr.Diagnostics.HasError() {
 						t.Fatal(cr.Diagnostics)
 					}

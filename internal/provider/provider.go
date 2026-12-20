@@ -202,9 +202,9 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 			resp.Deferred = &provider.Deferred{Reason: provider.DeferredReasonProviderConfigUnknown}
 			return
 		}
-		client := netbird.NewWithOptions(netbird.WithHttpClient(unknownConfigClient{}))
-		resp.DataSourceData = client
-		resp.ResourceData = client
+		pd := &providerData{client: netbird.NewWithOptions(netbird.WithHttpClient(unknownConfigClient{}))}
+		resp.DataSourceData = pd
+		resp.ResourceData = pd
 		return
 	}
 	auth, secret := credential(data, &resp.Diagnostics)
@@ -245,13 +245,14 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	} else if v, ok := os.LookupEnv("NB_ACCOUNT"); ok {
 		client = client.Impersonate(v)
 	}
-	registerSecrets(client, conn.secrets)
 	resp.Diagnostics.Append(checkToken(ctx, client, managementURL, expectedAccountID(data.AccountID))...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.DataSourceData = client
-	resp.ResourceData = client
+	// Only once the token is known to be good.
+	pd := &providerData{client: client, redactor: redactor{secrets: conn.secrets}}
+	resp.DataSourceData = pd
+	resp.ResourceData = pd
 }
 
 // The upper bounds only refuse values that are surely mistakes: a day per

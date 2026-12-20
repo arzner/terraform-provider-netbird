@@ -73,10 +73,10 @@ func (d *AgentNetworkGuardrailDataSource) Configure(_ context.Context, req datas
 	if req.ProviderData == nil {
 		return
 	}
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 	if !ok {
 		resp.Diagnostics.AddError("Unexpected Data Source Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T.", req.ProviderData))
+			fmt.Sprintf("Expected *providerData, got: %T.", req.ProviderData))
 		return
 	}
 	d.client = client.AgentNetwork

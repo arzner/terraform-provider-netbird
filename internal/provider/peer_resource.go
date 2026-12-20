@@ -34,6 +34,8 @@ func NewPeer() resource.Resource {
 // Peer defines the resource implementation.
 type Peer struct {
 	client *netbird.Client
+	// redactor checks the reason the server gives for withholding approval.
+	redactor redactor
 }
 
 // PeerModel describes the resource data model.
@@ -216,18 +218,19 @@ func (r *Peer) Configure(ctx context.Context, req resource.ConfigureRequest, res
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	data, ok := req.ProviderData.(*providerData)
 
-	if !ok {
+	if !ok || data == nil {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
 	}
 
-	r.client = client
+	r.client = data.client
+	r.redactor = data.redactor
 }
 
 func peerAPIToTerraform(ctx context.Context, peer *api.Peer, data *PeerModel) diag.Diagnostics {
@@ -552,7 +555,7 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		// peer does not have: left out, it keeps the state's value, which
 		// describes another peer after a new id.
 		if !peerApprovalHeld(plan, live) {
-			return nil, false, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), live, false, secretsOf(r.client))
+			return nil, false, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), live, false, r.redactor)
 		}
 		return live, false, nil
 	}
@@ -568,7 +571,7 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		return nil, false, providerError(apiErrorDetail(err) + "\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: " + apiErrorDetail(getErr))
 	}
 	if !peerApprovalHeld(plan, updated) {
-		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true, secretsOf(r.client))
+		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true, r.redactor)
 	}
 	return updated, false, nil
 }
@@ -588,11 +591,11 @@ func peerApprovalHeld(plan PeerModel, peer *api.Peer) bool {
 //
 // The reason the server gives is shown, since it says why (an EDR check, for
 // one), but goes through the check of NetBird's error messages first
-// (serverText): secrets are the configured ones.
-func peerApprovalNotHeld(planned, configured bool, peer *api.Peer, written bool, secrets []string) error {
+// (serverText), with the secrets of the provider configuration (redactor).
+func peerApprovalNotHeld(planned, configured bool, peer *api.Peer, written bool, redact redactor) error {
 	reason := ""
 	if peer.DisapprovalReason != nil && *peer.DisapprovalReason != "" {
-		if text, ok := serverText(secrets, *peer.DisapprovalReason); ok {
+		if text, ok := redact.text(*peer.DisapprovalReason); ok {
 			reason = ": " + text
 		} else {
 			reason = " (the reason the server gave is not shown: it repeats a configured secret or is overlong)"

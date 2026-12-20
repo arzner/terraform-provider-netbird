@@ -404,18 +404,22 @@ func (c apiClient) printableMessage(status int, msg, fixed string) string {
 }
 
 // serverText makes a text the server wrote printable: control characters,
-// line breaks included, become spaces, and it is withheld (ok false) when it
-// repeats a configured secret or is longer than maxErrorMessage.
+// line breaks included, become spaces, and it is withheld (ok false) when it,
+// as written or as rendered, repeats a configured secret, or is longer than
+// maxErrorMessage.
 func serverText(secrets []string, s string) (string, bool) {
-	if len(s) > maxErrorMessage || repeatsSecret(secrets, s) {
-		return "", false
-	}
-	return strings.Map(func(r rune) rune {
+	rendered := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
-	}, s), true
+	}, s)
+	// Both: the replacement can turn a text into a secret, a tab where a
+	// header value has a space.
+	if len(s) > maxErrorMessage || repeatsSecret(secrets, s) || repeatsSecret(secrets, rendered) {
+		return "", false
+	}
+	return rendered, true
 }
 
 // netbirdDenial is NetBird's refusal of a request the credential is valid
