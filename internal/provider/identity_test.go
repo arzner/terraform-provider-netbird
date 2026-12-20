@@ -101,7 +101,7 @@ func Test_identity_setOnEveryPath(t *testing.T) {
 			switch fd.Name.Name {
 			case "IdentitySchema":
 				withIdentity[recv.Name] = true
-			case "Create", "Read", "Update":
+			case "Create", "Read", "Update", "ImportState":
 				methods[recv.Name+"."+fd.Name.Name] = fd
 			}
 		}
@@ -135,6 +135,30 @@ func Test_identity_setOnEveryPath(t *testing.T) {
 				t.Errorf("%s.%s sets the state but not the identity: call syncIdentity", recv, m)
 			}
 		}
+		// The read after an import starts from the identity the import
+		// sets, also when it finds no object.
+		fd := methods[recv+".ImportState"]
+		if fd == nil || !calls(fd, "importPassthrough") && !calls(fd, "importComposite") && !calls(fd, "syncIdentity") {
+			t.Errorf("%s.ImportState does not set the identity: use importPassthrough or importComposite", recv)
+		}
+	}
+}
+
+// Test_importPassthrough: an import by ID sets the identity too.
+func Test_importPassthrough(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	ident := testIdentity(t, identityPart{"id", "the group"})
+	resp := resource.ImportStateResponse{
+		State:    tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)},
+		Identity: &ident,
+	}
+	importPassthrough(ctx, resource.ImportStateRequest{ID: "g1"}, &resp)
+	var id types.String
+	resp.Identity.GetAttribute(ctx, path.Root("id"), &id)
+	if resp.Diagnostics.HasError() || id.ValueString() != "g1" {
+		t.Errorf("expected the identity g1, found %s (%v)", id, resp.Diagnostics)
 	}
 }
 

@@ -104,4 +104,16 @@ func importComposite(ctx context.Context, req resource.ImportStateRequest, resp 
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(parent), parentID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
+}
+
+// importPassthrough imports an object NetBird names by its ID alone, from
+// the import ID or the identity, and sets the identity from it either way:
+// the read that follows an import starts from it, also when it finds no
+// object and drops it.
+func importPassthrough(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
+	}
 }

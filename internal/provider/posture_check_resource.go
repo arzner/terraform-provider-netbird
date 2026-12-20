@@ -716,7 +716,7 @@ func (r *PostureCheck) Delete(ctx context.Context, req resource.DeleteRequest, r
 }
 
 func (r *PostureCheck) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // certificateCheckTypes are the attributes of certificate_check.

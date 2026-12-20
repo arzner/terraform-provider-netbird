@@ -574,7 +574,7 @@ func (r *User) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 }
 
 func (r *User) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // ModifyPlan refuses what the API cannot do. UserRequest (v0.83, v0.82)

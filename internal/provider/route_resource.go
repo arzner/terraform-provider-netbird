@@ -370,7 +370,7 @@ func (r *Route) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 }
 
 func (r *Route) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // IdentitySchema names the object by its ID (#209).

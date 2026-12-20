@@ -269,7 +269,7 @@ func (r *IdentityProvider) Delete(ctx context.Context, req resource.DeleteReques
 }
 
 func (r *IdentityProvider) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // identityProviderTypes are the types the management server accepts

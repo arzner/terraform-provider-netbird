@@ -612,7 +612,7 @@ func (r *AccountSettings) ImportState(ctx context.Context, req resource.ImportSt
 		id = v.ValueString()
 	}
 	if id != currentAccountID {
-		resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+		importPassthrough(ctx, req, resp)
 		return
 	}
 	accounts, err := r.client.Accounts.List(ctx)
@@ -626,6 +626,7 @@ func (r *AccountSettings) ImportState(ctx context.Context, req resource.ImportSt
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), accounts[0].Id)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 // pqMlkemModeValue maps the account's ML-KEM mode; a server before v0.85

@@ -272,7 +272,7 @@ func (r *DNSZone) Delete(ctx context.Context, req resource.DeleteRequest, resp *
 }
 
 func (r *DNSZone) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // zoneDomain checks a zone domain the way the server does (v0.83, v0.82:
