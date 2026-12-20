@@ -530,8 +530,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				MarkdownDescription: "What NetBird reports about the service that stays as it is. The service's `status` and " +
 					"`certificate_issued_at` are on the data source only: NetBird answers a create with `pending`, and the proxy " +
 					"reports the actual status right after, so the resource would hold a status that is out of date after every apply.",
-				Computed:      true,
-				PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
+				Computed: true,
+				// A state from before the attribute holds null, which an update
+				// planned without a refresh must not promise.
+				PlanModifiers: []planmodifier.Object{objectplanmodifier.UseNonNullStateForUnknown()},
 				Attributes: map[string]schema.Attribute{
 					"created_at": schema.StringAttribute{
 						MarkdownDescription: "When the service was created (RFC 3339). NetBird keeps it on every update.",
@@ -543,7 +545,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				MarkdownDescription: "Whether NetBird terminated the service (for a breach of its terms of service). A terminated service " +
 					"cannot be updated and reads as disabled.",
 				Computed:      true,
-				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"access_restrictions": schema.SingleNestedAttribute{
 				MarkdownDescription: "Connection-level access restrictions based on IP or geography",
@@ -1691,6 +1693,20 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	targets, targetDiags := appliedTargetValues(ctx, planTargets, sentTargets(serviceReq), data.Targets)
 	resp.Diagnostics.Append(targetDiags...)
 	data.Targets = targets
+
+	// The create answers with created_at as NetBird holds it in memory;
+	// stored, it keeps the precision of the database (microseconds on
+	// PostgreSQL). Read it back, so the next refresh does not change it and
+	// an update planned before that refresh holds the stored value.
+	if stored, err := r.client.ReverseProxyServices.Get(ctx, svc.Id); err != nil {
+		resp.Diagnostics.AddWarning("Could not read the service back",
+			"The service was created and is saved with what NetBird answered; the next refresh reads meta.created_at again.\n\n"+
+				apiErrorDetail(err))
+	} else {
+		meta, d := serviceMetaAPIToTerraform(stored.Meta)
+		resp.Diagnostics.Append(d...)
+		data.Meta = meta
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
