@@ -381,6 +381,15 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkProviderModel) (diag.Diagnostics, error) {
+		p, err := r.client.GetProvider(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return agentNetworkProviderAPIToTerraform(ctx, p, live), nil
+	}) {
+		return
+	}
 	apiReq, d := agentNetworkProviderTerraformToRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {

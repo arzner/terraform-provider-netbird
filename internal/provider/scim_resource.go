@@ -295,6 +295,19 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "SCIM integration", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *ScimModel) (diag.Diagnostics, error) {
+		scim, err := r.client.SCIM.Get(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		// NetBird does not return the token; Read keeps it from the state.
+		authToken := live.AuthToken
+		d := scimAPIToTerraform(ctx, scim, live)
+		live.AuthToken = authToken
+		return d, nil
+	}) {
+		return
+	}
 
 	var state ScimModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)

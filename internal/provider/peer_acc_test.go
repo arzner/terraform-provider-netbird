@@ -517,12 +517,24 @@ resource "netbird_peer" %q {
 			{PreConfig: onServerBefore(peer.Name+"-o", moved), Config: config(original), Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(rNameFull, "ipv6", original), onServer(original))},
 			// A new account range and a fixed address in it, in one apply: the
-			// server first moves the peer into the new range, then the planned
-			// address is set (the plan changes it, so this is no stale plan).
+			// new range moves the peer to an address the server picks, which
+			// is neither the one the plan was made from nor the planned one,
+			// so the peer's update stops; the range is applied.
+			{Config: withRange(otherRange, fixed), ExpectError: regexp.MustCompile(`(?s)Peer changed after the plan.*NetBird\s+moved\s+the\s+peer's\s+address`)},
+			// The next plan starts from the moved peer and sets the address.
 			{Config: withRange(otherRange, fixed), Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(rNameFull, "ipv6", fixed), onServer(fixed))},
-			{Config: withRange(originalRange, original), Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(rNameFull, "ipv6", original), onServer(original))},
+			// Back to the original range, set beforehand, so the plan starts
+			// from the peer the range change moved.
+			{
+				PreConfig: func() {
+					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{NetworkRangeV6: &originalRange}); err != nil {
+						t.Fatalf("restore the account IPv6 range: %v", err)
+					}
+				},
+				Config: withRange(originalRange, original), Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "ipv6", original), onServer(original)),
+			},
 		},
 	})
 }
