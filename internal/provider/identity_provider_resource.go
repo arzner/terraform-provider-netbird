@@ -156,7 +156,7 @@ func (r *IdentityProvider) Create(ctx context.Context, req resource.CreateReques
 	}
 	idpReq.ClientSecret = secret.ValueString()
 
-	idp, err := r.client.IdentityProviders.Create(ctx, idpReq)
+	idp, err := r.client.IdentityProviders.Create(withRequestSecrets(ctx, idpReq.ClientSecret), idpReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating Identity Provider", err)
 		return
@@ -220,7 +220,7 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 	}
 	idpReq.ClientSecret = secret.ValueString()
 
-	idp, err := r.client.IdentityProviders.Update(ctx, data.Id.ValueString(), idpReq)
+	idp, err := r.client.IdentityProviders.Update(withRequestSecrets(ctx, idpReq.ClientSecret), data.Id.ValueString(), idpReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Identity Provider", err)
 		return

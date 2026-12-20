@@ -353,7 +353,7 @@ func (r *AgentNetworkProvider) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 	apiReq.ApiKey = agentNetworkAPIKey(key)
-	p, err := r.client.CreateProvider(ctx, apiReq)
+	p, err := r.client.CreateProvider(withRequestSecrets(ctx, key.ValueString()), apiReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating Agent Network Provider", err)
 		return
@@ -433,7 +433,7 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 	apiReq.ApiKey = agentNetworkAPIKey(key)
-	p, err := r.client.UpdateProvider(ctx, data.Id.ValueString(), apiReq)
+	p, err := r.client.UpdateProvider(withRequestSecrets(ctx, key.ValueString()), data.Id.ValueString(), apiReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Agent Network Provider", err)
 		return

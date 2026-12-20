@@ -302,6 +302,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Security
 
+- A NetBird error message that repeats a secret the request sent is replaced by a fixed text
+  naming the HTTP status: the identity provider client secret, the Agent Network API key (stored
+  or write-only), and a reverse proxy service's password, pin, header auth values and custom
+  header values, from four characters on. Before, a server echoing the submitted value in a 400
+  put it into the diagnostic (#67).
 - Resources and data sources no longer quote an error's text in their diagnostics unless the
   provider controls it: the API client's errors, NetBird's error answers, and the provider's own
   messages. An answer the client library cannot decode, such as a timestamp of an unexpected form,
