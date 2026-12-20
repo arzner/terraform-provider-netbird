@@ -41,7 +41,7 @@ type rawAccount struct {
 // listAccountsRaw lists the accounts, keeping each one's settings object as
 // the server sent it next to the decoded account.
 func listAccountsRaw(ctx context.Context, client *netbird.Client) ([]rawAccount, error) {
-	resp, err := client.NewRequest(ctx, http.MethodGet, "/api/accounts", nil, nil)
+	resp, err := client.NewRequest(withResponseLimit(ctx, maxAccountsResponse), http.MethodGet, "/api/accounts", nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +239,7 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.NewRequest(ctx, http.MethodPut, "/api/accounts/"+url.PathEscape(current.account.Id), bytes.NewReader(body), nil)
+	resp, err := client.NewRequest(withResponseLimit(ctx, maxAccountsResponse), http.MethodPut, "/api/accounts/"+url.PathEscape(current.account.Id), bytes.NewReader(body), nil)
 	if err != nil {
 		return nil, err
 	}
