@@ -193,19 +193,19 @@ func Test_specCheck_shapes(t *testing.T) {
 			fixture: twice("{type: array, items: {$ref: '#/components/schemas/Body'}}",
 				"{type: object, additionalProperties: {$ref: '#/components/schemas/Body'}}", body),
 			attrs: attrs(map[string]rschema.Attribute{"x": rschema.MapNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{Attributes: named}}}),
-			want:  "Request.x: cannot follow a property declared twice with different shapes",
+			want:  "Request.x: cannot follow a property declared twice and not alike",
 		},
 		{
 			name:    "a property declared as an array and again as an open object",
 			fixture: twice("{type: array, items: {$ref: '#/components/schemas/Body'}}", "{type: object, additionalProperties: True}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow a property declared twice with different shapes",
+			want:    "Request.x: cannot follow a property declared twice and not alike",
 		},
 		{
 			name:    "a property declared as an open object and again as an array",
 			fixture: twice("{type: object, additionalProperties: True}", "{type: array, items: {$ref: '#/components/schemas/Body'}}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow a property declared twice with different shapes",
+			want:    "Request.x: cannot follow a property declared twice and not alike",
 		},
 		{
 			name:    "items and an open object in two allOf parts",
