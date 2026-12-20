@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"math"
 	"strings"
 
@@ -203,6 +204,17 @@ func (r *DNSRecord) Update(ctx context.Context, req resource.UpdateRequest, resp
 
 	if data.Id.ValueString() == "" {
 		r.Create(ctx, resource.CreateRequest{Config: req.Config, Plan: req.Plan, ProviderMeta: req.ProviderMeta}, (*resource.CreateResponse)(resp))
+		return
+	}
+
+	if guardFromRead(ctx, "DNS record", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSRecordModel) (diag.Diagnostics, error) {
+		record, err := r.client.DNSZones.GetRecord(ctx, live.ZoneId.ValueString(), live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		dnsRecordAPIToTerraform(record, live.ZoneId.ValueString(), live)
+		return nil, nil
+	}) {
 		return
 	}
 

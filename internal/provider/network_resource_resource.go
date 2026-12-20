@@ -11,7 +11,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -236,52 +235,23 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	groups := stringSetDefault(ctx, data.Groups, []string{})
 	unmanaged := configured.IsNull() && data.Groups.IsUnknown()
-	unchanged := !data.Groups.IsUnknown() && data.Groups.Equal(prior.Groups)
 	live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error reading NetworkResource", err)
 		return
 	}
-	if unmanaged || unchanged {
-		current := resourceGroupIDs(live.Groups)
-		if unchanged && !sameStrings(groups, current) {
-			resp.Diagnostics.AddAttributeError(path.Root("groups"), "Network resource groups changed after the plan",
-				"The resource's groups changed outside this resource since the plan. Nothing was changed. Run plan again.")
-			return
-		}
-		groups = current
-	}
-	// An attribute the plan keeps as it was (ignore_changes keeps it whatever
-	// the configuration says) but that changed since must not be written
-	// back, such as re-enabling a resource disabled in NetBird. The values
-	// stay out of the message: they can come from sensitive variables.
-	var now NetworkResourceModel
-	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, live, &now)...)
-	if resp.Diagnostics.HasError() {
+	// The shared guard compares the resource as Read maps it with the
+	// plan: managed groups the server changed since the plan stop the update
+	// before it would detach or re-add a group, and so does any other value
+	// the server holds neither as planned nor as it was.
+	liveModel := prior
+	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, live, &liveModel)...)
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "network resource", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
 		return
 	}
-	for _, f := range []struct {
-		name               string
-		planned, was, live attr.Value
-	}{
-		{"name", data.Name, prior.Name, now.Name},
-		{"description", data.Description, prior.Description, now.Description},
-		{"address", data.Address, prior.Address, now.Address},
-		{"enabled", data.Enabled, prior.Enabled, now.Enabled},
-	} {
-		changed := !f.live.Equal(f.was)
-		if f.name == "description" {
-			changed = networkResourceDescription(f.live) != networkResourceDescription(f.was)
-		}
-		if f.planned.Equal(f.was) && changed {
-			resp.Diagnostics.AddAttributeError(path.Root(f.name), "Network resource changed after the plan",
-				"The resource's "+f.name+" changed outside Terraform since the plan. Nothing was changed. Run plan again.")
-		}
+	if unmanaged {
+		groups = resourceGroupIDs(live.Groups)
 	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	networkResourceReq := api.NetworkResourceRequest{
 		Name:        data.Name.ValueString(),
 		Description: data.Description.ValueStringPointer(),
@@ -358,15 +328,6 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 // the startup check catches before any resource is read or deleted.
 func networkResourceGone(err error, _ string) bool {
 	return netbird.IsNotFound(err)
-}
-
-// networkResourceDescription reads a description as the server stores it:
-// a null one is empty.
-func networkResourceDescription(v attr.Value) string {
-	if s, ok := v.(types.String); ok {
-		return s.ValueString()
-	}
-	return ""
 }
 
 // duplicateGroupIDs returns, sorted, the IDs of groups the server reports

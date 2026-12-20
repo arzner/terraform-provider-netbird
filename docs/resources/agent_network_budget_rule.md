@@ -45,11 +45,11 @@ resource "netbird_agent_network_budget_rule" "contractors" {
 
 ### Optional
 
-- `budget_limit` (Attributes) USD spend cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with: the apply writes that cap back, so a change made in NetBird between the plan and the apply is overwritten. Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--budget_limit))
+- `budget_limit` (Attributes) USD spend cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with; a change made in NetBird between the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--budget_limit))
 - `enabled` (Boolean) Whether the rule is enforced
 - `target_groups` (List of String) NetBird group IDs the rule binds. NetBird does not check that they exist.
 - `target_users` (List of String) NetBird user IDs the rule binds directly. NetBird does not check that they exist.
-- `token_limit` (Attributes) Token cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with: the apply writes that cap back, so a change made in NetBird between the plan and the apply is overwritten. Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--token_limit))
+- `token_limit` (Attributes) Token cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with; a change made in NetBird between the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--token_limit))
 
 ### Read-Only
 

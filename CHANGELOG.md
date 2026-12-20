@@ -158,6 +158,31 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- An in-place update no longer overwrites a change made on the server after the plan, or ends
+  with "Provider produced inconsistent result after apply" after writing: it reads the object
+  first and stops, writing nothing, when a value the server holds is neither the one the plan was
+  made from nor the planned one ("... changed after the plan"; run plan again). That holds for
+  values the plan keeps and for ones it changes: a plan from A to B stops when the server holds C
+  by then, and applies when it holds A or B. Nested values are compared value by value (a
+  nameserver's port, a policy rule's `enabled`, a map key by key), list elements by their ID where
+  it is unique and as a multiset where IDs repeat, strings everywhere (map keys and list elements
+  too) after Unicode normalization, numbers at the precision the attribute holds, and a null value
+  is a baseline like any other. Two entries that differ only in Unicode form cannot be told apart
+  and stop the update. The error names the changed attributes (a map as a whole), never their
+  values or keys. This covers `netbird_account_settings` (all settings, not
+  only `pq_mlkem_mode`), the `netbird_agent_network_*` resources, `netbird_dns_record`,
+  `netbird_dns_settings`, `netbird_dns_zone`, `netbird_group`, `netbird_identity_provider`,
+  `netbird_nameserver_group`, `netbird_network`, `netbird_network_resource`,
+  `netbird_network_router`, `netbird_policy` (its rules included), `netbird_posture_check`,
+  `netbird_route`, `netbird_scim` and `netbird_setup_key`, with one read before the write where
+  there was none; `netbird_peer` and `netbird_user` keep their checks under the same rule. A plan
+  that changes a peer's name, addresses or flags, or a user's settings, now stops too when the
+  server holds a third value: a peer whose address the same apply moves through a new account
+  range needs a second apply, and the error says that NetBird moved the address. Every refusal
+  says that the change can come from another resource in the same apply and to plan and apply
+  again. An Agent Network settings update whose gateway was released after
+  the plan asks for a new plan. The NetBird API has no conditional updates, so a change made
+  while an apply is writing is still not detected (#74).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after

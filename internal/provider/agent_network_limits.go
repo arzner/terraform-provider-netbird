@@ -26,9 +26,9 @@ import (
 func agentNetworkTokenLimitAttribute(description, groupCap string) schema.SingleNestedAttribute {
 	return schema.SingleNestedAttribute{
 		MarkdownDescription: description + ". Left out of the configuration, a new object gets a disabled cap and " +
-			"an existing one keeps the cap from the state the plan was made with: the apply writes that cap back, " +
-			"so a change made in NetBird between the plan and the apply is overwritten. Set `enabled = false` to " +
-			"turn it off.",
+			"an existing one keeps the cap from the state the plan was made with; a change made in NetBird between " +
+			"the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` " +
+			"to turn it off.",
 		Optional:      true,
 		Computed:      true,
 		PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
@@ -66,9 +66,9 @@ func agentNetworkTokenLimitAttribute(description, groupCap string) schema.Single
 func agentNetworkBudgetLimitAttribute(description, groupCap string) schema.SingleNestedAttribute {
 	return schema.SingleNestedAttribute{
 		MarkdownDescription: description + ". Left out of the configuration, a new object gets a disabled cap and " +
-			"an existing one keeps the cap from the state the plan was made with: the apply writes that cap back, " +
-			"so a change made in NetBird between the plan and the apply is overwritten. Set `enabled = false` to " +
-			"turn it off.",
+			"an existing one keeps the cap from the state the plan was made with; a change made in NetBird between " +
+			"the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` " +
+			"to turn it off.",
 		Optional:      true,
 		Computed:      true,
 		PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},

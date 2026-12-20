@@ -163,6 +163,15 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "DNS settings", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSSettingsModel) (diag.Diagnostics, error) {
+		settings, err := r.client.DNS.GetSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return dnsSettingsAPIToTerraform(ctx, settings, live), nil
+	}) {
+		return
+	}
 
 	dnsSettings, err := r.client.DNS.UpdateSettings(ctx, api.PutApiDnsSettingsJSONRequestBody{
 		DisabledManagementGroups: stringListDefault(ctx, data.DisabledManagementGroups, []string{}),

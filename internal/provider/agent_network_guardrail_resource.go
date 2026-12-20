@@ -242,6 +242,15 @@ func (r *AgentNetworkGuardrail) Update(ctx context.Context, req resource.UpdateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "Agent Network guardrail", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkGuardrailModel) (diag.Diagnostics, error) {
+		g, err := r.client.GetGuardrail(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return agentNetworkGuardrailAPIToTerraform(ctx, g, live), nil
+	}) {
+		return
+	}
 	apiReq, d := agentNetworkGuardrailTerraformToRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {

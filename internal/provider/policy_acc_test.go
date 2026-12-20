@@ -960,7 +960,7 @@ func Test_Policy_AuthorizedGroupsLeftOut(t *testing.T) {
 						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &tightened }},
 					},
 				},
-				ExpectError: regexp.MustCompile(`changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+th(is|e)\s+plan`),
 			},
 			{
 				// Nothing was written; a new plan keeps the changed map.
@@ -1029,7 +1029,7 @@ resource "terraform_data" "source" {
 						}},
 					},
 				},
-				ExpectError: regexp.MustCompile(`authorized_groups\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`rule\[0\]\.authorized_groups`),
 			},
 			{
 				// The server keeps the map only for netbird-ssh: a rule that
@@ -1200,7 +1200,7 @@ func Test_Policy_AuthorizedGroupsIgnoredMap(t *testing.T) {
 						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &changed }},
 					},
 				},
-				ExpectError: regexp.MustCompile(`changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+th(is|e)\s+plan`),
 			},
 			{
 				// Nothing was written; a new plan keeps the changed map.
@@ -1290,7 +1290,7 @@ func Test_Policy_AuthorizedGroupsIgnoredKeys(t *testing.T) {
 						policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.AuthorizedGroups = &restricted }},
 					},
 				},
-				ExpectError: regexp.MustCompile(`changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+th(is|e)\s+plan`),
 			},
 			{
 				// Nothing was written; a new plan keeps the restriction.
@@ -1949,7 +1949,7 @@ resource "netbird_policy" %q {
 								}
 							}},
 						}},
-						ExpectError: regexp.MustCompile(`(?s)` + side + `\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+						ExpectError: regexp.MustCompile(`rule\[0\]\.` + side),
 					},
 					{
 						// Nothing was written; a new plan keeps the changed groups.
@@ -2078,7 +2078,7 @@ func Test_Policy_RuleSideIgnoredSelector(t *testing.T) {
 					plancheck.ExpectKnownValue(rNameFull, sourcesPath, knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(e2eGroupAllID())})),
 					policyRuleChangedOutside{id: &createdID, change: func(r *api.PolicyRuleUpdate) { r.Sources = &[]string{e2eGroupNotAllID()} }},
 				}},
-				ExpectError: regexp.MustCompile(`(?s)sources\s+changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`rule\[0\]\.sources`),
 			},
 			{
 				// Nothing was written; a new plan keeps the changed groups.
@@ -2187,7 +2187,7 @@ func Test_Policy_RuleSideEmptyResourceID(t *testing.T) {
 						r.SourceResource = &api.Resource{Id: "", Type: "subnet"}
 					}},
 				}},
-				ExpectError: regexp.MustCompile(`(?s)changed\s+on\s+the\s+server\s+after\s+this\s+plan`),
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+th(is|e)\s+plan`),
 			},
 			{
 				// Nothing was written; a new plan switches back to the groups.

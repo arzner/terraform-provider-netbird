@@ -352,6 +352,15 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "Agent Network policy", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkPolicyModel) (diag.Diagnostics, error) {
+		p, err := r.client.GetPolicy(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return agentNetworkPolicyAPIToTerraform(ctx, p, live), nil
+	}) {
+		return
+	}
 	apiReq, d := agentNetworkPolicyTerraformToRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
