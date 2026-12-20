@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -422,4 +423,70 @@ func Test_Peer_Update_approval(t *testing.T) {
 			t.Errorf("expected the state to keep peer p, found %s", saved.Id)
 		}
 	})
+}
+
+// Test_samePeerUseState checks that an attribute left out keeps the state's
+// value only while the id stays the same: a new id, or one not known yet,
+// leaves it unknown so the apply records the adopted peer's value.
+func Test_samePeerUseState(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Peer{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	for name, tc := range map[string]struct {
+		planID    types.String
+		config    types.String
+		noState   bool
+		wantKeeps bool
+		wantPlan  types.String
+	}{
+		"same id":          {planID: types.StringValue("p"), config: types.StringNull(), wantKeeps: true},
+		"new id":           {planID: types.StringValue("q"), config: types.StringNull()},
+		"id not known yet": {planID: types.StringUnknown(), config: types.StringNull()},
+		"first adoption":   {planID: types.StringValue("p"), config: types.StringNull(), noState: true},
+		"configured value": {planID: types.StringValue("q"), config: types.StringValue("set"), wantPlan: types.StringValue("set")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stateModel := testPeerModel("p", "old", types.BoolValue(false))
+			planModel := testPeerModel("p", "old", types.BoolValue(false))
+			planModel.Id = tc.planID
+			state := tfsdk.State{Schema: sch.Schema}
+			plan := tfsdk.Plan{Schema: sch.Schema}
+			if d := plan.Set(ctx, planModel); d.HasError() {
+				t.Fatal(d)
+			}
+			stateValue := types.StringNull()
+			if !tc.noState {
+				if d := state.Set(ctx, stateModel); d.HasError() {
+					t.Fatal(d)
+				}
+				stateValue = types.StringValue("old")
+			}
+			planValue := types.StringUnknown()
+			if !tc.config.IsNull() {
+				planValue = tc.config
+			}
+			req := planmodifier.StringRequest{Plan: plan, State: state, StateValue: stateValue, PlanValue: planValue, ConfigValue: tc.config}
+			resp := planmodifier.StringResponse{PlanValue: planValue}
+			samePeerUseState{}.PlanModifyString(ctx, req, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			want := tc.wantPlan
+			switch {
+			case tc.wantKeeps:
+				want = stateValue
+			case want.IsNull():
+				want = types.StringUnknown()
+			}
+			if !resp.PlanValue.Equal(want) {
+				t.Errorf("expected %s, found %s", want, resp.PlanValue)
+			}
+			bresp := planmodifier.BoolResponse{PlanValue: types.BoolUnknown()}
+			samePeerUseState{}.PlanModifyBool(ctx, planmodifier.BoolRequest{Plan: plan, State: state,
+				StateValue: stateModel.SshEnabled, PlanValue: types.BoolUnknown(), ConfigValue: types.BoolNull()}, &bresp)
+			if keeps := !bresp.PlanValue.IsUnknown(); keeps != tc.wantKeeps {
+				t.Errorf("bool: expected keeps %v, found %s", tc.wantKeeps, bresp.PlanValue)
+			}
+		})
+	}
 }

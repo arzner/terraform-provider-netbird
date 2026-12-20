@@ -65,6 +65,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_peer`: a new `id` that adopts another peer no longer ends with "Provider produced
+  inconsistent result after apply" when the peers differ in an attribute left out of the
+  configuration (`name`, `ipv6`, `ssh_enabled`, `login_expiration_enabled`,
+  `inactivity_expiration_enabled`, `approval_required`). The plan kept the previous peer's values;
+  now those attributes are known after apply and take the new peer's values, so they no longer
+  have to be set or the peer adopted from scratch. Plans that keep the `id` are unchanged (#170).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target

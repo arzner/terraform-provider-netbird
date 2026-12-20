@@ -544,3 +544,87 @@ func testUnusedPeerIPv6(t *testing.T, addr string, except ...string) string {
 	t.Fatal("no unused IPv6 address found")
 	return ""
 }
+
+// Test_Peer_Retarget changes only the id, from peer1 to peer2, with every
+// optional attribute left out: the peers differ in name and IPv6 address, and
+// the new peer's values are adopted (planned as known after apply) instead of
+// keeping the old peer's. Nothing needs to be written, so neither shared
+// fixture is changed, and the test releases the resource with a removed block
+// instead of deleting peer2.
+func Test_Peer_Retarget(t *testing.T) {
+	testE2E(t)
+	rName := "p" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_peer." + rName
+	ids := []string{testPeerID(t, "peer1"), testPeerID(t, "peer2")}
+	var before []*api.Peer
+	for _, id := range ids {
+		p, err := testClient().Peers.Get(context.Background(), id)
+		if err != nil {
+			t.Fatalf("read peer %s: %v", id, err)
+		}
+		before = append(before, p)
+	}
+	if before[0].Name == before[1].Name {
+		t.Fatal("peer1 and peer2 have the same name; the test needs peers that differ")
+	}
+	config := func(id string) string {
+		return fmt.Sprintf(`resource "netbird_peer" %q {
+  id = %q
+}`, rName, id)
+	}
+	inState := func(p *api.Peer) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(rNameFull, "id", p.Id),
+			resource.TestCheckResourceAttr(rNameFull, "name", p.Name),
+			resource.TestCheckResourceAttr(rNameFull, "ipv6", *p.Ipv6),
+			resource.TestCheckResourceAttr(rNameFull, "ssh_enabled", strconv.FormatBool(p.SshEnabled)),
+			resource.TestCheckResourceAttr(rNameFull, "login_expiration_enabled", strconv.FormatBool(p.LoginExpirationEnabled)),
+			resource.TestCheckResourceAttr(rNameFull, "inactivity_expiration_enabled", strconv.FormatBool(p.InactivityExpirationEnabled)),
+			resource.TestCheckResourceAttr(rNameFull, "approval_required", strconv.FormatBool(p.ApprovalRequired)),
+		)
+	}
+	unchanged := func(*terraform.State) error {
+		for i, id := range ids {
+			p, err := testClient().Peers.Get(context.Background(), id)
+			if err != nil {
+				return fmt.Errorf("peer %s: %w", id, err)
+			}
+			b := before[i]
+			if p.Name != b.Name || !reflect.DeepEqual(p.Ipv6, b.Ipv6) || p.SshEnabled != b.SshEnabled ||
+				p.LoginExpirationEnabled != b.LoginExpirationEnabled || p.InactivityExpirationEnabled != b.InactivityExpirationEnabled {
+				return fmt.Errorf("peer %s changed: %+v, was %+v", id, p, b)
+			}
+		}
+		return nil
+	}
+	unknown := []plancheck.PlanCheck{testExpectUpdateInPlace(rNameFull)}
+	for _, attr := range []string{"name", "ipv6", "ssh_enabled", "login_expiration_enabled", "inactivity_expiration_enabled", "approval_required"} {
+		unknown = append(unknown, plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New(attr)))
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// The removed block releases peer2 without deleting it.
+		CheckDestroy: unchanged,
+		Steps: []resource.TestStep{
+			{Config: config(ids[0]), Check: resource.ComposeAggregateTestCheckFunc(inState(before[0]), unchanged)},
+			{
+				Config:           config(ids[1]),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: unknown},
+				Check:            resource.ComposeAggregateTestCheckFunc(inState(before[1]), unchanged),
+			},
+			{
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"last_seen", "connected"},
+			},
+			{Config: fmt.Sprintf(`removed {
+  from = netbird_peer.%s
+  lifecycle {
+    destroy = false
+  }
+}`, rName)},
+		},
+	})
+}
