@@ -2202,3 +2202,87 @@ func Test_Policy_RuleSideEmptyResourceID(t *testing.T) {
 		},
 	})
 }
+
+// Test_Policy_DuplicateGroups: the server stores a rule's group lists as
+// sent but answers with each source group once (toPolicyResponse, v0.84.1 and
+// v0.85.2), so sources = [g, g] read back as [g] and failed the apply with an
+// inconsistent result. Duplicate sources are refused at plan time. The server
+// returns destinations as stored, so a duplicate there round-trips and stays
+// accepted.
+func Test_Policy_DuplicateGroups(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	config := func(sources, destinations []string) string {
+		quote := func(ids []string) string {
+			q := make([]string, len(ids))
+			for i, id := range ids {
+				q[i] = fmt.Sprintf("%q", id)
+			}
+			return "[" + strings.Join(q, ", ") + "]"
+		}
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+
+  rule {
+    name         = %q
+    action       = "accept"
+    protocol     = "all"
+    sources      = %s
+    destinations = %s
+  }
+}`, rName, rName, rName, quote(sources), quote(destinations))
+	}
+	all, notAll := e2eGroupAllID(), e2eGroupNotAllID()
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config:      config([]string{all, all}, []string{notAll}),
+				ExpectError: regexp.MustCompile(`(?s)Duplicate List Value.*sources +=`),
+			},
+			{
+				Config: config([]string{all}, []string{notAll, notAll}),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("destinations"),
+						knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(notAll), knownvalue.StringExact(notAll)})),
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					func(*terraform.State) error {
+						policy, err := testClient().Policies.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if len(policy.Rules) != 1 || policy.Rules[0].Destinations == nil {
+							return fmt.Errorf("expected one rule with destinations, found %+v", policy.Rules)
+						}
+						var got []string
+						for _, g := range *policy.Rules[0].Destinations {
+							got = append(got, g.Id)
+						}
+						if !slices.Equal(got, []string{notAll, notAll}) {
+							return fmt.Errorf("destinations on the server: expected %v, found %v", []string{notAll, notAll}, got)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// An update to duplicate sources is refused as well, and
+				// nothing changes on the server.
+				Config:      config([]string{all, all}, []string{notAll, notAll}),
+				ExpectError: regexp.MustCompile(`(?s)Duplicate List Value.*sources +=`),
+			},
+			{
+				Config:           config([]string{all}, []string{notAll, notAll}),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
