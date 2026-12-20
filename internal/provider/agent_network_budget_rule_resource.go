@@ -23,6 +23,7 @@ import (
 var _ resource.Resource = &AgentNetworkBudgetRule{}
 var _ resource.ResourceWithImportState = &AgentNetworkBudgetRule{}
 var _ resource.ResourceWithValidateConfig = &AgentNetworkBudgetRule{}
+var _ resource.ResourceWithModifyPlan = &AgentNetworkBudgetRule{}
 
 func NewAgentNetworkBudgetRule() resource.Resource {
 	return &AgentNetworkBudgetRule{}
@@ -131,7 +132,7 @@ func (r *AgentNetworkBudgetRule) Configure(_ context.Context, req resource.Confi
 }
 
 // ValidateConfig surfaces the server's limit rules at plan time instead of
-// letting them fail mid-apply.
+// letting them fail mid-apply. Values left out are checked by ModifyPlan.
 func (r *AgentNetworkBudgetRule) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data AgentNetworkBudgetRuleModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
@@ -139,6 +140,12 @@ func (r *AgentNetworkBudgetRule) ValidateConfig(ctx context.Context, req resourc
 		return
 	}
 	validateAgentNetworkLimits(data.TokenLimit, data.BudgetLimit, &resp.Diagnostics)
+}
+
+// ModifyPlan checks the limits again on the planned values, where a value
+// left out of the configuration holds what it is adopted as.
+func (r *AgentNetworkBudgetRule) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }
 
 // agentNetworkBudgetRuleAPIToTerraform maps a rule. NetBird stores the target

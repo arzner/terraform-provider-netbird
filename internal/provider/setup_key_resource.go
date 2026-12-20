@@ -30,6 +30,7 @@ import (
 var _ resource.Resource = &SetupKey{}
 var _ resource.ResourceWithImportState = &SetupKey{}
 var _ resource.ResourceWithValidateConfig = &SetupKey{}
+var _ resource.ResourceWithModifyPlan = &SetupKey{}
 
 func NewSetupKey() resource.Resource {
 	return &SetupKey{}
@@ -86,10 +87,10 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"expiry_seconds": schema.Int32Attribute{
-				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced.",
+				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced; an imported key has none until the configuration sets one.",
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Int32{adoptInt32(0), expirySecondsPlanModifier{}},
+				PlanModifiers:       []planmodifier.Int32{adoptInt32OnCreate(0), expirySecondsPlanModifier{}},
 			},
 			"updated_at": schema.StringAttribute{
 				MarkdownDescription: "Creation timestamp",
@@ -211,28 +212,45 @@ func (expirySecondsPlanModifier) PlanModifyInt32(ctx context.Context, req planmo
 // a configuration naming anything else describes a key that will never exist.
 // Left alone, that surfaces at apply time as "Provider produced inconsistent
 // result after apply", which does not say what to change, and it leaves the
-// difference in state where it later forces the key to be recreated.
+// difference in state where it later forces the key to be recreated. A type
+// left out is adopted (one-off only for a new key), so that case is checked
+// by ModifyPlan on the planned type.
 func (r *SetupKey) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data SetupKeyModel
-
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	checkOneOffUsageLimit(data.Type, data.UsageLimit, &resp.Diagnostics)
+}
 
-	if data.UsageLimit.IsNull() || data.UsageLimit.IsUnknown() || data.Type.IsUnknown() {
+// ModifyPlan repeats the check on the planned type, which a configuration
+// leaving type out gets from the state or, for a new key, as one-off.
+// Destroy is never refused.
+func (r *SetupKey) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
 		return
 	}
-	// An absent type is one-off, which is the schema default and is filled in
-	// after this runs.
-	if !data.Type.IsNull() && data.Type.ValueString() != "one-off" {
+	var typ types.String
+	var usageLimit types.Int32
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("type"), &typ)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("usage_limit"), &usageLimit)...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	if data.UsageLimit.ValueInt32() == 1 {
-		return
-	}
+	checkOneOffUsageLimit(typ, usageLimit, &resp.Diagnostics)
+}
 
-	resp.Diagnostics.AddAttributeError(
+// checkOneOffUsageLimit refuses a configured usage limit other than 1 for a
+// one-off key. Null or unknown values are not known to conflict.
+func checkOneOffUsageLimit(typ types.String, usageLimit types.Int32, diags *diag.Diagnostics) {
+	if typ.IsNull() || typ.IsUnknown() || usageLimit.IsNull() || usageLimit.IsUnknown() {
+		return
+	}
+	if typ.ValueString() != "one-off" || usageLimit.ValueInt32() == 1 {
+		return
+	}
+	diags.AddAttributeError(
 		path.Root("usage_limit"),
 		"Invalid Attribute Combination",
 		`A one-off setup key can be used once, and the server fixes its usage limit at 1 whatever the request asks for. Remove usage_limit, set it to 1, or set type to "reusable".`,
