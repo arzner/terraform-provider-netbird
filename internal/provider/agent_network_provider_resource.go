@@ -505,7 +505,7 @@ func (r *AgentNetworkProvider) Delete(ctx context.Context, req resource.DeleteRe
 }
 
 func (r *AgentNetworkProvider) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // extraValuesStoredAsWritten refuses an extra value NetBird would not store as

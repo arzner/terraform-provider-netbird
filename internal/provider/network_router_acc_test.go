@@ -58,6 +58,8 @@ func Test_NetworkRouter_Create(t *testing.T) {
 				ImportStateVerify: true,
 				ImportStateIdFunc: testImportIDFrom(rNameFull, "/", "network_id", "id"),
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 		},
 	})
 }

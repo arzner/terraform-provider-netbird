@@ -64,6 +64,8 @@ func Test_ReverseProxyToken_Create(t *testing.T) {
 				ImportStateVerifyIgnore: []string{"token"},
 				ImportStateCheck:        testImportedAttrAbsent("token"),
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 			{
 				// Imported, expires_in comes from the two timestamps, so the
 				// configuration that created the token plans no change.
