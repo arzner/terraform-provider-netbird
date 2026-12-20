@@ -341,7 +341,11 @@ func testPeerUpdate(t *testing.T, prior, planned PeerModel, unconfigured bool, a
 			names[id] = body.Name
 			written[id] = true
 		}
-		out, _ := json.Marshal(map[string]any{"id": id, "name": names[id], "user_id": "u", "approval_required": approval(id, written[id])})
+		body := map[string]any{"id": id, "name": names[id], "user_id": "u", "approval_required": approval(id, written[id])}
+		if body["approval_required"] == true {
+			body["disapproval_reason"] = "pending"
+		}
+		out, _ := json.Marshal(body)
 		_, _ = w.Write(out)
 	}))
 	t.Cleanup(srv.Close)
@@ -655,6 +659,9 @@ func Test_Peer_Update_serverDecidedHeld(t *testing.T) {
 	planned.Name, planned.Ipv6 = types.StringUnknown(), types.StringUnknown()
 	planned.ApprovalRequired = types.BoolUnknown()
 	planned.NetworkAddresses = one
+	// A configured rename: a guard that ran only after the request would
+	// send it, and the test would see the request.
+	planned.Name = types.StringValue("renamed")
 	resp, puts := testPeerUpdate(t, prior, planned, true, func(string, bool) bool { return false })
 	if len(puts) != 0 || !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "network_addresses") {
 		t.Fatalf("expected no request and an error naming network_addresses, found %v, %v", puts, resp.Diagnostics)
@@ -734,5 +741,32 @@ func Test_samePeerUseState_nonNull(t *testing.T) {
 		if !resp.PlanValue.Equal(want) {
 			t.Errorf("state %s: expected %s, found %s", stateValue, want, resp.PlanValue)
 		}
+	}
+}
+
+// Test_Peer_Update_serverDecidedAfterWrite approves a pending peer while
+// ignore_changes keeps its disapproval_reason: the request is sent, the
+// answer has no reason, and the apply fails with the explanation (not the
+// fixed text an unexpected error gets), with the peer as reported in state.
+func Test_Peer_Update_serverDecidedAfterWrite(t *testing.T) {
+	ctx := context.Background()
+	prior := testPeerModel("p", "old", types.BoolValue(true))
+	prior.DisapprovalReason = types.StringValue("pending")
+	planned := testPlannedUpdate(testPeerModel("p", "old", types.BoolValue(false)))
+	planned.DisapprovalReason = types.StringValue("pending")
+	resp, puts := testPeerUpdate(t, prior, planned, false, func(_ string, written bool) bool { return !written })
+	if len(puts) != 1 || !resp.Diagnostics.HasError() {
+		t.Fatalf("expected one request and an error, found %v, %v", puts, resp.Diagnostics)
+	}
+	detail := resp.Diagnostics.Errors()[0].Detail()
+	if !strings.Contains(detail, "disapproval_reason") || !strings.Contains(detail, "ignore_changes") {
+		t.Errorf("expected the explanation naming disapproval_reason and ignore_changes, found %q", detail)
+	}
+	var saved PeerModel
+	if d := resp.State.Get(ctx, &saved); d.HasError() {
+		t.Fatal(d)
+	}
+	if saved.ApprovalRequired.ValueBool() || !saved.DisapprovalReason.IsNull() {
+		t.Errorf("expected the approved peer as reported in state, found %s, %s", saved.ApprovalRequired, saved.DisapprovalReason)
 	}
 }

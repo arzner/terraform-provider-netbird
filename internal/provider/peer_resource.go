@@ -5,7 +5,6 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -624,7 +623,7 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true, r.redactor)
 	}
 	if held := peerServerDecidedHeld(plan, updated); len(held) > 0 {
-		return updated, true, errors.New(peerServerDecidedDetail(held))
+		return updated, true, providerError(peerServerDecidedDetail(held))
 	}
 	return updated, false, nil
 }
