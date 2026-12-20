@@ -223,6 +223,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 		pd := &providerData{client: netbird.NewWithOptions(netbird.WithHttpClient(unknownConfigClient{}))}
 		resp.DataSourceData = pd
 		resp.ResourceData = pd
+		resp.EphemeralResourceData = pd
 		return
 	}
 	auth, secret := credential(data, &resp.Diagnostics)
@@ -271,6 +272,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	pd := &providerData{client: client, redactor: redactor{secrets: conn.secrets}}
 	resp.DataSourceData = pd
 	resp.ResourceData = pd
+	resp.EphemeralResourceData = pd
 }
 
 // The upper bounds only refuse values that are surely mistakes: a day per
@@ -483,7 +485,10 @@ func (p *NetBirdProvider) Resources(ctx context.Context) []func() resource.Resou
 }
 
 func (p *NetBirdProvider) EphemeralResources(ctx context.Context) []func() ephemeral.EphemeralResource {
-	return []func() ephemeral.EphemeralResource{}
+	return []func() ephemeral.EphemeralResource{
+		NewSetupKeyEphemeral,
+		NewTokenEphemeral,
+	}
 }
 
 func (p *NetBirdProvider) DataSources(ctx context.Context) []func() datasource.DataSource {

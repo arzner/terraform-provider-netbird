@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -185,7 +186,26 @@ func (s *nfcIDServer) OpenEphemeralResource(ctx context.Context, req *tfprotov6.
 	resp, err := s.ProviderServer.OpenEphemeralResource(ctx, req)
 	if err == nil && resp != nil {
 		if diags := s.check(ctx, "ephemeral resource", req.TypeName, resp.Result, false); len(diags) > 0 {
+			// Terraform calls Close only after a successful Open, so the
+			// refused Open closes what it opened itself, such as a
+			// credential it created.
+			closed, closeErr := s.CloseEphemeralResource(ctx, &tfprotov6.CloseEphemeralResourceRequest{
+				TypeName: req.TypeName,
+				Private:  resp.Private,
+			})
+			if closeErr == nil && closed != nil {
+				diags = append(diags, closed.Diagnostics...)
+			} else if closeErr != nil {
+				diags = append(diags, &tfprotov6.Diagnostic{
+					Severity: tfprotov6.DiagnosticSeverityWarning,
+					Summary:  "Ephemeral resource not closed",
+					Detail: fmt.Sprintf("The provider could not close the %s it opened for this run. "+
+						"Check for what it may have created and delete it.", req.TypeName),
+				})
+			}
 			resp.Result = nil
+			resp.Private = nil
+			resp.RenewAt = time.Time{}
 			resp.Diagnostics = append(resp.Diagnostics, diags...)
 		}
 	}
