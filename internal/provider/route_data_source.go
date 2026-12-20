@@ -168,7 +168,12 @@ func (d *RouteDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
+	configured := data
 	resp.Diagnostics.Append(routeAPIToTerraform(ctx, route, &data)...)
+	resp.Diagnostics.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.Groups: configured.Groups, &data.PeerGroups: configured.PeerGroups,
+		&data.AccessControlGroups: configured.AccessControlGroups, &data.Domains: configured.Domains,
+	})...)
 
 	if resp.Diagnostics.HasError() {
 		return

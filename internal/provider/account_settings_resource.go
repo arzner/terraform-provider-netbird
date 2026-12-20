@@ -354,7 +354,7 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 		extra = *account.Settings.Extra
 	}
 	data.Id = types.StringValue(account.Id)
-	data.JwtAllowGroups, ret = sortedStringListPointer(ctx, data.JwtAllowGroups, account.Settings.JwtAllowGroups)
+	data.JwtAllowGroups, ret = apiOrderStringListPointer(ctx, data.JwtAllowGroups, account.Settings.JwtAllowGroups)
 	data.JwtGroupsClaimName = types.StringPointerValue(account.Settings.JwtGroupsClaimName)
 	data.PeerLoginExpiration = types.Int32Value(int32(account.Settings.PeerLoginExpiration))
 	data.PeerInactivityExpiration = types.Int32Value(int32(account.Settings.PeerInactivityExpiration))
@@ -372,7 +372,7 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	data.DnsDomain = types.StringPointerValue(account.Settings.DnsDomain)
 	data.NetworkRange = types.StringPointerValue(account.Settings.NetworkRange)
 	data.NetworkRangeV6 = types.StringPointerValue(account.Settings.NetworkRangeV6)
-	ipv6Groups, d6 := sortedStringListPointer(ctx, data.Ipv6EnabledGroups, account.Settings.Ipv6EnabledGroups)
+	ipv6Groups, d6 := apiOrderStringListPointer(ctx, data.Ipv6EnabledGroups, account.Settings.Ipv6EnabledGroups)
 	ret.Append(d6...)
 	data.Ipv6EnabledGroups = ipv6Groups
 	data.LazyConnectionEnabled = types.BoolPointerValue(account.Settings.LazyConnectionEnabled)
@@ -386,11 +386,14 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	ret.Append(df...)
 	data.DashboardFeatures = features
 	data.UserApprovalRequired = types.BoolValue(extra.UserApprovalRequired)
+	// Sorted, unlike the account's other group lists: a self-hosted server
+	// does not store it (Settings.Extra.FlowGroups is gorm:"-"), so whether
+	// NetBird Cloud keeps its order is not known.
 	logsGroups, d := sortedStringList(ctx, data.NetworkTrafficLogsGroups, extra.NetworkTrafficLogsGroups)
 	ret.Append(d...)
 	data.NetworkTrafficLogsGroups = logsGroups
 	data.PeerExposeEnabled = types.BoolValue(account.Settings.PeerExposeEnabled)
-	data.PeerExposeGroups, d = sortedStringList(ctx, data.PeerExposeGroups, account.Settings.PeerExposeGroups)
+	data.PeerExposeGroups, d = apiOrderStringList(ctx, data.PeerExposeGroups, account.Settings.PeerExposeGroups)
 	ret.Append(d...)
 	return ret
 }
