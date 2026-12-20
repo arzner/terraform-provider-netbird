@@ -355,17 +355,24 @@ func Test_writeOnlyStoredKept(t *testing.T) {
 		}
 	}
 	old, wo, null := types.StringValue("old-secret"), types.StringValue("new-secret"), types.StringNull()
+	// Complementary conditionals known only at apply: either may end up set.
+	unknown := types.StringUnknown()
 	for name, tc := range map[string]struct {
 		r               resource.ResourceWithModifyPlan
 		planned, config any
 		wantError       bool
 	}{
-		"identity provider, stored kept":      {r: &IdentityProvider{}, planned: idp(old, null), config: idp(null, wo), wantError: true},
-		"identity provider, migrated":         {r: &IdentityProvider{}, planned: idp(null, null), config: idp(null, wo)},
-		"identity provider, stored":           {r: &IdentityProvider{}, planned: idp(old, null), config: idp(old, null)},
-		"agent network provider, stored kept": {r: &AgentNetworkProvider{}, planned: anp(old, null), config: anp(null, wo), wantError: true},
-		"agent network provider, migrated":    {r: &AgentNetworkProvider{}, planned: anp(null, null), config: anp(null, wo)},
-		"agent network provider, stored":      {r: &AgentNetworkProvider{}, planned: anp(old, null), config: anp(old, null)},
+		"identity provider, stored kept":         {r: &IdentityProvider{}, planned: idp(old, null), config: idp(null, wo), wantError: true},
+		"identity provider, migrated":            {r: &IdentityProvider{}, planned: idp(null, null), config: idp(null, wo)},
+		"identity provider, stored":              {r: &IdentityProvider{}, planned: idp(old, null), config: idp(old, null)},
+		"agent network provider, stored kept":    {r: &AgentNetworkProvider{}, planned: anp(old, null), config: anp(null, wo), wantError: true},
+		"agent network provider, migrated":       {r: &AgentNetworkProvider{}, planned: anp(null, null), config: anp(null, wo)},
+		"agent network provider, stored":         {r: &AgentNetworkProvider{}, planned: anp(old, null), config: anp(old, null)},
+		"identity provider, both unknown":        {r: &IdentityProvider{}, planned: idp(unknown, null), config: idp(unknown, unknown)},
+		"identity provider, write-only unknown":  {r: &IdentityProvider{}, planned: idp(old, null), config: idp(old, unknown)},
+		"identity provider, stored unknown":      {r: &IdentityProvider{}, planned: idp(unknown, null), config: idp(unknown, wo)},
+		"agent network provider, both unknown":   {r: &AgentNetworkProvider{}, planned: anp(unknown, null), config: anp(unknown, unknown)},
+		"agent network provider, stored unknown": {r: &AgentNetworkProvider{}, planned: anp(unknown, null), config: anp(unknown, wo)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var sch resource.SchemaResponse

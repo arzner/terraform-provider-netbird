@@ -503,3 +503,46 @@ func Test_AgentNetworkProvider_WriteOnlyMigration(t *testing.T) {
 		},
 	})
 }
+
+// Test_IdentityProvider_WriteOnlyConditional creates a provider whose
+// configuration picks client_secret or client_secret_wo by a condition
+// known only at apply: the plan has both unknown, which must not be taken
+// for a stored secret kept beside the write-only one.
+func Test_IdentityProvider_WriteOnlyConditional(t *testing.T) {
+	env := testE2E(t)
+	rName := "idp" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_identity_provider." + rName
+	wo := "wo-cond-" + acctest.RandString(16)
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().IdentityProviders.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config: testSecretVariable + fmt.Sprintf(`
+resource "terraform_data" "use_wo" {
+  input = true
+}
+
+resource "netbird_identity_provider" "%[1]s" {
+  name                     = "%[1]s"
+  type                     = "oidc"
+  client_id                = "client-id"
+  client_secret            = terraform_data.use_wo.output ? null : "stored-secret"
+  client_secret_wo         = terraform_data.use_wo.output ? var.secret : null
+  client_secret_wo_version = 1
+  issuer                   = "https://oauth.id.jumpcloud.com/"
+}
+`, rName),
+				ConfigVariables: testSecret(wo),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					resource.TestCheckNoResourceAttr(address, "client_secret"),
+					testStateLacks(wo),
+					testStoredClientSecret(t, env, &id, wo),
+				),
+			},
+		},
+	})
+}

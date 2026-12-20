@@ -45,7 +45,9 @@ func refuseStoredKept(ctx context.Context, config tfsdk.Config, plan tfsdk.Plan,
 	var woValue, planned types.String
 	diags.Append(config.GetAttribute(ctx, wo, &woValue)...)
 	diags.Append(plan.GetAttribute(ctx, stored, &planned)...)
-	if diags.HasError() || woValue.IsNull() || planned.IsNull() {
+	// Only both known and set: complementary conditionals known only at
+	// apply may leave either unknown, and the apply sets one of them.
+	if diags.HasError() || woValue.IsNull() || woValue.IsUnknown() || planned.IsNull() || planned.IsUnknown() {
 		return
 	}
 	diags.AddAttributeError(stored, "Stored secret kept",
