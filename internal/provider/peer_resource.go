@@ -27,7 +27,6 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &Peer{}
 var _ resource.ResourceWithImportState = &Peer{}
-var _ resource.ResourceWithModifyPlan = &Peer{}
 
 func NewPeer() resource.Resource {
 	return &Peer{}
@@ -156,7 +155,7 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"approval_required": schema.BoolAttribute{
-				MarkdownDescription: "Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`. Set to `false` to approve a pending peer; NetBird refuses that for a peer an EDR integration covers. `true` does not revoke a peer's approval: a plan that sets it on a managed peer the server reports as approved fails, and so does an apply that adopts such a peer with it (other attributes in that apply may already have changed on the server). Only the server marks a peer as requiring approval, for example a new peer while peer approval is enabled.",
+				MarkdownDescription: "Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`. Set to `false` to approve a pending peer; NetBird refuses that for a peer an EDR integration covers. `true` does not revoke a peer's approval: an apply that sets it on a peer the server reports as approved fails before it changes anything. Only the server marks a peer as requiring approval, for example a new peer while peer approval is enabled, and it evaluates approval again whenever it reports the peer: an apply whose result differs from the planned value fails, and on an update the state keeps what the server reported.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -538,14 +537,24 @@ func peerRequest(live *api.Peer, plan, config PeerModel) (api.PeerRequest, bool)
 // So after a failed request the peer is read back; observed is true when the
 // returned peer is a server response the caller can record. If the read-back
 // fails too, both errors are reported and the outcome is unconfirmed.
-// A response whose approval_required is not the planned value is an error
-// with the peer as returned (peerApprovalNotHeld).
+// approval_required = true for an approved peer is refused before anything is
+// sent, and a peer whose approval_required is not the planned value, after the
+// request or without one, is an error (peerApprovalNotHeld).
 func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerModel) (peer *api.Peer, observed bool, err error) {
+	if !config.ApprovalRequired.IsNull() && plan.ApprovalRequired.ValueBool() && !live.ApprovalRequired {
+		return nil, false, errors.New(peerApprovalTrueRefused)
+	}
 	req, changed := peerRequest(live, plan, config)
 	if ipv6 := peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), live.Ipv6); ipv6 != nil {
 		req.Ipv6, changed = ipv6, true
 	}
 	if !changed {
+		// Nothing to write, but the plan may promise an approval value the
+		// peer does not have: left out, it keeps the state's value, which
+		// describes another peer after a new id.
+		if !peerApprovalHeld(plan, live) {
+			return nil, false, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), live, false)
+		}
 		return live, false, nil
 	}
 	if err := peerRequestRefused(live, req); err != nil {
@@ -559,63 +568,54 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		}
 		return nil, false, fmt.Errorf("%w\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: %v", err, getErr)
 	}
-	if planned := plan.ApprovalRequired; !planned.IsNull() && !planned.IsUnknown() && updated.ApprovalRequired != planned.ValueBool() {
-		return updated, true, peerApprovalNotHeld(planned.ValueBool(), !config.ApprovalRequired.IsNull(), updated)
+	if !peerApprovalHeld(plan, updated) {
+		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true)
 	}
 	return updated, false, nil
 }
 
-// peerApprovalNotHeld explains an update response whose approval_required is
-// not the planned value. The server reports it from its peer validator, not
-// from the request, and evaluates it again for the response: true does not
-// revoke a peer's approval, false is refused for a peer an EDR integration
-// covers (mcpapi/catalog.go, NetBird 0.84 and 0.85), and the self-hosted
-// Community validator treats every peer as approved.
-func peerApprovalNotHeld(planned, configured bool, peer *api.Peer) error {
+// peerApprovalHeld reports whether the peer has the planned approval_required,
+// when the plan knows it.
+func peerApprovalHeld(plan PeerModel, peer *api.Peer) bool {
+	planned := plan.ApprovalRequired
+	return planned.IsNull() || planned.IsUnknown() || planned.ValueBool() == peer.ApprovalRequired
+}
+
+// peerApprovalNotHeld explains a peer whose approval_required is not the
+// planned value. The server reports it from its peer validator, not from the
+// request, and evaluates it again for every response: false is refused for a
+// peer an EDR integration covers (mcpapi/catalog.go, NetBird 0.84 and 0.85),
+// and the self-hosted Community validator treats every peer as approved.
+func peerApprovalNotHeld(planned, configured bool, peer *api.Peer, written bool) error {
 	reason := ""
 	if peer.DisapprovalReason != nil && *peer.DisapprovalReason != "" {
 		reason = ": " + *peer.DisapprovalReason
 	}
 	switch {
-	case !configured:
+	case !configured && written:
 		return fmt.Errorf("the server reports approval_required = %t after the update, where the plan kept %t: "+
 			"it evaluated the peer's approval again%s", peer.ApprovalRequired, planned, reason)
+	case !configured:
+		return fmt.Errorf("the server reports approval_required = %t for this peer, where the plan kept %t "+
+			"(left out of the configuration, it keeps the value in the state)%s. Nothing was changed. "+
+			"Set approval_required, or run plan again", peer.ApprovalRequired, planned, reason)
 	case planned:
-		return errors.New(peerApprovalTrueRefused + " Remove approval_required from the configuration or set it to false")
+		return errors.New("approval_required = true did not take effect: the server reports the peer as approved. " +
+			"NetBird does not revoke a peer's approval through this setting. Remove approval_required from the " +
+			"configuration or set it to false")
 	default:
 		return fmt.Errorf("approval_required = false did not take effect: the server still reports the peer as requiring approval%s", reason)
 	}
 }
 
-// peerApprovalTrueRefused explains why approval_required = true cannot be
-// applied to a peer the server reports as approved.
-const peerApprovalTrueRefused = "approval_required = true did not take effect: the server reports the peer as approved, " +
+// peerApprovalTrueRefused explains why approval_required = true is not sent
+// for a peer the server reports as approved: true does not revoke approval
+// (mcpapi/catalog.go, NetBird 0.84 and 0.85).
+const peerApprovalTrueRefused = "approval_required = true cannot be applied: the server reports the peer as approved, " +
 	"and NetBird does not revoke a peer's approval through this setting. Only the server marks a peer as requiring " +
 	"approval, for example a new peer while peer approval is enabled on NetBird Cloud or self-hosted Enterprise; " +
-	"the self-hosted Community server treats every peer as approved."
-
-// ModifyPlan refuses approval_required = true for a managed peer that the
-// refreshed state reports as approved: that update can never take effect.
-// Adopting a peer has no state to tell, so applyPeer reports it instead.
-func (r *Peer) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
-		return
-	}
-	var config, state PeerModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !config.Id.Equal(state.Id) || config.ApprovalRequired.IsUnknown() || !config.ApprovalRequired.ValueBool() {
-		return
-	}
-	if !state.ApprovalRequired.IsNull() && !state.ApprovalRequired.ValueBool() {
-		resp.Diagnostics.AddAttributeError(path.Root("approval_required"), "Peer approval cannot be revoked",
-			strings.Replace(peerApprovalTrueRefused, " did not take effect", " cannot be applied", 1)+
-				" Remove approval_required from the configuration or set it to false.")
-	}
-}
+	"the self-hosted Community server treats every peer as approved. Nothing was changed. Remove approval_required " +
+	"from the configuration or set it to false"
 
 // peerRequestRefused reports an update the server is known to refuse, before
 // anything is sent: login and inactivity expiration can only be changed on

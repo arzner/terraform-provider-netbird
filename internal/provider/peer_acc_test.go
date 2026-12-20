@@ -133,14 +133,16 @@ func Test_Peer_Update(t *testing.T) {
 	rName := "p" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_peer." + rName
 	peerID := testPeerID(t, "peer4")
+	original, err := testClient().Peers.Get(context.Background(), peerID)
+	if err != nil {
+		t.Fatalf("read the peer: %v", err)
+	}
 	// The harness runs the self-hosted Community server, which treats every
 	// peer as approved, and no NetBird server revokes an approval through
-	// approval_required = true. Adopting a peer with true is accepted by the
-	// server and read back as false, so the apply fails with an explanation
-	// instead of an inconsistent result; on a managed approved peer the plan
-	// refuses it before anything is sent.
-	notHeld := regexp.MustCompile(`approval_required\s+=\s+true\s+did\s+not\s+take\s+effect`)
-	refused := regexp.MustCompile(`Peer approval cannot be revoked`)
+	// approval_required = true. The apply reads the live peer, sees it
+	// approved, and refuses true before it sends anything, instead of ending
+	// in an inconsistent result.
+	refused := regexp.MustCompile(`approval_required\s+=\s+true\s+cannot\s+be\s+applied`)
 	approvalOnServer := func(name string) error {
 		p, err := testClient().Peers.Get(context.Background(), peerID)
 		if err != nil {
@@ -164,11 +166,11 @@ func Test_Peer_Update(t *testing.T) {
 		// Destroying the resource deletes the peer.
 		CheckDestroy: testCheckGone(testClient().Peers.Get, &peerID),
 		Steps: []resource.TestStep{
-			// Adopting with true fails and saves nothing; the rename in the
-			// same request has applied on the server.
-			{Config: testPeerApprovalResource(rName, peerID, "meow", "true"), ExpectError: notHeld},
+			// Adopting with true fails, sends nothing (the rename planned
+			// with it neither) and saves nothing.
+			{Config: testPeerApprovalResource(rName, peerID, "meow", "true"), ExpectError: refused},
 			{
-				PreConfig: onServerBefore("meow"),
+				PreConfig: onServerBefore(original.Name),
 				Config:    testPeerResource(rName, peerID, "meow"),
 				// Nothing was saved, so this adopts the peer again.
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -197,16 +199,18 @@ func Test_Peer_Update(t *testing.T) {
 					},
 				),
 			},
-			// On the managed approved peer the plan refuses true, so the
-			// rename planned with it is not sent either.
+			// The same on the managed peer: the plan shows the change, the
+			// apply refuses it before the rename is sent.
 			{Config: testPeerApprovalResource(rName, peerID, rName+"a", "true"), ExpectError: refused},
 			{
 				PreConfig: onServerBefore(rName),
 				Config:    testPeerApprovalResource(rName, peerID, rName+"a", "false"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{
 					PreApply: []plancheck.PlanCheck{testExpectUpdateInPlace(rNameFull)},
-					// Planned without a refresh: the state itself holds what
-					// the server reported.
+					// Planned without a refresh after this successful update:
+					// the state itself holds what the server reported. A
+					// failed partial update is covered by the unit tests
+					// (Test_Peer_Update_approval).
 					PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(

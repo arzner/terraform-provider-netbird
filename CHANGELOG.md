@@ -60,16 +60,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
   configuration is known after apply while it is null.
 - `netbird_peer`: `approval_required` no longer ends an apply with "Provider produced inconsistent
-  result after apply" when the server reports another value than planned. NetBird does not revoke
-  a peer's approval through `approval_required = true` (and the self-hosted Community server treats
-  every peer as approved), so a plan that sets `true` on a managed peer the server reports as
-  approved now fails, and adopting such a peer with `true` fails at apply; other attributes of that
-  adoption may already have changed on the server while Terraform saves nothing. On an update, a
-  response that differs from the plan (the server evaluates approval again for it) fails the
-  apply, and the state keeps what the server reported.
-  The attribute's description in the resource and the `netbird_peer` data source says what it
-  reports and that peer approval is available on NetBird Cloud and licensed self-hosted Enterprise;
-  in `netbird_peers` it is described as the selector it is (#75).
+  result after apply" when the peer does not end with the planned value. NetBird does not revoke a
+  peer's approval through `approval_required = true` (and the self-hosted Community server treats
+  every peer as approved), so an apply that sets `true` on a peer the server reports as approved
+  now fails before it changes anything. The server evaluates approval again whenever it reports a
+  peer, so an apply whose result differs from the plan fails, also when nothing had to be sent (a
+  new `id` that adopts a pending peer with `approval_required` left out); on an update the state
+  keeps what the server reported, and a failed adoption keeps managing the previous peer or saves
+  nothing. The attribute's description in the resource and the `netbird_peer` data source says
+  what it reports and that peer approval is available on NetBird Cloud and licensed self-hosted
+  Enterprise; in `netbird_peers` it is described as the selector it is (#75).
 
 ## [0.2.0] - 2026-12-19
 
