@@ -272,7 +272,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"mode": schema.StringAttribute{
-				MarkdownDescription: "Service mode: \"http\" for L7 reverse proxy, \"tcp\"/\"udp\"/\"tls\" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a host or access action problem of a target that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; the apply of an in-place update then stops before sending the update. A private service is HTTP only, so with `private = true` configured, these problems stay errors, and a mode not known at plan time is checked as HTTP. Otherwise, a mode not known at plan time (taken from another resource, for example) defers the target checks that depend on it to apply, so a replacement can delete the current service before the new one is refused. `lifecycle { create_before_destroy = true }` avoids that, but only when the new service has another domain, since NetBird refuses a domain that the current service still holds; a TCP or UDP service in the current service's mode and on its cluster also needs another listen port (TLS services share a port by domain).",
+				MarkdownDescription: "Service mode: \"http\" for L7 reverse proxy, \"tcp\"/\"udp\"/\"tls\" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a host or access action problem of a target that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; the apply of an in-place update then stops before sending the update. A private service is HTTP only, so `private = true` configured rules out another mode: no such warning comes from the mode, and a mode not known at plan time is checked as HTTP. Problems that depend on a target value the current target has (see `access_action` and `host`) are still warnings. Otherwise, a mode not known at plan time (taken from another resource, for example) defers the target checks that depend on it to apply, so a replacement can delete the current service before the new one is refused. `lifecycle { create_before_destroy = true }` avoids that, but only when the new service has another domain, since NetBird refuses a domain that the current service still holds; a TCP or UDP service in the current service's mode and on its cluster also needs another listen port (TLS services share a port by domain).",
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.String{stringvalidator.OneOf("http", "tcp", "udp", "tls")},
@@ -1462,14 +1462,14 @@ func reverseProxyServiceTerraformToAPI(ctx context.Context, data *ReverseProxySe
 		req.RewriteRedirects = &v
 	}
 
-	var modeKnownls []ReverseProxyServiceTargetModel
-	ret.Append(data.Targets.ElementsAs(ctx, &modeKnownls, false)...)
+	var targetModels []ReverseProxyServiceTargetModel
+	ret.Append(data.Targets.ElementsAs(ctx, &targetModels, false)...)
 	if ret.HasError() {
 		return req, ret
 	}
 
-	targets := make([]api.ServiceTarget, 0, len(modeKnownls))
-	for _, t := range modeKnownls {
+	targets := make([]api.ServiceTarget, 0, len(targetModels))
+	for _, t := range targetModels {
 		target := api.ServiceTarget{
 			TargetId:   t.TargetId.ValueString(),
 			TargetType: api.ServiceTargetTargetType(t.TargetType.ValueString()),
