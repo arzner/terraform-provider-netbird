@@ -949,3 +949,34 @@ func Test_policyNullListElements(t *testing.T) {
 		}
 	}
 }
+
+// The server reports source_posture_checks as null when an update from none
+// to [] wrote nothing: a planned or stored [] stays, anything else is null,
+// and an empty list the server does report stays empty.
+func Test_policyAPIToTerraform_emptyPostureChecks(t *testing.T) {
+	ctx := context.Background()
+	empty := types.ListValueMust(types.StringType, []attr.Value{})
+	null := types.ListNull(types.StringType)
+	for name, tc := range map[string]struct {
+		prior types.List
+		live  []string
+		want  types.List
+	}{
+		"planned empty, null on the server": {empty, nil, empty},
+		"stored null":                       {null, nil, null},
+		"unknown":                           {types.ListUnknown(types.StringType), nil, null},
+		"empty on the server":               {null, []string{}, empty},
+		"a check on the server":             {empty, []string{"pc1"}, types.ListValueMust(types.StringType, []attr.Value{types.StringValue("pc1")})},
+	} {
+		data := PolicyModel{Rules: types.ListNull(PolicyRuleModel{}.TFType()), SourcePostureChecks: tc.prior}
+		policy := &api.Policy{Id: valPtr("p1"), Name: "p", Enabled: true, SourcePostureChecks: tc.live, Rules: []api.PolicyRule{{
+			Id: valPtr("r1"), Name: "r", Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolAll, Enabled: true,
+		}}}
+		if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if !data.SourcePostureChecks.Equal(tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, data.SourcePostureChecks)
+		}
+	}
+}
