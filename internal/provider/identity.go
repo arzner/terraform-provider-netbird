@@ -71,9 +71,8 @@ func importPassthrough(ctx context.Context, req resource.ImportStateRequest, res
 // importComposite imports an object NetBird names within a parent (a record
 // within its zone, say) from an import ID that joins the parent's ID and the
 // object's with "/". deprecated names further separators an older version
-// took, which still work with a warning. An import by identity does not come
-// here: the protocol server builds the state from the identity's parts as
-// they are.
+// took, which still work with a warning. An import by identity comes here
+// too: the protocol server translates it into this import ID.
 func importComposite(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse, parent, format string, deprecated ...string) {
 	parts := strings.Split(req.ID, "/")
 	for _, sep := range deprecated {

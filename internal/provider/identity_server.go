@@ -5,12 +5,10 @@ package provider
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-	"golang.org/x/text/unicode/norm"
 )
 
 // The protocol server derives resource identities (#209), see identity.go:
@@ -103,25 +101,13 @@ func (s *nfcIDServer) emitIdentity(typeName string, identity *tfprotov6.Resource
 	if value.IsNull() {
 		return identity
 	}
-	var parts map[string]tftypes.Value
-	if value.As(&parts) != nil {
-		*diags = append(*diags, uncheckedResult("resource identity", typeName, "the identity does not decode against its schema"))
-		return nil
+	// The parts are named as the state attributes that hold them, so the
+	// walker of the state (#203) checks them by the same declarations.
+	paths := nonNFCIDs(typeName, value)
+	for _, path := range paths {
+		*diags = append(*diags, nonNFCDiagnostic("resource identity", typeName, path, false))
 	}
-	refused := false
-	names := make([]string, 0, len(parts))
-	for name := range parts {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		var id string
-		if parts[name].As(&id) == nil && !norm.NFC.IsNormalString(id) {
-			*diags = append(*diags, nonNFCDiagnostic("resource identity", typeName, tftypes.NewAttributePath().WithAttributeName(name), false))
-			refused = true
-		}
-	}
-	if refused {
+	if len(paths) > 0 {
 		return nil
 	}
 	return identity

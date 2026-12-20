@@ -356,10 +356,12 @@ func Test_identityServer_failedApply(t *testing.T) {
 	ctx := context.Background()
 	s, fake := identityTestServer(t)
 	fake.applyErr = true
+	// The plan names B; the apply wrote A and failed: the identity is A's.
 	fake.applyState = fakeState(t, "test_child", map[string]string{"parent_id": "p", "id": "c1"})
+	planned := fakeState(t, "test_child", map[string]string{"parent_id": "p", "id": "planned"})
 	null := protocolValue(t, identityFakeSchemas()["test_child"].ValueType(), nil)
-	for name, prior := range map[string]*tfprotov6.DynamicValue{"create": null, "update": fake.applyState} {
-		resp, _ := s.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_child", PriorState: prior, PlannedState: fake.applyState})
+	for name, prior := range map[string]*tfprotov6.DynamicValue{"create": null, "update": planned} {
+		resp, _ := s.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_child", PriorState: prior, PlannedState: planned})
 		if len(resp.Diagnostics) == 0 {
 			t.Errorf("%s: expected the error kept", name)
 		}
