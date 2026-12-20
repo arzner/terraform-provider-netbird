@@ -8,6 +8,19 @@ it is based on.
 
 ## [Unreleased]
 
+Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,
+[#244](https://github.com/netbirdio/terraform-provider-netbird/pull/244) and
+[#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) were already in the fork
+(#2, #5), and [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) is ported
+below without its NetBird bump, since the fork is on v0.85 (#124).
+
+### Fixed
+
+- `netbird_account_settings` resource and data source: reading an account whose response has no
+  extra settings, which NetBird sends for an account without stored ones, no longer panics. The
+  extra settings read as off and `user_email_mapping_enabled` as null (#124; upstream
+  [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) by Brad Ison).
+
 ## [0.2.0] - 2026-12-19
 
 Based on upstream `4aa1f36` (v0.0.11 plus [#263](https://github.com/netbirdio/terraform-provider-netbird/pull/263)),
