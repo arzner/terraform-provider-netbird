@@ -94,17 +94,18 @@ and stays open to it.
   the pinned version and against what the fork already does; port only what
   holds and is still missing, tests included. Cherry-pick with
   `git cherry-pick -S -x <commit>` so the commit keeps its author, names its
-  origin and is signed. `-x` adds the `(cherry picked from commit ...)` line
-  only to a cherry-pick without conflicts, so add it by hand after resolving
-  one. When the fork's code has diverged and the change is reworked or
-  reimplemented, the commit is yours: name the upstream commit in the body
-  (the `(cherry picked from commit ...)` line of a cherry-pick) and credit the
-  upstream author with a
-  `Co-authored-by: Name <email>` trailer taken from the upstream commit. GitHub
-  turns a kept author into such a trailer on the squash merge; check the squash
-  message keeps both lines before merging. Link the upstream pull request in
-  the issue and the pull request, and credit the author in the changelog entry.
-  Changes on top of the port go in separate commits.
+  origin and is signed. After resolving a conflict, check that the resolved
+  message still has the `(cherry picked from commit ...)` line and add it only
+  if it is missing. When the fork's code has diverged and the change is
+  reworked or reimplemented, the commit is yours: name the upstream commit in
+  the body (the `(cherry picked from commit ...)` line of a cherry-pick) and
+  credit the human upstream author with a `Co-authored-by: Name <email>`
+  trailer taken from the upstream commit; bots such as Dependabot get no
+  trailer. GitHub turns a kept author into such a trailer on the squash merge;
+  check that the squash message keeps both lines before merging. Link the
+  upstream pull request in the issue and the pull request, and credit the
+  author in the changelog entry. Changes on top of the port go in separate
+  commits.
 - **Recording the upstream base.** The changelog names the last upstream
   commit whose changes the fork carries (see each release's "Based on
   upstream" line). After a port, move it in `[Unreleased]` and say which
