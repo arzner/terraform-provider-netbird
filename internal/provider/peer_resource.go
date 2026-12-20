@@ -598,7 +598,8 @@ func peerApprovalNotHeld(planned, configured bool, peer *api.Peer, written bool)
 	case !configured:
 		return fmt.Errorf("the server reports approval_required = %t for this peer, where the plan kept %t "+
 			"(left out of the configuration, it keeps the value in the state)%s. Nothing was changed. "+
-			"Set approval_required, or run plan again", peer.ApprovalRequired, planned, reason)
+			"Set approval_required = %t to match this peer, or adopt the peer from scratch (remove the "+
+			"resource from the state, then apply)", peer.ApprovalRequired, planned, reason, peer.ApprovalRequired)
 	case planned:
 		return errors.New("approval_required = true did not take effect: the server reports the peer as approved. " +
 			"NetBird does not revoke a peer's approval through this setting. Remove approval_required from the " +

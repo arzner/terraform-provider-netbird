@@ -257,7 +257,7 @@ func Test_applyPeer_approval(t *testing.T) {
 		"unconfigured held":               {want: false, reported: false, unconfigured: true, wantPuts: 1},
 		// Nothing to send, but the plan keeps a value the peer does not
 		// have, as after a new id with the attribute left out.
-		"no request, plan differs": {live: true, want: false, unconfigured: true, noRename: true, wantErr: "Nothing was changed"},
+		"no request, plan differs": {live: true, want: false, unconfigured: true, noRename: true, wantErr: "Set approval_required = true to match this peer"},
 		"no request, plan matches": {live: true, want: true, unconfigured: true, noRename: true},
 	} {
 		t.Run(name, func(t *testing.T) {
