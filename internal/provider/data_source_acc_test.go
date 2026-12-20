@@ -323,6 +323,15 @@ func Test_AgentNetworkGuardrail_DataSource(t *testing.T) {
 			"prompt_capture.enabled", "prompt_capture.redact_pii"))
 }
 
+func Test_AgentNetworkBudgetRule_DataSource(t *testing.T) {
+	testE2E(t)
+	rName := "anbud" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	dsCase(t, testAgentNetworkBudgetRuleResource(rName)+dataSourceByID("agent_network_budget_rule", rName),
+		samePair("agent_network_budget_rule", rName, "name", "enabled", "target_groups.#", "target_groups.0",
+			"target_users.#", "token_limit.enabled", "token_limit.user_cap", "token_limit.window_seconds",
+			"budget_limit.enabled"))
+}
+
 func Test_AgentNetworkPolicy_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "anpol" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
