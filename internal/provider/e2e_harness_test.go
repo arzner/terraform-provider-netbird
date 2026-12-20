@@ -43,7 +43,6 @@ import (
 	"maps"
 	"net/http"
 	"os"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -540,32 +539,6 @@ var testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServe
 func testClient() *netbird.Client {
 	env := mustE2E()
 	return netbird.New(env.ManagementURL, env.Token)
-}
-
-func matchPairs(pairs map[string][]any) error {
-	for name, p := range pairs {
-		if reflect.ValueOf(p[1]).Kind() == reflect.Pointer {
-			if reflect.ValueOf(p[0]).Kind() == reflect.Pointer {
-				if reflect.ValueOf(p[1]).IsNil() != reflect.ValueOf(p[0]).IsNil() {
-					return fmt.Errorf("Mistmatch, expected field %s to be %v, found nil", name, p[0])
-				}
-				if reflect.ValueOf(p[0]).IsNil() {
-					continue
-				}
-			}
-			if !reflect.ValueOf(p[0]).IsValid() && reflect.ValueOf(p[1]).IsNil() {
-				continue
-			} else if !reflect.ValueOf(p[0]).IsValid() {
-				return fmt.Errorf("Mismatch, expected field %s to be nil, found %v", name, reflect.ValueOf(p[1]).Elem().Interface())
-			}
-			if v := reflect.ValueOf(p[1]).Elem().Interface(); v != p[0] {
-				return fmt.Errorf("Mismatch, expected field %s to be %v, found %v", name, p[0], v)
-			}
-		} else if p[0] != p[1] {
-			return fmt.Errorf("Mismatch, expected field %s to be %v, found %v", name, p[0], p[1])
-		}
-	}
-	return nil
 }
 
 // valOr dereferences an optional API field, falling back to a zero-ish default
