@@ -145,7 +145,7 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				Validators:          []validator.Map{mapvalidator.NoNullValues()},
 			},
 			"models": schema.ListNestedAttribute{
-				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices.",
+				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once: NetBird uses only the first model with an id.",
 				Optional:            true,
 				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{
@@ -181,7 +181,7 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 						},
 					},
 				},
-				Validators: []validator.List{listvalidator.NoNullValues()},
+				Validators: []validator.List{listvalidator.NoNullValues(), uniqueModelIDs{}},
 			},
 		},
 	}
@@ -213,6 +213,7 @@ func agentNetworkProviderAPIToTerraform(ctx context.Context, p *api.AgentNetwork
 	data.MetadataDisabled = types.BoolValue(p.MetadataDisabled)
 
 	if p.ExtraValues != nil {
+		ret.Append(checkNFCKeys("extra_values", *p.ExtraValues)...)
 		m, d := types.MapValueFrom(ctx, types.StringType, *p.ExtraValues)
 		ret.Append(d...)
 		data.ExtraValues = m

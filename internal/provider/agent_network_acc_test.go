@@ -1119,3 +1119,75 @@ resource "netbird_agent_network_settings" "%[1]s" {
 		},
 	})
 }
+
+// NetBird keeps only the first model with an id, so a repeated id is refused at
+// plan time rather than applied and then read back in another order.
+func Test_AgentNetworkProvider_DuplicateModelIDsRejected(t *testing.T) {
+	testE2E(t)
+	rName := "anpdup" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`resource "netbird_agent_network_provider" "%[1]s" {
+	provider_id  = "openai_api"
+	name         = "%[1]s"
+	upstream_url = %[2]q
+	api_key      = "sk-acc-test"
+
+	models = [
+		{ id = "gpt-4o-mini", input_per_1k = 0.002, output_per_1k = 0.002 },
+		{ id = "gpt-4o-mini", input_per_1k = 0.001, output_per_1k = 0.001 },
+	]
+}`, rName, e2eUpstreamURL()),
+				ExpectError: regexp.MustCompile(`Duplicate model id`),
+			},
+		},
+	})
+}
+
+// NetBird stores extra_values keys as written, so two keys that differ only in
+// Unicode normalization can coexist there while Terraform folds them into one.
+// Importing such a provider fails and names the attribute instead of keeping
+// either value.
+func Test_AgentNetworkProvider_ExtraValuesNFCCollisionRefusedOnRead(t *testing.T) {
+	testE2E(t)
+	testEnsureManagementRunning(t)
+	rName := "anpnfc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	c := testAgentNetworkClient()
+	p, err := c.CreateProvider(context.Background(), api.AgentNetworkProviderRequest{
+		ProviderId:  "openai_api",
+		Name:        rName,
+		UpstreamUrl: e2eUpstreamURL(),
+		ApiKey:      valPtr("sk-acc-test"),
+		ExtraValues: &map[string]string{"caf\u00e9": "a", "cafe\u0301": "b"},
+	})
+	if err != nil {
+		t.Fatalf("create provider: %v", err)
+	}
+	t.Cleanup(func() { _ = c.DeleteProvider(context.Background(), p.Id) })
+	if p.ExtraValues == nil || len(*p.ExtraValues) != 2 {
+		t.Skipf("server does not keep both keys, found %v", p.ExtraValues)
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`data "netbird_agent_network_provider" "%s" {
+	id = %q
+}`, rName, p.Id),
+				ExpectError: regexp.MustCompile(`(?s)Ambiguous extra_values keys`),
+			},
+			{
+				Config:        testAgentNetworkProviderResource(rName, rName, "{}", "false"),
+				ResourceName:  "netbird_agent_network_provider." + rName,
+				ImportState:   true,
+				ImportStateId: p.Id,
+				ExpectError:   regexp.MustCompile(`(?s)Ambiguous extra_values keys`),
+			},
+		},
+	})
+}

@@ -158,6 +158,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_agent_network_provider`: `models` refuses a repeated `id` at plan time (#200). NetBird
+  accepts the list but routes and prices only the first model with an id, so the others had no
+  effect, and a repeated id listed in an order the provider does not sort into ended the apply
+  with "Provider produced inconsistent result after apply".
+- `netbird_agent_network_provider` and `netbird_policy` (and their data sources): a read that
+  finds two `extra_values` or `authorized_groups` keys differing only in Unicode normalization
+  (a precomposed and a decomposed accent) fails with an error naming the attribute (#200).
+  NetBird stores keys as written, but Terraform holds strings in normal form C, so the state could
+  keep only one of the two, and which one depended on map order.
 - An in-place update no longer overwrites a change made on the server after the plan, or ends
   with "Provider produced inconsistent result after apply" after writing: it reads the object
   first and stops, writing nothing, when a value the server holds is neither the one the plan was
