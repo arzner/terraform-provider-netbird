@@ -452,13 +452,26 @@ func Test_accountTerraformToAPI_withoutExtra(t *testing.T) {
 }
 
 // Test_accountAPIToTerraform_withoutExtra reads an account whose response
-// leaves out the extra settings, as NetBird does for an account that has none
-// stored. The extra booleans read as off and user_email_mapping_enabled as null.
+// leaves out the extra settings into a model that holds stored values. The
+// extra booleans read as off, user_email_mapping_enabled and
+// network_traffic_logs_groups as null; nothing stored survives.
 func Test_accountAPIToTerraform_withoutExtra(t *testing.T) {
+	ctx := context.Background()
 	account := &api.Account{Id: "a"}
-	var data AccountSettingsModel
+	groups, d := types.ListValueFrom(ctx, types.StringType, []string{"g1"})
+	if d.HasError() {
+		t.Fatalf("groups: %v", d)
+	}
+	data := AccountSettingsModel{
+		PeerApprovalEnabled:                types.BoolValue(true),
+		NetworkTrafficLogsEnabled:          types.BoolValue(true),
+		NetworkTrafficPacketCounterEnabled: types.BoolValue(true),
+		UserApprovalRequired:               types.BoolValue(true),
+		UserEmailMappingEnabled:            types.BoolValue(true),
+		NetworkTrafficLogsGroups:           groups,
+	}
 
-	if d := accountAPIToTerraform(context.Background(), account, &data); d.HasError() {
+	if d := accountAPIToTerraform(ctx, account, &data); d.HasError() {
 		t.Fatalf("Expected no error diagnostics, found %d errors", d.ErrorsCount())
 	}
 
@@ -474,6 +487,36 @@ func Test_accountAPIToTerraform_withoutExtra(t *testing.T) {
 	}
 	if !data.UserEmailMappingEnabled.IsNull() {
 		t.Errorf("user_email_mapping_enabled: expected null for an account without extra settings, found %s", data.UserEmailMappingEnabled)
+	}
+	if !data.NetworkTrafficLogsGroups.IsNull() {
+		t.Errorf("network_traffic_logs_groups: expected null for an account without extra settings, found %s", data.NetworkTrafficLogsGroups)
+	}
+}
+
+// Test_accountTerraformToAPI_withoutExtraUnset leaves the extra settings out
+// of the request for an account that has none while the plan sets none of
+// them: NetBird treats an extra object in a request as an update of all
+// extra settings, the integration-owned ones included.
+func Test_accountTerraformToAPI_withoutExtraUnset(t *testing.T) {
+	account := &api.Account{Id: "a"}
+	data := AccountSettingsModel{
+		Id:                                 types.StringValue("a"),
+		PeerLoginExpiration:                types.Int32Value(3600),
+		PeerApprovalEnabled:                types.BoolNull(),
+		NetworkTrafficLogsEnabled:          types.BoolUnknown(),
+		NetworkTrafficPacketCounterEnabled: types.BoolNull(),
+		UserApprovalRequired:               types.BoolNull(),
+		UserEmailMappingEnabled:            types.BoolNull(),
+		NetworkTrafficLogsGroups:           types.ListNull(types.StringType),
+	}
+
+	out := accountTerraformToAPI(context.Background(), account, data).Settings
+
+	if out.Extra != nil {
+		t.Fatalf("extra: expected none in the request, found %#v", out.Extra)
+	}
+	if out.PeerLoginExpiration != 3600 {
+		t.Errorf("peer_login_expiration: expected 3600, found %d", out.PeerLoginExpiration)
 	}
 }
 

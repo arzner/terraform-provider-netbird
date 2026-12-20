@@ -16,10 +16,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- `netbird_account_settings` resource and data source: reading an account whose response has no
-  extra settings, which NetBird sends for an account without stored ones, no longer panics. The
-  extra settings read as off and `user_email_mapping_enabled` as null (#124; upstream
-  [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) by Brad Ison).
+- `netbird_account_settings` resource and data source: reading an account when the Management API
+  response omits `extra` no longer panics. The extra settings read as off and
+  `user_email_mapping_enabled` as null (#124; upstream
+  [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) by Brad Ison). An update
+  of such an account sends no `extra` unless the configuration sets one of the extra settings, so
+  it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
+  configuration is known after apply while it is null.
 
 ## [0.2.0] - 2026-12-19
 
