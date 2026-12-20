@@ -26,6 +26,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   several. `netbird_nameserver_groups` filters by `name` and `enabled`, and `netbird_dns_zones` by
   `name` and `domain`, compared case-sensitively in Unicode normal form C, as NetBird keeps the
   spelling it was given (#69).
+- `netbird_reverse_proxy_token`: create and revoke the account-scoped access tokens that
+  self-hosted proxies register with. The API cannot change a token, so `name` and `expires_in`
+  replace it and destroy revokes it; a token revoked elsewhere is planned anew. `token` is
+  sensitive and set only on create; an import takes `expires_in` from the token's timestamps
+  (#70; upstream
+  [#297](https://github.com/netbirdio/terraform-provider-netbird/pull/297) by tioan).
 - Data sources `netbird_policies`, `netbird_networks`, `netbird_network_resources` and
   `netbird_routes` list the objects matching their filters, in the shape of `netbird_groups` and
   `netbird_users`: an empty result is not an error, the items are sorted by ID and have the
