@@ -68,3 +68,26 @@ func Test_setupKeyAPIToTerraform(t *testing.T) {
 		}
 	}
 }
+
+// expiryContradicts: an imported key's expiry date rules out a configured
+// lifetime the key cannot have been created with.
+func Test_expiryContradicts(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		at      time.Time
+		seconds int32
+		want    bool
+	}{
+		"never expires, unlimited":      {time.Time{}, 0, false},
+		"never expires, a lifetime":     {time.Time{}, 1800, true},
+		"expires, unlimited":            {now.Add(time.Hour), 0, true},
+		"expires within the lifetime":   {now.Add(20 * time.Minute), 1800, false},
+		"expired long ago":              {now.Add(-48 * time.Hour), 1800, false},
+		"expires after the lifetime":    {now.Add(2 * time.Hour), 1800, true},
+		"expires within the clock skew": {now.Add(1800*time.Second + 30*time.Second), 1800, false},
+	} {
+		if got := expiryContradicts(tc.at, tc.seconds, now); got != tc.want {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
+		}
+	}
+}

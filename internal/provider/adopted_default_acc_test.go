@@ -5,8 +5,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -572,6 +574,113 @@ resource "netbird_agent_network_policy" %[1]q {
 					resource.TestCheckResourceAttr(address, "budget_limit.user_cap_usd", "25.5"),
 				),
 			},
+		},
+	})
+}
+
+// An imported key has no expiry_seconds. A configured value the key's expiry
+// date contradicts replaces the key, since an update cannot send it: a key
+// without an expiry configured with a lifetime, and a key expiring later
+// than the configured lifetime allows.
+func Test_Adopted_SetupKeyExpiryImportContradicted(t *testing.T) {
+	testE2E(t)
+	for name, createdWith := range map[string]int{"no expiry": 0, "longer lifetime": 7200} {
+		t.Run(name, func(t *testing.T) {
+			rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			address := "netbird_setup_key." + rName
+			key, err := testClient().SetupKeys.Create(context.Background(), api.CreateSetupKeyRequest{
+				Name: rName, Type: "reusable", ExpiresIn: createdWith, AutoGroups: []string{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = testClient().SetupKeys.Delete(context.Background(), key.Id) })
+			config := func(extra string) string {
+				return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  %s\n}", rName, rName, extra)
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: config(""), ResourceName: address, ImportState: true, ImportStateId: key.Id, ImportStatePersist: true},
+					{
+						Config: config("expiry_seconds = 1800"),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
+						}},
+						Check: func(s *terraform.State) error {
+							got := s.RootModule().Resources[address].Primary.ID
+							if got == key.Id {
+								return fmt.Errorf("key %s was not replaced", got)
+							}
+							k, err := testClient().SetupKeys.Get(context.Background(), got)
+							if err != nil {
+								return err
+							}
+							if k.Expires.IsZero() || time.Until(k.Expires) > 1900*time.Second {
+								return fmt.Errorf("new key expires at %v, expected in about 1800s", k.Expires)
+							}
+							return nil
+						},
+					},
+					{Config: config("expiry_seconds = 1800"), PlanOnly: true},
+				},
+			})
+		})
+	}
+}
+
+// A configuration that contradicts itself is refused at plan time, but its
+// destroy is not refused by the provider's configuration validation. A plain
+// `terraform destroy` first runs a normal plan to refresh the state, which
+// refuses the configuration as any plan does; with -refresh=false it goes
+// through, which a ValidateConfig check would refuse too.
+func Test_SetupKey_ContradictoryConfigDestroys(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	config := func(typ string) string {
+		return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name        = %q\n  type        = %q\n  usage_limit = 5\n}", rName, rName, typ)
+	}
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().SetupKeys.Get, &id),
+		AdditionalCLIOptions:     &resource.AdditionalCLIOptions{Plan: resource.PlanOptions{NoRefresh: true}},
+		Steps: []resource.TestStep{
+			{Config: config("reusable"), Check: testRecordID("netbird_setup_key."+rName, &id)},
+			{Config: config("one-off"), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid Attribute Combination`)},
+			{Config: config("one-off"), Destroy: true},
+		},
+	})
+}
+
+// The same for an enabled limit whose caps are both explicitly 0.
+func Test_AgentNetworkPolicy_ContradictoryLimitDestroys(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	config := func(userCap int) string {
+		return testAgentNetworkProviderResource(rName, rName, `{ "x-portkey-config" = "pc-acc" }`, "false") + fmt.Sprintf(`
+
+resource "netbird_agent_network_policy" %[1]q {
+  name                     = %[1]q
+  source_groups            = [%[2]q]
+  destination_provider_ids = [netbird_agent_network_provider.%[1]s.id]
+  token_limit = {
+    enabled   = true
+    group_cap = 0
+    user_cap  = %[3]d
+  }
+}`, rName, e2eGroupNotAllID(), userCap)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		AdditionalCLIOptions:     &resource.AdditionalCLIOptions{Plan: resource.PlanOptions{NoRefresh: true}},
+		Steps: []resource.TestStep{
+			{Config: config(100)},
+			{Config: config(0), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid token_limit`)},
+			{Config: config(0), Destroy: true},
 		},
 	})
 }

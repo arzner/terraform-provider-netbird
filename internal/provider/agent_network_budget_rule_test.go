@@ -84,10 +84,9 @@ func Test_agentNetworkBudgetRuleRequest(t *testing.T) {
 	}
 }
 
-// The server's limit rules are refused at plan time, as for a policy. A cap
-// left out of the configuration is adopted, so the configuration does not
-// know it yet: ValidateConfig lets it pass and ModifyPlan checks the planned
-// value.
+// The server's limit rules are refused at plan time, as for a policy, on the
+// planned values (a cap left out of the configuration holds what it is
+// adopted as), and a destroy is never refused.
 func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 	ctx := context.Background()
 	r := &AgentNetworkBudgetRule{}
@@ -116,12 +115,12 @@ func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 		return tftypes.NewValue(typ, values)
 	}
 	for name, tc := range map[string]struct {
-		groupCap, window   int64
-		configErr, planErr string
+		groupCap, window int64
+		planErr          string
 	}{
-		"no cap":       {0, 3600, "", "group_cap or user_cap to be greater than 0"},
-		"short window": {10, 30, "window_seconds must be at least 60", "window_seconds must be at least 60"},
-		"valid":        {10, 3600, "", ""},
+		"no cap":       {0, 3600, "group_cap or user_cap to be greater than 0"},
+		"short window": {10, 30, "window_seconds must be at least 60"},
+		"valid":        {10, 3600, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			check := func(stage string, diags diag.Diagnostics, want string) {
@@ -130,9 +129,6 @@ func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 					t.Errorf("%s: expected %q, found %q", stage, want, got)
 				}
 			}
-			var vresp resource.ValidateConfigResponse
-			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: value(tc.groupCap, tc.window, nil)}}, &vresp)
-			check("config", vresp.Diagnostics, tc.configErr)
 			// The plan holds user_cap as adopted: 0 for a new rule.
 			planned := value(tc.groupCap, tc.window, int64(0))
 			var mresp resource.ModifyPlanResponse
@@ -142,11 +138,12 @@ func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
 			}, &mresp)
 			check("plan", mresp.Diagnostics, tc.planErr)
-			// Destroy is never refused.
+			// Destroy is never refused, even under this configuration.
 			var dresp resource.ModifyPlanResponse
 			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
-				Plan:  tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
-				State: tfsdk.State{Schema: sch.Schema, Raw: planned},
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: value(tc.groupCap, tc.window, int64(0))},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: planned},
 			}, &dresp)
 			check("destroy", dresp.Diagnostics, "")
 		})

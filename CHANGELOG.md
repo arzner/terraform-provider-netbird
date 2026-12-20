@@ -180,13 +180,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `rewrite_redirects`. A configuration that relied on leaving one of these out to reset it must
   now set the value. A change made in NetBird between the plan and the apply still stops the
   apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
-  targets) keep their default: they are matched by position, so there is no stored value to
-  keep, and their defaults equal NetBird's. Checks across attributes see the adopted values: a
-  reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit whose
-  configuration drops a cap, is checked on the planned value instead of being refused as one-off or
-  uncapped, and destroy is never refused. An imported key has no `expiry_seconds` (NetBird reports
-  an expiry date but no lifetime) and keeps none while the configuration leaves it out, so setting
-  it later updates the state instead of replacing the key.
+  targets) keep their provider default: they are matched by position, so there is no stored value
+  to keep, and NetBird requires some of them (a rule's `action` and `protocol`) in a request. Checks
+  across attributes moved from configuration validation to the plan, where they see the adopted
+  values: a reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit
+  whose configuration drops a cap, is checked on the planned value instead of being refused as
+  one-off or uncapped. A configuration that contradicts itself is still refused by every plan,
+  including the refresh that `terraform destroy` runs first; `terraform destroy -refresh=false`
+  now goes through. An imported key has no `expiry_seconds` (NetBird reports an expiry date but
+  no lifetime) and keeps none while the configuration leaves it out. A value set later is checked
+  against the expiry date: one the key cannot have been created with (a lifetime for a key that
+  never expires, `0` for one that does, or a lifetime shorter than the time left) replaces the
+  key, since an update cannot send it; any other is recorded as configured, which the provider
+  cannot verify further.
 
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host

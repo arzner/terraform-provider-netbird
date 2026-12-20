@@ -24,7 +24,6 @@ import (
 
 var _ resource.Resource = &AgentNetworkPolicy{}
 var _ resource.ResourceWithImportState = &AgentNetworkPolicy{}
-var _ resource.ResourceWithValidateConfig = &AgentNetworkPolicy{}
 var _ resource.ResourceWithModifyPlan = &AgentNetworkPolicy{}
 
 func NewAgentNetworkPolicy() resource.Resource {
@@ -230,20 +229,10 @@ func checkNonNegativeFloat64(v types.Float64, block, attrName string, diags *dia
 	}
 }
 
-// ValidateConfig surfaces the server's limit rules at plan time instead of
-// letting them fail mid-apply. Values left out are checked by ModifyPlan.
-func (r *AgentNetworkPolicy) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data AgentNetworkPolicyModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	validateAgentNetworkLimits(data.TokenLimit, data.BudgetLimit, &resp.Diagnostics)
-}
-
-// ModifyPlan checks the limits again on the planned values, where a value
-// left out of the configuration holds what it is adopted as.
+// ModifyPlan surfaces the server's limit rules at plan time instead of
+// letting them fail mid-apply. It checks the planned values, where a value
+// left out of the configuration holds what it is adopted as, and never
+// refuses a destroy, which a ValidateConfig check would.
 func (r *AgentNetworkPolicy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }

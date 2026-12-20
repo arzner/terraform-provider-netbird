@@ -29,7 +29,6 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &SetupKey{}
 var _ resource.ResourceWithImportState = &SetupKey{}
-var _ resource.ResourceWithValidateConfig = &SetupKey{}
 var _ resource.ResourceWithModifyPlan = &SetupKey{}
 
 func NewSetupKey() resource.Resource {
@@ -87,7 +86,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"expiry_seconds": schema.Int32Attribute{
-				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced; an imported key has none until the configuration sets one.",
+				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced; an imported key has none. A value set for an imported key is checked against its expiry date: one the key cannot have been created with (a lifetime for a key that never expires, `0` for one that does, or a lifetime shorter than the time left) replaces the key, and any other is recorded as configured, since the provider cannot verify the exact lifetime.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int32{adoptInt32OnCreate(0), expirySecondsPlanModifier{}},
@@ -173,20 +172,26 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 }
 
 // expirySecondsPlanModifier replaces the setup key when its configured lifetime
-// changes, except when there is no prior value to compare against.
+// changes, and when a lifetime configured for a key without one in state
+// contradicts the key's expiry date.
 //
 // The API has no field for the lifetime a key was created with. It reports an
 // absolute expiry date and no creation date, so nothing can be measured back
 // out of a read, and a key that was imported rather than created has no value
-// for it in state. Reading that absence as a change is what plain
-// RequiresReplace does, and it would destroy the key the user has just imported
-// and hand back a different secret. The configured value is adopted instead,
-// which costs one no-op update. A change between two known values still
-// replaces, because the server cannot move an expiry date.
+// for it in state. An update cannot send it either (NetBird's update takes
+// only auto_groups and revoked). So a configured value for such a key is
+// checked against the expiry date of the refreshed state: a value NetBird's
+// key cannot have been created with replaces the key, and any other value is
+// recorded as configured, which the provider cannot verify further. A change
+// between two known values replaces, because the server cannot move an
+// expiry date.
 type expirySecondsPlanModifier struct{}
 
+// expirySkew allows for the clocks of the provider and NetBird differing.
+const expirySkew = time.Minute
+
 func (expirySecondsPlanModifier) Description(context.Context) string {
-	return "Replaces the setup key when the configured expiry changes, and adopts the configured value when state has none."
+	return "Replaces the setup key when the configured expiry changes, or when it contradicts the expiry date of a key that has none in state."
 }
 
 func (m expirySecondsPlanModifier) MarkdownDescription(ctx context.Context) string {
@@ -198,35 +203,46 @@ func (expirySecondsPlanModifier) PlanModifyInt32(ctx context.Context, req planmo
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
 	}
-	// Imported, so never recorded: take the planned value as it stands.
-	if req.StateValue.IsNull() {
+	if !req.StateValue.IsNull() {
+		if !req.PlanValue.Equal(req.StateValue) {
+			resp.RequiresReplace = true
+		}
 		return
 	}
-	if !req.PlanValue.Equal(req.StateValue) {
+	// Imported: nothing recorded. Left out it stays so (adoptInt32OnCreate),
+	// and a value known only at apply cannot be checked.
+	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	var expires types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("expires"), &expires)...)
+	if resp.Diagnostics.HasError() || expires.IsNull() || expires.IsUnknown() {
+		return
+	}
+	at, err := time.Parse(time.RFC3339, expires.ValueString())
+	if err != nil {
+		return
+	}
+	if expiryContradicts(at, req.PlanValue.ValueInt32(), time.Now()) {
 		resp.RequiresReplace = true
 	}
 }
 
-// ValidateConfig rejects a usage limit a one-off key cannot honour. The server
-// pins a one-off key at a single use and ignores what the request asked for, so
-// a configuration naming anything else describes a key that will never exist.
-// Left alone, that surfaces at apply time as "Provider produced inconsistent
-// result after apply", which does not say what to change, and it leaves the
-// difference in state where it later forces the key to be recreated. A type
-// left out is adopted (one-off only for a new key), so that case is checked
-// by ModifyPlan on the planned type.
-func (r *SetupKey) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data SetupKeyModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
+// expiryContradicts reports whether a key expiring at (zero: never) cannot
+// have been created with a lifetime of seconds (0: unlimited) by now.
+func expiryContradicts(at time.Time, seconds int32, now time.Time) bool {
+	if at.IsZero() || seconds == 0 {
+		return at.IsZero() != (seconds == 0)
 	}
-	checkOneOffUsageLimit(data.Type, data.UsageLimit, &resp.Diagnostics)
+	return at.After(now.Add(time.Duration(seconds)*time.Second + expirySkew))
 }
 
-// ModifyPlan repeats the check on the planned type, which a configuration
-// leaving type out gets from the state or, for a new key, as one-off.
-// Destroy is never refused.
+// ModifyPlan refuses a usage limit a one-off key cannot honour. The server
+// pins a one-off key at a single use (and v0.85.2 refuses the request), so a
+// configuration naming anything else describes a key that will never exist.
+// It runs on the planned type, which a configuration leaving type out gets
+// from the state or, for a new key, as one-off. It is not a ValidateConfig
+// check, which would also refuse destroying the key under that configuration.
 func (r *SetupKey) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
