@@ -313,7 +313,18 @@ type fakeServer struct {
 	tfprotov6.ProviderServer
 	schemaFails int // GetProviderSchema fails this many times first
 	result      *tfprotov6.DynamicValue
-	closed      [][]byte // the private data of each CloseEphemeralResource
+	identity    *tfprotov6.ResourceIdentityData // returned with a resource result
+	closed      [][]byte                        // the private data of each CloseEphemeralResource
+}
+
+func fakeIdentitySchema() *tfprotov6.ResourceIdentitySchema {
+	return &tfprotov6.ResourceIdentitySchema{IdentityAttributes: []*tfprotov6.ResourceIdentitySchemaAttribute{
+		{Name: "id", Type: tftypes.String, RequiredForImport: true},
+	}}
+}
+
+func (f *fakeServer) GetResourceIdentitySchemas(context.Context, *tfprotov6.GetResourceIdentitySchemasRequest) (*tfprotov6.GetResourceIdentitySchemasResponse, error) {
+	return &tfprotov6.GetResourceIdentitySchemasResponse{IdentitySchemas: map[string]*tfprotov6.ResourceIdentitySchema{"test_type": fakeIdentitySchema()}}, nil
 }
 
 func fakeSchema() *tfprotov6.Schema {
@@ -336,15 +347,15 @@ func (f *fakeServer) GetProviderSchema(context.Context, *tfprotov6.GetProviderSc
 }
 
 func (f *fakeServer) ApplyResourceChange(context.Context, *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result}, nil
+	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result, NewIdentity: f.identity}, nil
 }
 
 func (f *fakeServer) ReadResource(context.Context, *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
-	return &tfprotov6.ReadResourceResponse{NewState: f.result}, nil
+	return &tfprotov6.ReadResourceResponse{NewState: f.result, NewIdentity: f.identity}, nil
 }
 
 func (f *fakeServer) ImportResourceState(context.Context, *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
-	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result}}}, nil
+	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result, Identity: f.identity}}}, nil
 }
 
 func (f *fakeServer) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {

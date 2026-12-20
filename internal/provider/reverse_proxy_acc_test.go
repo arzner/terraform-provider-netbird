@@ -139,6 +139,8 @@ func Test_ReverseProxyDomain_CRUD(t *testing.T) {
 				ImportStateVerify: true,
 				ImportStateIdFunc: testReverseProxyDomainImportID(rNameFull),
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 		},
 	})
 }
