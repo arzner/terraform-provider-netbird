@@ -16,6 +16,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- `netbird_reverse_proxy_service`: `target_type = "cluster"`, a target that points at a proxy
+  cluster: `target_id` is the cluster's address, NetBird keeps the configured `host`, and serves
+  the target only on a cluster whose every proxy runs in private mode. The plan applies NetBird's
+  rules: `options.direct_upstream` must be true in every mode (NetBird's refusal would quote the
+  host), and an HTTP service needs a `host` that passes the direct upstream rules, while TCP, UDP
+  and TLS services check none. An imported cluster target of an L4 service is no longer held to
+  the rules of a peer target. The type exists in every supported NetBird version (#144).
 - Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID

@@ -245,7 +245,7 @@ Required:
 - `port` (Number) Backend port for this target (0 for scheme default)
 - `protocol` (String) Protocol to use when connecting to the backend (http, https for HTTP mode; tcp, udp for L4 mode)
 - `target_id` (String) Target ID (resource or peer ID), not empty
-- `target_type` (String) Target type (peer, host, domain, subnet)
+- `target_type` (String) Target type: `peer`, `host`, `domain`, `subnet` or `cluster`. A `cluster` target points at a proxy cluster: `target_id` is the cluster's address, `options.direct_upstream` must be true, and NetBird serves it only on a cluster whose every proxy runs in private mode. On an HTTP service a cluster target needs a `host`, which the direct upstream rules apply to; TCP, UDP and TLS services check none.
 
 Optional:
 

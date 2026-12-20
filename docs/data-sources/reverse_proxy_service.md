@@ -147,7 +147,7 @@ Read-Only:
 - `port` (Number) Backend port for this target
 - `protocol` (String) Protocol to use when connecting to the backend (http, https for HTTP mode; tcp, udp for L4 mode)
 - `target_id` (String) Target ID (resource or peer ID)
-- `target_type` (String) Target type (peer, host, domain, subnet)
+- `target_type` (String) Target type: `peer`, `host`, `domain`, `subnet` or `cluster` (a proxy cluster, `target_id` its address)
 
 <a id="nestedatt--targets--options"></a>
 ### Nested Schema for `targets.options`

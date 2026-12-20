@@ -117,7 +117,7 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 							Computed:            true,
 						},
 						"target_type": schema.StringAttribute{
-							MarkdownDescription: "Target type (peer, host, domain, subnet)",
+							MarkdownDescription: "Target type: `peer`, `host`, `domain`, `subnet` or `cluster` (a proxy cluster, `target_id` its address)",
 							Computed:            true,
 						},
 						"host": schema.StringAttribute{
