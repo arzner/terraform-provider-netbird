@@ -90,8 +90,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `inactivity_expiration_enabled`, `approval_required`). The plan kept the previous peer's values;
   now those attributes are known after apply and take the new peer's values, so they no longer
   have to be set or the peer adopted from scratch. Plans that keep the `id` are unchanged. An
-  attribute in `ignore_changes` still plans the previous peer's value; the apply then refuses
-  before it writes anything, instead of carrying that value over to the new peer (#170).
+  attribute in `ignore_changes` still plans the previous peer's value; when that value differs from
+  the configured one or, if the attribute is left out, from the new peer's, the apply refuses
+  before it writes anything, instead of carrying it over to the new peer (#170).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target
