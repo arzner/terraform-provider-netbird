@@ -400,3 +400,39 @@ func Test_withoutWriteOnlyAttrs_dataSourceAuth(t *testing.T) {
 		t.Errorf("a null auth: expected a null of the data source's type, found %v", null)
 	}
 }
+
+// Test_preserveAuthSecrets_headersByName: a refresh restores each header
+// auth's value and version from the state's header auth of the same
+// canonical name, also when the server lists them in another order; a name
+// that repeats is matched occurrence by occurrence.
+func Test_preserveAuthSecrets_headersByName(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	prior := woAuth(t, nil, nil, []woHeader{
+		{enabled: true, header: "X-A", version: v(1)},
+		{enabled: true, header: "X-B", value: s("b-value")},
+		{enabled: true, header: "X-Dup", value: s("first")},
+		{enabled: true, header: "x-dup", value: s("second")},
+	})
+	read := woAuth(t, nil, nil, []woHeader{
+		{enabled: true, header: "x-b", value: s("")},
+		{enabled: true, header: "X-Dup", value: s("")},
+		{enabled: true, header: "X-A", value: s("")},
+		{enabled: true, header: "X-Dup", value: s("")},
+		{enabled: true, header: "X-New", value: s("")},
+	})
+	got, d := preserveAuthSecrets(prior, read)
+	if d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	want := woAuth(t, nil, nil, []woHeader{
+		{enabled: true, header: "x-b", value: s("b-value")},
+		{enabled: true, header: "X-Dup", value: s("first")},
+		{enabled: true, header: "X-A", version: v(1)},
+		{enabled: true, header: "X-Dup", value: s("second")},
+		{enabled: true, header: "X-New", value: s("")},
+	})
+	if !got.Equal(want) {
+		t.Errorf("expected\n%v\nfound\n%v", want, got)
+	}
+}

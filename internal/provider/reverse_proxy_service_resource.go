@@ -1059,12 +1059,26 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			var priorModels, curModels []ReverseProxyHeaderAuthModel
 			ret.Append(priorHeaders.ElementsAs(context.Background(), &priorModels, false)...)
 			ret.Append(curHeaders.ElementsAs(context.Background(), &curModels, false)...)
-			// Match by index (order is stable) and restore redacted values.
-			for i := range curModels {
-				if i < len(priorModels) {
-					curModels[i].Value = priorModels[i].Value
-					curModels[i].ValueWoVersion = priorModels[i].ValueWoVersion
+			// Restore the redacted values and the versions by canonical
+			// header name, as NetBird keeps the values: the server may list
+			// the header auths in another order than the state. A name that
+			// repeats is matched occurrence by occurrence.
+			next := map[string][]int{}
+			for i, h := range priorModels {
+				if !h.Header.IsNull() && !h.Header.IsUnknown() {
+					name := http.CanonicalHeaderKey(h.Header.ValueString())
+					next[name] = append(next[name], i)
 				}
+			}
+			for i := range curModels {
+				name := http.CanonicalHeaderKey(curModels[i].Header.ValueString())
+				if len(next[name]) == 0 {
+					continue
+				}
+				p := priorModels[next[name][0]]
+				next[name] = next[name][1:]
+				curModels[i].Value = p.Value
+				curModels[i].ValueWoVersion = p.ValueWoVersion
 			}
 			newList, d := types.ListValueFrom(context.Background(), ReverseProxyHeaderAuthModel{}.TFType(), curModels)
 			ret.Append(d...)
