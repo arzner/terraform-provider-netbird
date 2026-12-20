@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -563,5 +564,109 @@ func Test_requestHeaderAuthProblems(t *testing.T) {
 	text := diagText(d)
 	if strings.Contains(text, "Sensitive") || strings.Contains(text, "X-Long") || strings.Contains(text, long) {
 		t.Errorf("a diagnostic holds a header name or value: %s", text)
+	}
+}
+
+// Test_reverseProxyService_headerKeepsAcrossUpdates runs successive updates
+// of a stored header auth X-A and a write-only X-B against a fake NetBird:
+//   - a disabled header carries no value, also on the next rename;
+//   - X-A enabled again sends its stored value;
+//   - X-B's rotation is refused when X-A was disabled on the server after
+//     the plan, or when a second enabled x-a appeared there;
+//   - then X-B rotates, and a rename sends nothing.
+func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	mode := api.ServiceMode("http")
+	fake := &fakeServices{t: t, live: api.Service{
+		Id: "s1", Name: "svc", Domain: "svc.example", Enabled: true, Mode: &mode,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: "peer", Port: 8080, Protocol: "http", Enabled: true}},
+		Auth:    api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}}},
+	}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	hc, err := newAPIClient(5*time.Second, 0, connection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(hc))}
+	peer := hostTarget{id: "peer1", targetType: "peer"}
+	service := func(name string, rows ...headerRow) tftypes.Value {
+		v := p.set(p.public(p.service("http", true, peer)), "name", tftypes.NewValue(tftypes.String, name))
+		return p.withAuth(v, "header_auths", p.headerRows(rows...))
+	}
+	a := func(enabled bool) headerRow {
+		return headerRow{enabled: enabled, header: "X-A", value: "a-cred"}
+	}
+	b := func(wo, version any) headerRow {
+		return headerRow{enabled: true, header: "X-B", wo: wo, woVer: version}
+	}
+	state := service("svc", a(true), b(nil, 1))
+	for _, step := range []struct {
+		name    string
+		service string
+		a       headerRow
+		version int
+		live    func(*api.Service)
+		refused string
+		want    []string
+	}{
+		{name: "X-A disabled", service: "svc", a: a(false), version: 1, want: []string{"", ""}},
+		{name: "rename, X-A disabled", service: "renamed", a: a(false), version: 1, want: []string{"", ""}},
+		{name: "X-A enabled again", service: "renamed", a: a(true), version: 1, want: []string{"a-cred", ""}},
+		{
+			name: "X-B rotates, X-A disabled on the server", service: "renamed", a: a(true), version: 2,
+			live: func(s *api.Service) {
+				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-A"}, {Enabled: true, Header: "X-B"}}
+			},
+			refused: "changed after the plan",
+		},
+		{
+			name: "X-B rotates, x-a added on the server", service: "renamed", a: a(true), version: 2,
+			live: func(s *api.Service) {
+				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}, {Enabled: true, Header: "x-a"}}
+			},
+			refused: "Header auth names repeat",
+		},
+		{
+			name: "X-B rotates", service: "renamed", a: a(true), version: 2,
+			live: func(s *api.Service) {
+				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}}
+			},
+			want: []string{"", "b-2"},
+		},
+		{name: "rename", service: "svc", a: a(true), version: 2, want: []string{"", ""}},
+	} {
+		if step.live != nil {
+			step.live(&fake.live)
+		}
+		before := len(fake.bodies)
+		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+		r.Update(ctx, resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, step.a, b(nil, step.version))},
+			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, step.a, b("b-"+strconv.Itoa(step.version), step.version))},
+			State:  tfsdk.State{Schema: p.schema, Raw: state},
+		}, &updated)
+		text := diagText(updated.Diagnostics)
+		if step.refused != "" {
+			if !strings.Contains(text, step.refused) || len(fake.bodies) != before {
+				t.Fatalf("%s: expected %q and nothing sent, found %s (%d writes)", step.name, step.refused, text, len(fake.bodies)-before)
+			}
+			if strings.Contains(strings.ToLower(text), "x-a") || strings.Contains(strings.ToLower(text), "x-b") {
+				t.Errorf("%s: a diagnostic holds a header name: %s", step.name, text)
+			}
+			continue
+		}
+		if updated.Diagnostics.HasError() || len(fake.bodies) != before+1 {
+			t.Fatalf("%s: expected one write, found %s (%d writes)", step.name, text, len(fake.bodies)-before)
+		}
+		var got []string
+		for _, h := range *fake.bodies[len(fake.bodies)-1].Auth.HeaderAuths {
+			got = append(got, h.Value)
+		}
+		if !reflect.DeepEqual(got, step.want) {
+			t.Errorf("%s: expected %q sent, found %q", step.name, step.want, got)
+		}
+		state = updated.State.Raw
 	}
 }

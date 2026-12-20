@@ -683,6 +683,30 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
 			wantError: "Stored secret kept",
 		},
+		"disabled stored header sends nothing": {
+			// NetBird stores a disabled header's value in plaintext: its
+			// request value is always "".
+			config:  auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("old-value")}}},
+			planned: auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("old-value")}}},
+			prior:   auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("old-value")}}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"disabled write-only header sends nothing": {
+			config:  auth{headers: []woHeader{{enabled: false, header: "X-Key", wo: s("new-value"), version: v(2)}}},
+			planned: auth{headers: []woHeader{{enabled: false, header: "X-Key", version: v(2)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"server repeats a kept stored name while another rotates": {
+			// A second enabled x-key appeared on the server: "" for X-Key
+			// would keep the last nonempty value of the name.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", wo: s("new-value"), version: v(2)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(2)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Old"}, {Enabled: true, Header: "x-key"}}}},
+			wantError: "Header auth names repeat",
+		},
 		"ignored list, configuration without write-only values": {
 			// Nothing is taken from the configuration's list: the plan's
 			// stored values and versions are sent as they are.
@@ -863,33 +887,67 @@ func Test_preserveAuthSecrets_emptyHeaderList(t *testing.T) {
 	}
 }
 
-// Test_headerAuthsChangedSincePlan: a header auth the plan keeps is
-// compared with the server's by its exact name, since NetBird keeps the
-// spelling: a case-only rename on the server is a change.
+// Test_headerAuthsChangedSincePlan: each header auth of the state or the
+// plan is compared with the server's by name (exact, since NetBird keeps
+// the spelling) and enabled, also while another one changes: the server's
+// has to be the state's or the plan's. One the plan removes may be gone
+// already; one the plan adds may not be there yet.
 func Test_headerAuthsChangedSincePlan(t *testing.T) {
-	state := woAuth(t, nil, nil, []woHeader{{enabled: true, header: "X-Key"}})
+	v := types.Int64Value
+	state := []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other", version: v(1)}}
 	for name, tc := range map[string]struct {
+		plan    []woHeader // default: the state's
 		live    []api.HeaderAuthConfig
 		changed bool
 	}{
-		"same":             {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}}},
-		"case-only rename": {live: []api.HeaderAuthConfig{{Enabled: true, Header: "x-key"}}, changed: true},
-		"disabled":         {live: []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}, changed: true},
-		"added":            {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-New"}}, changed: true},
-		"removed":          {live: nil, changed: true},
+		"same":             {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}}},
+		"case-only rename": {live: []api.HeaderAuthConfig{{Enabled: true, Header: "x-key"}, {Enabled: true, Header: "X-Other"}}, changed: true},
+		"disabled":         {live: []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}}, changed: true},
+		"added":            {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}, {Enabled: true, Header: "X-New"}}, changed: true},
+		"removed":          {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Other"}}, changed: true},
+		"all removed":      {changed: true},
+		"reordered":        {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Other"}, {Enabled: true, Header: "X-Key"}}},
+		"disabled while another rotates": {
+			plan:    []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other", version: v(2)}},
+			live:    []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}},
+			changed: true,
+		},
+		"live as planned": {
+			plan: []woHeader{{enabled: false, header: "X-Key"}, {enabled: true, header: "X-Other", version: v(1)}},
+			live: []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}},
+		},
+		"removed by the plan, gone": {
+			plan: []woHeader{{enabled: true, header: "X-Other", version: v(1)}},
+			live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Other"}},
+		},
+		"removed by the plan, changed": {
+			plan:    []woHeader{{enabled: true, header: "X-Other", version: v(1)}},
+			live:    []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}},
+			changed: true,
+		},
+		"added by the plan, not yet live": {
+			plan: []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other", version: v(1)}, {enabled: true, header: "X-New"}},
+			live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			live := &api.Service{}
 			if tc.live != nil {
 				live.Auth.HeaderAuths = &tc.live
 			}
-			got := headerAuthsChangedSincePlan(state, state, live)
+			plan := state
+			if tc.plan != nil {
+				plan = tc.plan
+			}
+			got := headerAuthsChangedSincePlan(woAuth(t, nil, nil, state), woAuth(t, nil, nil, plan), live)
 			if (len(got) > 0) != tc.changed {
 				t.Errorf("expected changed %v, found %v", tc.changed, got)
 			}
 			for _, line := range got {
-				if strings.Contains(strings.ToLower(line), "x-key") || strings.Contains(strings.ToLower(line), "x-new") {
-					t.Errorf("a line holds a header name: %s", line)
+				for _, n := range []string{"x-key", "x-other", "x-new"} {
+					if strings.Contains(strings.ToLower(line), n) {
+						t.Errorf("a line holds a header name: %s", line)
+					}
 				}
 			}
 		})

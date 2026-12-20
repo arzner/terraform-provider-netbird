@@ -231,8 +231,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 - `netbird_reverse_proxy_service`: an update sends a stored header auth `value` only when it is new
   or changed in the configuration; otherwise NetBird keeps the value it has, so an update no
-  longer reverts a value rotated outside Terraform. `header_auths = []` stays `[]` once NetBird
-  holds none, instead of failing the apply with an inconsistent result (#198).
+  longer reverts a value rotated outside Terraform, and a disabled header auth carries no value,
+  which NetBird would store in plaintext. Before writing, the apply refuses an update when header
+  auth names repeat on the server, or when a header auth was added, removed, renamed or switched
+  on the server after the plan, also while the update changes another one. `header_auths = []`
+  stays `[]` once NetBird holds none, instead of failing the apply with an inconsistent result
+  (#198).
 - The check for changes after the plan compares whether a nested object, map or list of objects
   is there at all before it compares its members. An account's `dashboard_features` left out and
   set to `{}` on the server after the plan (an object whose only member is null) passed the

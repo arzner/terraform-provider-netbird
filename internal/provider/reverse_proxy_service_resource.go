@@ -292,9 +292,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"`auth.header_auths[0].header` or a `value_wo_version`) is not supported: ignore `auth.header_auths` as a whole or not at all. " +
 			"The plan would mix the state's values with the configuration's by position, so the update stops before writing anything unless " +
 			"the planned list is the configuration's or the state's unchanged; ignored as a whole, the list keeps what NetBird has and takes " +
-			"nothing from the configuration, and an update stops when a header auth was added, removed, renamed (also in letter case only) or " +
-			"switched on the server after the plan. A stored `value` is sent only when it is new or changed in the configuration; otherwise the " +
-			"update keeps the value NetBird has, also one rotated outside Terraform. The update also stops when a stored secret would stay in " +
+			"nothing from the configuration. An update stops when a header auth it does not change was added, removed, renamed (also in letter " +
+			"case only), enabled or disabled on the server after the plan, also while it changes another one, and when header auth names repeat " +
+			"on the server. A stored `value` is sent only when it is new or changed in the configuration, and a disabled header auth carries no " +
+			"value (NetBird would store it in plaintext); otherwise the update keeps the value NetBird has, also one rotated outside Terraform. The update also stops when a stored secret would stay in " +
 			"the state (with the list ignored as a whole, the configuration's header auth of the same name sets `value_wo`). A password or PIN method or a header auth that is new " +
 			"or was disabled (NetBird hashes only enabled ones, so it holds none) is enabled only with a new secret: `password` / `pin` / " +
 			"`value`, or the write-only one (for one the state has, with a changed version). Header auth names that repeat (without regard to letter case) are " +
@@ -3718,40 +3719,80 @@ func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *a
 	return changed
 }
 
-// headerAuthsChangedSincePlan compares the header auths of the state with
-// the live service's when the plan keeps them as they are (unchanged, or
-// ignored as a whole): the update sends the state's list, which would undo
-// a header auth added, removed, renamed (also in letter case only) or
-// switched on the server after the plan. Presence is compared first, then
-// each header auth by position (the state keeps the server's order); the
-// names are not printed, since they may be sensitive.
+// headerAuthsChangedSincePlan compares each header auth of the state and
+// the plan with the live service's, also while another one changes, as the
+// changed-after-plan rule does: the server's has to be the state's or the
+// plan's (name, exact since NetBird keeps the spelling, and enabled). One the
+// plan removes may be gone already, and one the plan adds may not be there
+// yet; one on the server that neither has was added there. Header auths are
+// matched by canonical name; names that repeat on the server are refused
+// apart (reverseProxyWriteOnlySecrets). The names are not printed, since
+// they may be sensitive: lines name the state's or the plan's index.
 func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service) []string {
-	was := objectListAttr(prior, "header_auths")
-	if !objectListAttr(plan, "header_auths").Equal(was) || was.IsUnknown() {
+	rows := func(list types.List) (map[string]api.HeaderAuthConfig, map[string]int, bool) {
+		out, at := map[string]api.HeaderAuthConfig{}, map[string]int{}
+		if list.IsUnknown() {
+			return out, at, false
+		}
+		for i, e := range list.Elements() {
+			obj, ok := e.(types.Object)
+			if !ok || obj.IsNull() || obj.IsUnknown() {
+				return out, at, false
+			}
+			header, _ := obj.Attributes()["header"].(types.String)
+			enabled, _ := obj.Attributes()["enabled"].(types.Bool)
+			if header.IsUnknown() || enabled.IsUnknown() {
+				return out, at, false
+			}
+			key := http.CanonicalHeaderKey(header.ValueString())
+			out[key] = api.HeaderAuthConfig{Header: header.ValueString(), Enabled: enabled.ValueBool()}
+			at[key] = i
+		}
+		return out, at, true
+	}
+	was, wasAt, ok := rows(objectListAttr(prior, "header_auths"))
+	if !ok {
 		return nil
 	}
-	var now []api.HeaderAuthConfig
-	if live.Auth.HeaderAuths != nil {
-		now = *live.Auth.HeaderAuths
+	will, willAt, ok := rows(objectListAttr(plan, "header_auths"))
+	if !ok {
+		return nil
 	}
-	elems := was.Elements()
-	if len(elems) != len(now) {
-		return []string{fmt.Sprintf("- auth.header_auths: %d header auths when planned, now %d", len(elems), len(now))}
+	now := map[string]api.HeaderAuthConfig{}
+	if live.Auth.HeaderAuths != nil {
+		for _, h := range *live.Auth.HeaderAuths {
+			key := http.CanonicalHeaderKey(h.Header)
+			if _, repeated := now[key]; repeated {
+				return nil
+			}
+			now[key] = h
+		}
+	}
+	same := func(a, b api.HeaderAuthConfig) bool { return a.Header == b.Header && a.Enabled == b.Enabled }
+	where := func(key string) string {
+		if i, ok := wasAt[key]; ok {
+			return fmt.Sprintf("auth.header_auths[%d] of the state", i)
+		}
+		return fmt.Sprintf("auth.header_auths[%d] of the plan", willAt[key])
+	}
+	keys := map[string]bool{}
+	for _, m := range []map[string]api.HeaderAuthConfig{was, will, now} {
+		for key := range m {
+			keys[key] = true
+		}
 	}
 	var changed []string
-	for i, e := range elems {
-		obj, ok := e.(types.Object)
-		if !ok || obj.IsNull() || obj.IsUnknown() {
-			continue
-		}
-		header, _ := obj.Attributes()["header"].(types.String)
-		enabled, _ := obj.Attributes()["enabled"].(types.Bool)
-		// Exact: NetBird keeps the spelling, which the update would undo.
-		if !header.IsUnknown() && header.ValueString() != now[i].Header {
-			changed = append(changed, fmt.Sprintf("- auth.header_auths[%d].header: changed", i))
-		}
-		if !enabled.IsUnknown() && enabled.ValueBool() != now[i].Enabled {
-			changed = append(changed, fmt.Sprintf("- auth.header_auths[%d].enabled: %t when planned, now %t", i, enabled.ValueBool(), now[i].Enabled))
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		p, inState := was[key]
+		n, inPlan := will[key]
+		l, isLive := now[key]
+		switch {
+		case !isLive && inState && inPlan:
+			changed = append(changed, fmt.Sprintf("- %s: removed on the server", where(key)))
+		case isLive && !inState && !inPlan:
+			changed = append(changed, "- auth.header_auths: a header auth was added on the server")
+		case isLive && (!inState || !same(l, p)) && (!inPlan || !same(l, n)):
+			changed = append(changed, fmt.Sprintf("- %s: its name or enabled changed on the server", where(key)))
 		}
 	}
 	return changed

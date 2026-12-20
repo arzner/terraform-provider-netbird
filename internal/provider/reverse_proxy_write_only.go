@@ -81,6 +81,22 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 	if diags.HasError() {
 		return diags
 	}
+	// First, before any header auth is sent as "": names that repeat on
+	// the server (set outside Terraform). NetBird keeps the last nonempty
+	// value of a name, which may be another entry's.
+	if !create && live != nil && live.Auth.HeaderAuths != nil {
+		var liveHeaders []ReverseProxyHeaderAuthModel
+		for _, h := range *live.Auth.HeaderAuths {
+			liveHeaders = append(liveHeaders, ReverseProxyHeaderAuthModel{Header: types.StringValue(h.Header)})
+		}
+		if len(repeatedHeaderNames(liveHeaders)) > 0 {
+			diags.AddAttributeError(auth.AtName("header_auths"), "Header auth names repeat",
+				"The service on the server has more than one header auth of the same name (set outside Terraform; names are matched "+
+					"without regard to letter case), so the value NetBird keeps for a name may be another entry's. Remove the repeated "+
+					"header auths on the server, then run plan again. Nothing was changed.")
+			return diags
+		}
+	}
 	// The two shapes an update's header auths may have: the plan follows
 	// the configuration, or keeps the state's list unchanged (unchanged in
 	// the configuration, or auth.header_auths ignored as a whole). Partial
@@ -106,16 +122,6 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		diags.Append(d...)
 		return diags
 	}
-	liveRepeated := map[string]bool{}
-	if live != nil && live.Auth.HeaderAuths != nil {
-		var liveHeaders []ReverseProxyHeaderAuthModel
-		for _, h := range *live.Auth.HeaderAuths {
-			liveHeaders = append(liveHeaders, ReverseProxyHeaderAuthModel{Header: types.StringValue(h.Header)})
-		}
-		for _, name := range repeatedHeaderNames(liveHeaders) {
-			liveRepeated[name] = true
-		}
-	}
 	for i := range headers {
 		h := &headers[i]
 		p := planned[i]
@@ -130,28 +136,34 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		hasWo := !wo.IsNull() && !wo.IsUnknown()
 		before, inState := headerByName(stored, p.Header)
 		held := liveHeaderEnabled(live, h.Header)
+		if storedSecret(p.Value) && !followsConfig {
+			// The state's list kept (ignored as a whole): its stored value
+			// would stay in the state while the configuration's header auth
+			// of that name sets value_wo, enabled or not.
+			if cfg, ok := headerByName(configured, p.Header); ok && !cfg.ValueWo.IsNull() {
+				diags.AddAttributeError(at.AtName("value"), "Stored secret kept",
+					fmt.Sprintf("The configuration sets value_wo for the header auth kept at auth.header_auths[%d], but the plan keeps its stored "+
+						"value, which ignore_changes on auth.header_auths or an attribute above it does. The stored value would stay in the state. "+
+						"Remove it from ignore_changes. Nothing was changed.", i))
+				continue
+			}
+		}
+		if !h.Enabled {
+			// NetBird stores a disabled header's value in plaintext: it
+			// carries none.
+			h.Value = ""
+			continue
+		}
 		if storedSecret(p.Value) {
 			// A stored value is sent only when it is new: on create, for a
 			// header NetBird does not hold enabled, or changed in the
 			// configuration (the plan follows it). Otherwise "" keeps what
 			// NetBird has, which may have been rotated outside Terraform
 			// since the state's value was written.
-			if !followsConfig {
-				// The state's list kept (ignored as a whole): its stored
-				// value would stay in the state while the configuration's
-				// header auth of that name sets value_wo.
-				if cfg, ok := headerByName(configured, p.Header); ok && !cfg.ValueWo.IsNull() {
-					diags.AddAttributeError(at.AtName("value"), "Stored secret kept",
-						fmt.Sprintf("The configuration sets value_wo for the header auth kept at auth.header_auths[%d], but the plan keeps its stored "+
-							"value, which ignore_changes on auth.header_auths or an attribute above it does. The stored value would stay in the state. "+
-							"Remove it from ignore_changes. Nothing was changed.", i))
-					continue
-				}
-			}
 			switch {
 			case create:
 			case !followsConfig:
-				if h.Enabled && !held {
+				if !held {
 					diags.AddAttributeError(at, "New secret required",
 						fmt.Sprintf("auth.header_auths[%d] is kept enabled while NetBird holds no enabled header auth of its name, and the state's "+
 							"value may be stale. Set its value in the configuration without ignore_changes. Nothing was changed.", i))
@@ -163,17 +175,8 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			}
 			continue
 		}
-		if !h.Enabled {
-			continue
-		}
 		rotate := !p.ValueWoVersion.IsNull() && !p.ValueWoVersion.IsUnknown() && (!inState || !p.ValueWoVersion.Equal(before.ValueWoVersion))
 		if !create && held && !rotate {
-			if liveRepeated[http.CanonicalHeaderKey(h.Header)] {
-				diags.AddAttributeError(at, "Header auth names repeat",
-					fmt.Sprintf("The service on the server has more than one header auth with the name of auth.header_auths[%d] (set outside Terraform), "+
-						"so the value NetBird keeps for it may be another entry's. Set a new value: change value_wo_version, or set value. "+
-						"Nothing was changed.", i))
-			}
 			continue
 		}
 		if !held && (!hasWo || (inState && !rotate)) {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -890,6 +891,7 @@ func Test_ReverseProxyService_HeaderAuthKeeps(t *testing.T) {
 	aCred, aCred2 := "a-cred-"+acctest.RandString(12), "a-cred2-"+acctest.RandString(12)
 	aServer, aServer2 := "a-server-"+acctest.RandString(12), "a-server2-"+acctest.RandString(12)
 	bStored := "b-stored-" + acctest.RandString(12)
+	otherRotated := "other-rotated-" + acctest.RandString(12)
 	wo := newRPSecrets("wo")
 	service := func(name, headers, ignored string) string {
 		lifecycle := ""
@@ -926,7 +928,11 @@ resource "netbird_reverse_proxy_service" %q {
 `, rName, name, domain, peerID, headers, lifecycle)
 	}
 	storedA := func(v string) string { return fmt.Sprintf(`{ enabled = true, header = "X-A", value = %q }`, v) }
-	woB := `{ enabled = true, header = "X-B", value_wo = var.other, value_wo_version = 1 }`
+	woBv := func(version int) string {
+		return fmt.Sprintf(`{ enabled = true, header = "X-B", value_wo = var.other, value_wo_version = %d }`, version)
+	}
+	woB := woBv(1)
+	offA := fmt.Sprintf(`{ enabled = false, header = "X-A", value = %q }`, aCred2)
 	vars := config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(wo.other)}
 	var id string
 	hashes := map[string]string{}
@@ -1012,6 +1018,61 @@ resource "netbird_reverse_proxy_service" %q {
 				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "X-A"),
 			},
 			{
+				// X-A disabled: NetBird stores a disabled header's value in
+				// plaintext, so none is sent, also on the next rename.
+				Config:          service(rName+"-renamed", offA+", "+woB, ""),
+				ConfigVariables: vars,
+				Check:           testStoredHeaderNot(t, env, &id, "X-A", aCred2),
+			},
+			{
+				Config:          service(rName, offA+", "+woB, ""),
+				ConfigVariables: vars,
+				Check:           testStoredHeaderNot(t, env, &id, "X-A", aCred2),
+			},
+			{
+				// Enabled again: its stored value is sent.
+				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
+				ConfigVariables: vars,
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2}, []string{"X-B"}, hashes),
+			},
+			{
+				// X-B rotates while X-A is disabled on the server after the
+				// plan: the update would enable it again.
+				Config:          service(rName, storedA(aCred2)+", "+woBv(2), ""),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+						(*req.Auth.HeaderAuths)[0].Enabled = false
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`changed after the plan`),
+			},
+			{
+				// X-B rotates while a second enabled x-a appears on the
+				// server after the plan: "" for X-A would keep either value.
+				Config:          service(rName, storedA(aCred2)+", "+woBv(2), ""),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+						*req.Auth.HeaderAuths = append(*req.Auth.HeaderAuths, api.HeaderAuthConfig{Enabled: true, Header: "x-a", Value: wo.key})
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`Header auth names repeat`),
+			},
+			{
+				// The second x-a removed on the server: X-B rotates.
+				PreConfig: func() {
+					if err := changeServiceOutside(context.Background(), id, func(req *api.ServiceRequest) {
+						*req.Auth.HeaderAuths = slices.DeleteFunc(*req.Auth.HeaderAuths, func(h api.HeaderAuthConfig) bool { return h.Header == "x-a" })
+					}); err != nil {
+						t.Fatalf("remove x-a on the server: %v", err)
+					}
+				},
+				Config:          service(rName, storedA(aCred2)+", "+woBv(2), ""),
+				ConfigVariables: config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(otherRotated)},
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-B": otherRotated}, []string{"X-A"}, hashes),
+			},
+			{
 				Config:          service(rName, "", ""),
 				ConfigVariables: vars,
 				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.#", "0"),
@@ -1030,6 +1091,21 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError: regexp.MustCompile(`changed after the plan`),
 			},
 		},
+	})
+}
+
+// testStoredHeaderNot checks that the stored value of a header auth is not
+// the plaintext value.
+func testStoredHeaderNot(t *testing.T, env *e2eStack, id *string, header, value string) resource.TestCheckFunc {
+	return testStoredRetry(func() error {
+		auth, err := testStoredServiceAuth(t, env, *id)
+		if err != nil {
+			return err
+		}
+		if auth.hash(header) == value {
+			return fmt.Errorf("the server stores %s's value in plaintext", header)
+		}
+		return nil
 	})
 }
 
