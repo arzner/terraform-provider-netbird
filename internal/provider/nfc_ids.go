@@ -189,7 +189,7 @@ func (s *nfcIDServer) OpenEphemeralResource(ctx context.Context, req *tfprotov6.
 			// Terraform calls Close only after a successful Open, so the
 			// refused Open closes what it opened itself, such as a
 			// credential it created.
-			closed, closeErr := s.ProviderServer.CloseEphemeralResource(ctx, &tfprotov6.CloseEphemeralResourceRequest{
+			closed, closeErr := s.CloseEphemeralResource(ctx, &tfprotov6.CloseEphemeralResourceRequest{
 				TypeName: req.TypeName,
 				Private:  resp.Private,
 			})
