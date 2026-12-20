@@ -4,26 +4,35 @@ page_title: "netbird_identity_provider Resource - netbird"
 subcategory: ""
 description: |-
   Create and manage Identity Providers, see NetBird Docs https://docs.netbird.io/selfhosted/identity-providers for more information.
-  Keeping the client secret out of the state. client_secret_wo is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike client_secret, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when client_secret_wo_version changes: changing client_secret_wo alone plans nothing and NetBird keeps the client secret it has. To move an existing resource, replace client_secret with client_secret_wo and set client_secret_wo_version (any number, for example 1): the next apply updates the resource in place, sends the client secret and removes client_secret from the state. To rotate the client secret later, change client_secret_wo and increase client_secret_wo_version. An import sets neither.
+  Keeping the client secret out of the state. client_secret_wo is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike client_secret, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when client_secret_wo_version changes: changing client_secret_wo alone plans nothing and NetBird keeps the client secret it has. Pass the client secret in a variable declared with ephemeral = true (and sensitive = true): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace client_secret with client_secret_wo and set client_secret_wo_version (any number, for example 1), and remove client_secret from ignore_changes if it is listed there: the next apply updates the resource in place, sends the client secret and removes client_secret from the state. A plan that keeps client_secret in the state through ignore_changes while client_secret_wo is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the client secret later, change client_secret_wo and increase client_secret_wo_version. An import sets neither.
 ---
 
 # netbird_identity_provider (Resource)
 
 Create and manage Identity Providers, see [NetBird Docs](https://docs.netbird.io/selfhosted/identity-providers) for more information.
 
-**Keeping the client secret out of the state.** `client_secret_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `client_secret`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `client_secret_wo_version` changes: changing `client_secret_wo` alone plans nothing and NetBird keeps the client secret it has. To move an existing resource, replace `client_secret` with `client_secret_wo` and set `client_secret_wo_version` (any number, for example 1): the next apply updates the resource in place, sends the client secret and removes `client_secret` from the state. To rotate the client secret later, change `client_secret_wo` and increase `client_secret_wo_version`. An import sets neither.
+**Keeping the client secret out of the state.** `client_secret_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `client_secret`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `client_secret_wo_version` changes: changing `client_secret_wo` alone plans nothing and NetBird keeps the client secret it has. Pass the client secret in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `client_secret` with `client_secret_wo` and set `client_secret_wo_version` (any number, for example 1), and remove `client_secret` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the client secret and removes `client_secret` from the state. A plan that keeps `client_secret` in the state through `ignore_changes` while `client_secret_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the client secret later, change `client_secret_wo` and increase `client_secret_wo_version`. An import sets neither.
 
 ## Example Usage
 
 ```terraform
+# Ephemeral as well as sensitive: a variable that is only sensitive is stored
+# in a saved plan file; an ephemeral one is stored nowhere.
+variable "client_secret" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
 resource "netbird_identity_provider" "example" {
   name      = "example"
   type      = "oidc"
   client_id = "client-id"
   issuer    = "https://auth.example.com"
 
-  # Write-only: sent to NetBird, never stored in the state. Change the version
-  # to send a new secret; changing the secret alone plans nothing.
+  # Write-only: sent to NetBird, never stored in the plan or the state.
+  # Change the version to send a new secret; changing the secret alone plans
+  # nothing.
   client_secret_wo         = var.client_secret
   client_secret_wo_version = 1
 }

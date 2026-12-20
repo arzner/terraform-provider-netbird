@@ -4,18 +4,26 @@ page_title: "netbird_agent_network_provider Resource - netbird"
 subcategory: ""
 description: |-
   Manage Agent Network providers (upstream AI API endpoints), see NetBird Docs https://docs.netbird.io/api/resources/agent-network for more information.
-  Keeping the API key out of the state. api_key_wo is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike api_key, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when api_key_wo_version changes: changing api_key_wo alone plans nothing and NetBird keeps the API key it has. To move an existing resource, replace api_key with api_key_wo and set api_key_wo_version (any number, for example 1): the next apply updates the resource in place, sends the API key and removes api_key from the state. To rotate the API key later, change api_key_wo and increase api_key_wo_version. An import sets neither.
+  Keeping the API key out of the state. api_key_wo is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike api_key, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when api_key_wo_version changes: changing api_key_wo alone plans nothing and NetBird keeps the API key it has. Pass the API key in a variable declared with ephemeral = true (and sensitive = true): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace api_key with api_key_wo and set api_key_wo_version (any number, for example 1), and remove api_key from ignore_changes if it is listed there: the next apply updates the resource in place, sends the API key and removes api_key from the state. A plan that keeps api_key in the state through ignore_changes while api_key_wo is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the API key later, change api_key_wo and increase api_key_wo_version. An import sets neither.
 ---
 
 # netbird_agent_network_provider (Resource)
 
 Manage Agent Network providers (upstream AI API endpoints), see [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.
 
-**Keeping the API key out of the state.** `api_key_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `api_key`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `api_key_wo_version` changes: changing `api_key_wo` alone plans nothing and NetBird keeps the API key it has. To move an existing resource, replace `api_key` with `api_key_wo` and set `api_key_wo_version` (any number, for example 1): the next apply updates the resource in place, sends the API key and removes `api_key` from the state. To rotate the API key later, change `api_key_wo` and increase `api_key_wo_version`. An import sets neither.
+**Keeping the API key out of the state.** `api_key_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `api_key`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `api_key_wo_version` changes: changing `api_key_wo` alone plans nothing and NetBird keeps the API key it has. Pass the API key in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `api_key` with `api_key_wo` and set `api_key_wo_version` (any number, for example 1), and remove `api_key` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the API key and removes `api_key` from the state. A plan that keeps `api_key` in the state through `ignore_changes` while `api_key_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the API key later, change `api_key_wo` and increase `api_key_wo_version`. An import sets neither.
 
 ## Example Usage
 
 ```terraform
+# Ephemeral as well as sensitive: a variable that is only sensitive is stored
+# in a saved plan file; an ephemeral one is stored nowhere.
+variable "openai_api_key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
 # The account needs an Agent Network gateway before agents have anywhere to send
 # traffic, and creating a provider does not make one. Bootstrap it with a
 # netbird_agent_network_settings resource (see its example) and depend on it, so
@@ -25,8 +33,8 @@ resource "netbird_agent_network_provider" "openai" {
   name         = "OpenAI Production"
   upstream_url = "https://api.openai.com"
 
-  # Write-only: sent to NetBird, never stored in the state. Change the version
-  # to send a new key; changing the key alone plans nothing.
+  # Write-only: sent to NetBird, never stored in the plan or the state. Change
+  # the version to send a new key; changing the key alone plans nothing.
   api_key_wo         = var.openai_api_key
   api_key_wo_version = 1
 
