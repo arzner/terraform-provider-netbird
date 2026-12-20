@@ -247,11 +247,16 @@ func Test_ReverseProxyService_actionProblemOfConfigurationStaysError(t *testing.
 			config: []hostTarget{at("peer1", "/x", "block"), at("peer2", "/x", "")},
 			want:   map[string]int{"Duplicate target path @ targets[1].path": hostError},
 		},
+		// The private = true of a private service may be kept by
+		// ignore_changes for a public replacement, so only a warning; a
+		// private replacement's create plan and an in-place update refuse
+		// it (Test_ReverseProxyService_privateProblemOfConfigurationStaysError
+		// has the service made private).
 		"new bypass on a private service": {
 			mode: "http", configMode: "", private: true,
 			state:  []hostTarget{at("peer1", "/", "inherit")},
 			config: []hostTarget{at("peer1", "/", "bypass")},
-			want:   map[string]int{"Bypass not allowed on a private service @ targets[0].access_action": hostError},
+			want:   map[string]int{"Bypass not allowed on a private service @ targets[0].access_action": hostWarning},
 		},
 		// The current target has neither: the second target has no stored
 		// value to come from.

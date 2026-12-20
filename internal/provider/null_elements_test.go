@@ -20,10 +20,8 @@ import (
 )
 
 // nullElementsPending are resources whose own pull requests add the
-// validator and remove themselves from here (#175).
-var nullElementsPending = map[string]bool{
-	"netbird_reverse_proxy_service": true,
-}
+// validator and remove themselves from here; none are pending.
+var nullElementsPending = map[string]bool{}
 
 // Test_listsRejectNullElements: every list, set or map a configuration can
 // set, at any nesting level, refuses a null element while planning (#185),
