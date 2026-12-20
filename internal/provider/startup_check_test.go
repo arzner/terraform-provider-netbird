@@ -56,8 +56,8 @@ func configureProvider(t *testing.T, values map[string]tftypes.Value, opts ...fu
 	var schemaResp provider.SchemaResponse
 	p.Schema(context.Background(), provider.SchemaRequest{}, &schemaResp)
 	attrs := map[string]tftypes.Value{}
-	for name := range schemaResp.Schema.Attributes {
-		attrs[name] = tftypes.NewValue(tftypes.String, nil)
+	for name, attr := range schemaResp.Schema.Attributes {
+		attrs[name] = tftypes.NewValue(attr.GetType().TerraformType(context.Background()), nil)
 	}
 	for name, v := range values {
 		if _, ok := attrs[name]; !ok {
@@ -81,6 +81,8 @@ func configureProvider(t *testing.T, values map[string]tftypes.Value, opts ...fu
 }
 
 func str(v string) tftypes.Value { return tftypes.NewValue(tftypes.String, v) }
+
+func num(v int64) tftypes.Value { return tftypes.NewValue(tftypes.Number, v) }
 
 var (
 	unknownString = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
@@ -316,6 +318,7 @@ func TestConfigure_startupCheckUnreachable(t *testing.T) {
 	t.Setenv("NB_ACCOUNT_ID", "")
 	resp := configureProvider(t, map[string]tftypes.Value{
 		"management_url": str("http://user:SECRET-PW@" + host + "/SECRET-PATH"), "token": str("t"),
+		"max_retries": num(0), // a refused connection is retried, which only slows the test down
 	})
 	got := diagText(resp.Diagnostics)
 	if !strings.Contains(got, "Cannot check the NetBird token: Asking the Management API at http://"+host+
