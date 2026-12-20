@@ -49,10 +49,21 @@ resource "netbird_user" "real_user" {
 ### Read-Only
 
 - `id` (String) The unique identifier of a user
+- `idp_id` (String) ID of the identity provider (connector) the user signs in with, for a user of NetBird's embedded identity provider; null for other users, such as service users.
 - `is_current` (Boolean) Set to true if the caller user is the same as the resource user
 - `issued` (String) User issue method
 - `last_login` (String) User Last Login timedate
+- `pending_approval` (Boolean) Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval.
+- `permissions` (Attributes) What the user may do, as NetBird reports it only for the user the provider authenticates as (`is_current`); null for every other user. (see [below for nested schema](#nestedatt--permissions))
 - `status` (String) User status (active, invited or blocked)
+
+<a id="nestedatt--permissions"></a>
+### Nested Schema for `permissions`
+
+Read-Only:
+
+- `is_restricted` (Boolean) Whether the user's view of peers is restricted.
+- `modules` (Map of Map of Boolean) Map of module (such as `peers` or `users`) to a map of operation (`create`, `read`, `update`, `delete`) to whether the user may perform it.
 
 ## Import
 

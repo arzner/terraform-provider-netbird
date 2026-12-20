@@ -56,11 +56,22 @@ Read-Only:
 - `auto_groups` (List of String) Group IDs to auto-assign to peers registered by this user
 - `email` (String) User email
 - `id` (String) User ID
+- `idp_id` (String) ID of the identity provider (connector) the user signs in with, for a user of NetBird's embedded identity provider; null for other users, such as service users.
 - `is_blocked` (Boolean) If set to true then user is blocked and can't use the system
 - `is_current` (Boolean) Set to true if the caller user is the same as the one returned
 - `is_service_user` (Boolean) If set to true then user is a service user
 - `issued` (String) User issue method
 - `last_login` (String) User last login
 - `name` (String) User name
+- `pending_approval` (Boolean) Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval.
+- `permissions` (Attributes) What the user may do, as NetBird reports it only for the user the provider authenticates as (`is_current`); null for every other user. (see [below for nested schema](#nestedatt--users--permissions))
 - `role` (String) User's NetBird account role
 - `status` (String) User's status
+
+<a id="nestedatt--users--permissions"></a>
+### Nested Schema for `users.permissions`
+
+Read-Only:
+
+- `is_restricted` (Boolean) Whether the user's view of peers is restricted.
+- `modules` (Map of Map of Boolean) Map of module (such as `peers` or `users`) to a map of operation (`create`, `read`, `update`, `delete`) to whether the user may perform it.

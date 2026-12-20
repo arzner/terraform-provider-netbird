@@ -58,6 +58,53 @@ func Test_userAPIToTerraform(t *testing.T) {
 				Email:         types.StringValue("me@me.com"),
 				Role:          types.StringValue("admin"),
 				Status:        types.StringValue(string(api.UserStatusActive)),
+
+				IdpId:           types.StringNull(),
+				PendingApproval: types.BoolValue(false),
+				Permissions:     types.ObjectNull(userPermissionsAttrTypes),
+			},
+		},
+		{
+			// Only GET /users/current reports permissions, and only a user
+			// of the embedded identity provider has an idp_id.
+			resource: &api.User{
+				Id:              "r2",
+				AutoGroups:      []string{},
+				Name:            "Alice",
+				Email:           "alice@example.com",
+				Role:            "user",
+				Status:          api.UserStatusInvited,
+				IdpId:           valPtr("local"),
+				PendingApproval: true,
+				Permissions: &api.UserPermissions{
+					IsRestricted: true,
+					Modules:      map[string]map[string]bool{"peers": {"read": true, "delete": false}},
+				},
+			},
+			expected: UserModel{
+				Id:            types.StringValue("r2"),
+				Name:          types.StringValue("Alice"),
+				AutoGroups:    types.ListValueMust(types.StringType, []attr.Value{}),
+				LastLogin:     types.StringNull(),
+				IsBlocked:     types.BoolValue(false),
+				IsCurrent:     types.BoolNull(),
+				IsServiceUser: types.BoolNull(),
+				Issued:        types.StringNull(),
+				Email:         types.StringValue("alice@example.com"),
+				Role:          types.StringValue("user"),
+				Status:        types.StringValue(string(api.UserStatusInvited)),
+
+				IdpId:           types.StringValue("local"),
+				PendingApproval: types.BoolValue(true),
+				Permissions: types.ObjectValueMust(userPermissionsAttrTypes, map[string]attr.Value{
+					"is_restricted": types.BoolValue(true),
+					"modules": types.MapValueMust(userPermissionsModulesType.ElemType, map[string]attr.Value{
+						"peers": types.MapValueMust(types.BoolType, map[string]attr.Value{
+							"read":   types.BoolValue(true),
+							"delete": types.BoolValue(false),
+						}),
+					}),
+				}),
 			},
 		},
 	}
@@ -72,6 +119,51 @@ func Test_userAPIToTerraform(t *testing.T) {
 		if !reflect.DeepEqual(out, c.expected) {
 			t.Fatalf("Expected:\n%#v\nFound:\n%#v", c.expected, out)
 		}
+	}
+}
+
+// Test_withCallerPermissions: NetBird reports permissions only on
+// GET /users/current, so they are read there for the caller and for no other
+// user.
+func Test_withCallerPermissions(t *testing.T) {
+	ctx := context.Background()
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/api/users/current" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"me","permissions":{"is_restricted":false,"modules":{"users":{"read":true}}}}`)
+	}))
+	defer srv.Close()
+	client := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))
+
+	other := api.User{Id: "other", IsCurrent: valPtr(false)}
+	unreported := api.User{Id: "me"}
+	if err := withCallerPermissions(ctx, client, &other); err != nil || other.Permissions != nil {
+		t.Fatalf("another user: err %v, permissions %#v", err, other.Permissions)
+	}
+	if err := withCallerPermissions(ctx, client, &unreported); err != nil || unreported.Permissions != nil {
+		t.Fatalf("a user without is_current: err %v, permissions %#v", err, unreported.Permissions)
+	}
+	if calls != 0 {
+		t.Fatalf("expected no request for users other than the caller, found %d", calls)
+	}
+
+	me := api.User{Id: "me", IsCurrent: valPtr(true)}
+	if err := withCallerPermissions(ctx, client, &me); err != nil {
+		t.Fatal(err)
+	}
+	if me.Permissions == nil || !me.Permissions.Modules["users"]["read"] || calls != 1 {
+		t.Fatalf("expected the caller's permissions from one request, found %#v after %d", me.Permissions, calls)
+	}
+
+	// A caller that changed between the listing and this read (another
+	// token) does not lend its permissions.
+	stale := api.User{Id: "was-me", IsCurrent: valPtr(true)}
+	if err := withCallerPermissions(ctx, client, &stale); err != nil || stale.Permissions != nil {
+		t.Fatalf("another caller: err %v, permissions %#v", err, stale.Permissions)
 	}
 }
 
@@ -651,6 +743,11 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			answer := ""
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && r.URL.Path == "/api/users/current" {
+					// The caller's permissions, read after the write.
+					_, _ = io.WriteString(w, `{"id":"u1","permissions":{"is_restricted":false,"modules":{"peers":{"read":true}}}}`)
+					return
+				}
 				if r.Method == http.MethodGet && r.URL.Path == "/api/users" {
 					switch {
 					case len(bodies) == 0:

@@ -41,10 +41,21 @@ data "netbird_user" "example" {
 ### Read-Only
 
 - `auto_groups` (List of String) Group IDs to auto-assign to peers registered by this user
+- `idp_id` (String) ID of the identity provider (connector) the user signs in with, for a user of NetBird's embedded identity provider; null for other users, such as service users.
 - `is_blocked` (Boolean) If set to true then user is blocked and can't use the system; null when NetBird does not report it (#112, see `status`).
 - `is_current` (Boolean) Set to true if the caller user is the same as the resource user
 - `is_service_user` (Boolean) If set to true, user is a Service Account User
 - `issued` (String) User issue method
 - `last_login` (String) User Last Login timedate
+- `pending_approval` (Boolean) Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval.
+- `permissions` (Attributes) What the user may do, as NetBird reports it only for the user the provider authenticates as (`is_current`); null for every other user. (see [below for nested schema](#nestedatt--permissions))
 - `role` (String) User's NetBird account role (owner|admin|user|billing_admin|auditor|network_admin|agent_network_admin|usage_viewer), or `unknown`, which NetBird stores for an invitation with a role it does not know.
 - `status` (String) User status (active, invited or blocked). With an external identity provider, when the provider returns profiles but not this user's (as for service users), NetBird does not report the block flag (#112), and this is null, as is `is_blocked`; except for the user the provider's token belongs to (`is_current`), whom NetBird refuses while blocked, so it is known unblocked.
+
+<a id="nestedatt--permissions"></a>
+### Nested Schema for `permissions`
+
+Read-Only:
+
+- `is_restricted` (Boolean) Whether the user's view of peers is restricted.
+- `modules` (Map of Map of Boolean) Map of module (such as `peers` or `users`) to a map of operation (`create`, `read`, `update`, `delete`) to whether the user may perform it.

@@ -48,6 +48,11 @@ func Test_User_Create(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "auto_groups.0", e2eGroupNotAllID()),
 					resource.TestCheckResourceAttr(rNameFull, "is_blocked", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "role", "user"),
+					// A service user has no identity provider, and NetBird
+					// reports permissions for the caller only.
+					resource.TestCheckNoResourceAttr(rNameFull, "idp_id"),
+					resource.TestCheckResourceAttr(rNameFull, "pending_approval", "false"),
+					resource.TestCheckNoResourceAttr(rNameFull, "permissions.is_restricted"),
 					func(s *terraform.State) error {
 						uID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 						users, err := testClient().Users.List(context.Background())
@@ -70,12 +75,14 @@ func Test_User_Create(t *testing.T) {
 							return fmt.Errorf("User %s has no is_service_user on management server", uID)
 						}
 						return matchPairs(map[string][]any{
-							"name":            {rName, user.Name},
-							"is_service_user": {true, *user.IsServiceUser},
-							"auto_groups.#":   {int(1), len(user.AutoGroups)},
-							"auto_groups.0":   {e2eGroupNotAllID(), user.AutoGroups[0]},
-							"is_blocked":      {false, user.IsBlocked},
-							"role":            {"user", user.Role},
+							"name":             {rName, user.Name},
+							"is_service_user":  {true, *user.IsServiceUser},
+							"auto_groups.#":    {int(1), len(user.AutoGroups)},
+							"auto_groups.0":    {e2eGroupNotAllID(), user.AutoGroups[0]},
+							"is_blocked":       {false, user.IsBlocked},
+							"role":             {"user", user.Role},
+							"idp_id":           {nil, user.IdpId},
+							"pending_approval": {false, user.PendingApproval},
 						})
 					},
 				),
@@ -1076,6 +1083,10 @@ func testCallerProfileChanges(t *testing.T, before string) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
 			_, _ = io.WriteString(w, "["+user()+"]")
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users/current":
+			// Only this endpoint reports permissions.
+			u := strings.TrimSuffix(user(), "}") + `,"permissions":{"is_restricted":false,"modules":{"peers":{"read":true,"delete":false}}}}`
+			_, _ = io.WriteString(w, u)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1":
 			var body api.UserRequest
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1140,6 +1151,9 @@ resource "netbird_user" "me" {
 					resource.TestCheckResourceAttr("netbird_user.me", "name", "Alice"),
 					resource.TestCheckResourceAttr("netbird_user.me", "email", "alice@example.com"),
 					resource.TestCheckResourceAttr("netbird_user.me", "auto_groups.0", "c"),
+					resource.TestCheckResourceAttr("netbird_user.me", "permissions.is_restricted", "false"),
+					resource.TestCheckResourceAttr("netbird_user.me", "permissions.modules.peers.read", "true"),
+					resource.TestCheckResourceAttr("netbird_user.me", "permissions.modules.peers.delete", "false"),
 				),
 			},
 			{

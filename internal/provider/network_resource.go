@@ -38,12 +38,13 @@ type Network struct {
 
 // NetworkModel describes the resource data model.
 type NetworkModel struct {
-	Id          types.String `tfsdk:"id"`
-	Name        types.String `tfsdk:"name"`
-	Description types.String `tfsdk:"description"`
-	Resources   types.List   `tfsdk:"resources"`
-	Routers     types.List   `tfsdk:"routers"`
-	Policies    types.List   `tfsdk:"policies"`
+	Id                types.String `tfsdk:"id"`
+	Name              types.String `tfsdk:"name"`
+	Description       types.String `tfsdk:"description"`
+	Resources         types.List   `tfsdk:"resources"`
+	Routers           types.List   `tfsdk:"routers"`
+	Policies          types.List   `tfsdk:"policies"`
+	RoutingPeersCount types.Int64  `tfsdk:"routing_peers_count"`
 }
 
 func (r *Network) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -89,6 +90,12 @@ func (r *Network) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 				ElementType:         types.StringType,
 				Computed:            true,
 			},
+			"routing_peers_count": schema.Int64Attribute{
+				// No UseStateForUnknown: routers and the peers in their groups
+				// change it without a change to this network.
+				MarkdownDescription: "Number of routing peers in this network: each router's peer, plus every peer in each router's peer groups, counted once per router (a peer in two routers counts twice)",
+				Computed:            true,
+			},
 		},
 	}
 }
@@ -125,6 +132,7 @@ func networkAPIToTerraform(ctx context.Context, network *api.Network, data *Netw
 	ret.Append(d...)
 	data.Policies, d = sortedStringList(ctx, data.Policies, network.Policies)
 	ret.Append(d...)
+	data.RoutingPeersCount = types.Int64Value(int64(network.RoutingPeersCount))
 	return ret
 }
 

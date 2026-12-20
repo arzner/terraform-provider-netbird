@@ -36,6 +36,7 @@ resource "netbird_network" "example" {
 - `policies` (List of String) Policy IDs associated with resources inside this Network
 - `resources` (List of String) Network Resource IDs
 - `routers` (List of String) Network Router IDs
+- `routing_peers_count` (Number) Number of routing peers in this network: each router's peer, plus every peer in each router's peer groups, counted once per router (a peer in two routers counts twice)
 
 ## Import
 

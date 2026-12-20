@@ -64,6 +64,10 @@ func (d *NetworkDataSource) Schema(ctx context.Context, req datasource.SchemaReq
 				ElementType:         types.StringType,
 				Computed:            true,
 			},
+			"routing_peers_count": schema.Int64Attribute{
+				MarkdownDescription: "Number of routing peers in this network: each router's peer, plus every peer in each router's peer groups, counted once per router (a peer in two routers counts twice)",
+				Computed:            true,
+			},
 		},
 	}
 }

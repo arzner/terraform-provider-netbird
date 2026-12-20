@@ -41,4 +41,8 @@ data "netbird_reverse_proxy_domain" "by_id" {
 
 ### Read-Only
 
+- `require_subdomain` (Boolean) Whether the proxy cluster requires a subdomain label in front of this domain, so that the domain cannot be used bare. NetBird reports it for free domains only; a custom domain, the only kind the `netbird_reverse_proxy_domain` resource manages, can always be used bare and reads null. Null while no proxy connected to the cluster has reported it.
+- `supports_crowdsec` (Boolean) Whether every proxy connected to the cluster has CrowdSec configured. Null while no proxy connected to the cluster has reported it.
+- `supports_custom_ports` (Boolean) Whether the proxy cluster can bind arbitrary TCP and UDP ports. Null while no proxy connected to the cluster has reported it.
+- `supports_private` (Boolean) Whether the proxy cluster supports private (NetBird-only) services, which needs at least one of its proxies to run embedded in a NetBird client. Null while no proxy connected to the cluster has reported it.
 - `target_cluster` (String) The proxy cluster this domain is validated against
