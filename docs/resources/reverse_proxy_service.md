@@ -155,7 +155,7 @@ resource "netbird_reverse_proxy_service" "tls_backend" {
 ### Optional
 
 - `access_groups` (List of String) Group IDs whose peers may reach the private service over the tunnel. Required when `private` is true; ignored otherwise. A proxy reuses a peer's granted access for up to five minutes by default (`NB_PROXY_TUNNEL_CACHE_TTL`), so removing a group, or turning a public service private, can take that long to stop new requests from a peer the proxy already admitted and that another policy still lets reach the proxy; responses already in progress are not cut off. IDs are not checked for existence: when a service turns private with the groups left out, it keeps the IDs it has, and an ID of a deleted group grants nothing.
-- `access_restrictions` (Attributes) Connection-level access restrictions based on IP or geography (see [below for nested schema](#nestedatt--access_restrictions))
+- `access_restrictions` (Attributes) Connection-level access restrictions based on IP or geography. Left out of the configuration, the service has none. (see [below for nested schema](#nestedatt--access_restrictions))
 - `enabled` (Boolean) Whether the service is enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `listen_port` (Number) Port the proxy listens on (L4/TLS only). Set to 0 on a new TCP or UDP service for auto-assignment: the state keeps 0, `port_auto_assigned` is true, and the data source shows the assigned port. On an existing service, 0 keeps its current port and assignment, and configuring the assigned port itself pins it with the next update (after an import the state already holds that number, so the port alone plans no change there). A cluster without custom ports refuses a nonzero TCP or UDP port on create, so a pinned port cannot be recreated there by a replacement. On NetBird v0.84.1 and v0.83.2 the proxy keeps listening on a TCP service's old port after a change (#127). A TLS service needs a nonzero port. Left out, an existing service keeps its port.
 - `mode` (String) Service mode: "http" for L7 reverse proxy, "tcp"/"udp"/"tls" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a host or access action problem of a target that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; the apply of an in-place update then stops before sending the update. A private service is HTTP only, so `private = true` set on a new service, or on one that is not private yet, rules out another mode: no such warning comes from the mode, and a mode not known at plan time is checked as HTTP. On a service that is private already, `ignore_changes` may keep `private = true` for a public replacement, and the warnings apply. Problems that depend on a target value the current target has (see `access_action` and `host`) are still warnings. Otherwise, a mode not known at plan time (taken from another resource, for example) defers the target checks that depend on it to apply, as long as one mode accepts the known settings (if none does, the plan fails), so a replacement can delete the current service before the new one is refused. `lifecycle { create_before_destroy = true }` avoids that, but only when the new service has another domain, since NetBird refuses a domain that the current service still holds; a TCP or UDP service in the current service's mode and on its cluster also needs another listen port (TLS services share a port by domain).
@@ -176,11 +176,11 @@ resource "netbird_reverse_proxy_service" "tls_backend" {
 
 Optional:
 
-- `bearer_auth` (Attributes) Bearer token authentication (see [below for nested schema](#nestedatt--auth--bearer_auth))
-- `header_auths` (Attributes List) Static header-value authentication rules (see [below for nested schema](#nestedatt--auth--header_auths))
-- `link_auth` (Attributes) Link authentication (see [below for nested schema](#nestedatt--auth--link_auth))
-- `password_auth` (Attributes) Password authentication (see [below for nested schema](#nestedatt--auth--password_auth))
-- `pin_auth` (Attributes) PIN authentication (see [below for nested schema](#nestedatt--auth--pin_auth))
+- `bearer_auth` (Attributes) Bearer token authentication. Left out of the configuration, bearer token authentication is off. (see [below for nested schema](#nestedatt--auth--bearer_auth))
+- `header_auths` (Attributes List) Static header-value authentication rules. Left out of the configuration, there are none. (see [below for nested schema](#nestedatt--auth--header_auths))
+- `link_auth` (Attributes) Link authentication. Left out of the configuration, link authentication is off. (see [below for nested schema](#nestedatt--auth--link_auth))
+- `password_auth` (Attributes) Password authentication. Left out of the configuration, password authentication is off. (see [below for nested schema](#nestedatt--auth--password_auth))
+- `pin_auth` (Attributes) PIN authentication. Left out of the configuration, PIN authentication is off. (see [below for nested schema](#nestedatt--auth--pin_auth))
 
 <a id="nestedatt--auth--bearer_auth"></a>
 ### Nested Schema for `auth.bearer_auth`
@@ -191,7 +191,7 @@ Required:
 
 Optional:
 
-- `distribution_groups` (List of String) List of group IDs that can use bearer auth
+- `distribution_groups` (List of String) List of group IDs that can use bearer auth. Left out of the configuration, the list is empty.
 
 
 <a id="nestedatt--auth--header_auths"></a>
@@ -250,9 +250,9 @@ Required:
 Optional:
 
 - `access_action` (String) Access action once this target's path prefix is selected (HTTP services only): `inherit` applies the service's authentication, `bypass` skips it (not allowed for private services), `block` denies access. Left out, the server keeps the current action of the target at this path (`inherit` for a new one). While a current target has `bypass` or `block`, an update that sets no action on any target must keep that target's path, and if two current targets share a path, every target of the update must set its action. The plan warns about both, since it cannot tell an update from a replacement, and an in-place update stops before writing anything. `bypass` and `block` are refused for TCP, UDP and TLS services, need a canonical path prefix, and need each enabled target on its own path. On an existing service such a problem is a plan warning when it depends on an `access_action` or `path` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update. Once any enabled target has `bypass` or `block`, the proxy checks request paths strictly for the whole service, also for targets that inherit: a request whose path has `//`, `\`, `;`, dot segments, control characters or an escaped `/`, `\`, `.` or `%` gets HTTP 400.
-- `enabled` (Boolean) Whether this target is enabled
-- `host` (String) Backend host of a `subnet` target, which needs one. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.
-- `options` (Attributes) Per-target options (see [below for nested schema](#nestedatt--targets--options))
+- `enabled` (Boolean) Whether this target is enabled. Left out of the configuration, it is `true`, also on an update.
+- `host` (String) Backend host of a `subnet` target, which needs one. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update. Left out of the configuration, the state shows the address NetBird uses (a `subnet` target needs one).
+- `options` (Attributes) Per-target options. Left out of the configuration, the target has none: each option takes NetBird's behaviour described with it. (see [below for nested schema](#nestedatt--targets--options))
 - `path` (String) URL path prefix for this target. Left out, no path is sent and the server uses "/"; the plan shows null, also for a target that has another path now.
 
 <a id="nestedatt--targets--options"></a>
@@ -260,13 +260,13 @@ Optional:
 
 Optional:
 
-- `custom_headers` (Map of String, Sensitive) Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 bytes without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode.
-- `direct_upstream` (Boolean) Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a subnet target of a TCP, UDP or TLS service, where it only requires a host), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns. Defaults to false.
-- `path_rewrite` (String) Controls how the request path is rewritten before forwarding. Default strips the matched prefix. "preserve" keeps the full original path. (HTTP only)
-- `proxy_protocol` (Boolean) Send PROXY Protocol v2 header to this backend (TCP/TLS only)
-- `request_timeout` (String) Per-target response timeout as a Go duration string (e.g. "30s", "2m"), not negative.
-- `session_idle_timeout` (String) Idle timeout before a UDP session is reaped, as a Go duration string (e.g. "30s", "2m"), not negative. Maximum 10m. (UDP only)
-- `skip_tls_verify` (Boolean) Skip TLS certificate verification for this backend (HTTPS targets only)
+- `custom_headers` (Map of String, Sensitive) Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 bytes without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode. Left out of the configuration, no extra headers are sent.
+- `direct_upstream` (Boolean) Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a subnet target of a TCP, UDP or TLS service, where it only requires a host), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns. Defaults to false. Left out of the configuration, it is `false`, also on an update.
+- `path_rewrite` (String) Controls how the request path is rewritten before forwarding. Default strips the matched prefix. "preserve" keeps the full original path. (HTTP only). Left out of the configuration, the matched prefix is stripped.
+- `proxy_protocol` (Boolean) Send PROXY Protocol v2 header to this backend (TCP/TLS only). Left out of the configuration, no PROXY header is sent.
+- `request_timeout` (String) Per-target response timeout as a Go duration string (e.g. "30s", "2m"), not negative. Left out of the configuration, NetBird's default timeout applies.
+- `session_idle_timeout` (String) Idle timeout before a UDP session is reaped, as a Go duration string (e.g. "30s", "2m"), not negative. Maximum 10m. (UDP only). Left out of the configuration, NetBird's default idle timeout applies.
+- `skip_tls_verify` (Boolean) Skip TLS certificate verification for this backend (HTTPS targets only). Left out of the configuration, the certificate is verified.
 
 
 
@@ -275,10 +275,10 @@ Optional:
 
 Optional:
 
-- `allowed_cidrs` (List of String) CIDR allowlist
-- `allowed_countries` (List of String) ISO 3166-1 alpha-2 country codes to allow
-- `blocked_cidrs` (List of String) CIDR blocklist
-- `blocked_countries` (List of String) ISO 3166-1 alpha-2 country codes to block
+- `allowed_cidrs` (List of String) CIDR allowlist. Left out of the configuration, the list is empty.
+- `allowed_countries` (List of String) ISO 3166-1 alpha-2 country codes to allow. Left out of the configuration, the list is empty.
+- `blocked_cidrs` (List of String) CIDR blocklist. Left out of the configuration, the list is empty.
+- `blocked_countries` (List of String) ISO 3166-1 alpha-2 country codes to block. Left out of the configuration, the list is empty.
 - `crowdsec_mode` (String) CrowdSec IP reputation mode: `off`, `enforce` or `observe`. The server accepts each mode whether or not the cluster supports CrowdSec: with `enforce`, a proxy without a ready CrowdSec checker denies every request from outside the tunnel, while `observe` lets them through. Requests over the NetBird tunnel, including all access to a private service, are not checked against CrowdSec. Left out, the server treats it as `off`.
 
 

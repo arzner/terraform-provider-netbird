@@ -71,7 +71,7 @@ resource "netbird_posture_check" "example" {
 ### Optional
 
 - `certificate_check` (Block, Optional) Requires a certificate held by the peer that chains to one of the given CA certificates. Not supported on iOS and Android, which always fail this check and are denied access. (see [below for nested schema](#nestedblock--certificate_check))
-- `description` (String) PostureCheck description
+- `description` (String) PostureCheck description. Left out of the configuration, a new posture check gets none and an existing one keeps the description it has.
 - `geo_location_check` (Block, Optional) (see [below for nested schema](#nestedblock--geo_location_check))
 - `netbird_version_check` (Block, Optional) (see [below for nested schema](#nestedblock--netbird_version_check))
 - `os_version_check` (Block, Optional) (see [below for nested schema](#nestedblock--os_version_check))
@@ -87,7 +87,7 @@ resource "netbird_posture_check" "example" {
 
 Optional:
 
-- `ca_certificates` (List of String) PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one).
+- `ca_certificates` (List of String) PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one). Left out, the configuration is refused.
 
 
 <a id="nestedblock--geo_location_check"></a>
@@ -95,8 +95,8 @@ Optional:
 
 Optional:
 
-- `action` (String)
-- `locations` (Attributes List) (see [below for nested schema](#nestedatt--geo_location_check--locations))
+- `action` (String) NetBird requires it in this block: left out, NetBird refuses the posture check.
+- `locations` (Attributes List) NetBird requires it in this block: left out, NetBird refuses the posture check. (see [below for nested schema](#nestedatt--geo_location_check--locations))
 
 <a id="nestedatt--geo_location_check--locations"></a>
 ### Nested Schema for `geo_location_check.locations`
@@ -107,7 +107,7 @@ Required:
 
 Optional:
 
-- `city_name` (String)
+- `city_name` (String) Left out of the configuration, the location covers the whole country.
 
 
 
@@ -116,7 +116,7 @@ Optional:
 
 Optional:
 
-- `min_version` (String)
+- `min_version` (String) NetBird requires it in this block: left out, NetBird refuses the posture check.
 
 
 <a id="nestedblock--os_version_check"></a>
@@ -124,11 +124,11 @@ Optional:
 
 Optional:
 
-- `android_min_version` (String)
-- `darwin_min_version` (String)
-- `ios_min_version` (String)
-- `linux_min_kernel_version` (String)
-- `windows_min_kernel_version` (String)
+- `android_min_version` (String) Minimum version for peers on Android. Left out of the configuration, peers on Android fail the check.
+- `darwin_min_version` (String) Minimum version for peers on macOS. Left out of the configuration, peers on macOS fail the check.
+- `ios_min_version` (String) Minimum version for peers on iOS. Left out of the configuration, peers on iOS fail the check.
+- `linux_min_kernel_version` (String) Minimum version for peers on Linux. Left out of the configuration, peers on Linux fail the check.
+- `windows_min_kernel_version` (String) Minimum version for peers on Windows. Left out of the configuration, peers on Windows fail the check.
 
 
 <a id="nestedblock--peer_network_range_check"></a>
@@ -136,8 +136,8 @@ Optional:
 
 Optional:
 
-- `action` (String)
-- `ranges` (List of String)
+- `action` (String) NetBird requires it in this block: left out, NetBird refuses the posture check.
+- `ranges` (List of String) NetBird requires it in this block: left out, NetBird refuses the posture check.
 
 
 <a id="nestedblock--process_check"></a>
@@ -145,9 +145,9 @@ Optional:
 
 Optional:
 
-- `linux_path` (String)
-- `mac_path` (String)
-- `windows_path` (String)
+- `linux_path` (String) Path of the process on Linux. Left out of the configuration, peers on Linux fail the check.
+- `mac_path` (String) Path of the process on macOS. Left out of the configuration, peers on macOS fail the check.
+- `windows_path` (String) Path of the process on Windows. Left out of the configuration, peers on Windows fail the check.
 
 ## Import
 

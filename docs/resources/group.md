@@ -34,8 +34,8 @@ resource "netbird_group" "example" {
 
 ### Optional
 
-- `peers` (List of String) List of peers ids
-- `resources` (List of String) List of network resource ids
+- `peers` (List of String) List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
+- `resources` (List of String) List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
 
 ### Read-Only
 

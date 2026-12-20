@@ -182,6 +182,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
   targets) keep their default: they are matched by position and the API requires them.
 
+- **Behaviour change:** a route's `access_control_groups` and `skip_auto_apply`, a policy's
+  `source_posture_checks` and a posture check's `description` left out of the configuration now
+  keep what NetBird holds on an update (#215). Before, NetBird rebuilt the route or policy from
+  the request and the provider sent nothing, so an unrelated change cleared the access control
+  groups and the posture checks set in the dashboard and reset `skip_auto_apply` to `false`; the
+  posture check description was sent empty. Set `[]`, `false` or `""` to clear them; a route's
+  `access_control_groups = []` no longer fails with "Provider produced inconsistent result after
+  apply", since NetBird reports no groups as none at all. Every
+  Optional attribute's description now says what leaving it out does: the object keeps the
+  value, it is reset to a default, it is cleared, or NetBird refuses it.
+
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)

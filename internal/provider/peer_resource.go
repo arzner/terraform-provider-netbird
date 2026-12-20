@@ -91,7 +91,7 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Peer Name",
+				MarkdownDescription: "Peer Name. Left out of the configuration, the peer keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
@@ -157,19 +157,19 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"ssh_enabled": schema.BoolAttribute{
-				MarkdownDescription: "Enable SSH to Peer",
+				MarkdownDescription: "Enable SSH to Peer. Left out of the configuration, the peer keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{samePeerUseState{}},
 			},
 			"inactivity_expiration_enabled": schema.BoolAttribute{
-				MarkdownDescription: "Enable inactivity expiration for peer",
+				MarkdownDescription: "Enable inactivity expiration for peer. Left out of the configuration, the peer keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{samePeerUseState{}},
 			},
 			"approval_required": schema.BoolAttribute{
-				MarkdownDescription: "Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`. Set to `false` to approve a pending peer; NetBird refuses that for a peer an EDR integration covers. `true` does not revoke a peer's approval: an apply that sets it on a peer the server reports as approved fails before it changes anything. Only the server marks a peer as requiring approval, for example a new peer while peer approval is enabled, and it evaluates approval again whenever it reports the peer: an apply whose result differs from the planned value fails, and on an update the state keeps what the server reported.",
+				MarkdownDescription: "Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`. Set to `false` to approve a pending peer; NetBird refuses that for a peer an EDR integration covers. `true` does not revoke a peer's approval: an apply that sets it on a peer the server reports as approved fails before it changes anything. Only the server marks a peer as requiring approval, for example a new peer while peer approval is enabled, and it evaluates approval again whenever it reports the peer: an apply whose result differs from the planned value fails, and on an update the state keeps what the server reported. Left out of the configuration, the peer keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{samePeerUseState{}},
@@ -191,7 +191,7 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"login_expiration_enabled": schema.BoolAttribute{
-				MarkdownDescription: "Indicates whether login expiration is enabled for peer",
+				MarkdownDescription: "Indicates whether login expiration is enabled for peer. Left out of the configuration, the peer keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{samePeerUseState{}},

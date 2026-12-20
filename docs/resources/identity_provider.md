@@ -52,9 +52,9 @@ resource "netbird_identity_provider" "example" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `client_secret` (String, Sensitive) OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state. Must not be empty or blank: NetBird reads an empty secret as "keep the one stored".
-- `client_secret_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both. Must not be empty or blank.
-- `client_secret_wo_version` (Number) Any number that you change to send `client_secret_wo` again on the next apply; NetBird does not return the secret, so the provider cannot see when it changes. Left unchanged, an update keeps the secret NetBird has.
+- `client_secret` (String, Sensitive) OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state. Must not be empty or blank: NetBird reads an empty secret as "keep the one stored". Left out, together with `client_secret_wo`, an update keeps the secret NetBird has.
+- `client_secret_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both. Must not be empty or blank. Left out, nothing is sent; see `client_secret`.
+- `client_secret_wo_version` (Number) Any number that you change to send `client_secret_wo` again on the next apply; NetBird does not return the secret, so the provider cannot see when it changes. Left unchanged, an update keeps the secret NetBird has. Left out, `client_secret_wo` is sent only on create.
 
 ### Read-Only
 

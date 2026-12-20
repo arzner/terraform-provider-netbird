@@ -50,7 +50,7 @@ resource "netbird_agent_network_policy" "engineering" {
 ### Optional
 
 - `budget_limit` (Attributes) Per-policy USD spend cap. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with; a change made in NetBird between the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--budget_limit))
-- `description` (String) Optional human-readable description
+- `description` (String) Optional human-readable description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
 - `enabled` (Boolean) Whether the policy is enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `guardrail_ids` (List of String) Agent Network guardrail IDs attached to this policy. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.
 - `token_limit` (Attributes) Per-policy token cap. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with; a change made in NetBird between the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--token_limit))

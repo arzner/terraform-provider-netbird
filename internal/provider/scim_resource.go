@@ -82,19 +82,19 @@ func (r *Scim) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Indicates whether the integration is enabled",
+				MarkdownDescription: "Indicates whether the integration is enabled. Left out of the configuration, NetBird's value is kept: an update sends only what the plan changes.",
 				Optional:            true,
 				Computed:            true,
 			},
 			"group_prefixes": schema.ListAttribute{
-				MarkdownDescription: "List of start_with string patterns for groups to sync",
+				MarkdownDescription: "List of start_with string patterns for groups to sync. Left out of the configuration, NetBird's value is kept: an update sends only what the plan changes.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"user_group_prefixes": schema.ListAttribute{
-				MarkdownDescription: "List of start_with string patterns for groups which users to sync",
+				MarkdownDescription: "List of start_with string patterns for groups which users to sync. Left out of the configuration, NetBird's value is kept: an update sends only what the plan changes.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,

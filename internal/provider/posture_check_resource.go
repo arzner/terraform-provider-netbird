@@ -67,38 +67,45 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"netbird_version_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"min_version": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 				},
 			},
 			"os_version_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"android_min_version": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						MarkdownDescription: "Minimum version for peers on Android. Left out of the configuration, peers on Android fail the check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 					"ios_min_version": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						MarkdownDescription: "Minimum version for peers on iOS. Left out of the configuration, peers on iOS fail the check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 					"darwin_min_version": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						MarkdownDescription: "Minimum version for peers on macOS. Left out of the configuration, peers on macOS fail the check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 					"linux_min_kernel_version": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						MarkdownDescription: "Minimum version for peers on Linux. Left out of the configuration, peers on Linux fail the check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 					"windows_min_kernel_version": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						MarkdownDescription: "Minimum version for peers on Windows. Left out of the configuration, peers on Windows fail the check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 				},
 			},
 			"geo_location_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"locations": schema.ListNestedAttribute{
+						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
@@ -106,7 +113,8 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 									Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile("^[a-zA-Z]{2}$"), "country code must be 2 letters (ISO 3166-1 alpha-2 format)")},
 								},
 								"city_name": schema.StringAttribute{
-									Optional: true,
+									MarkdownDescription: "Left out of the configuration, the location covers the whole country.",
+									Optional:            true,
 								},
 							},
 						},
@@ -114,21 +122,24 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 						Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.OneOf("allow", "deny")},
+						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
 					},
 				},
 			},
 			"peer_network_range_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"ranges": schema.ListAttribute{
-						ElementType: types.StringType,
-						Optional:    true,
-						Validators:  []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
+						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						ElementType:         types.StringType,
+						Optional:            true,
+						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						Optional:   true,
-						Validators: []validator.String{stringvalidator.OneOf("allow", "deny")},
+						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						Optional:            true,
+						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
 					},
 				},
 			},
@@ -136,7 +147,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				MarkdownDescription: "Requires a certificate held by the peer that chains to one of the given CA certificates. Not supported on iOS and Android, which always fail this check and are denied access.",
 				Attributes: map[string]schema.Attribute{
 					"ca_certificates": schema.ListAttribute{
-						MarkdownDescription: "PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one).",
+						MarkdownDescription: "PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one). Left out, the configuration is refused.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.SizeAtLeast(1), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(pemCertificate{})},
@@ -147,13 +158,16 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
-							Optional: true,
+							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check.",
+							Optional:            true,
 						},
 						"mac_path": schema.StringAttribute{
-							Optional: true,
+							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check.",
+							Optional:            true,
 						},
 						"windows_path": schema.StringAttribute{
-							Optional: true,
+							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check.",
+							Optional:            true,
 						},
 					},
 				},
@@ -173,9 +187,10 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "PostureCheck description",
+				MarkdownDescription: "PostureCheck description. Left out of the configuration, a new posture check gets none and an existing one keeps the description it has.",
 				Optional:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{adoptNull(types.StringType)},
 			},
 		},
 	}

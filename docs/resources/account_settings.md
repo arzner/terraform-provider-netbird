@@ -39,37 +39,37 @@ resource "netbird_account_settings" "example" {
 
 ### Optional
 
-- `agent_network_only` (Boolean) Limits the dashboard to the Agent Network surface. Requires the Agent Network menu (`dashboard_features.agent_network`) to be shown on the account; setting it false together with this is rejected at plan time.
-- `auto_update_always` (Boolean) When true, client updates are installed automatically in the background; when false, they require user interaction in the client UI. Applies when `auto_update_version` is not `disabled`.
-- `auto_update_version` (String) Set Clients auto-update version. "latest", "disabled", or a specific version (e.g "0.64.5")
+- `agent_network_only` (Boolean) Limits the dashboard to the Agent Network surface. Requires the Agent Network menu (`dashboard_features.agent_network`) to be shown on the account; setting it false together with this is rejected at plan time. Left out of the configuration, the account keeps the value it has.
+- `auto_update_always` (Boolean) When true, client updates are installed automatically in the background; when false, they require user interaction in the client UI. Applies when `auto_update_version` is not `disabled`. Left out of the configuration, the account keeps the value it has.
+- `auto_update_version` (String) Set Clients auto-update version. "latest", "disabled", or a specific version (e.g "0.64.5"). Left out of the configuration, the account keeps the value it has.
 - `dashboard_features` (Attributes) Per-account dashboard section visibility overrides. Left out, the account's current overrides are kept. (see [below for nested schema](#nestedatt--dashboard_features))
-- `dns_domain` (String) Allows to define a custom DNS domain for the account
-- `groups_propagation_enabled` (Boolean) Allows propagate the new user auto groups to peers that belongs to the user
-- `ipv6_enabled_groups` (List of String) List of group IDs whose peers receive IPv6 overlay addresses. Peers not in any of these groups are not allocated an IPv6 address.
-- `jwt_allow_groups` (List of String) List of groups to which users are allowed access
-- `jwt_groups_claim_name` (String) Name of the claim from which we extract groups names to add it to account groups.
-- `jwt_groups_enabled` (Boolean) Allows extract groups from JWT claim and add it to account groups.
-- `lazy_connection_enabled` (Boolean) Enables or disables experimental lazy connection
-- `local_mfa_enabled` (Boolean) Enables or disables TOTP multi-factor authentication for local users. Only applicable when the embedded identity provider is enabled.
-- `metrics_push_enabled` (Boolean) Enables or disables client metrics push for all peers in the account.
-- `network_range` (String) Allows to define a custom network range for the account in CIDR format. A change moves the account's peers to new addresses; a `netbird_peer` that sets an address in the same apply stops ("Peer changed after the plan") once the range is applied, and the next plan and apply set it.
-- `network_range_v6` (String) Allows to define a custom IPv6 overlay network range for the account in CIDR format. A change moves the account's peers to new addresses; a `netbird_peer` that sets an address in the same apply stops ("Peer changed after the plan") once the range is applied, and the next plan and apply set it.
-- `network_traffic_logs_enabled` (Boolean) Enables or disables network traffic logging. If enabled, all network traffic events from peers will be stored.
-- `network_traffic_logs_groups` (List of String) Limits traffic logging to these groups. If unset all peers are enabled.
-- `network_traffic_packet_counter_enabled` (Boolean) Enables or disables network traffic packet counter. If enabled, network packets and their size will be counted and reported. (This can have an slight impact on performance)
-- `peer_approval_enabled` (Boolean) (Cloud only) Enables or disables peer approval globally. If enabled, all peers added will be in pending state until approved by an admin.
-- `peer_expose_enabled` (Boolean) Enables or disables peer expose. If enabled, peers can expose local services through the reverse proxy using the CLI.
-- `peer_expose_groups` (List of String) Limits which peer groups are allowed to expose services. If empty, all peers are allowed when peer expose is enabled.
-- `peer_hostname_collision_rejected` (Boolean) When true, registering or renaming a peer to a hostname another peer of the account already uses fails, instead of the peer receiving an IP-based suffix. Applies to ephemeral peers as well.
-- `peer_inactivity_expiration` (Number) Period of time of inactivity after which peer session expires (seconds).
-- `peer_inactivity_expiration_enabled` (Boolean) Enables or disables peer inactivity expiration globally. After peer's session has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login).
-- `peer_login_expiration` (Number) Period of time after which peer login expires (seconds).
-- `peer_login_expiration_enabled` (Boolean) Enables or disables peer login expiration globally. After peer's login has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login).
+- `dns_domain` (String) Allows to define a custom DNS domain for the account. Left out of the configuration, the account keeps the value it has.
+- `groups_propagation_enabled` (Boolean) Allows propagate the new user auto groups to peers that belongs to the user. Left out of the configuration, the account keeps the value it has.
+- `ipv6_enabled_groups` (List of String) List of group IDs whose peers receive IPv6 overlay addresses. Peers not in any of these groups are not allocated an IPv6 address. Left out of the configuration, the account keeps the value it has.
+- `jwt_allow_groups` (List of String) List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has.
+- `jwt_groups_claim_name` (String) Name of the claim from which we extract groups names to add it to account groups. Left out of the configuration, the account keeps the value it has.
+- `jwt_groups_enabled` (Boolean) Allows extract groups from JWT claim and add it to account groups. Left out of the configuration, the account keeps the value it has.
+- `lazy_connection_enabled` (Boolean) Enables or disables experimental lazy connection. Left out of the configuration, the account keeps the value it has.
+- `local_mfa_enabled` (Boolean) Enables or disables TOTP multi-factor authentication for local users. Only applicable when the embedded identity provider is enabled. Left out of the configuration, the account keeps the value it has.
+- `metrics_push_enabled` (Boolean) Enables or disables client metrics push for all peers in the account. Left out of the configuration, the account keeps the value it has.
+- `network_range` (String) Allows to define a custom network range for the account in CIDR format. A change moves the account's peers to new addresses; a `netbird_peer` that sets an address in the same apply stops ("Peer changed after the plan") once the range is applied, and the next plan and apply set it. Left out of the configuration, the account keeps the value it has.
+- `network_range_v6` (String) Allows to define a custom IPv6 overlay network range for the account in CIDR format. A change moves the account's peers to new addresses; a `netbird_peer` that sets an address in the same apply stops ("Peer changed after the plan") once the range is applied, and the next plan and apply set it. Left out of the configuration, the account keeps the value it has.
+- `network_traffic_logs_enabled` (Boolean) Enables or disables network traffic logging. If enabled, all network traffic events from peers will be stored. Left out of the configuration, the account keeps the value it has.
+- `network_traffic_logs_groups` (List of String) Limits traffic logging to these groups. If unset all peers are enabled. Left out of the configuration, the account keeps the value it has.
+- `network_traffic_packet_counter_enabled` (Boolean) Enables or disables network traffic packet counter. If enabled, network packets and their size will be counted and reported. (This can have an slight impact on performance). Left out of the configuration, the account keeps the value it has.
+- `peer_approval_enabled` (Boolean) (Cloud only) Enables or disables peer approval globally. If enabled, all peers added will be in pending state until approved by an admin. Left out of the configuration, the account keeps the value it has.
+- `peer_expose_enabled` (Boolean) Enables or disables peer expose. If enabled, peers can expose local services through the reverse proxy using the CLI. Left out of the configuration, the account keeps the value it has.
+- `peer_expose_groups` (List of String) Limits which peer groups are allowed to expose services. If empty, all peers are allowed when peer expose is enabled. Left out of the configuration, the account keeps the value it has.
+- `peer_hostname_collision_rejected` (Boolean) When true, registering or renaming a peer to a hostname another peer of the account already uses fails, instead of the peer receiving an IP-based suffix. Applies to ephemeral peers as well. Left out of the configuration, the account keeps the value it has.
+- `peer_inactivity_expiration` (Number) Period of time of inactivity after which peer session expires (seconds). Left out of the configuration, the account keeps the value it has.
+- `peer_inactivity_expiration_enabled` (Boolean) Enables or disables peer inactivity expiration globally. After peer's session has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login). Left out of the configuration, the account keeps the value it has.
+- `peer_login_expiration` (Number) Period of time after which peer login expires (seconds). Left out of the configuration, the account keeps the value it has.
+- `peer_login_expiration_enabled` (Boolean) Enables or disables peer login expiration globally. After peer's login has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login). Left out of the configuration, the account keeps the value it has.
 - `pq_mlkem_mode` (String) Minimum ML-KEM post-quantum mode for peers that support it: `off`, `permissive` or `strict`. A peer runs the stricter of this mode and its local setting, so `off` leaves the local setting in charge and never turns ML-KEM off on a peer. `strict` blocks traffic to a peer until the ML-KEM key is established; embedded proxy peers run at most `permissive`. Experimental in NetBird. Left out, the account's mode is kept. An older management server ignores the mode: the attribute is null there, and an apply that sets it stops before it writes anything. Requires NetBird 0.85 or newer.
-- `regular_users_view_blocked` (Boolean) Allows blocking regular users from viewing parts of the system.
-- `routing_peer_dns_resolution_enabled` (Boolean) Enables or disables DNS resolution on the routing peers
-- `user_approval_required` (Boolean) Enables manual approval for new users joining via domain matching. When enabled, users are blocked with pending approval status until explicitly approved by an admin.
-- `user_email_mapping_enabled` (Boolean) (Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84, or an account without extra settings, does not report it at all.
+- `regular_users_view_blocked` (Boolean) Allows blocking regular users from viewing parts of the system. Left out of the configuration, the account keeps the value it has.
+- `routing_peer_dns_resolution_enabled` (Boolean) Enables or disables DNS resolution on the routing peers. Left out of the configuration, the account keeps the value it has.
+- `user_approval_required` (Boolean) Enables manual approval for new users joining via domain matching. When enabled, users are blocked with pending approval status until explicitly approved by an admin. Left out of the configuration, the account keeps the value it has.
+- `user_email_mapping_enabled` (Boolean) (Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84, or an account without extra settings, does not report it at all. Left out of the configuration, the account keeps the value it has.
 
 ### Read-Only
 

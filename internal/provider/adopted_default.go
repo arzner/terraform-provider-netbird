@@ -11,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // adoptedDefault plans an attribute the configuration leaves out: on create
@@ -89,4 +90,11 @@ func (m adoptedDefault) PlanModifyFloat64(_ context.Context, req planmodifier.Fl
 	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.Float64); ok {
 		resp.PlanValue = v
 	}
+}
+
+// adoptNull adopts an attribute that a new object leaves unset (null), for
+// values NetBird reads back as absent when there are none.
+func adoptNull(t attr.Type) adoptedDefault {
+	v, _ := t.ValueFromTerraform(context.Background(), tftypes.NewValue(t.TerraformType(context.Background()), nil))
+	return adoptedDefault{v}
 }

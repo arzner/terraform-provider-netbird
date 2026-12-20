@@ -92,23 +92,23 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"peer": schema.StringAttribute{
-				MarkdownDescription: "Peer Identifier associated with route. This property can not be set together with peer_groups",
+				MarkdownDescription: "Peer Identifier associated with route. This property can not be set together with peer_groups. Left out of the configuration, the route uses `peer_groups`; the two are exclusive.",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer_groups"))},
 			},
 			"peer_groups": schema.ListAttribute{
-				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer",
+				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer. Left out of the configuration, the route uses `peer`; the two are exclusive.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
 			},
 			"network": schema.StringAttribute{
-				MarkdownDescription: "Network range in CIDR format, Conflicts with domains",
+				MarkdownDescription: "Network range in CIDR format, Conflicts with domains. Left out of the configuration, the route uses `domains`; the two are exclusive.",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("domains"))},
 			},
 			"domains": schema.ListAttribute{
-				MarkdownDescription: "Domain list to be dynamically resolved. Max of 32 domains can be added per route configuration. Conflicts with network",
+				MarkdownDescription: "Domain list to be dynamically resolved. Max of 32 domains can be added per route configuration. Conflicts with network. Left out of the configuration, the route uses `network`; the two are exclusive.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("network")), listvalidator.SizeAtMost(32)},
@@ -139,15 +139,18 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"access_control_groups": schema.ListAttribute{
-				MarkdownDescription: "Access control group identifier associated with route.",
+				MarkdownDescription: "Access control group identifier associated with route. Left out of the configuration, a new route gets none and an existing one keeps the groups it has (an update rebuilds the route, so the provider sends them).",
 				ElementType:         types.StringType,
 				Optional:            true,
+				Computed:            true,
+				PlanModifiers:       []planmodifier.List{adoptNull(types.ListType{ElemType: types.StringType})},
 				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"skip_auto_apply": schema.BoolAttribute{
-				MarkdownDescription: "Indicate if this exit node route (0.0.0.0/0) should skip auto-application for client routing",
+				MarkdownDescription: "Indicate if this exit node route (0.0.0.0/0) should skip auto-application for client routing. Left out of the configuration, a new route gets `false` and an existing one keeps the value it has (NetBird would reset it to `false`).",
 				Optional:            true,
 				Computed:            true,
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 		},
 	}
@@ -209,7 +212,10 @@ func routeAPIToTerraform(ctx context.Context, route *api.Route, data *RouteModel
 	data.Groups, d = apiOrderStringList(ctx, data.Groups, route.Groups)
 	ret.Append(d...)
 	if route.AccessControlGroups == nil {
-		data.AccessControlGroups = types.ListNull(types.StringType)
+		// NetBird reports no groups as none at all: a configured [] stays [].
+		if data.AccessControlGroups.IsNull() || data.AccessControlGroups.IsUnknown() || len(data.AccessControlGroups.Elements()) != 0 {
+			data.AccessControlGroups = types.ListNull(types.StringType)
+		}
 	} else {
 		data.AccessControlGroups, d = apiOrderStringListPointer(ctx, data.AccessControlGroups, route.AccessControlGroups)
 		ret.Append(d...)

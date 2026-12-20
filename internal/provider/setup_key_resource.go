@@ -114,7 +114,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Validators:          []validator.String{stringvalidator.OneOf("one-off", "reusable")},
 			},
 			"usage_limit": schema.Int32Attribute{
-				MarkdownDescription: "Maximum number of times SetupKey can be used (0 for unlimited). A one-off key is always limited to 1 by the server, so leave this unset for one-off keys.",
+				MarkdownDescription: "Maximum number of times SetupKey can be used (0 for unlimited). A one-off key is always limited to 1 by the server, so leave this unset for one-off keys. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers: []planmodifier.Int32{
@@ -132,7 +132,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "List of groups to automatically assign to peers created through this setup key",
+				MarkdownDescription: "List of groups to automatically assign to peers created through this setup key. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				ElementType:         types.StringType,
@@ -140,7 +140,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"ephemeral": schema.BoolAttribute{
-				MarkdownDescription: "Indicate that the peer will be ephemeral or not, ephemeral peers are deleted after 10 minutes of inactivity",
+				MarkdownDescription: "Indicate that the peer will be ephemeral or not, ephemeral peers are deleted after 10 minutes of inactivity. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers: []planmodifier.Bool{
@@ -149,7 +149,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				},
 			},
 			"allow_extra_dns_labels": schema.BoolAttribute{
-				MarkdownDescription: "Allow extra DNS labels to be added to the peer",
+				MarkdownDescription: "Allow extra DNS labels to be added to the peer. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers: []planmodifier.Bool{
@@ -162,7 +162,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"revoked": schema.BoolAttribute{
-				MarkdownDescription: "Set to true to revoke setup key. NetBird creates a key unrevoked, so a key created with `revoked = true` is revoked by an update in the same apply",
+				MarkdownDescription: "Set to true to revoke setup key. NetBird creates a key unrevoked, so a key created with `revoked = true` is revoked by an update in the same apply. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
