@@ -579,11 +579,10 @@ func Test_Account_PqMlkemMode(t *testing.T) {
 	rNameFull := "netbird_account_settings." + rName
 	dsName := "data.netbird_account_settings.test"
 
-	props, err := loadSpec(t).properties("AccountSettings")
+	known, err := loadSpec(t).specHasMember("AccountSettings", "pq_mlkem_mode")
 	if err != nil {
 		t.Fatalf("the AccountSettings schema in the spec of the server under test: %v", err)
 	}
-	_, known := props["pq_mlkem_mode"]
 	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
 	if err != nil {
 		t.Fatalf("could not read the account's settings: %v", err)
