@@ -7,6 +7,8 @@ import (
 
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -130,6 +132,21 @@ func agentNetworkBudgetLimitDataSourceAttribute(description string) dsschema.Sin
 func validateAgentNetworkLimits(tokenLimit, budgetLimit types.Object, diags *diag.Diagnostics) {
 	validateLimit(tokenLimit, "token_limit", [2]string{"group_cap", "user_cap"}, diags)
 	validateLimit(budgetLimit, "budget_limit", [2]string{"group_cap_usd", "user_cap_usd"}, diags)
+}
+
+// validatePlannedAgentNetworkLimits runs validateAgentNetworkLimits on the
+// planned token_limit and budget_limit. Destroy is never refused.
+func validatePlannedAgentNetworkLimits(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var tokenLimit, budgetLimit types.Object
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("token_limit"), &tokenLimit)...)
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("budget_limit"), &budgetLimit)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	validateAgentNetworkLimits(tokenLimit, budgetLimit, &resp.Diagnostics)
 }
 
 // agentNetworkLimitsToTerraform maps the server's limits to the token_limit

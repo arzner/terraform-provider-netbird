@@ -470,3 +470,108 @@ func Test_Adopted_SetupKeyExpiry(t *testing.T) {
 		},
 	})
 }
+
+// Cross-field checks see adopted values: a reusable key with a usage limit
+// whose configuration drops type is neither refused at plan time nor at
+// destroy, as if it were one-off.
+func Test_Adopted_SetupKeyTypeWithUsageLimit(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	config := func(typ string) string {
+		return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name        = %q\n  usage_limit = 5\n  %s\n}", rName, rName, typ)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(`type = "reusable"`)},
+			{Config: config(""), PlanOnly: true},
+			// The destroy at the end of the test runs under this configuration.
+			{Config: config(""), Check: resource.TestCheckResourceAttr("netbird_setup_key."+rName, "type", "reusable")},
+		},
+	})
+}
+
+// A key imported without expiry_seconds keeps it unknown to the state (the API
+// reports no lifetime), so a later expiry_seconds does not replace it.
+func Test_Adopted_SetupKeyExpiryImport(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	key, err := testClient().SetupKeys.Create(context.Background(), api.CreateSetupKeyRequest{
+		Name: rName, Type: "reusable", ExpiresIn: 1800, AutoGroups: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := func(extra string) string {
+		return fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  %s\n}", rName, rName, extra)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(""), ResourceName: address, ImportState: true, ImportStateId: key.Id, ImportStatePersist: true},
+			{
+				Config: config(""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(address, "expiry_seconds"),
+					resource.TestCheckResourceAttr(address, "id", key.Id),
+				),
+			},
+			{
+				Config: config("expiry_seconds = 1800"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "expiry_seconds", "1800"),
+					resource.TestCheckResourceAttr(address, "id", key.Id),
+				),
+			},
+			{Config: config("expiry_seconds = 1800"), PlanOnly: true},
+		},
+	})
+}
+
+// An enabled limit whose configuration drops a cap keeps the cap NetBird has,
+// rather than being refused as if the cap were 0.
+func Test_Adopted_LimitCaps(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	config := func(tokenCap, budgetCap string) string {
+		return testAgentNetworkProviderResource(rName, rName, `{ "x-portkey-config" = "pc-acc" }`, "false") + fmt.Sprintf(`
+
+resource "netbird_agent_network_policy" %[1]q {
+  name                     = %[1]q
+  source_groups            = [%[2]q]
+  destination_provider_ids = [netbird_agent_network_provider.%[1]s.id]
+  token_limit = {
+    enabled        = true
+    window_seconds = 86400
+    %[3]s
+  }
+  budget_limit = {
+    enabled        = true
+    window_seconds = 86400
+    %[4]s
+  }
+}`, rName, e2eGroupNotAllID(), tokenCap, budgetCap)
+	}
+	address := "netbird_agent_network_policy." + rName
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config("user_cap = 100", "user_cap_usd = 25.5")},
+			{Config: config("", ""), PlanOnly: true},
+			{
+				Config: config("", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "token_limit.user_cap", "100"),
+					resource.TestCheckResourceAttr(address, "budget_limit.user_cap_usd", "25.5"),
+				),
+			},
+		},
+	})
+}

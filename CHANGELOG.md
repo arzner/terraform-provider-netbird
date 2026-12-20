@@ -180,7 +180,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `rewrite_redirects`. A configuration that relied on leaving one of these out to reset it must
   now set the value. A change made in NetBird between the plan and the apply still stops the
   apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
-  targets) keep their default: they are matched by position and the API requires them.
+  targets) keep their default: they are matched by position, so there is no stored value to
+  keep, and their defaults equal NetBird's. Checks across attributes see the adopted values: a
+  reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit whose
+  configuration drops a cap, is checked on the planned value instead of being refused as one-off or
+  uncapped, and destroy is never refused. An imported key has no `expiry_seconds` (NetBird reports
+  an expiry date but no lifetime) and keeps none while the configuration leaves it out, so setting
+  it later updates the state instead of replacing the key.
 
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
