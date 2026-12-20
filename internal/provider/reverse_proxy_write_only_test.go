@@ -648,6 +648,41 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			live:      &api.Service{Auth: api.ServiceAuthConfig{}},
 			wantError: "New secret required",
 		},
+		"unchanged list keeps the live value": {
+			// A rename: the plan keeps the stored value, which NetBird may
+			// hold rotated since (outside Terraform). "" keeps it.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"whole list ignored keeps the live value": {
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"stored value changed in the configuration": {
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}, {enabled: true, header: "X-Old", value: s("old-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}, {enabled: true, header: "X-Old", value: s("old-value")}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Old", value: s("old-value")}, {enabled: true, header: "X-Key", value: s("a-value")}}},
+			want:    sentSecrets{headers: []string{"new-value", ""}},
+		},
+		"whole list ignored, configuration reordered": {
+			// Matched by name: X-Key is stored in the configuration too.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("b-value"), version: v(1)}, {enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
+			want:    sentSecrets{headers: []string{"", ""}},
+		},
+		"whole list ignored, stored value moved to value_wo": {
+			// X-Key's stored value would stay in the state while the
+			// configuration sets its value_wo.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Old", value: s("b-value")}, {enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
+			wantError: "Stored secret kept",
+		},
 		"ignored list, configuration without write-only values": {
 			// Nothing is taken from the configuration's list: the plan's
 			// stored values and versions are sent as they are.
@@ -805,6 +840,57 @@ func Test_headerAuthRepeatProblems(t *testing.T) {
 			}
 			if text := diagText(d); strings.Contains(strings.ToLower(text), "x-key") {
 				t.Errorf("a diagnostic holds the header name: %s", text)
+			}
+		})
+	}
+}
+
+// Test_preserveAuthSecrets_emptyHeaderList: a configured header_auths = []
+// stays [] when NetBird returns none, as it is planned.
+func Test_preserveAuthSecrets_emptyHeaderList(t *testing.T) {
+	empty := woAuth(t, nil, nil, []woHeader{})
+	none := woAuth(t, nil, nil, nil)
+	got, d := preserveAuthSecrets(empty, none)
+	if d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	if !got.Equal(empty) {
+		t.Errorf("expected header_auths = [] kept, found %v", got)
+	}
+	// Left out, it stays null.
+	if got, _ := preserveAuthSecrets(none, none); !got.Equal(none) {
+		t.Errorf("expected null kept, found %v", got)
+	}
+}
+
+// Test_headerAuthsChangedSincePlan: a header auth the plan keeps is
+// compared with the server's by its exact name, since NetBird keeps the
+// spelling: a case-only rename on the server is a change.
+func Test_headerAuthsChangedSincePlan(t *testing.T) {
+	state := woAuth(t, nil, nil, []woHeader{{enabled: true, header: "X-Key"}})
+	for name, tc := range map[string]struct {
+		live    []api.HeaderAuthConfig
+		changed bool
+	}{
+		"same":             {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}}},
+		"case-only rename": {live: []api.HeaderAuthConfig{{Enabled: true, Header: "x-key"}}, changed: true},
+		"disabled":         {live: []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}, changed: true},
+		"added":            {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-New"}}, changed: true},
+		"removed":          {live: nil, changed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			live := &api.Service{}
+			if tc.live != nil {
+				live.Auth.HeaderAuths = &tc.live
+			}
+			got := headerAuthsChangedSincePlan(state, state, live)
+			if (len(got) > 0) != tc.changed {
+				t.Errorf("expected changed %v, found %v", tc.changed, got)
+			}
+			for _, line := range got {
+				if strings.Contains(strings.ToLower(line), "x-key") || strings.Contains(strings.ToLower(line), "x-new") {
+					t.Errorf("a line holds a header name: %s", line)
+				}
 			}
 		})
 	}

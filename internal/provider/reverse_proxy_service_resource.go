@@ -292,8 +292,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"`auth.header_auths[0].header` or a `value_wo_version`) is not supported: ignore `auth.header_auths` as a whole or not at all. " +
 			"The plan would mix the state's values with the configuration's by position, so the update stops before writing anything unless " +
 			"the planned list is the configuration's or the state's unchanged; ignored as a whole, the list keeps what NetBird has and takes " +
-			"nothing from the configuration, and an update stops when a header auth was added, removed, renamed or switched on the server after " +
-			"the plan. The update also stops when a stored secret would stay in the state. A password or PIN method or a header auth that is new " +
+			"nothing from the configuration, and an update stops when a header auth was added, removed, renamed (also in letter case only) or " +
+			"switched on the server after the plan. A stored `value` is sent only when it is new or changed in the configuration; otherwise the " +
+			"update keeps the value NetBird has, also one rotated outside Terraform. The update also stops when a stored secret would stay in " +
+			"the state (with the list ignored as a whole, the configuration's header auth of the same name sets `value_wo`). A password or PIN method or a header auth that is new " +
 			"or was disabled (NetBird hashes only enabled ones, so it holds none) is enabled only with a new secret: `password` / `pin` / " +
 			"`value`, or the write-only one (for one the state has, with a changed version). Header auth names that repeat (without regard to letter case) are " +
 			"refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated names, those header " +
@@ -1064,6 +1066,13 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 	if priorLink, ok := priorAttrs["link_auth"].(types.Object); ok && !priorLink.IsNull() {
 		if curLink, ok := currentAttrs["link_auth"].(types.Object); ok && curLink.IsNull() {
 			currentAttrs["link_auth"] = priorLink
+		}
+	}
+
+	// A header_auths = [] stays [] when NetBird returns none, as planned.
+	if priorHeaders, ok := priorAttrs["header_auths"].(types.List); ok {
+		if curHeaders, ok := currentAttrs["header_auths"].(types.List); ok && curHeaders.IsNull() {
+			currentAttrs["header_auths"] = emptyListAsPrior(priorHeaders, ReverseProxyHeaderAuthModel{}.TFType())
 		}
 	}
 
@@ -3712,10 +3721,10 @@ func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *a
 // headerAuthsChangedSincePlan compares the header auths of the state with
 // the live service's when the plan keeps them as they are (unchanged, or
 // ignored as a whole): the update sends the state's list, which would undo
-// a header auth added, removed, renamed or switched on the server after the
-// plan. Presence is compared first, then each header auth by position (the
-// state keeps the server's order); the names are not printed, since they may
-// be sensitive.
+// a header auth added, removed, renamed (also in letter case only) or
+// switched on the server after the plan. Presence is compared first, then
+// each header auth by position (the state keeps the server's order); the
+// names are not printed, since they may be sensitive.
 func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service) []string {
 	was := objectListAttr(prior, "header_auths")
 	if !objectListAttr(plan, "header_auths").Equal(was) || was.IsUnknown() {
@@ -3737,7 +3746,8 @@ func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service) []
 		}
 		header, _ := obj.Attributes()["header"].(types.String)
 		enabled, _ := obj.Attributes()["enabled"].(types.Bool)
-		if !header.IsUnknown() && http.CanonicalHeaderKey(header.ValueString()) != http.CanonicalHeaderKey(now[i].Header) {
+		// Exact: NetBird keeps the spelling, which the update would undo.
+		if !header.IsUnknown() && header.ValueString() != now[i].Header {
 			changed = append(changed, fmt.Sprintf("- auth.header_auths[%d].header: changed", i))
 		}
 		if !enabled.IsUnknown() && enabled.ValueBool() != now[i].Enabled {

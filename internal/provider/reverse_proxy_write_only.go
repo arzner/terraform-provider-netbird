@@ -128,24 +128,45 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			wo = configured[i].ValueWo
 		}
 		hasWo := !wo.IsNull() && !wo.IsUnknown()
+		before, inState := headerByName(stored, p.Header)
+		held := liveHeaderEnabled(live, h.Header)
 		if storedSecret(p.Value) {
-			// A stored value the plan keeps while the configuration's
-			// element at this index sets value_wo (the list ignored as a
-			// whole): it would stay in the state.
-			if i < len(configured) && !configured[i].ValueWo.IsNull() {
-				diags.AddAttributeError(at.AtName("value"), "Stored secret kept",
-					fmt.Sprintf("The configuration sets value_wo for auth.header_auths[%d], but the plan keeps its stored value, which ignore_changes on "+
-						"auth.header_auths or an attribute above it does. The stored value would stay in the state. Remove it from ignore_changes. "+
-						"Nothing was changed.", i))
+			// A stored value is sent only when it is new: on create, for a
+			// header NetBird does not hold enabled, or changed in the
+			// configuration (the plan follows it). Otherwise "" keeps what
+			// NetBird has, which may have been rotated outside Terraform
+			// since the state's value was written.
+			if !followsConfig {
+				// The state's list kept (ignored as a whole): its stored
+				// value would stay in the state while the configuration's
+				// header auth of that name sets value_wo.
+				if cfg, ok := headerByName(configured, p.Header); ok && !cfg.ValueWo.IsNull() {
+					diags.AddAttributeError(at.AtName("value"), "Stored secret kept",
+						fmt.Sprintf("The configuration sets value_wo for the header auth kept at auth.header_auths[%d], but the plan keeps its stored "+
+							"value, which ignore_changes on auth.header_auths or an attribute above it does. The stored value would stay in the state. "+
+							"Remove it from ignore_changes. Nothing was changed.", i))
+					continue
+				}
+			}
+			switch {
+			case create:
+			case !followsConfig:
+				if h.Enabled && !held {
+					diags.AddAttributeError(at, "New secret required",
+						fmt.Sprintf("auth.header_auths[%d] is kept enabled while NetBird holds no enabled header auth of its name, and the state's "+
+							"value may be stale. Set its value in the configuration without ignore_changes. Nothing was changed.", i))
+					continue
+				}
+				h.Value = ""
+			case held && inState && before.Value.Equal(p.Value):
+				h.Value = ""
 			}
 			continue
 		}
 		if !h.Enabled {
 			continue
 		}
-		before, inState := headerByName(stored, p.Header)
 		rotate := !p.ValueWoVersion.IsNull() && !p.ValueWoVersion.IsUnknown() && (!inState || !p.ValueWoVersion.Equal(before.ValueWoVersion))
-		held := liveHeaderEnabled(live, h.Header)
 		if !create && held && !rotate {
 			if liveRepeated[http.CanonicalHeaderKey(h.Header)] {
 				diags.AddAttributeError(at, "Header auth names repeat",

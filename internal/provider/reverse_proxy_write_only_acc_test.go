@@ -21,6 +21,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 
 	"github.com/netbirdio/netbird/shared/hash/argon2id"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // rpSecrets are the secrets of a reverse proxy service, passed in ephemeral
@@ -867,6 +868,166 @@ resource "netbird_reverse_proxy_service" %q {
 					versionsAre("3", ""),
 					testStoredSecrets(t, env, &id, map[string]string{"X-A": fourth.key}, []string{"password", "pin", "X-B"}, hashes),
 				),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_HeaderAuthKeeps: a stored header value is sent
+// only when the configuration changes it, so a value rotated on the server
+// survives an update that keeps the header auths (unchanged, or ignored as a
+// whole). With the list ignored as a whole, the configuration's header auths
+// are matched to the kept ones by name for the stored-secret check. A header
+// auth renamed (in letter case only) or added on the server after the plan
+// stops an update that keeps the list, and header_auths = [] stays [].
+func Test_ReverseProxyService_HeaderAuthKeeps(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	aCred, aCred2 := "a-cred-"+acctest.RandString(12), "a-cred2-"+acctest.RandString(12)
+	aServer, aServer2 := "a-server-"+acctest.RandString(12), "a-server2-"+acctest.RandString(12)
+	bStored := "b-stored-" + acctest.RandString(12)
+	wo := newRPSecrets("wo")
+	service := func(name, headers, ignored string) string {
+		lifecycle := ""
+		if ignored != "" {
+			lifecycle = "\n  lifecycle {\n    ignore_changes = [" + ignored + "]\n  }"
+		}
+		return fmt.Sprintf(`
+variable "key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "other" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    header_auths = [%s]
+  }%s
+}
+`, rName, name, domain, peerID, headers, lifecycle)
+	}
+	storedA := func(v string) string { return fmt.Sprintf(`{ enabled = true, header = "X-A", value = %q }`, v) }
+	woB := `{ enabled = true, header = "X-B", value_wo = var.other, value_wo_version = 1 }`
+	vars := config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(wo.other)}
+	var id string
+	hashes := map[string]string{}
+	rotateA := func(value string) func(*api.ServiceRequest) {
+		return func(req *api.ServiceRequest) {
+			for i := range *req.Auth.HeaderAuths {
+				if h := &(*req.Auth.HeaderAuths)[i]; h.Header == "X-A" {
+					h.Value = value
+				}
+			}
+		}
+	}
+	rotate := func(value string) func() {
+		return func() {
+			if err := changeServiceOutside(context.Background(), id, rotateA(value)); err != nil {
+				t.Fatalf("rotate X-A on the server: %v", err)
+			}
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config:          service(rName, storedA(aCred)+", "+woB, ""),
+				ConfigVariables: vars,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred, "X-B": wo.other}, nil, hashes),
+				),
+			},
+			{
+				// X-A rotated on the server, then a rename: the stored value
+				// is unchanged in the configuration, so "" keeps the server's.
+				PreConfig:       rotate(aServer),
+				Config:          service(rName+"-renamed", storedA(aCred)+", "+woB, ""),
+				ConfigVariables: vars,
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aServer}, []string{"X-B"}, hashes),
+			},
+			{
+				// The same with the list ignored as a whole.
+				PreConfig:       rotate(aServer2),
+				Config:          service(rName, storedA(aCred)+", "+woB, "auth.header_auths"),
+				ConfigVariables: vars,
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aServer2}, []string{"X-B"}, hashes),
+			},
+			{
+				// Ignored as a whole and reordered: X-A is stored in the
+				// configuration too, matched by name.
+				Config:          service(rName+"-renamed", woB+", "+storedA(aCred), "auth.header_auths"),
+				ConfigVariables: vars,
+				Check:           testStoredSecrets(t, env, &id, nil, []string{"X-A", "X-B"}, hashes),
+			},
+			{
+				// X-A moved to value_wo while the list is ignored: its stored
+				// value would stay in the state.
+				Config:          service(rName, fmt.Sprintf(`{ enabled = true, header = "X-B", value = %q }, { enabled = true, header = "X-A", value_wo = var.key, value_wo_version = 1 }`, bStored), "auth.header_auths"),
+				ConfigVariables: vars,
+				ExpectError:     regexp.MustCompile(`Stored secret kept`),
+			},
+			{
+				// A stored value changed in the configuration is sent.
+				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
+				ConfigVariables: vars,
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2}, []string{"X-B"}, hashes),
+			},
+			{
+				// X-A renamed in letter case only on the server after the
+				// plan: the update would restore the old spelling.
+				Config:          service(rName+"-renamed", storedA(aCred2)+", "+woB, ""),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+						(*req.Auth.HeaderAuths)[0].Header = "x-a"
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`changed after the plan`),
+			},
+			{
+				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
+				ConfigVariables: vars,
+				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "X-A"),
+			},
+			{
+				Config:          service(rName, "", ""),
+				ConfigVariables: vars,
+				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.#", "0"),
+			},
+			{
+				// The list ignored with none in the state, and a header auth
+				// added on the server after the plan: the update would remove
+				// it.
+				Config:          service(rName+"-renamed", woB, "auth.header_auths"),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+						req.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-C", Value: wo.key}}
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`changed after the plan`),
 			},
 		},
 	})

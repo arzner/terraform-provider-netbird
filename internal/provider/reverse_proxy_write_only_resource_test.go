@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -354,6 +355,8 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		live     func(*api.Service) // a change on the server after the plan
 		want     sent
 		versions []any // the header versions the state records
+		// emptyList: the state's header_auths is [] rather than null.
+		emptyList bool
 	}{
 		{
 			name:    "reordered under ignored names",
@@ -448,8 +451,17 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			versions: []any{int64(3), nil},
 		},
 		{
-			name:    "headers removed",
-			service: "svc",
+			// header_auths = [], planned [], stays [] though NetBird
+			// returns none.
+			name:      "headers removed, empty list",
+			service:   "svc",
+			config:    secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{}},
+			want:      sent{},
+			emptyList: true,
+		},
+		{
+			name:    "headers left out",
+			service: "renamed",
 			config:  secrets{pwWo: "pw-1", pinWo: "111111"},
 			want:    sent{},
 		},
@@ -510,8 +522,15 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		if !reflect.DeepEqual(got, step.want) {
 			t.Errorf("%s: expected %+v sent, found %+v", step.name, step.want, got)
 		}
+		var list types.List
+		updated.Diagnostics.Append(updated.State.GetAttribute(ctx, path.Root("auth").AtName("header_auths"), &list)...)
+		if empty := !list.IsNull() && len(list.Elements()) == 0; empty != step.emptyList {
+			t.Errorf("%s: expected an empty header list %v, found %v", step.name, step.emptyList, list)
+		}
 		var headers []ReverseProxyHeaderAuthModel
-		updated.Diagnostics.Append(updated.State.GetAttribute(ctx, path.Root("auth").AtName("header_auths"), &headers)...)
+		if !list.IsNull() {
+			updated.Diagnostics.Append(list.ElementsAs(ctx, &headers, false)...)
+		}
 		var versions []any
 		for _, h := range headers {
 			if h.ValueWoVersion.IsNull() {
