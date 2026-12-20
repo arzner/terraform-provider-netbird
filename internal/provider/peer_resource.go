@@ -69,6 +69,9 @@ type PeerModel struct {
 	CityName                    types.String `tfsdk:"city_name"`
 	SerialNumber                types.String `tfsdk:"serial_number"`
 	ExtraDnsLabels              types.List   `tfsdk:"extra_dns_labels"`
+	DisapprovalReason           types.String `tfsdk:"disapproval_reason"`
+	LocalFlags                  types.Object `tfsdk:"local_flags"`
+	NetworkAddresses            types.List   `tfsdk:"network_addresses"`
 }
 
 func (r *Peer) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -118,10 +121,12 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 			"created_at": schema.StringAttribute{
 				MarkdownDescription: "When the peer was created (RFC 3339 in UTC, with fractional seconds when the server has them)",
 				Computed:            true,
+				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
 			},
 			"ephemeral": schema.BoolAttribute{
 				MarkdownDescription: "Whether the peer is ephemeral: NetBird removes it after it has been offline for a while",
 				Computed:            true,
+				PlanModifiers:       []planmodifier.Bool{samePeerUseState{}},
 			},
 			"os": schema.StringAttribute{
 				MarkdownDescription: "Peer OS",
@@ -211,6 +216,9 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 			},
 		},
 	}
+	for name, a := range peerReportedResourceAttributes() {
+		resp.Schema.Attributes[name] = a
+	}
 }
 
 func (r *Peer) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -272,6 +280,7 @@ func peerAPIToTerraform(ctx context.Context, peer *api.Peer, data *PeerModel) di
 	l, diag = sortedStringList(ctx, data.ExtraDnsLabels, peer.ExtraDnsLabels)
 	ret.Append(diag...)
 	data.ExtraDnsLabels = l
+	ret.Append(peerReportedAPIToTerraform(peer, data)...)
 	return ret
 }
 

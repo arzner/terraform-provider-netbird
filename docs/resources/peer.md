@@ -50,6 +50,7 @@ resource "netbird_peer" "example" {
 - `connection_ip` (String) Peer Public IP
 - `country_code` (String) Peer country code
 - `created_at` (String) When the peer was created (RFC 3339 in UTC, with fractional seconds when the server has them)
+- `disapproval_reason` (String) Why the server reports the peer as requiring approval (`approval_required`); null while the peer is approved. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise.
 - `dns_label` (String) Peer DNS Label
 - `ephemeral` (Boolean) Whether the peer is ephemeral: NetBird removes it after it has been offline for a while
 - `extra_dns_labels` (List of String) Peer extra DNS Labels
@@ -60,12 +61,43 @@ resource "netbird_peer" "example" {
 - `kernel_version` (String) Peer Kernel Version
 - `last_login` (String) Time of peer last login
 - `last_seen` (String) Peer Last Seen timedate
+- `local_flags` (Attributes) The peer's local settings as its agent last reported them. Null when the server reports none; a flag is null when the server does not report it (`pq_mlkem_enabled` and `pq_mlkem_strict` come with NetBird 0.85). (see [below for nested schema](#nestedatt--local_flags))
 - `login_expired` (Boolean) Indicates whether peer login is expired
+- `network_addresses` (Attributes List) The network interfaces the peer's agent last reported, in the server's order; empty when it reported none. (see [below for nested schema](#nestedatt--network_addresses))
 - `os` (String) Peer OS
 - `serial_number` (String) Peer device serial number
 - `ui_version` (String) Peer  UI Version
 - `user_id` (String) User ID of peer
 - `version` (String) Peer  Version
+
+<a id="nestedatt--local_flags"></a>
+### Nested Schema for `local_flags`
+
+Read-Only:
+
+- `block_inbound` (Boolean) Whether inbound traffic is blocked on this peer
+- `block_lan_access` (Boolean) Whether LAN access is blocked on this peer when used as a routing peer
+- `disable_client_routes` (Boolean) Whether client routes are disabled on this peer
+- `disable_dns` (Boolean) Whether DNS management is disabled on this peer
+- `disable_firewall` (Boolean) Whether firewall management is disabled on this peer
+- `disable_server_routes` (Boolean) Whether server routes are disabled on this peer
+- `lazy_connection_enabled` (Boolean) Whether lazy connection is enabled on this peer
+- `pq_mlkem_enabled` (Boolean) Whether ML-KEM post-quantum key exchange is enabled in this peer's local settings, before the account's minimum mode is applied
+- `pq_mlkem_strict` (Boolean) Whether ML-KEM post-quantum key exchange is in strict mode in this peer's local settings, before the account's minimum mode is applied
+- `remote_jobs_allowed` (Boolean) Whether the peer has opted into management-requested remote jobs (such as debug bundles)
+- `rosenpass_enabled` (Boolean) Whether Rosenpass is enabled on this peer
+- `rosenpass_permissive` (Boolean) Whether Rosenpass is in permissive mode on this peer
+- `server_ssh_allowed` (Boolean) Whether the peer allows SSH access to its embedded SSH server
+- `server_vnc_allowed` (Boolean) Whether the embedded VNC server is enabled on this peer
+
+
+<a id="nestedatt--network_addresses"></a>
+### Nested Schema for `network_addresses`
+
+Read-Only:
+
+- `mac` (String) MAC address of the interface
+- `net_ip` (String) IP address with prefix length of the interface
 
 ## Import
 

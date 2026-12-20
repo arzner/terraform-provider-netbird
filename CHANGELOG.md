@@ -66,6 +66,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
     proxies of the domain's cluster report; null while none has reported them, and
     `require_subdomain` is always null for a custom domain. The resource reads them by listing the
     domain after creating it, since the answer to the create leaves them out.
+  - `netbird_peer` resource and data source: `disapproval_reason` (why the server reports the
+    peer as requiring approval, null while it is approved), `local_flags` (the settings the
+    peer's agent last reported, such as `block_inbound` or `rosenpass_enabled`; a flag the server
+    does not report is null, as `pq_mlkem_enabled` and `pq_mlkem_strict` before NetBird 0.85) and
+    `network_addresses` (the interfaces the agent last reported, each with `net_ip` and `mac`).
+    They change with what the agent reports, so an update plans them as known after apply.
+    `created_at` and `ephemeral`, which do not change for a peer, are now planned from the state
+    while the `id` stays the same instead of as known after apply. `netbird_peers` returns IDs only
+    and is unchanged.
 
 ### Changed
 

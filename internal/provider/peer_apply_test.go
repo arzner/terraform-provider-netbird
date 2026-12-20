@@ -206,6 +206,7 @@ func Test_Peer_Update_savesPartialUpdate(t *testing.T) {
 			SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
 			InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: types.BoolValue(false),
 			Groups: types.ListNull(types.StringType), ExtraDnsLabels: types.ListNull(types.StringType),
+			LocalFlags: types.ObjectNull(peerLocalFlagsAttrTypes()), NetworkAddresses: types.ListNull(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes}),
 		}
 	}
 	state := tfsdk.State{Schema: sch.Schema}
@@ -370,6 +371,7 @@ func testPeerModel(id, name string, approval types.Bool) PeerModel {
 		SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
 		InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: approval,
 		Groups: types.ListNull(types.StringType), ExtraDnsLabels: types.ListNull(types.StringType),
+		LocalFlags: types.ObjectNull(peerLocalFlagsAttrTypes()), NetworkAddresses: types.ListNull(types.ObjectType{AttrTypes: peerNetworkAddressAttrTypes}),
 	}
 }
 
