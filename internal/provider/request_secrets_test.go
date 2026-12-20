@@ -5,9 +5,11 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -66,11 +68,65 @@ func Test_requestSecretsWithheld(t *testing.T) {
 	}
 }
 
+// Test_requestSecretsEncodings: a message is withheld when it repeats a
+// carried secret in any form the request could carry it in: as written,
+// JSON-escaped with and without HTML escaping, and query- or path-escaped.
+// The status and its classification survive the withholding.
+func Test_requestSecretsEncodings(t *testing.T) {
+	secrets := []string{`a&b<c>d"e\f`, "pässwörd-ünïcode", "tab\there&<>", "plain-secret"}
+	for _, secret := range secrets {
+		for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "bad body " + string(raw), "code": status})
+			}))
+			hc, err := newAPIClient(5*time.Second, 0, connection{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(hc))
+			_, err = client.Groups.Create(withRequestSecrets(context.Background(), secret), api.GroupRequest{Name: secret})
+			srv.Close()
+			detail := apiErrorDetail(err)
+			for _, form := range secretForms(secret) {
+				if strings.Contains(detail, form) {
+					t.Errorf("%q, HTTP %d: the message repeats the secret as %q: %s", secret, status, form, detail)
+				}
+			}
+			if status == http.StatusNotFound && !netbird.IsNotFound(err) {
+				t.Errorf("%q: expected a withheld 404 to stay not found, found %v", secret, err)
+			}
+			if !strings.Contains(detail, fmt.Sprintf("HTTP %d", status)) {
+				t.Errorf("%q: expected the fixed text with the status, found %s", secret, detail)
+			}
+		}
+	}
+}
+
+// secretForms are the forms a test checks a message for, independently of
+// the provider's own list.
+func secretForms(secret string) []string {
+	html, _ := json.Marshal(secret)
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(secret)
+	plain := strings.TrimSuffix(b.String(), "\n")
+	return []string{secret, string(html[1 : len(html)-1]), plain[1 : len(plain)-1], url.QueryEscape(secret), url.PathEscape(secret)}
+}
+
 // Test_resourceSecretsNotEchoed runs the create of every resource that sends
 // a user-supplied secret against a server echoing the request in its error:
 // no diagnostic may repeat the secret.
 func Test_resourceSecretsNotEchoed(t *testing.T) {
-	const secret = "s3cr3t-echoed-value"
+	for _, secret := range []string{"s3cr3t-echoed-value", `a&b<c>d"e\f`, "pässwörd-ünïcode"} {
+		t.Run(secret, func(t *testing.T) { testResourceSecretNotEchoed(t, secret) })
+	}
+}
+
+func testResourceSecretNotEchoed(t *testing.T, secret string) {
 	ctx := context.Background()
 	create := func(t *testing.T, r resource.Resource, planned, configured any) string {
 		t.Helper()
@@ -127,7 +183,7 @@ func Test_resourceSecretsNotEchoed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			text := run(t)
-			if strings.Contains(text, secret) {
+			if slices.ContainsFunc(secretForms(secret), func(form string) bool { return strings.Contains(text, form) }) {
 				t.Errorf("a diagnostic repeats the secret: %s", text)
 			}
 			if !strings.Contains(text, "HTTP 400") {

@@ -14,6 +14,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -510,14 +511,39 @@ func requestSecrets(ctx context.Context) []string {
 // header "/" or "on", would withhold nearly every message of the request.
 const minCarriedSecretLength = 4
 
-// repeatsCarried reports whether s holds a secret the request carried.
+// repeatsCarried reports whether s holds a secret the request carried, in
+// any form the request can carry it in (carriedForms).
 func repeatsCarried(carried []string, s string) bool {
 	for _, secret := range carried {
-		if len(secret) >= minCarriedSecretLength && strings.Contains(s, secret) {
-			return true
+		if len(secret) < minCarriedSecretLength {
+			continue
+		}
+		for _, form := range carriedForms(secret) {
+			if strings.Contains(s, form) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// carriedForms are the forms a request can carry a secret in, which a server
+// echoing the request may repeat: as written, inside a JSON string with and
+// without HTML escaping (& < > as \u0026 \u003c \u003e, as Go's encoder
+// writes the request body), and escaped for a query or a path.
+func carriedForms(secret string) []string {
+	forms := []string{secret, url.QueryEscape(secret), url.PathEscape(secret)}
+	if html, err := json.Marshal(secret); err == nil {
+		forms = append(forms, string(html[1:len(html)-1]))
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(secret) == nil {
+		plain := strings.TrimSuffix(b.String(), "\n")
+		forms = append(forms, plain[1:len(plain)-1])
+	}
+	return forms
 }
 
 // retryWait reports whether the attempt is worth repeating and how long to
