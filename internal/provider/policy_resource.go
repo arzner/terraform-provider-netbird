@@ -766,6 +766,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 		}
 		mapElemType := types.ListType{ElemType: types.StringType}
 		if r.AuthorizedGroups != nil && len(*r.AuthorizedGroups) > 0 {
+			ret.Append(checkNFCKeys("authorized_groups", *r.AuthorizedGroups)...)
 			mapValues := map[string]attr.Value{}
 			priorGroups, _ := prior.Attributes()["authorized_groups"].(types.Map)
 			priorEntries := priorGroups.Elements()
