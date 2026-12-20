@@ -51,7 +51,6 @@ import (
 	"time"
 
 	tfjson "github.com/hashicorp/terraform-json"
-	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
@@ -535,7 +534,7 @@ func TestMain(m *testing.M) {
 // acceptance testing. The factory is called for each Terraform CLI command to
 // create a provider server the CLI connects to.
 var testAccProtoV6ProviderFactories = map[string]func() (tfprotov6.ProviderServer, error){
-	"netbird": providerserver.NewProtocol6WithError(New("test")()),
+	"netbird": func() (tfprotov6.ProviderServer, error) { return NewProtocol6Server(New("test"))(), nil },
 }
 
 // testClient talks to the deployment the suite bootstrapped. It is called from

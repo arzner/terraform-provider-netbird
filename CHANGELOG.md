@@ -172,6 +172,18 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- IDs that are not in Unicode normal form C (NFC) are refused instead of reaching the state
+  altered. Terraform keeps every string in NFC, so a user ID from an identity provider or an
+  integration group ID in another form became another ID, which could refer to no object or to
+  another one. Every state a resource or data source returns is checked once, at the provider's
+  server: an ID attribute (`id`, `user_id`, `auto_groups`, `groups`, `sources`, `peer`, the keys
+  of `authorized_groups`, ...) holding a string that is not NFC fails with "ID not in Unicode
+  normal form C", naming the attribute but not the ID; nothing of the refused result is kept (a
+  refused create leaves the object in NetBird and out of the state, a refused update or refresh
+  leaves the state as it was). The attributes
+  that hold IDs are declared per schema path. Objects a list read skips are not checked. The
+  provider documentation describes the limitation and how to stop managing such an object
+  (`terraform state rm` and a cleanup in NetBird) (#117).
 - `netbird_agent_network_provider`: `models` refuses a repeated `id` at plan time (#200). NetBird
   accepts the list but routes and prices only the first model with an id, so the others had no
   effect, and a repeated id listed in an order the provider does not sort into ended the apply
