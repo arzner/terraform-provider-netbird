@@ -422,7 +422,6 @@ func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
 // that does not report one.
 func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 	mode, none := types.StringValue, types.StringNull()
-	const versionError = "pq_mlkem_mode needs NetBird 0.85 or newer"
 	for name, tc := range map[string]struct {
 		prior, planned, configured types.String
 		live                       string
@@ -448,23 +447,23 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 		"left out, the server stopped reporting the mode": {
 			prior: mode("strict"), planned: mode("strict"), configured: none, live: "", stops: true},
 
-		// A mode the plan changes is written as the plan shows, whatever the
-		// server holds by then.
+		// A mode the plan changes is written as the plan shows, unless the
+		// server holds a third mode by then: writing would discard it.
 		"changed by the plan, changed on the server too": {
-			prior: mode("permissive"), planned: mode("off"), configured: mode("off"), live: "strict", sent: `"off"`},
+			prior: mode("permissive"), planned: mode("off"), configured: mode("off"), live: "strict", stops: true},
 		"changed by the plan, unchanged on the server": {
 			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "permissive", sent: `"strict"`},
 		"changed by the plan, the server holds the planned mode": {
 			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "strict", sent: `"strict"`},
-		// Not a change after the plan: the server cannot take the mode at all.
+		// The server stopped reporting the mode it had when the plan was made.
 		"changed by the plan, the server stopped reporting the mode": {
-			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "", wantErr: versionError},
+			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "", stops: true},
 		"unchanged on the server, mode left out": {
 			prior: mode("permissive"), planned: mode("permissive"), configured: none, live: "permissive", sent: "<absent>"},
 		// A state from before the attribute existed, or read from a server
 		// that did not report the mode, is no baseline.
 		"no mode in the prior state, mode set": {
-			prior: none, planned: mode("strict"), configured: mode("strict"), live: "permissive", sent: `"strict"`},
+			prior: none, planned: mode("strict"), configured: mode("strict"), live: "permissive", stops: true},
 		"no mode in the prior state, mode left out": {
 			prior: none, planned: none, configured: none, live: "strict", sent: "<absent>"},
 	} {

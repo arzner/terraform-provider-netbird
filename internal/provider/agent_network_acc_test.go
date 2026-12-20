@@ -790,8 +790,8 @@ resource "netbird_agent_network_provider" "%[1]s" {
 				}},
 				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
 			},
-			// The retention the plan changes, changed on the server too: the
-			// planned value is written.
+			// The retention the plan changes, changed to a third value on the
+			// server: writing the planned one would discard it.
 			{
 				PreConfig: func() {
 					if err := retention(45); err != nil {
@@ -803,6 +803,22 @@ resource "netbird_agent_network_provider" "%[1]s" {
 					testExpectUpdateInPlace(rNameFull),
 					afterPlan(func() error {
 						return changeSettings(func(r *api.AgentNetworkSettingsRequest) { r.AccessLogRetentionDays = 70 })
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+			},
+			// The server already holds the planned retention: it applies.
+			{
+				PreConfig: func() {
+					if err := retention(70); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: configDays(60),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					afterPlan(func() error {
+						return changeSettings(func(r *api.AgentNetworkSettingsRequest) { r.AccessLogRetentionDays = 60 })
 					}),
 				}},
 				Check: func(*terraform.State) error { return retention(60) },

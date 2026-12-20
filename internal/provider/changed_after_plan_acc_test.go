@@ -21,9 +21,10 @@ import (
 // stops when an attribute the plan keeps changed on the server since the plan
 // (changedAfterPlan). Each case changes one attribute through the
 // configuration (p) and, between the plan and the apply, another one through
-// the API: the apply fails and writes nothing. A change through the API to the
-// attribute the plan changes anyway is no reason to stop: the plan's value is
-// written.
+// the API: the apply fails and writes nothing. The same holds when the server
+// changes the planned attribute itself to a third value: writing the plan's
+// would discard it. Only a server that already holds the planned value is no
+// reason to stop.
 
 // staleSpec describes one resource for staleCase.
 type staleSpec struct {
@@ -31,7 +32,8 @@ type staleSpec struct {
 	// config is the configuration with the changed attribute set to p.
 	config func(p string) string
 	// a, b and third are values of that attribute: the configuration goes
-	// from a to b, and third is set through the API meanwhile.
+	// from a to b, and third, which differs from both, is set through the
+	// API meanwhile; without one (a boolean) that step is left out.
 	a, b, third string
 	// get reads the attribute on the server, set writes it there and
 	// keeps everything else as the server has it.
@@ -65,36 +67,55 @@ func staleCase(t *testing.T, spec staleSpec) {
 			return nil
 		}
 	}
+	steps := []resource.TestStep{
+		{Config: spec.config(spec.a), Check: testRecordID(spec.address, &id)},
+		// Another attribute changed after the plan: nothing is written.
+		{
+			Config: spec.config(spec.b),
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+				testExpectUpdateInPlace(spec.address),
+				afterPlan(func() error { return spec.outside(id) }),
+			}},
+			ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+		},
+	}
+	unwritten := spec.a
+	if spec.third != "" {
+		// The attribute the plan changes, changed to a third value after
+		// the plan: nothing is written either.
+		steps = append(steps, resource.TestStep{
+			PreConfig: func() {
+				if err := onServer(spec.a)(); err != nil {
+					t.Fatalf("the stopped update wrote: %v", err)
+				}
+			},
+			Config: spec.config(spec.b),
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+				testExpectUpdateInPlace(spec.address),
+				afterPlan(func() error { return spec.set(id, spec.third) }),
+			}},
+			ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+		})
+		unwritten = spec.third
+	}
+	// The server already holds the planned value: the update applies.
+	steps = append(steps, resource.TestStep{
+		PreConfig: func() {
+			if err := onServer(unwritten)(); err != nil {
+				t.Fatalf("the stopped update wrote: %v", err)
+			}
+		},
+		Config: spec.config(spec.b),
+		ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+			testExpectUpdateInPlace(spec.address),
+			afterPlan(func() error { return spec.set(id, spec.b) }),
+		}},
+		Check: func(*terraform.State) error { return onServer(spec.b)() },
+	})
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{Config: spec.config(spec.a), Check: testRecordID(spec.address, &id)},
-			// Another attribute changed after the plan: nothing is written.
-			{
-				Config: spec.config(spec.b),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					testExpectUpdateInPlace(spec.address),
-					afterPlan(func() error { return spec.outside(id) }),
-				}},
-				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
-			},
-			// The attribute the plan changes, changed after the plan too:
-			// the planned value is written.
-			{
-				PreConfig: func() {
-					if err := onServer(spec.a)(); err != nil {
-						t.Fatalf("the stopped update wrote: %v", err)
-					}
-				},
-				Config: spec.config(spec.b),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					testExpectUpdateInPlace(spec.address),
-					afterPlan(func() error { return spec.set(id, spec.third) }),
-				}},
-				Check: func(*terraform.State) error { return onServer(spec.b)() },
-			},
-		},
+		Steps:                    steps,
 	})
 }
 
@@ -398,7 +419,7 @@ func Test_ChangedAfterPlan_SetupKey(t *testing.T) {
   auto_groups    = [%q]
 }`, rName, rName, revoked, e2eGroupNotAllID())
 		},
-		a: "false", b: "true", third: "true",
+		a: "false", b: "true",
 		get: func(id string) (string, error) {
 			k, err := testClient().SetupKeys.Get(context.Background(), id)
 			if err != nil {
@@ -930,6 +951,67 @@ func Test_ChangedAfterPlan_NormalizedDescription(t *testing.T) {
 			{Config: config(rName, "cafe\u0301")},
 			{Config: config(rName+"-b", "caf\u00e9")},
 			{Config: config(rName+"-c", "cafe\u0301")},
+		},
+	})
+}
+
+// Test_ChangedAfterPlan_PolicyRuleThirdValue: the plan changes a rule's port,
+// and the server changes it to a third port after the plan. Writing the
+// planned port would discard that change, so the apply stops and the server
+// keeps the third port.
+func Test_ChangedAfterPlan_PolicyRuleThirdValue(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_policy." + rName
+	var id string
+	config := func(port string) string {
+		return testPolicyResourceGroups(rName, rName, "desc", "accept", "tcp", e2eGroupAllID(), e2eGroupNotAllID(), port)
+	}
+	ports := func() ([]string, error) {
+		p, err := testClient().Policies.Get(context.Background(), id)
+		if err != nil || p.Rules[0].Ports == nil {
+			return nil, err
+		}
+		return *p.Rules[0].Ports, nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config("443"), Check: testRecordID(address, &id)},
+			{
+				Config: config("8443"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(func() error {
+						p, err := testClient().Policies.Get(context.Background(), id)
+						if err != nil {
+							return err
+						}
+						r := p.Rules[0]
+						_, err = testClient().Policies.Update(context.Background(), id, api.PolicyCreate{
+							Name: p.Name, Description: p.Description, Enabled: p.Enabled,
+							Rules: []api.PolicyRuleUpdate{{
+								Id: r.Id, Name: r.Name, Description: r.Description, Enabled: r.Enabled,
+								Action: api.PolicyRuleUpdateAction(r.Action), Bidirectional: r.Bidirectional,
+								Protocol: api.PolicyRuleUpdateProtocol(r.Protocol), Ports: &[]string{"9443"},
+								Sources: groupIDs(r.Sources), Destinations: groupIDs(r.Destinations),
+							}},
+						})
+						return err
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`rule\[0\]\.ports`),
+			},
+			{
+				PreConfig: func() {
+					if got, err := ports(); err != nil || len(got) != 1 || got[0] != "9443" {
+						t.Fatalf("expected the server to keep port 9443, found %v (%v)", got, err)
+					}
+				},
+				Config:           config("8443"),
+				ConfigPlanChecks: updatesInPlace(address),
+			},
 		},
 	})
 }

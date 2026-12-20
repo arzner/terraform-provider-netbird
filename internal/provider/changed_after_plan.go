@@ -45,17 +45,15 @@ type changedAfterPlanOptions struct {
 	skip []string
 }
 
-// changedAfterPlan lists the settable leaves the plan keeps whose value on the
-// server differs from the state the plan was made from. It walks each
+// changedAfterPlan lists the settable leaves whose value on the server is
+// neither the one in the state the plan was made from nor the planned one. It walks each
 // settable top-level attribute and block down to its leaves: objects and maps
 // by member, lists of objects by element, matched by the element's id where
 // it has one (policy rules) and by index otherwise; sets, and lists of
-// primitives, are leaves compared as sets. A leaf the plan changes to its
-// configured value is not listed: the plan shows the new value, and that is
-// what the update writes. A planned value that is not the configured one
-// (ignore_changes) counts as kept. An unknown planned value is the server's
-// to decide, a computed-only leaf is not written, and a server that already
-// holds the planned value loses nothing to the write. A null prior value is a
+// primitives, are leaves compared as sets. This holds for leaves the plan
+// keeps and ones it changes alike (isStale). An unknown planned value is the
+// server's to decide, a computed-only leaf is not written, and a server that
+// already holds the planned value loses nothing to the write. A null prior value is a
 // baseline like any other. Strings compare after NFC normalization.
 func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, config tfsdk.Config, live tfsdk.State, opts changedAfterPlanOptions) ([]staleAttribute, diag.Diagnostics) {
 	var diags diag.Diagnostics
@@ -232,16 +230,16 @@ func mapElem(v attr.Value, key string) attr.Value {
 	return nil
 }
 
-// isStale is the rule for one leaf: the plan keeps it (an unknown planned
-// value is the server's, and a planned value other than the configured one
-// counts as kept), and the server holds neither the prior nor the planned
-// value.
+// isStale is the rule for one leaf: the server holds neither the value the
+// plan was made from nor the planned one. That holds for a leaf the plan
+// keeps and for one it changes alike: writing the planned value would discard
+// a change the plan never showed. A server that already holds the planned
+// value loses nothing to the write, and an unknown planned value is the
+// server's to decide. configured is not needed for the rule; it is kept so the
+// callers pass what the plan was made from.
 func isStale(ctx context.Context, before, planned, configured, now attr.Value) bool {
+	_ = configured
 	if planned != nil && planned.IsUnknown() || before != nil && before.IsUnknown() {
-		return false
-	}
-	changedByPlan := !sameValue(ctx, planned, before) && sameValue(ctx, planned, configured)
-	if changedByPlan {
 		return false
 	}
 	return !sameValue(ctx, now, before) && !sameValue(ctx, now, planned)

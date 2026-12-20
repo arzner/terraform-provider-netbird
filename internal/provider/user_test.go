@@ -519,9 +519,11 @@ func Test_staleUserPlan(t *testing.T) {
 		// config is the configuration; unset, the plan's.
 		config *UserModel
 	}{
-		"unchanged everywhere":          {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false, nil},
-		"changed on the server only":    {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
-		"planned change wins":           {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), false, nil},
+		"unchanged everywhere":       {user("user", groups("a")), user("user", groups("a")), user("user", groups("a")), false, nil},
+		"changed on the server only": {user("user", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
+		// The plan changes the role, the server holds a third one by then.
+		"planned change, third value":   {user("auditor", groups("a")), user("user", groups("a")), user("admin", groups("a")), true, nil},
+		"planned change, already held":  {user("auditor", groups("a")), user("user", groups("a")), user("auditor", groups("a")), false, nil},
 		"groups changed on the server":  {user("user", groups("a")), user("user", groups("a")), user("user", groups("a", "b")), true, nil},
 		"groups in another order":       {user("user", groups("a", "b")), user("user", groups("a", "b")), user("user", groups("b", "a")), false, nil},
 		"unknown planned value is left": {user("user", types.ListUnknown(types.StringType)), user("user", groups("a")), user("user", groups("b")), false, nil},

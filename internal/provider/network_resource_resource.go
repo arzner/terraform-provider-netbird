@@ -242,8 +242,17 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		addAPIError(&resp.Diagnostics, "Error reading NetworkResource", err)
 		return
 	}
+	current := resourceGroupIDs(live.Groups)
+	priorGroups := stringSetDefault(ctx, prior.Groups, []string{})
+	// Managed groups that the server holds neither as planned nor as they
+	// were when the plan was made would be overwritten, also when the plan
+	// changes them.
+	if !unmanaged && !data.Groups.IsUnknown() && !sameStrings(priorGroups, current) && !sameStrings(groups, current) {
+		resp.Diagnostics.AddAttributeError(path.Root("groups"), "Network resource groups changed after the plan",
+			"The resource's groups changed outside this resource since the plan. Nothing was changed. Run plan again.")
+		return
+	}
 	if unmanaged || unchanged {
-		current := resourceGroupIDs(live.Groups)
 		if unchanged && !sameStrings(groups, current) {
 			resp.Diagnostics.AddAttributeError(path.Root("groups"), "Network resource groups changed after the plan",
 				"The resource's groups changed outside this resource since the plan. Nothing was changed. Run plan again.")
@@ -270,10 +279,14 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 		{"enabled", data.Enabled, prior.Enabled, now.Enabled},
 	} {
 		changed := !f.live.Equal(f.was)
+		asPlanned := f.live.Equal(f.planned)
 		if f.name == "description" {
 			changed = networkResourceDescription(f.live) != networkResourceDescription(f.was)
+			asPlanned = networkResourceDescription(f.live) == networkResourceDescription(f.planned)
 		}
-		if f.planned.Equal(f.was) && changed {
+		// Also for a value the plan changes: the server holding a third one
+		// would lose it to the write.
+		if !f.planned.IsUnknown() && changed && !asPlanned {
 			resp.Diagnostics.AddAttributeError(path.Root(f.name), "Network resource changed after the plan",
 				"The resource's "+f.name+" changed outside Terraform since the plan. Nothing was changed. Run plan again.")
 		}

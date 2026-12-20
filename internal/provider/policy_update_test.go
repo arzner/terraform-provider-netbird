@@ -259,12 +259,12 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			live: map[string][]string{"g1": {"root"}, "g4": {"admin"}}, wantGets: 1, wantError: "changed after this plan"},
 		"kept, stored rule gone": {stored: root, planned: testAuthorizedGroups(root), liveRuleID: "other",
 			live: root, wantGets: 1, wantError: "changed after this plan"},
-		// A map the plan changes to the configured one is written as
-		// planned, whatever the server holds by then.
+		// A map the plan changes is checked against the server too: one
+		// the server changed to a third map since the plan stops the update.
 		"configured, live unchanged": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
 			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"admin"}}, wantGets: 1, wantSent: root},
 		"configured, live changed since the plan": {stored: map[string][]string{"g1": {"admin"}}, planned: testAuthorizedGroups(root),
-			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"ops"}}, wantGets: 1, wantSent: root},
+			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"ops"}}, wantGets: 1, wantError: "changed after this plan"},
 		// With ignore_changes on the map, the plan holds the stored map (or
 		// unknown, with none stored) while the update gets the configured one.
 		"ignored, unknown": {planned: unknown, config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),

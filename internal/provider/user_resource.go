@@ -779,10 +779,9 @@ func findUser(ctx context.Context, client *netbird.Client, id string) (*api.User
 // staleUserPlan reports an attribute the plan shows unchanged that changed on
 // the server after the plan was made: sending the planned value would revert
 // a change the plan never showed, and keeping the server's would contradict
-// the plan. A new plan shows the change. A planned change counts only when
-// it is the configured value: ignore_changes on part of a list plans a
-// value that keeps an element from the last read, which the server may have
-// changed since.
+// the plan. A new plan shows the change. That holds for an attribute the plan
+// changes too, when the server holds a third value by then; a server that
+// already holds the planned value loses nothing to the write.
 func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) diag.Diagnostics {
 	var d diag.Diagnostics
 	same := func(a, b attr.Value) bool {
@@ -809,8 +808,9 @@ func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) 
 		// The configured value is compared in order: ignore_changes keeps
 		// list elements by index. A server that already holds the planned
 		// value loses nothing to the write.
-		planned := !same(f.plan, f.state) && f.plan.Equal(f.config)
-		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || planned || same(f.state, f.current) || same(f.plan, f.current) {
+		// A value the plan changes is checked too: the server holding a
+		// third value would lose it to the write.
+		if f.plan.IsUnknown() || f.state.IsNull() || f.current.IsNull() || same(f.state, f.current) || same(f.plan, f.current) {
 			continue
 		}
 		d.AddAttributeError(path.Root(f.name), "User changed after the plan",

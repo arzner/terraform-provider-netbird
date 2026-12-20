@@ -742,11 +742,17 @@ data "netbird_account_settings" "test" {
 				ExpectError:      changedAfterPlan,
 			},
 			{Config: config("pq_mlkem_mode = \"strict\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("strict", expiration)},
-			// A mode the plan itself changes is written as the plan shows,
-			// whatever the server holds by then.
+			// A mode the plan itself changes, changed to a third mode on the
+			// server meanwhile: writing the planned one would discard it.
 			{
 				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
 				ConfigPlanChecks: changedOutside("off"),
+				ExpectError:      changedAfterPlan,
+			},
+			// The server already holds the planned mode: it applies.
+			{
+				Config:           config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration),
+				ConfigPlanChecks: changedOutside("permissive"),
 				Check:            checkMode("permissive", expiration),
 			},
 			// Any other setting the plan keeps is guarded the same way: the

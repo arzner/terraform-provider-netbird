@@ -58,9 +58,14 @@ func Test_changedAfterPlan(t *testing.T) {
 		want               []string
 	}{
 		"nothing changed": {},
-		"planned change, server changed too": {
+		// The plan changes a to b, the server holds c by then: writing b
+		// would discard a change the plan never showed.
+		"planned change, server changed to a third value": {
 			plan: func(m *testStaleModel) { m.Name = types.StringValue("b") }, config: func(m *testStaleModel) { m.Name = types.StringValue("b") },
-			live: func(m *testStaleModel) { m.Name = types.StringValue("c") }},
+			live: func(m *testStaleModel) { m.Name = types.StringValue("c") }, want: []string{"name"}},
+		"planned change, server holds the planned value": {
+			plan: func(m *testStaleModel) { m.Name = types.StringValue("b") }, config: func(m *testStaleModel) { m.Name = types.StringValue("b") },
+			live: func(m *testStaleModel) { m.Name = types.StringValue("b") }},
 		"kept, changed on the server": {live: func(m *testStaleModel) { m.Name = types.StringValue("c") }, want: []string{"name"}},
 		"left out, changed on the server": {
 			config: func(m *testStaleModel) { m.Description = types.StringNull() },
@@ -234,6 +239,19 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 				m.Rules = testRules([4]string{"r1", "one", "false", "1"}, [4]string{"r2", "two", "true", "1"})
 			},
 			want: []string{"rules[0].enabled"}},
+		// The plan changes a rule's name, the server renamed it to a third
+		// name meanwhile.
+		"rule changed by the plan, and to a third value on the server": {
+			plan: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"?", "renamed", "true", "1"}, [4]string{"r2", "two", "true", "1"})
+			},
+			config: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"", "renamed", "true", "0"}, [4]string{"", "two", "true", "0"})
+			},
+			live: func(m *testLeafModel) {
+				m.Rules = testRules([4]string{"r1", "elsewhere", "true", "1"}, [4]string{"r2", "two", "true", "1"})
+			},
+			want: []string{"rules[0].name"}},
 		"rules listed in another order by the server": {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r2", "two", "true", "1"}, [4]string{"r1", "one", "true", "1"})
