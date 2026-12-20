@@ -4,13 +4,24 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"regexp"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 func Test_SetupKey_Create(t *testing.T) {
@@ -341,4 +352,270 @@ func testSetupKeyResource(rName, expiry, skType, allowExtraDNS, groups, ephemera
   usage_limit            = %s
 }
 `, rName, rName, expiry, skType, allowExtraDNS, groups, ephemeral, revoked, usageLimit)
+}
+
+// Test_SetupKey_CreateRevoked: NetBird ignores revoked on create, so a key
+// configured as revoked is revoked by an update in the same apply (#192). It
+// used to be created usable while the apply failed with an inconsistent
+// result.
+func Test_SetupKey_CreateRevoked(t *testing.T) {
+	testE2E(t)
+	rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	var keyID string
+	config := fmt.Sprintf(`resource "netbird_setup_key" %[1]q {
+  name           = %[1]q
+  type           = "reusable"
+  expiry_seconds = 86400
+  revoked        = true
+  auto_groups    = [%[2]q]
+}
+`, rName, e2eGroupNotAllID())
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().SetupKeys.Get, &keyID),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &keyID),
+					resource.TestCheckResourceAttr(address, "revoked", "true"),
+					resource.TestCheckResourceAttrSet(address, "key"),
+					func(*terraform.State) error {
+						key, err := testClient().SetupKeys.Get(context.Background(), keyID)
+						if err != nil {
+							return err
+						}
+						if !key.Revoked || key.Valid || len(key.AutoGroups) != 1 || key.AutoGroups[0] != e2eGroupNotAllID() {
+							return fmt.Errorf("the server holds revoked %t, valid %t, auto groups %v", key.Revoked, key.Valid, key.AutoGroups)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				ResourceName:            address,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"key", "expiry_seconds"},
+			},
+		},
+	})
+}
+
+// setupKeyFaultProxy stands between the provider and NetBird. It records the
+// key value of the last create, and per step it can assign a group to the key
+// right after the create, refuse the next update, or apply the next update
+// and lose its answer.
+type setupKeyFaultProxy struct {
+	*httptest.Server
+	mu       sync.Mutex
+	fault    string
+	createID string
+	secret   string
+}
+
+func newSetupKeyFaultProxy(t *testing.T, target string) *setupKeyFaultProxy {
+	t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &setupKeyFaultProxy{}
+	forward := httputil.NewSingleHostReverseProxy(u)
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		fault := p.fault
+		p.mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/setup-keys":
+			rec := httptest.NewRecorder()
+			forward.ServeHTTP(rec, r)
+			var created struct{ Id, Key string }
+			if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &created) == nil {
+				p.mu.Lock()
+				p.createID, p.secret = created.Id, created.Key
+				p.mu.Unlock()
+				if fault == "group" {
+					if _, err := testClient().SetupKeys.Update(r.Context(), created.Id, api.SetupKeyRequest{AutoGroups: []string{e2eGroupNotAllID()}}); err != nil {
+						t.Errorf("assigning a group after the create: %v", err)
+					}
+				}
+			}
+			for k, v := range rec.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/setup-keys/") && (fault == "refuse" || fault == "lose"):
+			p.mu.Lock()
+			p.fault = ""
+			p.mu.Unlock()
+			if fault == "lose" {
+				forward.ServeHTTP(httptest.NewRecorder(), r)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"message":"injected-`+fault+`","code":502}`)
+			return
+		}
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *setupKeyFaultProxy) inject(fault string) func() {
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.fault = fault
+	}
+}
+
+// checkKey compares the state's key with the value the create returned,
+// without printing either.
+func (p *setupKeyFaultProxy) checkKey(address string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.secret == "" || s.RootModule().Resources[address].Primary.Attributes["key"] != p.secret {
+			return fmt.Errorf("%s: the key in the state differs from the one the create returned", address)
+		}
+		return nil
+	}
+}
+
+// checkServer checks the key the create made, as NetBird holds it.
+func checkSetupKeyOnServer(id *string, revoked bool, groups ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		key, err := testClient().SetupKeys.Get(context.Background(), *id)
+		if err != nil {
+			return err
+		}
+		if key.Revoked != revoked || !slices.Equal(key.AutoGroups, groups) && len(key.AutoGroups)+len(groups) > 0 {
+			return fmt.Errorf("the server holds key %s revoked %t with auto groups %v, want revoked %t with %v", *id, key.Revoked, key.AutoGroups, revoked, groups)
+		}
+		return nil
+	}
+}
+
+// Test_SetupKey_CreateRevokedFaults: revoking a key created with
+// revoked = true keeps a group assigned between the create and the revoke,
+// takes a lost update answer for the revocation it was, and when NetBird
+// refuses the revocation records the usable key, fails, and replaces the key
+// in the next apply (#192).
+func Test_SetupKey_CreateRevokedFaults(t *testing.T) {
+	env := testE2E(t)
+	proxy := newSetupKeyFaultProxy(t, env.ManagementURL)
+	rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	config := fmt.Sprintf(`provider "netbird" {
+  management_url = %[1]q
+}
+
+resource "netbird_setup_key" %[2]q {
+  name           = %[2]q
+  type           = "reusable"
+  expiry_seconds = 86400
+  revoked        = true
+}
+`, proxy.URL, rName)
+	run := func(t *testing.T, steps ...resource.TestStep) {
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testEnsureManagementRunning(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			CheckDestroy: func(s *terraform.State) error {
+				return testCheckGone(testClient().SetupKeys.Get, &proxy.createID)(s)
+			},
+			Steps: steps,
+		})
+	}
+	t.Run("group assigned between create and revoke", func(t *testing.T) {
+		run(t, resource.TestStep{
+			PreConfig: proxy.inject("group"),
+			Config:    config,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				proxy.checkKey(address),
+				resource.TestCheckResourceAttr(address, "revoked", "true"),
+				resource.TestCheckResourceAttr(address, "auto_groups.#", "1"),
+				resource.TestCheckResourceAttr(address, "auto_groups.0", e2eGroupNotAllID()),
+				checkSetupKeyOnServer(&proxy.createID, true, e2eGroupNotAllID()),
+			),
+		})
+	})
+	t.Run("update answer lost", func(t *testing.T) {
+		run(t, resource.TestStep{
+			PreConfig: proxy.inject("lose"),
+			Config:    config,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				proxy.checkKey(address),
+				resource.TestCheckResourceAttr(address, "revoked", "true"),
+				checkSetupKeyOnServer(&proxy.createID, true),
+			),
+		})
+	})
+	t.Run("update refused", func(t *testing.T) {
+		var refusedID, refusedKey string
+		run(t,
+			resource.TestStep{
+				PreConfig:   proxy.inject("refuse"),
+				Config:      config,
+				ExpectError: regexp.MustCompile(`(?s)Setup key created but not revoked.*is\s+not\s+revoked`),
+			},
+			resource.TestStep{
+				PreConfig: func() {
+					proxy.mu.Lock()
+					defer proxy.mu.Unlock()
+					refusedID, refusedKey = proxy.createID, proxy.secret
+				},
+				Config: config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					setupKeyRecordedUnrevoked{address: address, id: &refusedID, key: &refusedKey},
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					proxy.checkKey(address),
+					resource.TestCheckResourceAttr(address, "revoked", "true"),
+					checkSetupKeyOnServer(&proxy.createID, true),
+					func(*terraform.State) error {
+						if proxy.createID == refusedID {
+							return fmt.Errorf("the refused key %s was not replaced", refusedID)
+						}
+						return testCheckGone(testClient().SetupKeys.Get, &refusedID)(nil)
+					},
+				),
+			},
+		)
+	})
+}
+
+// setupKeyRecordedUnrevoked checks that the state holds the key whose
+// revocation NetBird refused, with its ID, its key value and revoked = false,
+// and that Terraform plans to replace it.
+type setupKeyRecordedUnrevoked struct {
+	address string
+	id, key *string
+}
+
+func (c setupKeyRecordedUnrevoked) CheckPlan(_ context.Context, req plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
+	for _, rc := range req.Plan.ResourceChanges {
+		if rc.Address != c.address {
+			continue
+		}
+		before, ok := rc.Change.Before.(map[string]any)
+		switch {
+		case !ok:
+			resp.Error = fmt.Errorf("%s is not in the state, planned %v", c.address, rc.Change.Actions)
+		case before["id"] != *c.id || before["revoked"] != false:
+			resp.Error = fmt.Errorf("%s: the state holds ID %v revoked %v, want %s unrevoked", c.address, before["id"], before["revoked"], *c.id)
+		case *c.key == "" || before["key"] != *c.key:
+			resp.Error = fmt.Errorf("%s: the key in the state differs from the one the create returned", c.address)
+		case !rc.Change.Actions.Replace():
+			resp.Error = fmt.Errorf("%s: planned %v rather than a replacement", c.address, rc.Change.Actions)
+		}
+		return
+	}
+	resp.Error = fmt.Errorf("%s is not in the plan", c.address)
 }
