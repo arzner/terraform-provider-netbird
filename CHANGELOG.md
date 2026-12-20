@@ -14,6 +14,15 @@ it is based on.
   against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
   the provider is unchanged.
 
+### Fixed
+
+- `netbird_policy`: a rule with `ports = []` or `port_ranges = []` no longer fails the apply
+  with an inconsistent result. The server stores an empty list as no ports and leaves it out of
+  the response; an empty value now keeps the planned or stored spelling (`[]` or none), as empty
+  descriptions do. Without one, on import and in the data source, it reads as none, so a
+  configuration with `[]` plans one update in place after an import, as one with an empty
+  `description` does (#59).
+
 ## [0.2.0] - 2026-12-19
 
 Based on upstream `4aa1f36` (v0.0.11 plus [#263](https://github.com/netbirdio/terraform-provider-netbird/pull/263)),
