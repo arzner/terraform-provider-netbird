@@ -552,11 +552,11 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
-							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.UniqueValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{

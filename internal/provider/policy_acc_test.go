@@ -2243,7 +2243,7 @@ func Test_Policy_DuplicateGroups(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config:      config([]string{all, all}, []string{notAll}),
-				ExpectError: regexp.MustCompile(`(?s)rule\[0\]\.sources.*duplicate`),
+				ExpectError: regexp.MustCompile(`(?s)Duplicate List Value.*sources +=`),
 			},
 			{
 				Config: config([]string{all}, []string{notAll, notAll}),
@@ -2276,7 +2276,7 @@ func Test_Policy_DuplicateGroups(t *testing.T) {
 				// An update to duplicate sources is refused as well, and
 				// nothing changes on the server.
 				Config:      config([]string{all, all}, []string{notAll, notAll}),
-				ExpectError: regexp.MustCompile(`(?s)rule\[0\]\.sources.*duplicate`),
+				ExpectError: regexp.MustCompile(`(?s)Duplicate List Value.*sources +=`),
 			},
 			{
 				Config:           config([]string{all}, []string{notAll, notAll}),

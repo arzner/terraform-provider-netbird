@@ -796,3 +796,33 @@ func Test_policyAPIToTerraform_emptyPorts(t *testing.T) {
 		}
 	}
 }
+
+// The server answers with each source group once, so duplicate sources are
+// refused at plan time; destinations come back as stored and stay accepted.
+func Test_policyRuleGroupsUnique(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Policy{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	block, ok := sch.Schema.Blocks["rule"].(schema.ListNestedBlock)
+	if !ok {
+		t.Fatal("rule is not a list block")
+	}
+	value := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1"), types.StringValue("g1")})
+	for name, refused := range map[string]bool{"sources": true, "destinations": false} {
+		la, ok := block.NestedObject.Attributes[name].(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s is not a list", name)
+		}
+		found := false
+		for _, v := range la.Validators {
+			var resp validator.ListResponse
+			v.ValidateList(ctx, validator.ListRequest{Path: path.Root(name), ConfigValue: value}, &resp)
+			for _, d := range resp.Diagnostics.Errors() {
+				found = found || strings.Contains(d.Detail(), "duplicate")
+			}
+		}
+		if found != refused {
+			t.Errorf("%s: duplicate refused = %v, expected %v", name, found, refused)
+		}
+	}
+}
