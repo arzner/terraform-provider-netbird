@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -96,7 +97,7 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
 			},
 			"ip": schema.StringAttribute{
-				MarkdownDescription: "Peer IPv4 overlay address, inside the account's `network_range`. Left out, the server-assigned address is kept; set, the peer is moved to this address, which NetBird refuses outside the range, for a reserved address or one another peer has. The move is sent on its own, before the other changes of the same apply. The peer's DNS records and the NetBird network maps of the other peers update to the new address; anything that uses the old address literally, such as a firewall rule, a script or a configuration outside NetBird, does not follow the change. Dotted IPv4 only (such as `100.64.0.10`), in canonical form as the server returns it; an IPv4-mapped IPv6 form such as `::ffff:100.64.0.10` is refused.",
+				MarkdownDescription: "Peer IPv4 overlay address, inside the account's `network_range`. Left out, the server-assigned address is kept; set, the peer is moved to this address, which NetBird refuses outside the range, for a reserved address or one another peer has. The move is sent on its own, before the other changes of the same apply. The peer's DNS records and the NetBird network maps of the other peers update to the new address; anything that uses the old address literally, such as a firewall rule, a script or a configuration outside NetBird, does not follow the change. Dotted IPv4 only (such as `100.64.0.10`), in canonical form as the server returns it; an IPv4-mapped IPv6 form such as `::ffff:100.64.0.10` is refused. A change of the account's network range moves the peer to a new address; a plan that sets an address in the same apply stops with \"Peer changed after the plan\" once the range is applied, and the next plan and apply set the address.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
@@ -106,7 +107,7 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Validators: []validator.String{canonicalAddress{}},
 			},
 			"ipv6": schema.StringAttribute{
-				MarkdownDescription: "Peer IPv6 overlay address, inside the account's `network_range_v6`. Null when the server has not assigned the peer an IPv6 address (an assigned address does not mean the agent uses IPv6; it can disable it locally). Left out, the server-assigned address is kept; set, it is moved to this address. Canonical form only (lower case, shortest form), the way the server returns it.",
+				MarkdownDescription: "Peer IPv6 overlay address, inside the account's `network_range_v6`. Null when the server has not assigned the peer an IPv6 address (an assigned address does not mean the agent uses IPv6; it can disable it locally). Left out, the server-assigned address is kept; set, it is moved to this address. Canonical form only (lower case, shortest form), the way the server returns it. A change of the account's network range moves the peer to a new address; a plan that sets an address in the same apply stops with \"Peer changed after the plan\" once the range is applied, and the next plan and apply set the address.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
@@ -405,7 +406,7 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	retarget := !prior.Id.Equal(data.Id)
 	if !retarget {
 		if changed := peerChangedSincePlan(prior, data, live); len(changed) > 0 {
-			resp.Diagnostics.AddError(changedAfterPlanSummary("peer"), changedAfterPlanText("peer", changed))
+			resp.Diagnostics.AddError(changedAfterPlanSummary("peer"), peerChangedAfterPlanText(changed))
 			return
 		}
 	} else if kept := peerRetargetKeepsPrior(data, config, live); len(kept) > 0 {
@@ -531,6 +532,18 @@ func peerRetargetKeepsPrior(plan, config PeerModel, live *api.Peer) []string {
 	check("inactivity_expiration_enabled", plan.InactivityExpirationEnabled, config.InactivityExpirationEnabled, types.BoolValue(live.InactivityExpirationEnabled))
 	check("approval_required", plan.ApprovalRequired, config.ApprovalRequired, types.BoolValue(live.ApprovalRequired))
 	return kept
+}
+
+// peerChangedAfterPlanText explains a stale peer; when its address moved,
+// NetBird moved it, as a change of the account's network range does, in the
+// same apply or elsewhere.
+func peerChangedAfterPlanText(changed []string) string {
+	text := changedAfterPlanText("peer", changed)
+	if slices.Contains(changed, "- ip") || slices.Contains(changed, "- ipv6") {
+		text += "\n\nNetBird moved the peer's address, for example after a change of the account's network_range or " +
+			"network_range_v6 in this apply or elsewhere. Run plan and apply again to set the configured address."
+	}
+	return text
 }
 
 // peerIPv4Request returns the IPv4 address to send when the plan sets one that

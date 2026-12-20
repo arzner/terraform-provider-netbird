@@ -175,8 +175,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `netbird_route`, `netbird_scim` and `netbird_setup_key`, with one read before the write where
   there was none; `netbird_peer` and `netbird_user` keep their checks under the same rule. A plan
   that changes a peer's name, addresses or flags, or a user's settings, now stops too when the
-  server holds a third value: a peer whose IPv6 address the same apply moves through a new account
-  range needs a second apply. An Agent Network settings update whose gateway was released after
+  server holds a third value: a peer whose address the same apply moves through a new account
+  range needs a second apply, and the error says that NetBird moved the address. Every refusal
+  says that the change can come from another resource in the same apply and to plan and apply
+  again. An Agent Network settings update whose gateway was released after
   the plan asks for a new plan. The NetBird API has no conditional updates, so a change made
   while an apply is writing is still not detected (#74).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`

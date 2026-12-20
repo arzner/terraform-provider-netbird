@@ -520,7 +520,7 @@ resource "netbird_peer" %q {
 			// new range moves the peer to an address the server picks, which
 			// is neither the one the plan was made from nor the planned one,
 			// so the peer's update stops; the range is applied.
-			{Config: withRange(otherRange, fixed), ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`)},
+			{Config: withRange(otherRange, fixed), ExpectError: regexp.MustCompile(`(?s)Peer changed after the plan.*NetBird\s+moved\s+the\s+peer's\s+address`)},
 			// The next plan starts from the moved peer and sets the address.
 			{Config: withRange(otherRange, fixed), Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(rNameFull, "ipv6", fixed), onServer(fixed))},

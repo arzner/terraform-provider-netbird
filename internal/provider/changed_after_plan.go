@@ -367,8 +367,13 @@ func changedAfterPlanDetail(noun string, stale []staleAttribute) string {
 func changedAfterPlanText(noun string, lines []string) string {
 	return "The " + noun + " changed after this plan was made, outside Terraform or on the server as a result of another " +
 		"change in this apply, so applying the plan would overwrite that change or record values it did not plan:\n\n" +
-		strings.Join(lines, "\n") + "\n\nNothing was changed. Run plan again."
+		strings.Join(lines, "\n") + "\n\nNothing was changed. " + changedAfterPlanHint
 }
+
+// changedAfterPlanHint says where such a change can come from and what to do.
+const changedAfterPlanHint = "The change can also come from another resource in the same apply, such as a " +
+	"network range change in netbird_account_settings, which moves peers to new addresses: run plan and apply " +
+	"again, and the new plan starts from the object as it is now."
 
 // guardChangedAfterPlan runs changedAfterPlan for an update, with live the
 // resource's model of the object as its Read maps it from a copy of the prior

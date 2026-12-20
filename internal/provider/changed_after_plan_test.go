@@ -387,3 +387,26 @@ func Test_sameValue_float(t *testing.T) {
 		t.Error("expected 0.00015 and 0.00016 to differ")
 	}
 }
+
+// Test_changedAfterPlanText_hints: every refusal says the change can come from
+// another resource of the same apply and what to do; a peer whose address
+// moved is told that NetBird moved it, as after a network range change.
+func Test_changedAfterPlanText_hints(t *testing.T) {
+	if text := changedAfterPlanText("group", []string{"- name"}); !strings.Contains(text, "another resource in the same apply") ||
+		!strings.Contains(text, "run plan and apply again") {
+		t.Errorf("expected the general hint, found %s", text)
+	}
+	for _, tc := range []struct {
+		lines []string
+		moved bool
+	}{
+		{[]string{"- ipv6"}, true},
+		{[]string{"- name", "- ip"}, true},
+		{[]string{"- name"}, false},
+	} {
+		text := peerChangedAfterPlanText(tc.lines)
+		if got := strings.Contains(text, "NetBird moved the peer's address"); got != tc.moved {
+			t.Errorf("%v: expected the address hint %v, found %s", tc.lines, tc.moved, text)
+		}
+	}
+}
