@@ -65,6 +65,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop when
+  `ignore_changes = [private]` keeps a private service's `private = true` while the new service
+  is public, for example on "Bypass not allowed on a private service" or "Access groups
+  required". On the first plan, against the current service, what only a private service
+  refuses is now a warning when the current service is private too, and a private replacement's
+  create plan refuses it before anything is deleted. A `private = true` the current service
+  does not have, and every problem of a new private service, stay plan errors (#160).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target

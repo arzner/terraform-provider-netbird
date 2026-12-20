@@ -315,7 +315,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Computed:            true,
 			},
 			"private": schema.BoolAttribute{
-				MarkdownDescription: "When true, the service is reachable only over the NetBird tunnel: peers authenticate by their tunnel identity and the server generates an access policy from `access_groups` to the cluster's proxy peers. The proxy then skips the service's other authentication (SSO, password, PIN, header auth), even where `auth` still enables it. CIDR access restrictions still apply, matched against the peer's NetBird address; country restrictions do not. Peers reach it only through a proxy of the cluster that has private access enabled (`NB_PROXY_PRIVATE=true` or `--private`, off by default); the server accepts the setting without one. Requires `mode = \"http\"`, at least one access group, no bearer auth and no target with the `bypass` access action, including one a target keeps from the server while its `access_action` is left out. Left out, a new service is public and an existing one keeps its setting.",
+				MarkdownDescription: "When true, the service is reachable only over the NetBird tunnel: peers authenticate by their tunnel identity and the server generates an access policy from `access_groups` to the cluster's proxy peers. The proxy then skips the service's other authentication (SSO, password, PIN, header auth), even where `auth` still enables it. CIDR access restrictions still apply, matched against the peer's NetBird address; country restrictions do not. Peers reach it only through a proxy of the cluster that has private access enabled (`NB_PROXY_PRIVATE=true` or `--private`, off by default); the server accepts the setting without one. Requires `mode = \"http\"`, at least one access group, no bearer auth and no target with the `bypass` access action, including one a target keeps from the server while its `access_action` is left out. Left out, a new service is public and an existing one keeps its setting. On an existing private service, `private = true` may be kept by `ignore_changes` on the first plan of a `-replace` whose new service is public, so what only a private service refuses is a plan warning there; the replacement's create plan checks its own `private`, and an in-place update stops before sending the update.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
@@ -1934,9 +1934,16 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	// configured one that ignore_changes replaces with it, but a -replace
 	// plans against this service first and creates one with its own mode.
 	var stored types.String
+	var storedPrivate types.Bool
 	if !create {
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("mode"), &stored)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("private"), &storedPrivate)...)
 	}
+	// A private = true the current service has too may be one that
+	// ignore_changes keeps on this plan only, the first plan of a -replace
+	// whose new service is public; its create plan checks the private it
+	// has.
+	keptPrivate := !create && config.Private.Equal(types.BoolValue(true)) && storedPrivate.Equal(types.BoolValue(true))
 	storedMode := !create && (config.Mode.IsNull() || config.Mode.Equal(stored))
 	if !plan.Mode.IsNull() && !plan.Mode.IsUnknown() && normalMode(plan.Mode) != "http" {
 		// Also on a plan without changes, which is where an imported value
@@ -1996,8 +2003,9 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	// a problem only the unknown or kept mode would show passes both plans of
 	// a -replace, whose create then fails after the current service is
 	// deleted. The configured value: a replacement that leaves private out is
-	// public, whatever the current service is.
-	configPrivate := !config.Private.IsUnknown() && config.Private.ValueBool()
+	// public, whatever the current service is, and one that may be kept
+	// says nothing about the new service.
+	configPrivate := !config.Private.IsUnknown() && config.Private.ValueBool() && !keptPrivate
 	if modeKnown == "" && configPrivate {
 		modeKnown = "http"
 	}
@@ -2161,7 +2169,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		// (#77) and is planned anew against an empty state when the service
 		// is replaced, so the values kept from this state say nothing about
 		// the new service.
-		resp.Diagnostics.Append(targetPrivacy...)
+		resp.Diagnostics.Append(privateFromConfigOnly(targetPrivacy, keptPrivate)...)
 		return
 	}
 	// A configuration error stops at ValidateConfig, so this reports only
@@ -2176,6 +2184,7 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		problems = currentModeOnly(problems, privateServiceProblems(types.StringValue(otherMode), plan.AccessGroups, plan.Auth, checkBlank))
 	}
 	problems.Append(targetPrivacy...)
+	problems = privateFromConfigOnly(problems, keptPrivate)
 	// The hint covers errors that come from the service being private, not
 	// the ones that public would leave in place.
 	if config.Private.IsNull() && problems.HasError() {
@@ -2184,6 +2193,34 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 				"public; that is also needed for -replace, which plans against the existing service first.")
 	}
 	resp.Diagnostics.Append(problems...)
+}
+
+// privateFromConfigOnly turns errors that private = true causes into
+// warnings when private may be kept by ignore_changes (kept): a -replace plans
+// against the current service first, and its new service may be public; its
+// create plan checks the private it has, and an in-place update is refused
+// before it writes (Update checks the access groups and the access actions,
+// the server the mode and bearer auth before it stores anything).
+func privateFromConfigOnly(errs diag.Diagnostics, kept bool) diag.Diagnostics {
+	if !kept {
+		return errs
+	}
+	var out diag.Diagnostics
+	for _, d := range errs {
+		if d.Severity() != diag.SeverityError {
+			out.Append(d)
+			continue
+		}
+		detail := d.Detail() + " The service is private through a private = true that the current service has too, which" +
+			" ignore_changes may keep on this plan only. An in-place update stops before changing anything; a replacement" +
+			" checks the new service's own private at its create plan."
+		if wp, ok := d.(diag.DiagnosticWithPath); ok {
+			out.AddAttributeWarning(wp.Path(), d.Summary(), detail)
+		} else {
+			out.AddWarning(d.Summary(), detail)
+		}
+	}
+	return out
 }
 
 // emptyOrNull keeps a prior empty list where the server omits the list: an

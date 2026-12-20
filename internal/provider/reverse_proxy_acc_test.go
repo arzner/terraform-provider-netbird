@@ -3404,6 +3404,117 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_ReplaceTriggeredIgnoredPrivate: a replacement
+// through replace_triggered_by (as -replace) plans against the current
+// service first, with ignore_changes applied, and only then plans the new
+// service. A private service with ignore_changes = [private]:
+//   - replaced by another private service whose target bypasses
+//     authentication, which NetBird refuses: the first plan only warns, since
+//     the kept private = true may not be the new service's, but the create
+//     plan refuses it, so nothing is deleted and the current service stays;
+//   - replaced by a public service with that target: the first plan only
+//     warns, and the public service gets created with the bypass.
+func Test_ReverseProxyService_ReplaceTriggeredIgnoredPrivate(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	groupID := e2eGroupAllID()
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(trigger string, private bool, action string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[2]q
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name          = %[1]q
+  domain        = %[3]q
+  private       = %[4]t
+  access_groups = [%[5]q]
+
+  targets = [{
+    target_id     = %[6]q
+    target_type   = "peer"
+    port          = 8080
+    protocol      = "http"
+    access_action = %[7]q
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes       = [private]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, trigger, domain, private, groupID, peerID, action)
+	}
+	onServer := func(id *string, private bool, action string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), *id)
+			if err != nil {
+				return err
+			}
+			if svc.Private == nil || *svc.Private != private || len(svc.Targets) != 1 ||
+				svc.Targets[0].AccessAction == nil || string(*svc.Targets[0].AccessAction) != action {
+				return fmt.Errorf("expected private %t with one %s target on the server, found private %v targets %+v",
+					private, action, svc.Private, svc.Targets)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("a", true, "inherit"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "private", "true"),
+					onServer(&createdID, true, "inherit"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				Config:      config("b", true, "bypass"),
+				ExpectError: regexp.MustCompile(`Bypass not allowed on a private service`),
+			},
+			{
+				// Nothing was applied: the current service is still there.
+				Config: config("a", true, "inherit"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &firstID),
+					onServer(&firstID, true, "inherit"),
+				),
+			},
+			{
+				// The trigger changes with private, so the service is
+				// replaced by a public one.
+				Config: config("c", false, "bypass"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testIDChanged(rNameFull, &firstID),
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "private", "false"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.access_action", "bypass"),
+					testCheckGone(testClient().ReverseProxyServices.Get, &firstID),
+					onServer(&createdID, false, "bypass"),
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace
