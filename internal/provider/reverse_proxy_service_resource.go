@@ -1758,7 +1758,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	svc, err := r.client.ReverseProxyServices.Create(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), serviceReq)
+	svc, err := r.client.ReverseProxyServices.Create(withReverseProxyRequestSecrets(ctx, serviceReq), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
 		return
@@ -2003,7 +2003,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	svc, err := r.client.ReverseProxyServices.Update(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), data.Id.ValueString(), serviceReq)
+	svc, err := r.client.ReverseProxyServices.Update(withReverseProxyRequestSecrets(ctx, serviceReq), data.Id.ValueString(), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
 		return
@@ -3686,20 +3686,19 @@ func serviceMetaAPIToTerraform(meta api.ServiceMeta) (types.Object, diag.Diagnos
 }
 
 // reverseProxyRequestSecrets are the user-supplied secrets a service request
-// carries: the password, the pin, the header auth values and the targets'
-// custom header values (see withRequestSecrets).
-func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
-	var out []string
+// carries: the auth credentials (password, pin, header auth values) and the
+// targets' custom header values (see withRequestSecrets).
+func reverseProxyRequestSecrets(req api.ServiceRequest) (credentials, values []string) {
 	if a := req.Auth; a != nil {
 		if a.PasswordAuth != nil {
-			out = append(out, a.PasswordAuth.Password)
+			credentials = append(credentials, a.PasswordAuth.Password)
 		}
 		if a.PinAuth != nil {
-			out = append(out, a.PinAuth.Pin)
+			credentials = append(credentials, a.PinAuth.Pin)
 		}
 		if a.HeaderAuths != nil {
 			for _, h := range *a.HeaderAuths {
-				out = append(out, h.Value)
+				credentials = append(credentials, h.Value)
 			}
 		}
 	}
@@ -3707,10 +3706,19 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 		for _, t := range *req.Targets {
 			if t.Options != nil && t.Options.CustomHeaders != nil {
 				for _, v := range *t.Options.CustomHeaders {
-					out = append(out, v)
+					values = append(values, v)
 				}
 			}
 		}
 	}
-	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+	empty := func(s string) bool { return s == "" }
+	return slices.DeleteFunc(credentials, empty), slices.DeleteFunc(values, empty)
+}
+
+// withReverseProxyRequestSecrets marks the secrets a service request
+// carries: its auth secrets as credentials, its custom header values as
+// ordinary secrets.
+func withReverseProxyRequestSecrets(ctx context.Context, req api.ServiceRequest) context.Context {
+	credentials, values := reverseProxyRequestSecrets(req)
+	return withRequestCredentials(withRequestSecrets(ctx, values...), credentials...)
 }

@@ -63,7 +63,29 @@ func Test_requestSecretsWithheld(t *testing.T) {
 	}
 	// Marks add up.
 	ctx = withRequestSecrets(withRequestSecrets(context.Background(), "first-secret"), "second-secret")
-	if got := requestSecrets(ctx); !reflect.DeepEqual(got, []string{"first-secret", "second-secret"}) {
+	if got := requestSecrets(ctx); !reflect.DeepEqual(got, []carriedSecret{{value: "first-secret"}, {value: "second-secret"}}) {
+		t.Errorf("unexpected carried secrets %v", got)
+	}
+}
+
+// Test_requestCredentialsWithheld: an auth credential the request carried,
+// such as a reverse proxy password, pin or header auth value, withholds a
+// message that repeats it whatever its length; the same short value marked
+// as an ordinary secret, such as a custom header, does not.
+func Test_requestCredentialsWithheld(t *testing.T) {
+	client := echoingServer(t)
+	for _, credential := range []string{"7", "47", "471"} {
+		_, err := client.Groups.Create(withRequestCredentials(context.Background(), credential), api.GroupRequest{Name: "pin " + credential})
+		if err == nil || strings.Contains(apiErrorDetail(err), "pin "+credential) || !strings.Contains(apiErrorDetail(err), "HTTP 400") {
+			t.Errorf("credential of %d characters: expected the fixed text with the status, found %v", len(credential), err)
+		}
+		_, err = client.Groups.Create(withRequestSecrets(context.Background(), credential), api.GroupRequest{Name: "pin " + credential})
+		if err == nil || !strings.Contains(apiErrorDetail(err), "pin "+credential) {
+			t.Errorf("ordinary value of %d characters: expected the message, found %v", len(credential), err)
+		}
+	}
+	ctx := withRequestCredentials(withRequestSecrets(context.Background(), "value"), "pw")
+	if got := requestSecrets(ctx); !reflect.DeepEqual(got, []carriedSecret{{value: "value"}, {value: "pw", credential: true}}) {
 		t.Errorf("unexpected carried secrets %v", got)
 	}
 }
@@ -205,13 +227,18 @@ func Test_reverseProxyRequestSecrets(t *testing.T) {
 		},
 		Targets: &[]api.ServiceTarget{{Options: &api.ServiceTargetOptions{CustomHeaders: &headers}}, {}},
 	}
-	got := reverseProxyRequestSecrets(req)
-	slices.Sort(got)
-	want := []string{"123456", "Bearer upstream-token", "header-value", "plain", "the-password"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("expected %v, found %v", want, got)
+	// The auth secrets are credentials, protected at any length; custom
+	// header values are ordinary secrets.
+	credentials, values := reverseProxyRequestSecrets(req)
+	slices.Sort(credentials)
+	slices.Sort(values)
+	if want := []string{"123456", "header-value", "the-password"}; !reflect.DeepEqual(credentials, want) {
+		t.Errorf("credentials: expected %v, found %v", want, credentials)
 	}
-	if got := reverseProxyRequestSecrets(api.ServiceRequest{}); len(got) != 0 {
-		t.Errorf("expected none for a request without auth or targets, found %v", got)
+	if want := []string{"Bearer upstream-token", "plain"}; !reflect.DeepEqual(values, want) {
+		t.Errorf("values: expected %v, found %v", want, values)
+	}
+	if credentials, values := reverseProxyRequestSecrets(api.ServiceRequest{}); len(credentials)+len(values) != 0 {
+		t.Errorf("expected none for a request without auth or targets, found %v %v", credentials, values)
 	}
 }

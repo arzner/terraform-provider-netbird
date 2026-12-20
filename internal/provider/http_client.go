@@ -383,7 +383,7 @@ const maxErrorMessage = 1000
 // sent it, and carried in the error's type: a 403 NetBird denies the request
 // with becomes a netbirdDenial. Only then is the message made printable
 // (printableMessage).
-func (c apiClient) errorBody(status int, body []byte, carried []string) ([]byte, error) {
+func (c apiClient) errorBody(status int, body []byte, carried []carriedSecret) ([]byte, error) {
 	fixed := fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
 	original, ok := netbirdErrorMessage(status, body)
 	if !ok {
@@ -420,7 +420,7 @@ func netbirdErrorMessage(status int, body []byte) (string, bool) {
 // printableMessage is NetBird's message as serverText makes it printable,
 // or fixed when it answers a rejected credential, serverText withholds it, or
 // it repeats a secret the request carried (carried, see withRequestSecrets).
-func (c apiClient) printableMessage(status int, msg, fixed string, carried []string) string {
+func (c apiClient) printableMessage(status int, msg, fixed string, carried []carriedSecret) string {
 	if status == http.StatusUnauthorized || status == http.StatusProxyAuthRequired {
 		return fixed
 	}
@@ -483,42 +483,64 @@ func repeatsSecret(secrets []string, s string) bool {
 
 type requestSecretsKey struct{}
 
+// carriedSecret is a secret a request carries: an auth credential (a
+// password, pin or header auth value), which counts at any length, or an
+// ordinary secret value, such as a custom header, which counts from
+// minCarriedSecretLength on.
+type carriedSecret struct {
+	value      string
+	credential bool
+}
+
 // withRequestSecrets marks the secrets a request made with ctx carries in its
 // body, such as a password or an API key from the configuration, so that an
 // error message repeating one of them is withheld like one repeating the
 // provider's credential. A server that echoes the submitted value back in a
 // 400 would otherwise put it in a diagnostic. Empty values are skipped.
 func withRequestSecrets(ctx context.Context, secrets ...string) context.Context {
+	return withCarried(ctx, false, secrets)
+}
+
+// withRequestCredentials is withRequestSecrets for auth credentials, which
+// withhold a message that repeats them whatever their length: a short
+// password or pin is still the credential.
+func withRequestCredentials(ctx context.Context, credentials ...string) context.Context {
+	return withCarried(ctx, true, credentials)
+}
+
+func withCarried(ctx context.Context, credential bool, secrets []string) context.Context {
 	carried := slices.Clone(requestSecrets(ctx))
 	for _, s := range secrets {
 		if s != "" {
-			carried = append(carried, s)
+			carried = append(carried, carriedSecret{value: s, credential: credential})
 		}
 	}
 	return context.WithValue(ctx, requestSecretsKey{}, carried)
 }
 
-// requestSecrets are the secrets withRequestSecrets marked on ctx.
-func requestSecrets(ctx context.Context) []string {
-	s, _ := ctx.Value(requestSecretsKey{}).([]string)
+// requestSecrets are the secrets withRequestSecrets and
+// withRequestCredentials marked on ctx.
+func requestSecrets(ctx context.Context) []carriedSecret {
+	s, _ := ctx.Value(requestSecretsKey{}).([]carriedSecret)
 	return s
 }
 
-// minCarriedSecretLength is the length from which a value a request carried
-// counts for repeatsCarried. It is lower than minSecretLength, since
-// withholding costs only the text of the one error of the request that sent
-// it, and a reverse proxy pin has 6 digits. A shorter value, such as a custom
-// header "/" or "on", would withhold nearly every message of the request.
+// minCarriedSecretLength is the length from which an ordinary secret value a
+// request carried counts for repeatsCarried. It is lower than
+// minSecretLength, since withholding costs only the text of the one error of
+// the request that sent it. A shorter value, such as a custom header "/" or
+// "on", would withhold nearly every message of the request. Credentials
+// count at any length.
 const minCarriedSecretLength = 4
 
 // repeatsCarried reports whether s holds a secret the request carried, in
 // any form the request can carry it in (carriedForms).
-func repeatsCarried(carried []string, s string) bool {
+func repeatsCarried(carried []carriedSecret, s string) bool {
 	for _, secret := range carried {
-		if len(secret) < minCarriedSecretLength {
+		if !secret.credential && len(secret.value) < minCarriedSecretLength {
 			continue
 		}
-		for _, form := range carriedForms(secret) {
+		for _, form := range carriedForms(secret.value) {
 			if strings.Contains(s, form) {
 				return true
 			}
