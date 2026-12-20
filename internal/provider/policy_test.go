@@ -840,16 +840,17 @@ func Test_missingPolicyIDs(t *testing.T) {
 	}
 	rules := []api.PolicyRuleUpdate{{
 		Sources:      &[]string{"g1", "gone", "gone"},
-		Destinations: &[]string{"g2"},
+		Destinations: &[]string{"g2", "gone-a", "g1", "gone-b"},
 	}}
 	got := &api.Policy{
 		SourcePostureChecks: []string{"pc1"},
-		Rules:               []api.PolicyRule{{Sources: groups("g1"), Destinations: groups("g2")}},
+		Rules:               []api.PolicyRule{{Sources: groups("g1"), Destinations: groups("g2", "g1")}},
 	}
 	diags := missingPolicyIDs(rules, &[]string{"pc1", "pc-gone"}, got)
 	want := map[string]string{
-		`rule[0].sources`:       "gone",
-		`source_posture_checks`: "pc-gone",
+		"rule[0].sources":       "The server has no group with the ID gone and stored the policy without it.",
+		"rule[0].destinations":  "The server has no groups with the IDs gone-a, gone-b and stored the policy without them.",
+		"source_posture_checks": "The server has no posture check with the ID pc-gone and stored the policy without it.",
 	}
 	if len(diags) != len(want) {
 		t.Fatalf("expected %d errors, found %v", len(want), diags)
@@ -859,16 +860,92 @@ func Test_missingPolicyIDs(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected an attribute error, found %v", d)
 		}
-		id, ok := want[wd.Path().String()]
-		if !ok || !strings.Contains(d.Detail(), "ID "+id+" ") {
-			t.Errorf("%s: unexpected detail %q", wd.Path(), d.Detail())
+		w, ok := want[wd.Path().String()]
+		if !ok || !strings.HasPrefix(d.Detail(), w) {
+			t.Errorf("%s: expected a detail starting %q, found %q", wd.Path(), w, d.Detail())
 		}
 	}
 	// Nothing sent, nothing missing; a resource selector sends no groups.
 	if d := missingPolicyIDs([]api.PolicyRuleUpdate{{}}, nil, &api.Policy{Rules: []api.PolicyRule{{}}}); d.HasError() {
 		t.Errorf("expected no error, found %v", d)
 	}
-	if d := missingPolicyIDs(rules, nil, got); len(d) != 1 {
-		t.Errorf("expected one error for the sources, found %v", d)
+	if d := missingPolicyIDs(rules, nil, got); len(d) != 2 {
+		t.Errorf("expected errors for the sources and the destinations, found %v", d)
+	}
+}
+
+// A list the server stored with some planned IDs left out keeps the planned
+// order of the others; any other list maps as sortedStringList does.
+func Test_sortedSubsetList(t *testing.T) {
+	ctx := context.Background()
+	list := func(v ...string) types.List {
+		l, d := types.ListValueFrom(ctx, types.StringType, v)
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return l
+	}
+	for name, tc := range map[string]struct {
+		prior  types.List
+		values []string
+		want   types.List
+	}{
+		"subset keeps the order":   {list("b", "gone", "a"), []string{"b", "a"}, list("b", "a")},
+		"server order ignored":     {list("b", "gone", "a"), []string{"a", "b"}, list("b", "a")},
+		"duplicates counted":       {list("a", "a", "b"), []string{"a", "b"}, list("a", "b")},
+		"same elements":            {list("b", "a"), []string{"a", "b"}, list("b", "a")},
+		"new element sorts":        {list("b", "a"), []string{"c", "b"}, list("b", "c")},
+		"no prior sorts":           {types.ListNull(types.StringType), []string{"b", "a"}, list("a", "b")},
+		"unknown prior sorts":      {types.ListUnknown(types.StringType), []string{"b", "a"}, list("a", "b")},
+		"nil stays null":           {list("a"), nil, types.ListNull(types.StringType)},
+		"all left out stays empty": {list("gone"), []string{}, types.ListValueMust(types.StringType, []attr.Value{})},
+	} {
+		got, d := sortedSubsetList(ctx, tc.prior, tc.values)
+		if d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		if !got.Equal(tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
+		}
+	}
+}
+
+// A list with a null element is refused at plan time and, should one reach
+// the request, is an error instead of a request without the list's elements.
+func Test_policyNullListElements(t *testing.T) {
+	ctx := context.Background()
+	value := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("x"), types.StringNull()})
+	if _, d := stringListPointer(ctx, value, path.Root("source_posture_checks")); !d.HasError() {
+		t.Error("expected a list with a null element to be an error")
+	}
+	if got, d := stringListPointer(ctx, types.ListNull(types.StringType), path.Root("x")); d.HasError() || got != nil {
+		t.Errorf("expected nil for a null list, found %v %v", got, d)
+	}
+	var sch resource.SchemaResponse
+	(&Policy{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	block, ok := sch.Schema.Blocks["rule"].(schema.ListNestedBlock)
+	if !ok {
+		t.Fatal("rule is not a list block")
+	}
+	lists := map[string]schema.Attribute{
+		"source_posture_checks": sch.Schema.Attributes["source_posture_checks"],
+		"ports":                 block.NestedObject.Attributes["ports"],
+	}
+	for name, a := range lists {
+		la, ok := a.(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s is not a list", name)
+		}
+		found := false
+		for _, v := range la.Validators {
+			var resp validator.ListResponse
+			v.ValidateList(ctx, validator.ListRequest{Path: path.Root(name), ConfigValue: value}, &resp)
+			for _, d := range resp.Diagnostics.Errors() {
+				found = found || d.Summary() == "Null List Value"
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected a null element refused", name)
+		}
 	}
 }

@@ -520,7 +520,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
-							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("port_ranges")), listvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(portStringRegex), "Port outside range 0 to 65535"))},
+							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("port_ranges")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(portStringRegex), "Port outside range 0 to 65535"))},
 						},
 						"port_ranges": schema.ListNestedAttribute{
 							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports)",
@@ -634,6 +634,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 		},
 	}
@@ -666,7 +667,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 	data.Name = types.StringValue(policy.Name)
 	data.Description = emptyAsPrior(data.Description, policy.Description)
 	data.Enabled = types.BoolValue(policy.Enabled)
-	data.SourcePostureChecks, diag = sortedStringList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
+	data.SourcePostureChecks, diag = sortedSubsetList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
 	ret.Append(diag...)
 	var rulesList []PolicyRuleModel
 	for i, r := range policy.Rules {
@@ -685,7 +686,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			for _, v := range *r.Sources {
 				sources = append(sources, v.Id)
 			}
-			ruleModel.Sources, diag = sortedStringList(ctx, objectListAttr(prior, "sources"), sources)
+			ruleModel.Sources, diag = sortedSubsetList(ctx, objectListAttr(prior, "sources"), sources)
 			ret.Append(diag...)
 		} else {
 			// The server reports no groups as null. Each side needs groups or a
@@ -701,7 +702,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			for _, v := range *r.Destinations {
 				destinations = append(destinations, v.Id)
 			}
-			ruleModel.Destinations, diag = sortedStringList(ctx, objectListAttr(prior, "destinations"), destinations)
+			ruleModel.Destinations, diag = sortedSubsetList(ctx, objectListAttr(prior, "destinations"), destinations)
 			ret.Append(diag...)
 		} else {
 			ruleModel.Destinations = types.ListNull(types.StringType)
@@ -870,13 +871,25 @@ func policyRulesTerraformToAPI(ctx context.Context, data *PolicyModel) ([]api.Po
 			}
 		}
 		if v, ok := ruleObject.Attributes()["sources"].(types.List); ok && !v.IsNull() && !v.IsUnknown() {
-			rule.Sources = stringListDefaultPointer(ctx, v, nil)
+			var d diag.Diagnostics
+			rule.Sources, d = stringListPointer(ctx, v, path.Root("rule").AtListIndex(i).AtName("sources"))
+			if ret.Append(d...); d.HasError() {
+				return nil, ret
+			}
 		}
 		if v, ok := ruleObject.Attributes()["destinations"].(types.List); ok && !v.IsNull() && !v.IsUnknown() {
-			rule.Destinations = stringListDefaultPointer(ctx, v, nil)
+			var d diag.Diagnostics
+			rule.Destinations, d = stringListPointer(ctx, v, path.Root("rule").AtListIndex(i).AtName("destinations"))
+			if ret.Append(d...); d.HasError() {
+				return nil, ret
+			}
 		}
 		if v, ok := ruleObject.Attributes()["ports"].(types.List); ok && !v.IsNull() && !v.IsUnknown() {
-			rule.Ports = stringListDefaultPointer(ctx, v, nil)
+			var d diag.Diagnostics
+			rule.Ports, d = stringListPointer(ctx, v, path.Root("rule").AtListIndex(i).AtName("ports"))
+			if ret.Append(d...); d.HasError() {
+				return nil, ret
+			}
 		}
 		if v, ok := ruleObject.Attributes()["port_ranges"].(types.List); ok && !v.IsNull() && !v.IsUnknown() {
 			portRanges := []api.RulePortRange{}
@@ -953,6 +966,8 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 
 	rules, d := policyRulesTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
+	postureChecks, d := stringListPointer(ctx, data.SourcePostureChecks, path.Root("source_posture_checks"))
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -961,7 +976,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 		Name:                data.Name.ValueString(),
 		Description:         data.Description.ValueStringPointer(),
 		Enabled:             data.Enabled.ValueBool(),
-		SourcePostureChecks: stringListDefaultPointer(ctx, data.SourcePostureChecks, nil),
+		SourcePostureChecks: postureChecks,
 		Rules:               rules,
 	}
 
@@ -1029,6 +1044,8 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 
 	rules, d := policyRulesTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
+	postureChecks, d := stringListPointer(ctx, data.SourcePostureChecks, path.Root("source_posture_checks"))
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1037,7 +1054,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 		Name:                data.Name.ValueString(),
 		Description:         data.Description.ValueStringPointer(),
 		Enabled:             data.Enabled.ValueBool(),
-		SourcePostureChecks: stringListDefaultPointer(ctx, data.SourcePostureChecks, nil),
+		SourcePostureChecks: postureChecks,
 		Rules:               rules,
 	}
 
@@ -1096,7 +1113,7 @@ func missingPolicyIDs(rules []api.PolicyRuleUpdate, postureChecks *[]string, got
 		}
 		return ids
 	}
-	report := func(at path.Path, kind string, sent *[]string, stored []string) {
+	report := func(at path.Path, summary, kind string, sent *[]string, stored []string) {
 		if sent == nil {
 			return
 		}
@@ -1109,18 +1126,20 @@ func missingPolicyIDs(rules []api.PolicyRuleUpdate, postureChecks *[]string, got
 		if len(missing) == 0 {
 			return
 		}
-		diags.AddAttributeError(at, kind+" not found",
-			fmt.Sprintf("The server has no %s with the ID %s and stored the policy without it. Remove the ID from the configuration or create the object, then apply again.",
-				kind, strings.Join(missing, ", ")))
+		detail := fmt.Sprintf("The server has no %s with the ID %s and stored the policy without it.", kind, missing[0])
+		if len(missing) > 1 {
+			detail = fmt.Sprintf("The server has no %ss with the IDs %s and stored the policy without them.", kind, strings.Join(missing, ", "))
+		}
+		diags.AddAttributeError(at, summary, detail+" Remove the IDs that name no object from the configuration or create the objects, then apply again.")
 	}
-	report(path.Root("source_posture_checks"), "posture check", postureChecks, got.SourcePostureChecks)
+	report(path.Root("source_posture_checks"), "Posture check not found", "posture check", postureChecks, got.SourcePostureChecks)
 	for i, rule := range rules {
 		if i >= len(got.Rules) {
 			break
 		}
 		at := path.Root("rule").AtListIndex(i)
-		report(at.AtName("sources"), "group", rule.Sources, groupIDs(got.Rules[i].Sources))
-		report(at.AtName("destinations"), "group", rule.Destinations, groupIDs(got.Rules[i].Destinations))
+		report(at.AtName("sources"), "Group not found", "group", rule.Sources, groupIDs(got.Rules[i].Sources))
+		report(at.AtName("destinations"), "Group not found", "group", rule.Destinations, groupIDs(got.Rules[i].Destinations))
 	}
 	return diags
 }
