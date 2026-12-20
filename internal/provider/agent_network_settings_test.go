@@ -1,10 +1,17 @@
 package provider
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -246,5 +253,32 @@ func Test_configured(t *testing.T) {
 		if got := configured(c.value); got != c.want {
 			t.Errorf("%s: configured = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// Test_applySettings_gatewayGoneAfterPlan: an update whose gateway the
+// server no longer has (released after the plan) says so and asks for a new
+// plan, instead of the bootstrap advice for a resource being created, and
+// sends nothing.
+func Test_applySettings_gatewayGoneAfterPlan(t *testing.T) {
+	var writes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet {
+			writes++
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+	}))
+	defer srv.Close()
+	r := &AgentNetworkSettings{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t")).AgentNetwork}
+	data := AgentNetworkSettingsModel{Endpoint: types.StringNull(), ProxyAddress: types.StringNull()}
+	var diags diag.Diagnostics
+	r.applySettings(context.Background(), &data, &diags, func(*api.AgentNetworkSettings) bool { return false })
+	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "plan again") || strings.Contains(diags.Errors()[0].Detail(), "exactly one") {
+		t.Fatalf("expected the gateway reported gone after the plan, found %v", diags)
+	}
+	if writes != 0 {
+		t.Errorf("expected nothing sent, found %d writes", writes)
 	}
 }

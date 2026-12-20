@@ -246,6 +246,15 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "Agent Network budget rule", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkBudgetRuleModel) (diag.Diagnostics, error) {
+		rule, err := r.client.GetBudgetRule(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return agentNetworkBudgetRuleAPIToTerraform(ctx, rule, live), nil
+	}) {
+		return
+	}
 	apiReq, d := agentNetworkBudgetRuleRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {

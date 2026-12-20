@@ -309,6 +309,16 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		return
 	}
 
+	if guardFromRead(ctx, "route", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *RouteModel) (diag.Diagnostics, error) {
+		route, err := r.client.Routes.Get(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return routeAPIToTerraform(ctx, route, live), nil
+	}) {
+		return
+	}
+
 	routeReq := api.RouteRequest{
 		AccessControlGroups: stringListDefaultPointer(ctx, data.AccessControlGroups, nil),
 		Description:         data.Description.ValueString(),

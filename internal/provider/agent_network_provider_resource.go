@@ -431,6 +431,18 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	}
 	var state agentNetworkProviderResourceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *agentNetworkProviderResourceModel) (diag.Diagnostics, error) {
+		p, err := r.client.GetProvider(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return agentNetworkProviderAPIToTerraform(ctx, p, &live.AgentNetworkProviderModel), nil
+	}) {
+		return
+	}
 	apiReq, d := agentNetworkProviderTerraformToRequest(ctx, &data.AgentNetworkProviderModel)
 	resp.Diagnostics.Append(d...)
 	// A request without api_key keeps the key NetBird has

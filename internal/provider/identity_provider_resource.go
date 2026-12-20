@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -215,6 +216,16 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 	var state IdentityProviderModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if guardFromRead(ctx, "identity provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *IdentityProviderModel) (diag.Diagnostics, error) {
+		idp, err := r.client.IdentityProviders.Get(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		identityProviderAPIToTerraform(idp, live)
+		return nil, nil
+	}) {
 		return
 	}
 

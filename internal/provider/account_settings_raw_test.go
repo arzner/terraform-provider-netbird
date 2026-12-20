@@ -365,6 +365,8 @@ func pqMlkemPlan(mode types.String) AccountSettingsModel {
 		NetworkTrafficLogsGroups: types.ListNull(types.StringType),
 		PeerExposeGroups:         types.ListNull(types.StringType),
 		JwtAllowGroups:           types.ListNull(types.StringType),
+		Ipv6EnabledGroups:        types.ListNull(types.StringType),
+		DashboardFeatures:        types.ObjectNull(dashboardFeaturesTypes),
 	}
 }
 
@@ -420,7 +422,6 @@ func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
 // that does not report one.
 func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 	mode, none := types.StringValue, types.StringNull()
-	const versionError = "pq_mlkem_mode needs NetBird 0.85 or newer"
 	for name, tc := range map[string]struct {
 		prior, planned, configured types.String
 		live                       string
@@ -446,23 +447,23 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 		"left out, the server stopped reporting the mode": {
 			prior: mode("strict"), planned: mode("strict"), configured: none, live: "", stops: true},
 
-		// A mode the plan changes is written as the plan shows, whatever the
-		// server holds by then.
+		// A mode the plan changes is written as the plan shows, unless the
+		// server holds a third mode by then: writing would discard it.
 		"changed by the plan, changed on the server too": {
-			prior: mode("permissive"), planned: mode("off"), configured: mode("off"), live: "strict", sent: `"off"`},
+			prior: mode("permissive"), planned: mode("off"), configured: mode("off"), live: "strict", stops: true},
 		"changed by the plan, unchanged on the server": {
 			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "permissive", sent: `"strict"`},
 		"changed by the plan, the server holds the planned mode": {
 			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "strict", sent: `"strict"`},
-		// Not a change after the plan: the server cannot take the mode at all.
+		// The server stopped reporting the mode it had when the plan was made.
 		"changed by the plan, the server stopped reporting the mode": {
-			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "", wantErr: versionError},
+			prior: mode("permissive"), planned: mode("strict"), configured: mode("strict"), live: "", stops: true},
 		"unchanged on the server, mode left out": {
 			prior: mode("permissive"), planned: mode("permissive"), configured: none, live: "permissive", sent: "<absent>"},
 		// A state from before the attribute existed, or read from a server
 		// that did not report the mode, is no baseline.
 		"no mode in the prior state, mode set": {
-			prior: none, planned: mode("strict"), configured: mode("strict"), live: "permissive", sent: `"strict"`},
+			prior: none, planned: mode("strict"), configured: mode("strict"), live: "permissive", stops: true},
 		"no mode in the prior state, mode left out": {
 			prior: none, planned: none, configured: none, live: "strict", sent: "<absent>"},
 	} {
@@ -472,8 +473,28 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 				accounts = stubAccountsWithMode(t, tc.live)
 			}
 			srv, put := settingsServer(t, accounts)
-			plan, config := pqMlkemPlan(tc.planned), pqMlkemPlan(tc.configured)
-			base := &settingsBaseline{prior: pqMlkemPlan(tc.prior), planned: plan, config: config}
+			// The plan was made from the stub's account, as a refresh maps it,
+			// with the prior mode; it keeps every setting the configuration
+			// leaves out, and changes peer_login_expiration from 86400 to 3600,
+			// so the update has a change to send whatever the mode does.
+			var stub []api.Account
+			if err := json.Unmarshal([]byte(stubAccountsWithMode(t, "off")), &stub); err != nil {
+				t.Fatal(err)
+			}
+			prior := pqMlkemPlan(tc.prior)
+			if d := accountAPIToTerraform(context.Background(), &stub[0], &prior); d.HasError() {
+				t.Fatal(d)
+			}
+			prior.PqMlkemMode = tc.prior
+			plan, config := prior, pqMlkemPlan(tc.configured)
+			plan.PeerLoginExpiration = types.Int32Value(3600)
+			plan.PqMlkemMode = tc.planned
+			if tc.prior.IsNull() && tc.configured.IsNull() {
+				// UseNonNullStateForUnknown leaves a mode with no prior value
+				// unknown.
+				plan.PqMlkemMode = types.StringUnknown()
+			}
+			base := &settingsBaseline{prior: prior, planned: plan, config: config}
 			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", nullUnconfigured(plan, config), base)
 			if tc.stops || tc.wantErr != "" {
 				var changed *settingsChangedError

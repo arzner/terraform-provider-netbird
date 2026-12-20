@@ -274,18 +274,21 @@ func settingsCreateRequest(data *AgentNetworkSettingsModel) api.AgentNetworkSett
 // An empty endpoint on the read is the server's not-bootstrapped signal. In that
 // state only the create endpoint works — the update refuses with not-found — so
 // the two are not interchangeable.
-func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNetworkSettingsModel, diags *diag.Diagnostics) {
+// applySettings writes the settings. An update passes check, which runs on the
+// settings read for the write, so the comparison with the plan and the write
+// use the same read; it reports whether the update must stop.
+func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNetworkSettingsModel, diags *diag.Diagnostics, check func(*api.AgentNetworkSettings) bool) {
 	current, err := r.client.GetSettings(ctx)
 	switch {
 	case err == nil && current.Endpoint != "":
-		if configured(data.Endpoint) && data.Endpoint.ValueString() != current.Endpoint {
+		if configured(data.Endpoint) && !sameText(data.Endpoint.ValueString(), current.Endpoint) {
 			diags.AddAttributeError(path.Root("endpoint"), "Endpoint is immutable once assigned",
 				fmt.Sprintf("The account's gateway endpoint is %q. Changing it means releasing that endpoint and "+
 					"allocating a new one, which this resource does by replacement; the account's Agent Network "+
 					"providers have to be destroyed first.", current.Endpoint))
 			return
 		}
-		if configured(data.ProxyAddress) && data.ProxyAddress.ValueString() != current.ProxyAddress {
+		if configured(data.ProxyAddress) && !sameText(data.ProxyAddress.ValueString(), current.ProxyAddress) {
 			diags.AddAttributeError(path.Root("proxy_address"), "Proxy address is immutable once assigned",
 				fmt.Sprintf("The account's gateway is served from %q. Changing it means releasing the endpoint and "+
 					"allocating a new one, which this resource does by replacement; the account's Agent Network "+
@@ -293,12 +296,21 @@ func (r *AgentNetworkSettings) applySettings(ctx context.Context, data *AgentNet
 			return
 		}
 
+		if check != nil && check(current) {
+			return
+		}
 		updated, err := r.client.UpdateSettings(ctx, settingsUpdateRequest(data, current))
 		if err != nil {
 			addAPIError(diags, "Error applying Agent Network Settings", err)
 			return
 		}
 		agentNetworkSettingsAPIToTerraform(updated, data)
+
+	case (err == nil || netbird.IsNotFound(err)) && check != nil:
+		// An update planned for a gateway the server no longer has.
+		diags.AddError("Agent Network gateway gone",
+			"The account's Agent Network gateway, which this update was planned for, was released after the plan "+
+				"was made. Nothing was changed. Run plan again: a new plan creates the gateway.")
 
 	case err == nil || netbird.IsNotFound(err):
 		// Not bootstrapped: exactly one of the two addresses picks the shape.
@@ -331,7 +343,7 @@ func (r *AgentNetworkSettings) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	r.applySettings(ctx, &data, &resp.Diagnostics)
+	r.applySettings(ctx, &data, &resp.Diagnostics, nil)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -372,7 +384,15 @@ func (r *AgentNetworkSettings) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	r.applySettings(ctx, &data, &resp.Diagnostics)
+	r.applySettings(ctx, &data, &resp.Diagnostics, func(current *api.AgentNetworkSettings) bool {
+		var live AgentNetworkSettingsModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &live)...)
+		if resp.Diagnostics.HasError() {
+			return true
+		}
+		agentNetworkSettingsAPIToTerraform(current, &live)
+		return guardChangedAfterPlan(ctx, "Agent Network settings", req, &live, &resp.Diagnostics, changedAfterPlanOptions{})
+	})
 	if resp.Diagnostics.HasError() {
 		return
 	}

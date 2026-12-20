@@ -690,9 +690,10 @@ func Test_AgentNetworkSettings_AdoptsExistingValues(t *testing.T) {
 	// The provider depends on the settings, not the other way round: the server
 	// refuses to release a gateway while providers still route through it, so the
 	// gateway has to be created first and destroyed last.
-	config := fmt.Sprintf(`
+	configDays := func(days int) string {
+		return fmt.Sprintf(`
 resource "netbird_agent_network_settings" "%[1]s" {
-	access_log_retention_days = 45
+	access_log_retention_days = %[3]d
 }
 
 resource "netbird_agent_network_provider" "%[1]s" {
@@ -701,7 +702,35 @@ resource "netbird_agent_network_provider" "%[1]s" {
 	upstream_url      = %[2]q
 	api_key           = "sk-acc-test"
 	depends_on        = [netbird_agent_network_settings.%[1]s]
-}`, rName, e2eUpstreamURL())
+}`, rName, e2eUpstreamURL(), days)
+	}
+	config := configDays(45)
+	// changeSettings changes the settings through the API, keeping the rest.
+	changeSettings := func(change func(*api.AgentNetworkSettingsRequest)) error {
+		c := testAgentNetworkClient()
+		cur, err := c.GetSettings(context.Background())
+		if err != nil {
+			return err
+		}
+		req := api.AgentNetworkSettingsRequest{
+			Endpoint: cur.Endpoint, ProxyAddress: cur.ProxyAddress, EnableLogCollection: cur.EnableLogCollection,
+			EnablePromptCollection: cur.EnablePromptCollection, RedactPii: cur.RedactPii,
+			AccessLogRetentionDays: valOr(cur.AccessLogRetentionDays, 0),
+		}
+		change(&req)
+		_, err = c.UpdateSettings(context.Background(), req)
+		return err
+	}
+	retention := func(want int) error {
+		got, err := testAgentNetworkClient().GetSettings(context.Background())
+		if err != nil {
+			return err
+		}
+		if got.AccessLogRetentionDays == nil || *got.AccessLogRetentionDays != want {
+			return fmt.Errorf("access_log_retention_days on the server: expected %d, found %v", want, got.AccessLogRetentionDays)
+		}
+		return nil
+	}
 
 	resource.Test(t, resource.TestCase{
 		PreCheck: func() {
@@ -748,6 +777,51 @@ resource "netbird_agent_network_provider" "%[1]s" {
 						return nil
 					},
 				),
+			},
+			// A setting the configuration leaves out changes on the server
+			// between plan and apply: the apply stops and writes nothing.
+			{
+				Config: configDays(60),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					afterPlan(func() error {
+						return changeSettings(func(r *api.AgentNetworkSettingsRequest) { r.EnablePromptCollection = !r.EnablePromptCollection })
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+			},
+			// The retention the plan changes, changed to a third value on the
+			// server: writing the planned one would discard it.
+			{
+				PreConfig: func() {
+					if err := retention(45); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: configDays(60),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					afterPlan(func() error {
+						return changeSettings(func(r *api.AgentNetworkSettingsRequest) { r.AccessLogRetentionDays = 70 })
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+			},
+			// The server already holds the planned retention: it applies.
+			{
+				PreConfig: func() {
+					if err := retention(70); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: configDays(60),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					afterPlan(func() error {
+						return changeSettings(func(r *api.AgentNetworkSettingsRequest) { r.AccessLogRetentionDays = 60 })
+					}),
+				}},
+				Check: func(*terraform.State) error { return retention(60) },
 			},
 		},
 	})

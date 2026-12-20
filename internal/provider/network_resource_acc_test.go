@@ -78,7 +78,7 @@ func Test_NetworkResource_Create(t *testing.T) {
 					testExpectUpdateInPlace(rNameFull),
 					resourceGetsDisabled{id: &createdID},
 				}},
-				ExpectError: regexp.MustCompile(`changed after the plan`),
+				ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
 			},
 			{
 				// Nothing was written: the old name stays and the resource
@@ -341,7 +341,7 @@ resource "netbird_group" "%[1]s_third" {
 					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("groups"), knownvalue.SetSizeExact(2)),
 					groupGetsResource{group: &thirdID, name: rName + "-third", resource: &createdID},
 				}},
-				ExpectError: regexp.MustCompile(`groups changed after the plan`),
+				ExpectError: regexp.MustCompile(`(?s)changed after the plan.*- groups`),
 			},
 			{
 				// Nothing was written: the old name stays and the new group

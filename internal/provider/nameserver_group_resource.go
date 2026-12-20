@@ -334,6 +334,16 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	if guardFromRead(ctx, "nameserver group", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NameserverGroupModel) (diag.Diagnostics, error) {
+		group, err := r.client.DNS.GetNameserverGroup(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return nameserverGroupAPIToTerraform(ctx, group, live), nil
+	}) {
+		return
+	}
+
 	nameserverGroupReq, d := nameserverGroupTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
