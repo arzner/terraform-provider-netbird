@@ -140,7 +140,19 @@ var testLeafSchema = schema.Schema{Attributes: map[string]schema.Attribute{
 		"enabled": schema.BoolAttribute{Optional: true, Computed: true},
 		"hits":    schema.Int64Attribute{Computed: true},
 	}}},
+	// An object whose only member may be null, as an account's
+	// dashboard_features.
+	"features": schema.SingleNestedAttribute{Optional: true, Computed: true, Attributes: map[string]schema.Attribute{
+		"agent": schema.BoolAttribute{Optional: true, Computed: true},
+	}},
 }}
+
+var testFeaturesType = types.ObjectType{AttrTypes: map[string]attr.Type{"agent": types.BoolType}}
+
+// testFeaturesNullMember is the object features with its member null.
+func testFeaturesNullMember() types.Object {
+	return types.ObjectValueMust(testFeaturesType.AttrTypes, map[string]attr.Value{"agent": types.BoolNull()})
+}
 
 var (
 	testServerType = types.ObjectType{AttrTypes: map[string]attr.Type{"ip": types.StringType, "port": types.Int64Type}}
@@ -154,6 +166,7 @@ type testLeafModel struct {
 	Extra       types.Map    `tfsdk:"extra"`
 	Servers     types.List   `tfsdk:"servers"`
 	Rules       types.List   `tfsdk:"rules"`
+	Features    types.Object `tfsdk:"features"`
 }
 
 func testServers(port int64, ip string) types.List {
@@ -184,6 +197,7 @@ func testLeafBase() testLeafModel {
 		Extra:       types.MapValueMust(types.StringType, map[string]attr.Value{"k": types.StringValue("v")}),
 		Servers:     testServers(53, "1.1.1.1"),
 		Rules:       testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r2", "two", "true", "1"}),
+		Features:    types.ObjectNull(testFeaturesType.AttrTypes),
 	}
 }
 
@@ -381,7 +395,8 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 			}},
 		"rule deleted after the plan": {
 			live: func(m *testLeafModel) { m.Rules = testRules([4]string{"r1", "one", "true", "1"}) },
-			want: []string{"rules[1].enabled", "rules[1].name"}},
+			// The rule is gone: reported as a whole, not member by member.
+			want: []string{"rules[1]"}},
 		"new rule planned": {
 			plan: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "one", "true", "1"}, [4]string{"r2", "two", "true", "1"}, [4]string{"?", "three", "true", "0"})
@@ -393,6 +408,30 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 			live: func(m *testLeafModel) {
 				m.Rules = testRules([4]string{"r1", "one", "true", "9"}, [4]string{"r2", "two", "true", "9"})
 			}},
+		// Presence is a leaf of its own: an object, map or list of objects
+		// that appears or goes away after the plan changed, even when
+		// every member it holds is null or it holds none (#208).
+		"an object that appears with its member null": {
+			live: func(m *testLeafModel) { m.Features = testFeaturesNullMember() },
+			want: []string{"features"}},
+		"an object that goes away, its member null": {
+			prior: func(m *testLeafModel) { m.Features = testFeaturesNullMember() },
+			plan:  func(m *testLeafModel) { m.Features = testFeaturesNullMember() },
+			live:  func(m *testLeafModel) { m.Features = types.ObjectNull(testFeaturesType.AttrTypes) },
+			want:  []string{"features"}},
+		"an object the plan adds, there on the server": {
+			plan: func(m *testLeafModel) { m.Features = testFeaturesNullMember() },
+			live: func(m *testLeafModel) { m.Features = testFeaturesNullMember() }},
+		"a map that appears empty": {
+			prior: func(m *testLeafModel) { m.Extra = types.MapNull(types.StringType) },
+			plan:  func(m *testLeafModel) { m.Extra = types.MapNull(types.StringType) },
+			live:  func(m *testLeafModel) { m.Extra = types.MapValueMust(types.StringType, map[string]attr.Value{}) },
+			want:  []string{"extra"}},
+		"a list of objects that appears empty": {
+			prior: func(m *testLeafModel) { m.Servers = types.ListNull(testServerType) },
+			plan:  func(m *testLeafModel) { m.Servers = types.ListNull(testServerType) },
+			live:  func(m *testLeafModel) { m.Servers = types.ListValueMust(testServerType, []attr.Value{}) },
+			want:  []string{"servers"}},
 		"null prior is a baseline": {
 			prior:  func(m *testLeafModel) { m.Groups = types.ListNull(types.StringType) },
 			plan:   func(m *testLeafModel) { m.Groups = types.ListNull(types.StringType) },
