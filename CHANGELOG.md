@@ -14,6 +14,12 @@ Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,
 (#2, #5), and [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) is ported
 below without its NetBird bump, since the fork is on v0.85 (#124).
 
+### Changed
+
+- Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
+  against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
+  the provider is unchanged.
+
 ### Fixed
 
 - `netbird_account_settings` resource and data source: reading an account when the Management API
