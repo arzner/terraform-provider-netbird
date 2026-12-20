@@ -667,8 +667,15 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 	data.Name = types.StringValue(policy.Name)
 	data.Description = emptyAsPrior(data.Description, policy.Description)
 	data.Enabled = types.BoolValue(policy.Enabled)
-	data.SourcePostureChecks, diag = sortedSubsetList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
-	ret.Append(diag...)
+	// An update that only changes the list from none to [] is one the server
+	// finds equal to the stored policy and does not write (Policy.Equal, v0.85.2),
+	// so it keeps reporting null: a planned or stored [] stays.
+	if policy.SourcePostureChecks == nil {
+		data.SourcePostureChecks = emptyListAsPrior(data.SourcePostureChecks, types.StringType)
+	} else {
+		data.SourcePostureChecks, diag = sortedSubsetList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
+		ret.Append(diag...)
+	}
 	var rulesList []PolicyRuleModel
 	for i, r := range policy.Rules {
 		prior := listElementObject(data.Rules, i)
