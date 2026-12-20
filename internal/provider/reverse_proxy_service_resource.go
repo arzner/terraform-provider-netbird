@@ -36,6 +36,7 @@ import (
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // NewReverseProxyService creates a new reverse proxy service resource.
@@ -1875,16 +1876,19 @@ const maxSharedEndpoint = 6
 // pairTargets decides which live target belongs to which prior and planned
 // one; the guard then compares every leaf of each pair.
 //   - A target is identified by its endpoint (target, type, protocol, port,
-//     path), as the resource pairs its targets with the server's. A unique
-//     endpoint pairs directly.
+//     path), as the resource pairs its targets with the server's; the target
+//     ID in NFC, so that a live one in another Unicode form pairs, and its
+//     bytes then differ at the leaf. A unique endpoint pairs directly.
 //   - Targets that share an endpoint pair prior with planned in their order,
 //     and the live members with those pairs in an order where every leaf of
-//     every pair passes the guard's rule, tried exhaustively up to
+//     every pair passes the guard's rule and the target that serves the path
+//     stays the prior or the planned one, tried exhaustively up to
 //     maxSharedEndpoint members.
-//   - A target the plan removes is compared with its prior value: the
-//     removal would discard a change made on it. Its action is the path's
-//     when a planned target there leaves its own out, as NetBird then keeps
-//     it (preserveTargetAccessActions).
+//   - A target the plan removes is compared with its prior value while it is
+//     still there: the removal would discard a change made on it. One already
+//     gone is the plan's own result. Its action is the path's when the first
+//     planned target on the path leaves its own out, as NetBird then hands
+//     it over (preserveTargetAccessActions).
 //   - For each path, the target that serves it (the last enabled one,
 //     swapsServing) must be the prior or the planned one: an order on one
 //     path matters, also among targets that share an endpoint.
@@ -1903,7 +1907,7 @@ func pairTargets(_ context.Context, before, planned, now attr.Value, fits func(b
 			if v == nil || v.IsUnknown() {
 				return "", false
 			}
-			parts = append(parts, v.String())
+			parts = append(parts, norm.NFC.String(v.String()))
 		}
 		return strings.Join(parts, "\x00"), true
 	}
@@ -1929,78 +1933,38 @@ func pairTargets(_ context.Context, before, planned, now attr.Value, fits func(b
 		}
 		return pairs, nil
 	}
-	var stale []string
-	var pairs []elementPair
+	type slot struct {
+		id              string
+		before, planned attr.Value
+		bi, pi          int
+		removed         bool
+	}
+	type group struct {
+		slots []slot
+		ns    []int
+	}
+	var all []group
 	priorSlot, plannedSlot, liveSlot := map[int]string{}, map[int]string{}, map[int]string{}
 	for _, k := range unionKeys(gb, gp, gn) {
 		bs, ps, ns := gb[k], gp[k], gn[k]
-		type slot struct {
-			before, planned attr.Value
-			bi, pi          int
-		}
 		var slots []slot
-		for j := range max(len(bs), len(ps)) {
-			s := slot{bi: -1, pi: -1}
+		for j := range max(len(bs), len(ps), len(ns)) {
+			s := slot{id: fmt.Sprintf("%s#%d", k, j), bi: -1, pi: -1}
 			if j < len(bs) {
 				s.before, s.bi = b[bs[j]], bs[j]
+				priorSlot[s.bi] = s.id
 			}
 			if j < len(ps) {
 				s.planned, s.pi = pl[ps[j]], ps[j]
+				plannedSlot[s.pi] = s.id
 			} else if s.before != nil {
-				s.planned = removedTarget(s.before, pl)
+				s.planned, s.removed = removedTarget(s.before, pl), true
 			}
-			slots = append(slots, s)
+			slots = append(slots, s) // past both: live only, added outside
 		}
-		for len(slots) < len(ns) {
-			slots = append(slots, slot{bi: -1, pi: -1}) // live only: added outside
-		}
-		live := func(j int) attr.Value {
-			if j < len(ns) {
-				return n[ns[j]]
-			}
-			return nil
-		}
-		order := make([]int, len(slots)) // order[slot] is the live member's place in ns
-		for j := range order {
-			order[j] = j
-		}
-		if len(slots) > 1 {
-			if len(slots) > maxSharedEndpoint {
-				stale = append(stale, "targets (targets that share an endpoint)")
-				continue
-			}
-			found := false
-			permute(order, func(o []int) bool {
-				for j, s := range slots {
-					if !fits(s.before, s.planned, live(o[j])) {
-						return false
-					}
-				}
-				copy(order, o)
-				found = true
-				return true
-			})
-			if !found {
-				stale = append(stale, "targets (targets that share an endpoint)")
-				continue
-			}
-		}
-		for j, s := range slots {
-			id := fmt.Sprintf("%s#%d", k, j)
-			index := -1
-			if s.bi >= 0 {
-				priorSlot[s.bi], index = id, s.bi
-			}
-			if o := order[j]; o < len(ns) {
-				liveSlot[ns[o]], index = id, ns[o]
-			}
-			if s.pi >= 0 {
-				plannedSlot[s.pi], index = id, s.pi
-			}
-			pairs = append(pairs, elementPair{index: index, before: s.before, planned: s.planned, now: live(order[j])})
-		}
+		all = append(all, group{slots: slots, ns: ns})
 	}
-	// The target that serves each path.
+	// The target that serves each path, by its slot.
 	serving := func(es []attr.Value, slots map[int]string) (map[string]string, bool) {
 		out := map[string]string{}
 		for i, e := range es {
@@ -2016,8 +1980,85 @@ func pairTargets(_ context.Context, before, planned, now attr.Value, fits func(b
 		return out, true
 	}
 	sb, _ := serving(b, priorSlot)
+	sp, okSP := serving(pl, plannedSlot)
+	// The live target that serves each path, by its index.
+	lastLive := map[string]int{}
+	for i, e := range n {
+		enabled, _ := member(e, "enabled").(types.Bool)
+		p, _ := member(e, "path").(types.String)
+		if enabled.ValueBool() && !p.IsUnknown() {
+			lastLive[routePath(p)] = i
+		}
+	}
+	liveServing := map[int]string{}
+	for loc, i := range lastLive {
+		liveServing[i] = loc
+	}
+	// plannedFor is what a slot is compared with: a removed target already
+	// gone from the server is the plan's own result.
+	plannedFor := func(s slot, live attr.Value) attr.Value {
+		if s.removed && live == nil {
+			return nil
+		}
+		return s.planned
+	}
+	var stale []string
+	var pairs []elementPair
+	for _, g := range all {
+		live := func(j int) attr.Value {
+			if j < len(g.ns) {
+				return n[g.ns[j]]
+			}
+			return nil
+		}
+		order := make([]int, len(g.slots)) // order[slot] is the live member's place in ns
+		for j := range order {
+			order[j] = j
+		}
+		if len(g.slots) > 1 {
+			if len(g.slots) > maxSharedEndpoint {
+				stale = append(stale, "targets (targets that share an endpoint)")
+				continue
+			}
+			found := false
+			permute(order, func(o []int) bool {
+				for j, s := range g.slots {
+					if !fits(s.before, plannedFor(s, live(o[j])), live(o[j])) {
+						return false
+					}
+					// The live member that serves its path keeps the prior
+					// or the planned serving target there.
+					if o[j] < len(g.ns) && okSP {
+						if loc, ok := liveServing[g.ns[o[j]]]; ok && s.id != sb[loc] && s.id != sp[loc] {
+							return false
+						}
+					}
+				}
+				copy(order, o)
+				found = true
+				return true
+			})
+			if !found {
+				stale = append(stale, "targets (targets that share an endpoint)")
+				continue
+			}
+		}
+		for j, s := range g.slots {
+			index := -1
+			if s.bi >= 0 {
+				index = s.bi
+			}
+			if o := order[j]; o < len(g.ns) {
+				liveSlot[g.ns[o]], index = s.id, g.ns[o]
+			}
+			if s.pi >= 0 {
+				index = s.pi
+			}
+			pairs = append(pairs, elementPair{index: index, before: s.before, planned: plannedFor(s, live(order[j])), now: live(order[j])})
+		}
+	}
 	sn, _ := serving(n, liveSlot)
-	if sp, ok := serving(pl, plannedSlot); ok {
+	if okSP {
 		for _, loc := range unionKeys(sb, sp, sn) {
 			if sn[loc] != sb[loc] && sn[loc] != sp[loc] {
 				stale = append(stale, "targets (which target serves a path)")
@@ -2030,9 +2071,11 @@ func pairTargets(_ context.Context, before, planned, now attr.Value, fits func(b
 }
 
 // removedTarget is what a target the plan removes is compared with: its
-// prior value, with its action not known when a planned target on its path
-// leaves its own action out, as NetBird then takes it over
-// (preserveTargetAccessActions).
+// prior value, with its action not known when the first planned target on
+// its path leaves its own action out, as NetBird then hands the path's
+// action to that one (preserveTargetAccessActions). A planned target before
+// it whose path is not known yet may be that first one, so nothing is
+// exempted then.
 func removedTarget(prior attr.Value, planned []attr.Value) attr.Value {
 	o, ok := prior.(types.Object)
 	if !ok || o.IsNull() {
@@ -2041,12 +2084,18 @@ func removedTarget(prior attr.Value, planned []attr.Value) attr.Value {
 	p, _ := member(prior, "path").(types.String)
 	for _, e := range planned {
 		pp, _ := member(e, "path").(types.String)
-		a, _ := member(e, "access_action").(types.String)
-		if !pp.IsUnknown() && targetLocation(pp) == targetLocation(p) && a.IsUnknown() {
+		if pp.IsUnknown() {
+			return prior
+		}
+		if targetLocation(pp) != targetLocation(p) {
+			continue
+		}
+		if a, _ := member(e, "access_action").(types.String); a.IsUnknown() {
 			attrs := o.Attributes()
 			attrs["access_action"] = types.StringUnknown()
 			return types.ObjectValueMust(o.AttributeTypes(context.Background()), attrs)
 		}
+		return prior
 	}
 	return prior
 }

@@ -18,7 +18,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
 // The NetBird API has no conditional updates, so an update that writes the
@@ -41,9 +40,6 @@ type staleAttribute struct {
 
 // changedAfterPlanOptions adjusts the comparison for a resource.
 type changedAfterPlanOptions struct {
-	// typeName is the resource's type name, which idAttributes keys its IDs
-	// by: they are compared on their bytes (rawIDChanges).
-	typeName string
 	// skip names top-level attributes the resource leaves out of the
 	// comparison.
 	skip []string
@@ -79,8 +75,14 @@ type changedAfterPlanOptions struct {
 // server's to decide, a computed-only leaf is not written, and a server that
 // already holds the planned value loses nothing to the write. A null prior value is a
 // baseline like any other. Strings compare after NFC normalization.
-func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, config tfsdk.Config, live tfsdk.State, opts changedAfterPlanOptions) ([]staleAttribute, diag.Diagnostics) {
+func changedAfterPlan(ctx context.Context, typeName string, prior tfsdk.State, plan tfsdk.Plan, config tfsdk.Config, live tfsdk.State, opts changedAfterPlanOptions) ([]staleAttribute, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	if typeName == "" {
+		// IDs are compared by the type's declarations in idAttributes;
+		// without one they would compare in NFC.
+		addAPIError(&diags, "Cannot compare with the plan", providerError("the changed-after-plan guard was called without a resource type"))
+		return nil, diags
+	}
 	var names []string
 	for name, a := range prior.Schema.GetAttributes() {
 		// A write-only attribute is null in every plan and state, so the
@@ -105,17 +107,13 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 		if diags.HasError() {
 			return nil, diags
 		}
-		// An ID in another Unicode form names another object for NetBird,
-		// so IDs are compared on their bytes before anything is normalized.
-		for _, stale := range rawIDChanges(ctx, opts.typeName, name, before, planned, now) {
-			w.stale = append(w.stale, staleAttribute{path: stale})
-		}
-		// Everything below compares canonical values only.
+		// Everything below compares canonical values only. IDs keep their
+		// bytes there, so each is compared at the leaf the walk matched.
 		var ambiguous []string
-		before, ambiguous = canonical(ctx, p, before, ambiguous)
-		planned, ambiguous = canonical(ctx, p, planned, ambiguous)
-		configured, ambiguous = canonical(ctx, p, configured, ambiguous)
-		now, ambiguous = canonical(ctx, p, now, ambiguous)
+		before, ambiguous = canonical(ctx, typeName, p, before, ambiguous)
+		planned, ambiguous = canonical(ctx, typeName, p, planned, ambiguous)
+		configured, ambiguous = canonical(ctx, typeName, p, configured, ambiguous)
+		now, ambiguous = canonical(ctx, typeName, p, now, ambiguous)
 		if len(ambiguous) > 0 {
 			slices.Sort(ambiguous)
 			diags.AddError("Cannot compare with the plan",
@@ -338,18 +336,24 @@ func (w *leafWalker) mapChanged(before, planned, now attr.Value) bool {
 // lists, sets and maps and as a map key, in NFC. Two entries that the
 // normalization would merge (two map keys, two set elements, two list
 // elements with ids in different forms) are reported in ambiguous by path
-// and kept apart.
-func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []string) (attr.Value, []string) {
+// and kept apart. An ID the type declares in idAttributes keeps its bytes:
+// NetBird keeps IDs as they come, so one in another Unicode form names
+// another object, and the walk compares it as such at its leaf.
+func canonical(ctx context.Context, typeName string, p path.Path, v attr.Value, ambiguous []string) (attr.Value, []string) {
 	if v == nil || v.IsNull() || v.IsUnknown() {
 		return v, ambiguous
 	}
+	declared := idDeclarationAt(typeName, p)
 	switch tv := v.(type) {
 	case types.String:
+		if declared == idValues {
+			return tv, ambiguous
+		}
 		return types.StringValue(norm.NFC.String(tv.ValueString())), ambiguous
 	case types.Object:
 		attrs := map[string]attr.Value{}
 		for name, a := range tv.Attributes() {
-			attrs[name], ambiguous = canonical(ctx, p.AtName(name), a, ambiguous)
+			attrs[name], ambiguous = canonical(ctx, typeName, p.AtName(name), a, ambiguous)
 		}
 		obj, d := types.ObjectValue(tv.AttributeTypes(ctx), attrs)
 		if d.HasError() {
@@ -360,7 +364,7 @@ func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []strin
 		elems := make([]attr.Value, 0, len(tv.Elements()))
 		ids := map[string]string{}
 		for _, e := range tv.Elements() {
-			if id, ok := member(e, "id").(types.String); ok && !id.IsNull() && !id.IsUnknown() {
+			if id, ok := member(e, "id").(types.String); ok && !id.IsNull() && !id.IsUnknown() && idDeclarationAt(typeName, p.AtName("id")) != idValues {
 				c := norm.NFC.String(id.ValueString())
 				if raw, seen := ids[c]; seen && raw != id.ValueString() {
 					ambiguous = append(ambiguous, p.String())
@@ -368,7 +372,7 @@ func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []strin
 				ids[c] = id.ValueString()
 			}
 			var ce attr.Value
-			ce, ambiguous = canonical(ctx, p, e, ambiguous)
+			ce, ambiguous = canonical(ctx, typeName, p, e, ambiguous)
 			elems = append(elems, ce)
 		}
 		l, d := types.ListValue(tv.ElementType(ctx), elems)
@@ -380,7 +384,7 @@ func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []strin
 		elems := make([]attr.Value, 0, len(tv.Elements()))
 		for _, e := range tv.Elements() {
 			var ce attr.Value
-			ce, ambiguous = canonical(ctx, p, e, ambiguous)
+			ce, ambiguous = canonical(ctx, typeName, p, e, ambiguous)
 			for _, prev := range elems {
 				if prev.Equal(ce) {
 					ambiguous = append(ambiguous, p.String())
@@ -397,10 +401,13 @@ func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []strin
 		elems := map[string]attr.Value{}
 		for k, e := range tv.Elements() {
 			c := norm.NFC.String(k)
+			if declared == idKeys {
+				c = k
+			}
 			if _, seen := elems[c]; seen {
 				ambiguous = append(ambiguous, p.String())
 			}
-			elems[c], ambiguous = canonical(ctx, p, e, ambiguous)
+			elems[c], ambiguous = canonical(ctx, typeName, p, e, ambiguous)
 		}
 		m, d := types.MapValue(tv.ElementType(ctx), elems)
 		if d.HasError() {
@@ -568,13 +575,12 @@ const changedAfterPlanHint = "The change can also come from another resource in 
 // state, and adds the error; noun names the object ("group", "DNS record").
 // It reports whether the update must stop.
 func guardChangedAfterPlan(ctx context.Context, typeName, noun string, req resource.UpdateRequest, live any, diags *diag.Diagnostics, opts changedAfterPlanOptions) bool {
-	opts.typeName = typeName
 	liveState := tfsdk.State{Schema: req.State.Schema, Raw: req.State.Raw.Copy()}
 	if d := liveState.Set(ctx, live); d.HasError() {
 		diags.Append(d...)
 		return true
 	}
-	stale, d := changedAfterPlan(ctx, req.State, req.Plan, req.Config, liveState, opts)
+	stale, d := changedAfterPlan(ctx, typeName, req.State, req.Plan, req.Config, liveState, opts)
 	diags.Append(d...)
 	if d.HasError() {
 		return true
@@ -647,73 +653,15 @@ type elementPair struct {
 	before, planned, now attr.Value
 }
 
-// rawIDChanges lists the IDs of a top-level attribute, by their declaration
-// in idAttributes, whose live bytes are neither the prior nor the planned
-// ones while they read the same in NFC: the comparison after normalization
-// would take them for the same, though NetBird keeps IDs as they come and
-// one in another form names another object. IDs compare as a multiset per
-// declared attribute; one the plan leaves unknown is the server's.
-func rawIDChanges(ctx context.Context, typeName, name string, before, planned, now attr.Value) []string {
-	if typeName == "" {
-		return nil
-	}
-	collect := func(v attr.Value) (map[string][]string, map[string]bool) {
-		ids, unknown := map[string][]string{}, map[string]bool{}
-		if v == nil {
-			return ids, unknown
-		}
-		tv, err := v.ToTerraformValue(ctx)
-		if err != nil {
-			return ids, unknown
-		}
-		_ = tftypes.Walk(tv, func(rel *tftypes.AttributePath, x tftypes.Value) (bool, error) {
-			steps := append([]tftypes.AttributePathStep{tftypes.AttributeName(name)}, rel.Steps()...)
-			last := -1
-			for i, step := range steps {
-				if _, ok := step.(tftypes.AttributeName); ok {
-					last = i
-				}
-			}
-			key := strings.TrimPrefix(schemaPath(typeName, steps[:last+1]), typeName+".")
-			if _, declared := idAttributes[typeName+"."+key]; declared && !x.IsKnown() {
-				unknown[key] = true
-				return true, nil
-			}
-			if id, _, ok := idAt(typeName, tftypes.NewAttributePathWithSteps(steps), x); ok {
-				ids[key] = append(ids[key], id)
-			}
-			return true, nil
-		})
-		return ids, unknown
-	}
-	b, _ := collect(before)
-	p, unknown := collect(planned)
-	n, _ := collect(now)
-	same := func(a, b []string, f func(string) string) bool {
-		x, y := make([]string, len(a)), make([]string, len(b))
-		for i, s := range a {
-			x[i] = f(s)
-		}
-		for i, s := range b {
-			y[i] = f(s)
-		}
-		slices.Sort(x)
-		slices.Sort(y)
-		return slices.Equal(x, y)
-	}
-	raw := func(s string) string { return s }
-	var stale []string
-	for _, key := range unionKeys(b, p, n) {
-		if unknown[key] {
-			continue
-		}
-		if same(n[key], b[key], raw) || same(n[key], p[key], raw) {
-			continue
-		}
-		// A change in NFC too is the walk's to report.
-		if same(n[key], b[key], norm.NFC.String) || same(n[key], p[key], norm.NFC.String) {
-			stale = append(stale, key)
+// idDeclarationAt is how idAttributes declares the attribute at p for the
+// resource type typeName: by its attribute names, without list indices or
+// map keys.
+func idDeclarationAt(typeName string, p path.Path) idDeclaration {
+	parts := []string{typeName}
+	for _, step := range p.Steps() {
+		if name, ok := step.(path.PathStepAttributeName); ok {
+			parts = append(parts, string(name))
 		}
 	}
-	return stale
+	return idAttributes[strings.Join(parts, ".")]
 }

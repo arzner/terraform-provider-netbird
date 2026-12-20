@@ -297,6 +297,51 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"},
 				liveTarget{id: "peer1", path: "/dup", timeout: "5m0s", disabled: true}),
 		},
+		// Round 4. NetBird hands a path's old action to the first planned
+		// target on the path, and only when that one leaves its own out
+		// (preserveTargetAccessActions): here B sets inherit and takes
+		// the path, so C's omission keeps nothing, and A's block is lost.
+		"a removed target's action, the path's first planned target sets its own": {
+			stored: []hostTarget{at("peer1", "/p")},
+			plan: []hostTarget{
+				{id: "peer2", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit"},
+				{id: "peer3", targetType: "peer", path: hostOf("/p"), unknownHost: true, unknownAction: true, disabled: true},
+			},
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/p", action: "block"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[0].access_action",
+		},
+		// The same with C first: C takes A's action, as the plan leaves it
+		// to the server.
+		"a removed target's action, the path's first planned target leaves its own out": {
+			stored: []hostTarget{at("peer1", "/p")},
+			plan: []hostTarget{
+				{id: "peer3", targetType: "peer", path: hostOf("/p"), unknownHost: true, unknownAction: true, disabled: true},
+				{id: "peer2", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit"},
+			},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/p", action: "block"}),
+		},
+		// A removal the server already made is the plan's own result.
+		"a removed target already gone": {
+			stored: []hostTarget{at("peer1", "/a"), at("peer2", "/b")},
+			plan:   planOf(at("peer1", "/a")),
+			live:   liveTargetsJSON(liveTarget{id: "peer1", path: "/a"}),
+		},
+		// A removed target still there holds its prior values.
+		"a removed target still there, changed": {
+			stored:  []hostTarget{at("peer1", "/a"), withTimeout(at("peer2", "/b"), "1m")},
+			plan:    planOf(at("peer1", "/a")),
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/a"}, liveTarget{id: "peer2", path: "/b", timeout: "4m0s"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[1].options.request_timeout",
+		},
+		// Of the orders whose every leaf passes, one also keeps the target
+		// that serves the path (the last enabled one, 1m in the plan and
+		// live): the search must find that one, not stop at the first.
+		"a group sharing an endpoint, only one order keeps the serving target": {
+			stored: []hostTarget{withTimeout(at("peer1", "/dup"), "1m"), withTimeout(at("peer1", "/dup"), "2m"), withTimeout(at("peer1", "/dup"), "3m")},
+			plan:   planOf(withTimeout(at("peer1", "/dup"), "3m"), withTimeout(at("peer1", "/dup"), "1m"), withTimeout(at("peer1", "/dup"), "1m")),
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"},
+				liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"}),
+		},
 		// Each header on its own.
 		"custom headers by key": {
 			stored: []hostTarget{withHeaders(at("peer1", "/a"), map[string]string{"X-A": "a1", "X-B": "b1"})},
@@ -309,7 +354,7 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 		"a target ID in another Unicode form": {
 			stored:  []hostTarget{at("caf\u00e9", "/a")},
 			live:    liveTargetsJSON(liveTarget{id: "cafe\u0301", path: "/a"}),
-			refused: "Reverse proxy service changed after the plan", stalePath: "targets.target_id",
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[0].target_id",
 		},
 		// Two cluster targets on one endpoint with left-out actions: the
 		// host one got on the server is no leaf the plan leaves unknown.

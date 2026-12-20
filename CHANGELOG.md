@@ -285,18 +285,22 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   again. An Agent Network settings update whose gateway was released after
   the plan asks for a new plan. The NetBird API has no conditional updates, so a change made
   while an apply is writing is still not detected (#74).
-- The check for a change made on the server after the plan compares IDs on their bytes, before
-  it puts strings in Unicode normal form C: NetBird keeps an ID as it was given, so one changed
-  to another Unicode form names another object, and the update would have put the old one back.
-  This covers every attribute the provider declares as holding IDs, in every resource that runs
-  the check (#204).
+- The check for a change made on the server after the plan compares IDs on their bytes, while
+  it compares other strings in Unicode normal form C: NetBird keeps an ID as it was given, so one
+  changed to another Unicode form names another object, and the update would have put the old
+  one back. Each ID is compared on its own, at the element it belongs to, so a plan applied in
+  part elsewhere cannot hide one. This covers every attribute the provider declares as holding
+  IDs, in every resource that runs the check, `netbird_user` and `netbird_account_settings`
+  included (#204).
 - `netbird_reverse_proxy_service` follows the same rule: an in-place update stops before writing
   when a setting changed on the server after the plan, checked against the read the update is
   built from. Every value of a target is compared on its own, each option and each custom
   header too. Targets are matched by their endpoint (target, type, protocol, port and path);
-  targets that share one are matched member by member in whichever order fits; a target the plan
-  removes must still hold its values (its access action passes to a planned target on its path
-  that leaves its own out, as NetBird does); and for each path the target that serves it (the
+  targets that share one are matched member by member in an order where every value fits and
+  the target serving the path stays; a target the plan removes must still hold its values while
+  it is there, and one already gone is the plan's own result (its access action passes to the
+  first planned target on its path when that one leaves its own out, as NetBird does); and for
+  each path the target that serves it (the
   last enabled one) must be the prior or the planned one, so a reversed order on one path counts
   and one across paths does not. More than six targets on one endpoint stop the update, as no
   match is proven. Durations compare by length (`2m` and `2m0s`), an option left out as NetBird's
