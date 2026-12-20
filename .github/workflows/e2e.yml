@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
       netbird_version:
-        description: 'Test against this NetBird release (vX.Y.Z) instead of the one go.mod pins'
+        description: 'Test against this NetBird release (vX.Y.Z, not older than the one go.mod pins) instead of the pinned one'
         type: string
         default: ''
   # netbird-latest.yml runs the suite against the newest NetBird release.
@@ -86,13 +86,7 @@ jobs:
         if: inputs.netbird_version != ''
         env:
           NB_VERSION: ${{ inputs.netbird_version }}
-        run: |
-          if ! [[ $NB_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::netbird_version must look like v1.2.3, got: $NB_VERSION"
-            exit 1
-          fi
-          go get "github.com/netbirdio/netbird@$NB_VERSION"
-          go mod tidy
+        run: .github/scripts/e2e-netbird-version.sh
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to the container registry
         env:
@@ -134,13 +128,7 @@ jobs:
         if: inputs.netbird_version != ''
         env:
           NB_VERSION: ${{ inputs.netbird_version }}
-        run: |
-          if ! [[ $NB_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::netbird_version must look like v1.2.3, got: $NB_VERSION"
-            exit 1
-          fi
-          go get "github.com/netbirdio/netbird@$NB_VERSION"
-          go mod tidy
+        run: .github/scripts/e2e-netbird-version.sh
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to the container registry
         # Without a login nothing resolves and the harness builds the images.
@@ -191,13 +179,7 @@ jobs:
         if: inputs.netbird_version != ''
         env:
           NB_VERSION: ${{ inputs.netbird_version }}
-        run: |
-          if ! [[ $NB_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::netbird_version must look like v1.2.3, got: $NB_VERSION"
-            exit 1
-          fi
-          go get "github.com/netbirdio/netbird@$NB_VERSION"
-          go mod tidy
+        run: .github/scripts/e2e-netbird-version.sh
       - if: matrix.cli == 'terraform'
         uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
