@@ -511,6 +511,13 @@ func loadSpec(t *testing.T) openAPISpec {
 	if err != nil {
 		t.Fatalf("read the OpenAPI spec: %v", err)
 	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(raw, &root); err != nil {
+		t.Fatalf("parse the OpenAPI spec: %v", err)
+	}
+	if err := specYAMLAliases(&root); err != nil {
+		t.Fatalf("the OpenAPI spec of NetBird %s: %v", fields[1], err)
+	}
 	var doc struct {
 		Components struct {
 			Schemas map[string]schemaDoc `yaml:"schemas"`
@@ -703,7 +710,7 @@ var specKeywords = map[string]keywordClass{
 	"minItems":      keywordConstraint,
 	"nullable":      keywordConstraint,
 	"propertyNames": keywordConstraint, // restricts a map's keys, not its values
-	"discriminator": keywordConstraint, // only with several oneOf branches, which are refused
+	"discriminator": keywordConstraint, // picks a oneOf branch by a member's value; the specs use it with one branch, in schemas the walk does not visit
 
 	// Named so the reason is on record; any keyword not listed is refused
 	// the same way.
@@ -719,18 +726,116 @@ var specKeywords = map[string]keywordClass{
 }
 
 // checkKeywords refuses a node the walk visits that carries a keyword the
-// comparison does not follow, or a reference in another form than a
-// component's. It reads what the spec writes, so only the nodes the walk
-// visits are checked, not every schema the spec decodes.
-func checkKeywords(d schemaDoc) error {
+// comparison does not follow, a reference in another form than a
+// component's (an empty one included), or a composition without parts. It
+// reads what the spec writes, so only the nodes the walk visits are checked,
+// not every schema the spec decodes. The walk visits the members, items,
+// values and parts of a node itself; the schema of a map's names
+// (propertyNames), which it does not visit, is checked here, all of it.
+func (s openAPISpec) checkKeywords(d schemaDoc) error {
 	m, _ := d.written.(map[string]any)
+	if err := s.checkNode(m); err != nil {
+		return err
+	}
+	if names, ok := m["propertyNames"]; ok {
+		return s.checkWritten(names, map[string]bool{}, 0)
+	}
+	return nil
+}
+
+// checkNode checks the keywords of one schema node as written, without
+// what it nests.
+func (s openAPISpec) checkNode(m map[string]any) error {
 	for _, key := range sortedKeys(m) {
 		if specKeywords[key] == keywordRefused {
 			return cannotFollow("the keyword %q", key)
 		}
 	}
-	if d.Ref != "" && refName(d.Ref) == "" {
-		return cannotFollow("the reference %q", d.Ref)
+	if ref, present := m["$ref"]; present {
+		text, ok := ref.(specScalar)
+		if !ok || text.Tag != "!!str" || refName(text.Value) == "" {
+			return cannotFollow("the reference %q", fmt.Sprint(text.Value))
+		}
+	}
+	for _, key := range []string{"allOf", "oneOf", "anyOf"} {
+		if value, present := m[key]; present {
+			if parts, ok := value.([]any); !ok || len(parts) == 0 {
+				return cannotFollow("an empty %q", key)
+			}
+		}
+	}
+	return nil
+}
+
+// checkWritten checks a schema as written and everything it nests, through
+// references too: the keywords of every node, the form of every reference,
+// and that the component it names exists.
+func (s openAPISpec) checkWritten(written any, seen map[string]bool, depth int) error {
+	if depth > 16 {
+		return errTooDeep
+	}
+	m, ok := written.(map[string]any)
+	if !ok {
+		return cannotFollow("a schema written as %v", written)
+	}
+	if err := s.checkNode(m); err != nil {
+		return err
+	}
+	if ref, ok := m["$ref"].(specScalar); ok {
+		name := refName(ref.Value)
+		target, exists := s.schemas[name]
+		if !exists {
+			return undefinedRef(ref.Value)
+		}
+		if !seen[name] {
+			seen[name] = true
+			if err := s.checkWritten(target.written, seen, depth+1); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	var nested []any
+	for _, key := range []string{"items", "propertyNames"} {
+		if v, ok := m[key]; ok {
+			nested = append(nested, v)
+		}
+	}
+	if v, ok := m["additionalProperties"].(map[string]any); ok {
+		nested = append(nested, v)
+	}
+	for _, key := range []string{"allOf", "oneOf", "anyOf"} {
+		parts, _ := m[key].([]any)
+		nested = append(nested, parts...)
+	}
+	members, _ := m["properties"].(map[string]any)
+	for _, name := range sortedKeys(members) {
+		nested = append(nested, members[name])
+	}
+	for _, n := range nested {
+		if err := s.checkWritten(n, seen, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// specYAMLAliases refuses a spec that uses a YAML anchor, alias or merge
+// key. The supported specs use none, and with one the decoder and what the
+// spec writes (see writtenOf) could read a node in two ways: a member name
+// or a keyword behind an alias, a merge key's members.
+func specYAMLAliases(n *yaml.Node) error {
+	switch {
+	case n.Anchor != "":
+		return cannotFollow("a YAML anchor (&%s) in the spec", n.Anchor)
+	case n.Kind == yaml.AliasNode:
+		return cannotFollow("a YAML alias (*%s) in the spec", n.Value)
+	case n.Kind == yaml.ScalarNode && n.ShortTag() == "!!merge":
+		return cannotFollow("a YAML merge key (<<) in the spec")
+	}
+	for _, c := range n.Content {
+		if err := specYAMLAliases(c); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -779,7 +884,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	if !ok {
 		return specProperty{}, errAlternatives
 	}
-	if err := checkKeywords(d); err != nil {
+	if err := s.checkKeywords(d); err != nil {
 		return specProperty{}, err
 	}
 	shaped, err := s.shapeSource(d, depth)
@@ -1071,12 +1176,6 @@ func (s openAPISpec) normalised(written any) any {
 		out["allOf"] = append(parts, branch[0])
 		delete(out, key)
 	}
-	for _, key := range []string{"oneOf", "anyOf"} {
-		if branches, ok := out[key].([]any); ok && len(branches) == 0 {
-			// No branch says as much as no allOf part: nothing.
-			delete(out, key)
-		}
-	}
 	if parts, ok := out["allOf"].([]any); ok {
 		// Also the branch of a oneOf or anyOf folded in above: a part that
 		// says nothing is dropped.
@@ -1263,8 +1362,8 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 			err = errTooDeep
 		case !ok:
 			err = errAlternatives
-		case checkKeywords(d) != nil:
-			err = checkKeywords(d)
+		case s.checkKeywords(d) != nil:
+			err = s.checkKeywords(d)
 		case d.AdditionalProperties != nil || d.OpenMap:
 			err = cannotFollow("a map where named members are compared")
 		}
@@ -2372,6 +2471,14 @@ func specFixtureCheck(t *testing.T, fixture string, attrs map[string]attrInfo) [
 // the fixture resource lists as checked too.
 func specFixtureCheckFlattened(t *testing.T, fixture, schema string, flatten map[string]string, attrs map[string]attrInfo, readOnly bool) []string {
 	t.Helper()
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(fixture), &root); err != nil {
+		t.Fatal(err)
+	}
+	if err := specYAMLAliases(&root); err != nil {
+		// As loadSpec refuses the spec.
+		return []string{"test: " + err.Error()}
+	}
 	var doc struct {
 		Schemas map[string]schemaDoc `yaml:"schemas"`
 	}
