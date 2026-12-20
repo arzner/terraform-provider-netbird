@@ -63,8 +63,8 @@ Read-Only:
 - `issued` (String) User issue method
 - `last_login` (String) User last login
 - `name` (String) User name
-- `pending_approval` (Boolean) Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval.
-- `permissions` (Attributes) What the user may do, as NetBird reports it only for the user the provider authenticates as (`is_current`); null for every other user. (see [below for nested schema](#nestedatt--users--permissions))
+- `pending_approval` (Boolean) Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval. Null for a regular user whose profile an external identity provider does not return, as `is_blocked` is (#112): NetBird then does not report the flag.
+- `permissions` (Attributes) What the user may do. NetBird reports it only to a regular user about itself, so it is known only for the user the provider authenticates as (`is_current`), read with one more request. Null for every other user, and also with `is_current` true when that user is a service user (NetBird refuses it the request) or the request fails; a read does not fail for it. (see [below for nested schema](#nestedatt--users--permissions))
 - `role` (String) User's NetBird account role
 - `status` (String) User's status
 

@@ -1307,12 +1307,11 @@ func Test_User_ServiceUserReadsItself(t *testing.T) {
 	if _, err := netbird.New(env.ManagementURL, pat.PlainToken).Users.Current(ctx); err == nil {
 		t.Fatal("NetBird answered GET /users/current for a service user; the case tests nothing")
 	}
-	provider := fmt.Sprintf(`
-provider "netbird" {
-  management_url = %q
-  token          = %q
-}
-`, env.ManagementURL, pat.PlainToken)
+	// The provider authenticates as the service user through the
+	// environment: a token in the configuration would be written to disk
+	// and to trace logs. The harness set NB_PAT before; this overrides it
+	// for this test only.
+	t.Setenv("NB_PAT", pat.PlainToken)
 	userRes := fmt.Sprintf(`
 resource "netbird_user" "self" {
   name            = %q
@@ -1333,7 +1332,7 @@ data "netbird_users" "self" {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: provider + dataSources,
+				Config: dataSources,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("data.netbird_user.self", "is_current", "true"),
 					resource.TestCheckNoResourceAttr("data.netbird_user.self", "permissions.is_restricted"),
@@ -1343,7 +1342,7 @@ data "netbird_users" "self" {
 				),
 			},
 			{
-				Config:             provider + userRes,
+				Config:             userRes,
 				ResourceName:       "netbird_user.self",
 				ImportState:        true,
 				ImportStateId:      self.Id,
@@ -1351,7 +1350,7 @@ data "netbird_users" "self" {
 			},
 			{
 				// A refresh reads the user again, and the plan is empty.
-				Config: provider + userRes,
+				Config: userRes,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction("netbird_user.self", plancheck.ResourceActionNoop),
 				}},
@@ -1364,7 +1363,7 @@ data "netbird_users" "self" {
 			{
 				// NetBird refuses a user's deletion of itself: leave it to
 				// the cleanup.
-				Config: provider + `
+				Config: `
 removed {
   from = netbird_user.self
   lifecycle {

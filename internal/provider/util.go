@@ -5,6 +5,8 @@ package provider
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"golang.org/x/text/unicode/norm"
 	"maps"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 func boolDefault(a types.Bool, b bool) bool {
@@ -366,4 +369,20 @@ func emptyListAsPrior(prior types.List, elemType attr.Type) types.List {
 		return types.ListValueMust(elemType, []attr.Value{})
 	}
 	return types.ListNull(elemType)
+}
+
+// errorSummary describes a failed Management API request without its message:
+// the server's answer can quote the credential (a revoked token's hash, a
+// gateway echoing the request), so a read that goes on without the value
+// reports only the HTTP status, or that the request failed.
+func errorSummary(err error) string {
+	var apiErr *netbird.APIError
+	switch {
+	case errors.As(err, &apiErr):
+		return fmt.Sprintf("NetBird answered HTTP %d", apiErr.StatusCode)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "the request timed out"
+	default:
+		return "the request failed"
+	}
 }

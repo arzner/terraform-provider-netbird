@@ -195,8 +195,8 @@ func (r *User) Configure(ctx context.Context, req resource.ConfigureRequest, res
 // items of netbird_users share.
 const (
 	userIdpIdDescription                 = "ID of the identity provider (connector) encoded in the user's ID, as NetBird's embedded identity provider (Dex) encodes it; NetBird decodes it from any ID in that form, also with another identity provider. Null for a user whose ID encodes none, such as a service user."
-	userPendingApprovalDescription       = "Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval."
-	userPermissionsDescription           = "What the user may do, as NetBird reports it only for the user the provider authenticates as (`is_current`); null for every other user."
+	userPendingApprovalDescription       = "Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval. Null for a regular user whose profile an external identity provider does not return, as `is_blocked` is (#112): NetBird then does not report the flag."
+	userPermissionsDescription           = "What the user may do. NetBird reports it only to a regular user about itself, so it is known only for the user the provider authenticates as (`is_current`), read with one more request. Null for every other user, and also with `is_current` true when that user is a service user (NetBird refuses it the request) or the request fails; a read does not fail for it."
 	userPermissionsRestrictedDescription = "Whether the user's view of peers is restricted."
 	userPermissionsModulesDescription    = "Map of module (such as `peers` or `users`) to a map of operation (`create`, `read`, `update`, `delete`) to whether the user may perform it."
 )
@@ -242,7 +242,7 @@ func withCallerPermissions(ctx context.Context, client *netbird.Client, user *ap
 	}
 	me, err := client.Users.Current(ctx)
 	if err != nil {
-		tflog.Debug(ctx, "permissions of the current user not read", map[string]any{"error": err.Error()})
+		tflog.Debug(ctx, "permissions of the current user not read", map[string]any{"error": errorSummary(err)})
 		return
 	}
 	if me.Id == user.Id {
@@ -328,7 +328,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		listed, err := findUser(ctx, r.client, user.Id)
 		if err != nil {
 			resp.Diagnostics.AddWarning("User identity provider not read",
-				"The user was created, but reading it back for its idp_id failed, so idp_id is null until the next refresh: "+err.Error())
+				"The user was created, but reading it back for its idp_id failed ("+errorSummary(err)+"), so idp_id is null until the next refresh.")
 		} else {
 			user.IdpId = listed.IdpId
 		}

@@ -170,7 +170,7 @@ func (r *ReverseProxyDomain) Create(ctx context.Context, req resource.CreateRequ
 	switch {
 	case err != nil:
 		resp.Diagnostics.AddWarning("Reverse proxy domain capabilities not read",
-			"The domain was created, but listing it to read the capabilities of its proxy cluster failed, so they are null until the next refresh: "+err.Error())
+			"The domain was created, but listing it to read the capabilities of its proxy cluster failed ("+errorSummary(err)+"), so they are null until the next refresh.")
 	case listed != nil:
 		domain = listed
 	}
