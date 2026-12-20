@@ -27,6 +27,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -64,6 +65,8 @@ type ReverseProxyServiceModel struct {
 	Targets            types.List   `tfsdk:"targets"`
 	Auth               types.Object `tfsdk:"auth"`
 	AccessRestrictions types.Object `tfsdk:"access_restrictions"`
+	Meta               types.Object `tfsdk:"meta"`
+	Terminated         types.Bool   `tfsdk:"terminated"`
 }
 
 // ReverseProxyServiceTargetModel describes a service target.
@@ -523,6 +526,27 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 					},
 				},
 			},
+			"meta": schema.SingleNestedAttribute{
+				MarkdownDescription: "What NetBird reports about the service that stays as it is. The service's `status` and " +
+					"`certificate_issued_at` are on the data source only: NetBird answers a create with `pending`, and the proxy " +
+					"reports the actual status right after, so the resource would hold a status that is out of date after every apply.",
+				Computed: true,
+				// A state from before the attribute holds null, which an update
+				// planned without a refresh must not promise.
+				PlanModifiers: []planmodifier.Object{objectplanmodifier.UseNonNullStateForUnknown()},
+				Attributes: map[string]schema.Attribute{
+					"created_at": schema.StringAttribute{
+						MarkdownDescription: "When the service was created (RFC 3339). NetBird keeps it on every update.",
+						Computed:            true,
+					},
+				},
+			},
+			"terminated": schema.BoolAttribute{
+				MarkdownDescription: "Whether NetBird terminated the service (for a breach of its terms of service). A terminated service " +
+					"cannot be updated and reads as disabled.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
+			},
 			"access_restrictions": schema.SingleNestedAttribute{
 				MarkdownDescription: "Connection-level access restrictions based on IP or geography",
 				Optional:            true,
@@ -739,10 +763,17 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 		// no groups, so an import reads what an apply of [] stored.
 		data.AccessGroups = types.ListValueMust(types.StringType, []attr.Value{})
 	} else {
-		accessGroups, agDiags := sortedStringListPointer(ctx, data.AccessGroups, svc.AccessGroups)
+		// NetBird keeps the list as sent (a JSON column, v0.85.2 and v0.84.1),
+		// so an import reads the configured order.
+		accessGroups, agDiags := apiOrderStringListPointer(ctx, data.AccessGroups, svc.AccessGroups)
 		ret.Append(agDiags...)
 		data.AccessGroups = accessGroups
 	}
+
+	meta, d := serviceMetaAPIToTerraform(svc.Meta)
+	ret.Append(d...)
+	data.Meta = meta
+	data.Terminated = types.BoolPointerValue(svc.Terminated)
 
 	// No targets read as an empty list, not null, so an answer without
 	// them is compared with the request rather than taken as unset.
@@ -1662,6 +1693,20 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	targets, targetDiags := appliedTargetValues(ctx, planTargets, sentTargets(serviceReq), data.Targets)
 	resp.Diagnostics.Append(targetDiags...)
 	data.Targets = targets
+
+	// The create answers with created_at as NetBird holds it in memory;
+	// stored, it keeps the precision of the database (microseconds on
+	// PostgreSQL). Read it back, so the next refresh does not change it and
+	// an update planned before that refresh holds the stored value.
+	if stored, err := r.client.ReverseProxyServices.Get(ctx, svc.Id); err != nil {
+		resp.Diagnostics.AddWarning("Could not read the service back",
+			"The service was created and is saved with what NetBird answered; the next refresh reads meta.created_at again.\n\n"+
+				apiErrorDetail(err))
+	} else {
+		meta, d := serviceMetaAPIToTerraform(stored.Meta)
+		resp.Diagnostics.Append(d...)
+		data.Meta = meta
+	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -3500,4 +3545,16 @@ func sortedCopy(v []string) []string {
 
 func sameStrings(a, b []string) bool {
 	return slices.Equal(sortedCopy(a), sortedCopy(b))
+}
+
+// serviceMetaAttrTypes are the attributes of the resource's meta.
+var serviceMetaAttrTypes = map[string]attr.Type{"created_at": types.StringType}
+
+// serviceMetaAPIToTerraform maps the part of the service's meta that stays as
+// it is: created_at, which NetBird sets on create and keeps
+// (preserveServiceMetadata, v0.85.2 and v0.84.1).
+func serviceMetaAPIToTerraform(meta api.ServiceMeta) (types.Object, diag.Diagnostics) {
+	return types.ObjectValue(serviceMetaAttrTypes, map[string]attr.Value{
+		"created_at": types.StringValue(meta.CreatedAt.UTC().Format(time.RFC3339Nano)),
+	})
 }

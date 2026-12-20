@@ -3753,6 +3753,116 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_MetaAndAccessGroupOrder covers meta and
+// terminated, which NetBird reports, and the order of access_groups (#76):
+// NetBird keeps the list as sent (a JSON column), so the resource reads the
+// server's order and an import of a configuration whose groups do not sort
+// plans nothing, while the data source returns the list sorted. An update
+// plans meta.created_at and terminated as they are. The status and the
+// certificate time, which the proxy reports right after the create, are on
+// the data source only.
+func Test_ReverseProxyService_MetaAndAccessGroupOrder(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	// Two groups in an order that does not sort.
+	lo, hi := e2eGroupAllID(), e2eGroupNotAllID()
+	if hi < lo {
+		lo, hi = hi, lo
+	}
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	dsName := "data.netbird_reverse_proxy_service." + rName
+	var createdID, createdAt string
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name          = %[2]q
+  domain        = "%[1]s.%[3]s"
+  private       = true
+  access_groups = [%[4]q, %[5]q]
+
+  targets = [{
+    target_id   = %[6]q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {}
+}
+
+data "netbird_reverse_proxy_service" %[1]q {
+  id = netbird_reverse_proxy_service.%[1]s.id
+}`, rName, name, cluster.Address, hi, lo, peerID)
+	}
+	want := func(svc *api.Service) string { return svc.Meta.CreatedAt.UTC().Format(time.RFC3339Nano) }
+	// onServer compares meta and terminated with the server's and checks
+	// the groups' order there.
+	onServer := func(s *terraform.State) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		attrs := s.RootModule().Resources[rNameFull].Primary.Attributes
+		if svc.AccessGroups == nil || !slices.Equal(*svc.AccessGroups, []string{hi, lo}) {
+			return fmt.Errorf("expected NetBird to keep the groups in the order sent, found %v", svc.AccessGroups)
+		}
+		if attrs["meta.created_at"] != want(svc) {
+			return fmt.Errorf("expected meta.created_at %s, found %s", want(svc), attrs["meta.created_at"])
+		}
+		if _, ok := attrs["meta.status"]; ok || attrs["terminated"] != "false" || svc.Terminated == nil || *svc.Terminated {
+			return fmt.Errorf("expected no status in the resource and terminated = false, found %v and %q", attrs["meta.status"], attrs["terminated"])
+		}
+		ds := s.RootModule().Resources[dsName].Primary.Attributes
+		if ds["meta.status"] == "" || ds["meta.created_at"] != want(svc) {
+			return fmt.Errorf("expected the data source's meta with a status, found %v", ds)
+		}
+		createdAt = attrs["meta.created_at"]
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(rName),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID),
+					resource.TestCheckResourceAttr(rNameFull, "access_groups.0", hi),
+					resource.TestCheckResourceAttr(rNameFull, "access_groups.1", lo),
+					resource.TestCheckResourceAttr(dsName, "access_groups.0", lo),
+					resource.TestCheckResourceAttr(dsName, "access_groups.1", hi),
+					resource.TestCheckResourceAttrPair(dsName, "meta.created_at", rNameFull, "meta.created_at"),
+					resource.TestCheckResourceAttr(dsName, "terminated", "false"),
+					onServer,
+				),
+			},
+			// The import reads the server's order, which is the configured
+			// one: nothing to plan.
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("meta").AtMapKey("created_at"), knownvalue.NotNull()),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("terminated"), knownvalue.Bool(false)),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(s *terraform.State) error {
+						if got := s.RootModule().Resources[rNameFull].Primary.Attributes["meta.created_at"]; got != createdAt {
+							return fmt.Errorf("expected meta.created_at %s kept by the update, found %s", createdAt, got)
+						}
+						return nil
+					},
+					onServer,
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace

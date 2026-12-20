@@ -45,6 +45,7 @@ data "netbird_reverse_proxy_service" "by_id" {
 - `auth` (Attributes) Authentication configuration (see [below for nested schema](#nestedatt--auth))
 - `enabled` (Boolean) Whether the service is enabled
 - `listen_port` (Number) Port the proxy listens on (L4/TLS only)
+- `meta` (Attributes) What NetBird reports about the service. (see [below for nested schema](#nestedatt--meta))
 - `mode` (String) Service mode: "http" for L7 reverse proxy, "tcp"/"udp"/"tls" for L4 passthrough
 - `pass_host_header` (Boolean) When true, the original client Host header is passed through to the backend
 - `port_auto_assigned` (Boolean) Whether the listen port was auto-assigned by the server
@@ -52,6 +53,7 @@ data "netbird_reverse_proxy_service" "by_id" {
 - `proxy_cluster` (String) The proxy cluster handling this service
 - `rewrite_redirects` (Boolean) When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain
 - `targets` (Attributes List) List of target backends for this service (see [below for nested schema](#nestedatt--targets))
+- `terminated` (Boolean) Whether NetBird terminated the service (for a breach of its terms of service).
 
 <a id="nestedatt--access_restrictions"></a>
 ### Nested Schema for `access_restrictions`
@@ -120,6 +122,16 @@ Read-Only:
 - `enabled` (Boolean)
 - `pin` (String, Sensitive) Always null: the API does not return it. Whether the method is on is in `enabled`.
 
+
+
+<a id="nestedatt--meta"></a>
+### Nested Schema for `meta`
+
+Read-Only:
+
+- `certificate_issued_at` (String) When the proxy's certificate for the domain was issued (RFC 3339); null until it is.
+- `created_at` (String) When the service was created (RFC 3339).
+- `status` (String) The service's status as the proxy reports it: `pending`, `active`, `certificate_pending`, `certificate_failed`, `tunnel_not_created` or `error`.
 
 
 <a id="nestedatt--targets"></a>

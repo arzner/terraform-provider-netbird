@@ -97,7 +97,9 @@ Personal Access Tokens can only be created for current user if the current user 
 			"created_by": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "ID of the user who created the token, which differs from `user_id` when one user creates a token for another, such as for a service user",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// Added after v0.2.0: a state from before holds null, which a
+				// plan must not keep.
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"last_used": schema.StringAttribute{
 				Computed:            true,
