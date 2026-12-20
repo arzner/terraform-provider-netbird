@@ -16,7 +16,9 @@ it is based on.
   `target_type`, `port` and `protocol`. terraform-plugin-framework v1.19.0 validates the
   attributes of an unknown list element as if they were null
   ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
-  setting the target attribute by attribute or passing the whole list works (#143).
+  setting the target attribute by attribute works. Passing a list as a whole
+  (`targets = var.targets`) only helps while the list itself is unknown, not when it holds a
+  target that is an unknown object (#143).
 
 ## [0.2.0] - 2026-12-19
 

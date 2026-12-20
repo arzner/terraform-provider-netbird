@@ -337,8 +337,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 					"or with an object output of a resource in the same plan, fails validation with " +
 					"\"Missing Configuration for Required Attribute\" for each required target attribute " +
 					"([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). " +
-					"Set the target attribute by attribute (`targets = [{ target_id = var.target.target_id, ... }]`) " +
-					"or pass the whole list (`targets = var.targets`) instead.",
+					"Set the target attribute by attribute (`targets = [{ target_id = var.target.target_id, ... }]`), " +
+					"which always works. Passing a list as a whole (`targets = var.targets`) only helps while the list itself " +
+					"is unknown: a known list with a target that is an unknown object, such as a module input " +
+					"`[terraform_data.src.output]`, fails the same way at plan.",
 				Required: true,
 				// The server refuses no targets and a blank target ID in every
 				// mode. A destroy-before-create replacement deletes the service

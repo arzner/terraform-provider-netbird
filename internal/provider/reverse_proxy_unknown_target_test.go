@@ -47,31 +47,48 @@ func (p hostPlanner) validate(config tftypes.Value) []*tfprotov6.Diagnostic {
 // terraform-plugin-framework v1.19.0 validates the attributes of an unknown
 // element of a nested list as if they were null and reports every Required
 // one as missing (hashicorp/terraform-plugin-framework#1346, fix proposed in
-// #1347). The provider cannot avoid that without taking Required off the
-// target attributes, so the resource documents it. This test pins that the
-// errors are only the framework's, at the unknown target, that the provider
-// still checks the known targets next to it, and that the plan, which does
-// not run attribute validation, accepts the unknown target in every mode.
+// #1347). Resource and attribute validators run after that and cannot remove
+// the errors; the only ways around it in the provider are taking Required off
+// the target attributes, which publishes a schema that calls them optional,
+// or wrapping the protocol-6 ValidateResourceConfig to expand an unknown
+// target into an object of unknown attributes before the framework sees it.
+// The wrapper is not taken: it rewrites the configuration in a server shim
+// that has to track the framework's own traversal, it only lasts until the
+// framework fix, and the same bug affects other nested lists of the provider.
+// So the resource documents the limitation. This test pins that the errors
+// are only the framework's, at the unknown target, that the provider still
+// checks the known targets next to it, and that the plan, which does not run
+// attribute validation, accepts the unknown target in every mode.
 //
 // Once a framework release skips the attributes of an unknown object, the
 // first two cases fail: expect no error for the unknown target there, and
-// remove the note from the targets description and the CHANGELOG.
+// remove the note from the targets description and, while it is still
+// unreleased, from CHANGELOG.md; after a release, record the fix as a new
+// entry instead.
 func Test_ReverseProxyService_unknownTargetObject(t *testing.T) {
 	p := newHostPlanner(t)
 	unknown := tftypes.NewValue(p.targetType, tftypes.UnknownValue)
 	targetsPath := tftypes.NewAttributePath().WithAttributeName("targets")
-	frameworkErrors := func(i int) []*tftypes.AttributePath {
-		var paths []*tftypes.AttributePath
+	// problem is one error diagnostic: its summary and attribute.
+	type problem struct {
+		summary string
+		path    *tftypes.AttributePath
+	}
+	frameworkErrors := func(i int) []problem {
+		var problems []problem
 		for _, name := range requiredTargetAttributes {
-			paths = append(paths, targetsPath.WithElementKeyInt(i).WithAttributeName(name))
+			problems = append(problems, problem{
+				"Missing Configuration for Required Attribute",
+				targetsPath.WithElementKeyInt(i).WithAttributeName(name),
+			})
 		}
-		return paths
+		return problems
 	}
 
 	for name, tc := range map[string]struct {
 		targets []tftypes.Value
-		// want are the attributes errors are reported at, one each.
-		want []*tftypes.AttributePath
+		// want are the errors, one each.
+		want []problem
 	}{
 		"unknown target": {
 			targets: []tftypes.Value{unknown},
@@ -79,27 +96,29 @@ func Test_ReverseProxyService_unknownTargetObject(t *testing.T) {
 		},
 		"blank target_id next to an unknown target": {
 			targets: []tftypes.Value{p.target(hostTarget{id: "", targetType: "peer"}, false), unknown},
-			want:    append([]*tftypes.AttributePath{targetsPath.WithElementKeyInt(0).WithAttributeName("target_id")}, frameworkErrors(1)...),
+			want: append([]problem{{
+				"Invalid Attribute Value Length", targetsPath.WithElementKeyInt(0).WithAttributeName("target_id"),
+			}}, frameworkErrors(1)...),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			config := p.withTargets(p.service("http", false), tc.targets...)
-			var errs []*tftypes.AttributePath
+			var errs []problem
 			for _, d := range p.validate(config) {
 				if d.Severity == tfprotov6.DiagnosticSeverityError {
-					errs = append(errs, d.Attribute)
+					errs = append(errs, problem{d.Summary, d.Attribute})
 				}
 			}
 			if len(errs) != len(tc.want) {
-				t.Fatalf("expected errors at %v, found them at %v", tc.want, errs)
+				t.Fatalf("expected errors %v, found %v", tc.want, errs)
 			}
 			for _, w := range tc.want {
 				found := false
 				for _, e := range errs {
-					found = found || (e != nil && e.Equal(w))
+					found = found || (e.summary == w.summary && e.path != nil && e.path.Equal(w.path))
 				}
 				if !found {
-					t.Errorf("expected an error at %s, found them at %v", w, errs)
+					t.Errorf("expected %q at %s, found %v", w.summary, w.path, errs)
 				}
 			}
 		})
