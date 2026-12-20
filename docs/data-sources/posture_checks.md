@@ -3,12 +3,12 @@
 page_title: "netbird_posture_checks Data Source - netbird"
 subcategory: ""
 description: |-
-  List the posture checks matching all the given filters (at least one). Unlike netbird_posture_check, matching nothing is not an error. NetBird refuses two posture checks with one name, so name matches one at most; check lists every posture check with a kind of check, such as all those that check the location. Each has the attributes of netbird_posture_check. See NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information.
+  List the posture checks matching all the given filters (at least one). Unlike netbird_posture_check, matching nothing is not an error. NetBird refuses a new posture check with the name of another but lets an update rename one to it, so name can match several; check lists every posture check with a kind of check, such as all those that check the location. Each has the attributes of netbird_posture_check. See NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information.
 ---
 
 # netbird_posture_checks (Data Source)
 
-List the posture checks matching all the given filters (at least one). Unlike `netbird_posture_check`, matching nothing is not an error. NetBird refuses two posture checks with one name, so `name` matches one at most; `check` lists every posture check with a kind of check, such as all those that check the location. Each has the attributes of `netbird_posture_check`. See [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.
+List the posture checks matching all the given filters (at least one). Unlike `netbird_posture_check`, matching nothing is not an error. NetBird refuses a new posture check with the name of another but lets an update rename one to it, so `name` can match several; `check` lists every posture check with a kind of check, such as all those that check the location. Each has the attributes of `netbird_posture_check`. See [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.
 
 ## Example Usage
 
@@ -29,7 +29,7 @@ output "location_posture_check_ids" {
 ### Optional
 
 - `check` (String) Only return posture checks with this kind of check, named as the block of `netbird_posture_check` (certificate_check, geo_location_check, netbird_version_check, os_version_check, peer_network_range_check, process_check)
-- `name` (String) Only return the posture check with this name
+- `name` (String) Only return posture checks with this name
 
 ### Read-Only
 

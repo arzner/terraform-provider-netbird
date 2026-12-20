@@ -27,7 +27,7 @@ output "internal_zone_domains" {
 
 ### Optional
 
-- `domain` (String) Only return the DNS zone of this domain
+- `domain` (String) Only return DNS zones of this domain, compared case-sensitively in Unicode normal form C as names are
 - `name` (String) Only return DNS zones with this name
 
 ### Read-Only

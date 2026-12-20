@@ -48,11 +48,16 @@ func checkPluralIDs(ds, itemsAttr string, resources ...string) resource.TestChec
 }
 
 // checkPluralSelects checks a filter that can also match objects other tests
-// or fixtures left in the account: ds lists its IDs sorted, item i has ids[i],
-// and of the given resources it lists include and not exclude.
-func checkPluralSelects(ds, itemsAttr string, include, exclude []string) resource.TestCheckFunc {
+// or fixtures left in the account: ds lists as many items as IDs, the IDs
+// sorted and distinct, item i has ids[i] and every item attribute values that
+// match the patterns in fields (the filtered ones), and of the given resources it lists include
+// and not exclude.
+func checkPluralSelects(ds, itemsAttr string, fields map[string]*regexp.Regexp, include, exclude []string) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		attrs := s.RootModule().Resources[ds].Primary.Attributes
+		if attrs["ids.#"] != attrs[itemsAttr+".#"] {
+			return fmt.Errorf("%s lists %s IDs and %s items", ds, attrs["ids.#"], attrs[itemsAttr+".#"])
+		}
 		var ids []string
 		for i := 0; ; i++ {
 			id, ok := attrs[fmt.Sprintf("ids.%d", i)]
@@ -62,10 +67,21 @@ func checkPluralSelects(ds, itemsAttr string, include, exclude []string) resourc
 			if got := attrs[fmt.Sprintf("%s.%d.id", itemsAttr, i)]; got != id {
 				return fmt.Errorf("%s %s.%d.id is %s, want %s, as ids.%d", ds, itemsAttr, i, got, id, i)
 			}
+			for k, v := range fields {
+				if got := attrs[fmt.Sprintf("%s.%d.%s", itemsAttr, i, k)]; !v.MatchString(got) {
+					return fmt.Errorf("%s %s.%d.%s is %q, want %s, as the filter selects", ds, itemsAttr, i, k, got, v)
+				}
+			}
 			ids = append(ids, id)
+		}
+		if attrs["ids.#"] != fmt.Sprint(len(ids)) {
+			return fmt.Errorf("%s lists %s IDs, found %d", ds, attrs["ids.#"], len(ids))
 		}
 		if !slices.IsSortedFunc(ids, compareIDs) {
 			return fmt.Errorf("%s ids are not sorted: %v", ds, ids)
+		}
+		if len(slices.Compact(slices.Clone(ids))) != len(ids) {
+			return fmt.Errorf("%s lists an ID twice: %v", ds, ids)
 		}
 		for _, r := range include {
 			if id := s.RootModule().Resources[r].Primary.ID; !slices.Contains(ids, id) {
@@ -309,6 +325,12 @@ data "netbird_setup_keys" "revoked" {
   depends_on = [netbird_setup_key.a, netbird_setup_key.b, netbird_setup_key.c]
 }
 
+data "netbird_setup_keys" "not_revoked" {
+  name       = %[1]q
+  revoked    = false
+  depends_on = [netbird_setup_key.a, netbird_setup_key.b, netbird_setup_key.c]
+}
+
 data "netbird_setup_keys" "none" {
   name       = "%[1]s-none"
   depends_on = [netbird_setup_key.a, netbird_setup_key.b, netbird_setup_key.c]
@@ -325,6 +347,7 @@ data "netbird_setup_keys" "none" {
 					checkPluralIDs("data.netbird_setup_keys.by_name", "setup_keys", "netbird_setup_key.a", "netbird_setup_key.b", "netbird_setup_key.c"),
 					checkPluralIDs("data.netbird_setup_keys.reusable", "setup_keys", "netbird_setup_key.a", "netbird_setup_key.c"),
 					checkPluralIDs("data.netbird_setup_keys.revoked", "setup_keys", "netbird_setup_key.c"),
+					checkPluralIDs("data.netbird_setup_keys.not_revoked", "setup_keys", "netbird_setup_key.a", "netbird_setup_key.b"),
 					resource.TestCheckResourceAttr("data.netbird_setup_keys.revoked", "setup_keys.0.revoked", "true"),
 					// The key value is not exposed.
 					resource.TestCheckNoResourceAttr("data.netbird_setup_keys.by_name", "setup_keys.0.key"),
@@ -338,9 +361,12 @@ data "netbird_setup_keys" "none" {
 func Test_PostureChecks_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "pcs" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
-	// NetBird refuses two posture checks with one name, so name selects one;
-	// check has to tell the version check from the location check.
-	config := fmt.Sprintf(`
+	// NetBird refuses a new posture check with a name in use, but lets an
+	// update rename one to it: the second step renames the location check to
+	// the name of the version check, so name matches both and check has to
+	// tell them apart.
+	config := func(geoName string) string {
+		return fmt.Sprintf(`
 resource "netbird_posture_check" "version" {
   name = "%[1]s-version"
   netbird_version_check {
@@ -349,7 +375,7 @@ resource "netbird_posture_check" "version" {
 }
 
 resource "netbird_posture_check" "geo" {
-  name = "%[1]s-geo"
+  name = "%[1]s-%[2]s"
   geo_location_check {
     action = "allow"
     locations = [{
@@ -363,6 +389,12 @@ data "netbird_posture_checks" "by_name" {
   depends_on = [netbird_posture_check.version, netbird_posture_check.geo]
 }
 
+data "netbird_posture_checks" "geo_by_name" {
+  name       = "%[1]s-version"
+  check      = "geo_location_check"
+  depends_on = [netbird_posture_check.version, netbird_posture_check.geo]
+}
+
 data "netbird_posture_checks" "geo" {
   check      = "geo_location_check"
   depends_on = [netbird_posture_check.version, netbird_posture_check.geo]
@@ -372,14 +404,37 @@ data "netbird_posture_checks" "none" {
   name       = "%[1]s-none"
   depends_on = [netbird_posture_check.version, netbird_posture_check.geo]
 }
-`, rName)
-	dsCase(t, config, resource.ComposeAggregateTestCheckFunc(
-		checkPluralIDs("data.netbird_posture_checks.by_name", "posture_checks", "netbird_posture_check.version"),
-		resource.TestCheckResourceAttr("data.netbird_posture_checks.by_name", "posture_checks.0.netbird_version_check.min_version", "0.40.0"),
-		checkPluralSelects("data.netbird_posture_checks.geo", "posture_checks",
-			[]string{"netbird_posture_check.geo"}, []string{"netbird_posture_check.version"}),
-		resource.TestCheckResourceAttr("data.netbird_posture_checks.none", "ids.#", "0"),
-	))
+`, rName, geoName)
+	}
+	geoSelects := checkPluralSelects("data.netbird_posture_checks.geo", "posture_checks",
+		map[string]*regexp.Regexp{"geo_location_check.action": regexp.MustCompile(`^(allow|deny)$`)},
+		[]string{"netbird_posture_check.geo"}, []string{"netbird_posture_check.version"})
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config("geo"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkPluralIDs("data.netbird_posture_checks.by_name", "posture_checks", "netbird_posture_check.version"),
+					resource.TestCheckResourceAttr("data.netbird_posture_checks.by_name", "posture_checks.0.netbird_version_check.min_version", "0.40.0"),
+					resource.TestCheckResourceAttr("data.netbird_posture_checks.geo_by_name", "ids.#", "0"),
+					geoSelects,
+					resource.TestCheckResourceAttr("data.netbird_posture_checks.none", "ids.#", "0"),
+				),
+			},
+			{
+				Config: config("version"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("netbird_posture_check.geo", "name", rName+"-version"),
+					checkPluralIDs("data.netbird_posture_checks.by_name", "posture_checks", "netbird_posture_check.version", "netbird_posture_check.geo"),
+					checkPluralIDs("data.netbird_posture_checks.geo_by_name", "posture_checks", "netbird_posture_check.geo"),
+					geoSelects,
+					resource.TestCheckResourceAttr("data.netbird_posture_checks.none", "ids.#", "0"),
+				),
+			},
+		},
+	})
 }
 
 func Test_NameserverGroups_DataSource(t *testing.T) {
@@ -421,7 +476,7 @@ data "netbird_nameserver_groups" "none" {
 	dsCase(t, config, resource.ComposeAggregateTestCheckFunc(
 		checkPluralIDs("data.netbird_nameserver_groups.by_name", "nameserver_groups", "netbird_nameserver_group.off"),
 		resource.TestCheckResourceAttr("data.netbird_nameserver_groups.by_name", "nameserver_groups.0.nameservers.0.ip", "1.1.1.1"),
-		checkPluralSelects("data.netbird_nameserver_groups.disabled", "nameserver_groups",
+		checkPluralSelects("data.netbird_nameserver_groups.disabled", "nameserver_groups", map[string]*regexp.Regexp{"enabled": regexp.MustCompile(`^false$`)},
 			[]string{"netbird_nameserver_group.off"}, []string{"netbird_nameserver_group.on"}),
 		resource.TestCheckResourceAttr("data.netbird_nameserver_groups.none", "ids.#", "0"),
 	))

@@ -21,9 +21,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   the attributes of the singular data source and are sorted by ID, an empty result is not an
   error, and at least one filter is required. `netbird_setup_keys` filters by `name`, `type` and
   `revoked`, and like `netbird_setup_key` does not expose the key value. `netbird_posture_checks`
-  filters by `name` and by `check`, a kind of check such as `geo_location_check`, since NetBird
-  refuses two posture checks with one name. `netbird_nameserver_groups` filters by `name` and
-  `enabled` (names are unique too), and `netbird_dns_zones` by `name` and `domain` (#69).
+  filters by `name` and by `check`, a kind of check such as `geo_location_check`; NetBird refuses
+  a new posture check with a name in use but lets an update rename one to it, so `name` can match
+  several. `netbird_nameserver_groups` filters by `name` and `enabled`, and `netbird_dns_zones` by
+  `name` and `domain`, compared case-sensitively in Unicode normal form C, as NetBird keeps the
+  spelling it was given (#69).
 - Data sources `netbird_policies`, `netbird_networks`, `netbird_network_resources` and
   `netbird_routes` list the objects matching their filters, in the shape of `netbird_groups` and
   `netbird_users`: an empty result is not an error, the items are sorted by ID and have the

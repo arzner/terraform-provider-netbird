@@ -62,7 +62,7 @@ func (d *DNSZonesDataSource) Schema(_ context.Context, _ datasource.SchemaReques
 				Optional:            true,
 			},
 			"domain": schema.StringAttribute{
-				MarkdownDescription: "Only return the DNS zone of this domain",
+				MarkdownDescription: "Only return DNS zones of this domain, compared case-sensitively in Unicode normal form C as names are",
 				Optional:            true,
 			},
 			"ids": schema.ListAttribute{
@@ -85,6 +85,14 @@ func (d *DNSZonesDataSource) ConfigValidators(context.Context) []datasource.Conf
 	return []datasource.ConfigValidator{datasourcevalidator.AtLeastOneOf(path.MatchRoot("name"), path.MatchRoot("domain"))}
 }
 
+// dnsZoneMatches reports whether zone matches the filters of data. The
+// domain compares in NFC, as names do, since NetBird keeps the spelling it
+// was given; it stays case-sensitive, and NetBird does not apply IDNA or
+// drop a trailing dot either.
+func dnsZoneMatches(zone *api.Zone, data DNSZonesModel) bool {
+	return matchName(zone.Name, data.Name) >= 0 && matchName(zone.Domain, data.Domain) >= 0
+}
+
 func (d *DNSZonesDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var data DNSZonesModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
@@ -102,9 +110,7 @@ func (d *DNSZonesDataSource) Read(ctx context.Context, req datasource.ReadReques
 	}
 	var d2 diag.Diagnostics
 	data.Zones, data.Ids, d2 = pluralItems(ctx, objects,
-		func(o *api.Zone) bool {
-			return matchName(o.Name, data.Name) >= 0 && matchString(o.Domain, data.Domain) >= 0
-		},
+		func(o *api.Zone) bool { return dnsZoneMatches(o, data) },
 		func(o *api.Zone) string { return o.Id },
 		func(ctx context.Context, o *api.Zone, m *DNSZoneModel) diag.Diagnostics {
 			return dnsZoneAPIToTerraform(ctx, o, m)

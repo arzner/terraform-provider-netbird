@@ -58,10 +58,10 @@ func (d *PostureChecksDataSource) Configure(_ context.Context, req datasource.Co
 
 func (d *PostureChecksDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "List the posture checks matching all the given filters (at least one). Unlike `netbird_posture_check`, matching nothing is not an error. NetBird refuses two posture checks with one name, so `name` matches one at most; `check` lists every posture check with a kind of check, such as all those that check the location. Each has the attributes of `netbird_posture_check`. See [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.",
+		MarkdownDescription: "List the posture checks matching all the given filters (at least one). Unlike `netbird_posture_check`, matching nothing is not an error. NetBird refuses a new posture check with the name of another but lets an update rename one to it, so `name` can match several; `check` lists every posture check with a kind of check, such as all those that check the location. Each has the attributes of `netbird_posture_check`. See [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.",
 		Attributes: map[string]schema.Attribute{
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Only return the posture check with this name",
+				MarkdownDescription: "Only return posture checks with this name",
 				Optional:            true,
 			},
 			"check": schema.StringAttribute{
