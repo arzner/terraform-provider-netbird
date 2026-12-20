@@ -117,13 +117,13 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				Required:            true,
 			},
 			"api_key": schema.StringAttribute{
-				MarkdownDescription: "Upstream provider API key, kept in the state (marked sensitive, which only hides it from the output). NetBird seals it at rest and never returns it. Set this or `api_key_wo`, not both; `api_key_wo` keeps the key out of the state. Must not be empty or blank. Left out, together with `api_key_wo`, an update keeps the key NetBird has.",
+				MarkdownDescription: "Upstream provider API key, kept in the state (marked sensitive, which only hides it from the output). NetBird seals it at rest and never returns it. Set this or `api_key_wo`, not both; `api_key_wo` keeps the key out of the state. Must not be empty or blank. Left out, `api_key_wo` must be set: leaving out both is refused.",
 				Optional:            true,
 				Sensitive:           true,
 				Validators:          []validator.String{nonBlankString{}},
 			},
 			"api_key_wo": schema.StringAttribute{
-				MarkdownDescription: "Upstream provider API key, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `api_key_wo_version` changes, so change the version to send a new key. Set this or `api_key`, not both. Must not be empty or blank. Left out, nothing is sent; see `api_key`.",
+				MarkdownDescription: "Upstream provider API key, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `api_key_wo_version` changes, so change the version to send a new key. Set this or `api_key`, not both. Must not be empty or blank. Left out, `api_key` must be set.",
 				Optional:            true,
 				Sensitive:           true,
 				WriteOnly:           true,
@@ -133,7 +133,7 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				},
 			},
 			"api_key_wo_version": schema.Int64Attribute{
-				MarkdownDescription: "Any number that you change to send `api_key_wo` again on the next apply; NetBird does not return the key, so the provider cannot see when it changes. Left unchanged, an update keeps the key NetBird has. Left out, `api_key_wo` is sent only on create.",
+				MarkdownDescription: "Any number that you change to send `api_key_wo` again on the next apply; NetBird does not return the key, so the provider cannot see when it changes. Left unchanged, an update keeps the key NetBird has. Left out, `api_key_wo` is sent only on create; removing a version that was set sends nothing either.",
 				Optional:            true,
 				Validators: []validator.Int64{
 					int64validator.AlsoRequires(path.MatchRoot("api_key_wo")),
@@ -462,7 +462,7 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	// A request without api_key keeps the key NetBird has
 	// (Provider.FromAPIRequest, v0.84.1 and v0.85.2).
 	key, d := writeOnlySecret(ctx, req.Config, path.Root("api_key_wo"), data.ApiKey,
-		!data.ApiKeyWoVersion.Equal(state.ApiKeyWoVersion))
+		writeOnlyVersionChanged(data.ApiKeyWoVersion, state.ApiKeyWoVersion))
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
 		return

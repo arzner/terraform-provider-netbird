@@ -195,7 +195,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   groups and the posture checks set in the dashboard and reset `skip_auto_apply` to `false`; the
   posture check description was sent empty. Set `[]`, `false` or `""` to clear them; a route's
   `access_control_groups = []` no longer fails with "Provider produced inconsistent result after
-  apply", since NetBird reports no groups as none at all. Every
+  apply", since NetBird reports no groups as none at all (after an import, a configured `[]` takes
+  one apply that changes nothing on the server). Removing `client_secret_wo_version` or
+  `api_key_wo_version` from the configuration no longer sends the write-only secret again: left out,
+  it is sent only on create, as documented, so a secret rotated in NetBird is not overwritten. Every
   Optional attribute's description now says what leaving it out does: the object keeps the
   value, it is reset to a default, it is cleared, or NetBird refuses it.
 

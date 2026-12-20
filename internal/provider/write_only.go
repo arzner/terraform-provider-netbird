@@ -13,6 +13,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
+// writeOnlyVersionChanged reports whether an update sends the write-only
+// secret again: its *_wo_version is set and differs from the state. A version
+// removed from the configuration (known to null) sends nothing: left out, the
+// secret is sent only on create, and NetBird keeps the one it has, which may
+// have been rotated since.
+func writeOnlyVersionChanged(plan, state types.Int64) bool {
+	return !plan.IsNull() && !plan.Equal(state)
+}
+
 // writeOnlySecret returns the secret a create or update request carries.
 //
 // A secret set in its stored attribute (stored, from the plan) is sent as

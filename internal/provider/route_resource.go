@@ -139,7 +139,7 @@ func (r *Route) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"access_control_groups": schema.ListAttribute{
-				MarkdownDescription: "Access control group identifier associated with route. Left out of the configuration, a new route gets none and an existing one keeps the groups it has (an update rebuilds the route, so the provider sends them).",
+				MarkdownDescription: "Access control group identifier associated with route. Left out of the configuration, a new route gets none and an existing one keeps the groups it has (an update rebuilds the route, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that changes nothing on the server.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,

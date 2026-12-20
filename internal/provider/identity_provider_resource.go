@@ -79,13 +79,13 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 				Required:            true,
 			},
 			"client_secret": schema.StringAttribute{
-				MarkdownDescription: "OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state. Must not be empty or blank: NetBird reads an empty secret as \"keep the one stored\". Left out, together with `client_secret_wo`, an update keeps the secret NetBird has.",
+				MarkdownDescription: "OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state. Must not be empty or blank: NetBird reads an empty secret as \"keep the one stored\". Left out, `client_secret_wo` must be set: leaving out both is refused.",
 				Optional:            true,
 				Sensitive:           true,
 				Validators:          []validator.String{nonBlankString{}},
 			},
 			"client_secret_wo": schema.StringAttribute{
-				MarkdownDescription: "OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both. Must not be empty or blank. Left out, nothing is sent; see `client_secret`.",
+				MarkdownDescription: "OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both. Must not be empty or blank. Left out, `client_secret` must be set.",
 				Optional:            true,
 				Sensitive:           true,
 				WriteOnly:           true,
@@ -95,7 +95,7 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 				},
 			},
 			"client_secret_wo_version": schema.Int64Attribute{
-				MarkdownDescription: "Any number that you change to send `client_secret_wo` again on the next apply; NetBird does not return the secret, so the provider cannot see when it changes. Left unchanged, an update keeps the secret NetBird has. Left out, `client_secret_wo` is sent only on create.",
+				MarkdownDescription: "Any number that you change to send `client_secret_wo` again on the next apply; NetBird does not return the secret, so the provider cannot see when it changes. Left unchanged, an update keeps the secret NetBird has. Left out, `client_secret_wo` is sent only on create; removing a version that was set sends nothing either.",
 				Optional:            true,
 				Validators: []validator.Int64{
 					int64validator.AlsoRequires(path.MatchRoot("client_secret_wo")),
@@ -233,7 +233,7 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 	// An empty client secret keeps the one NetBird has (overlayConnectorConfig,
 	// v0.84.1 and v0.85.2).
 	secret, diags := writeOnlySecret(ctx, req.Config, path.Root("client_secret_wo"), data.ClientSecret,
-		!data.ClientSecretWoVersion.Equal(state.ClientSecretWoVersion))
+		writeOnlyVersionChanged(data.ClientSecretWoVersion, state.ClientSecretWoVersion))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
