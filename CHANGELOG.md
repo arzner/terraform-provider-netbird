@@ -16,6 +16,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Data sources `netbird_policies`, `netbird_networks`, `netbird_network_resources` and
+  `netbird_routes` list the objects matching their filters, in the shape of `netbird_groups` and
+  `netbird_users`: an empty result is not an error, the items are sorted by ID and have the
+  attributes of the singular data source (its schema and mapping are reused, lists sorted as
+  there), and names match in Unicode normal form. `netbird_policies` filters by `name` and
+  `enabled`, `netbird_networks` by `name`, and `netbird_routes` by `network_id` and `enabled`,
+  each needing at least one; `netbird_network_resources` lists the resources of a `network_id`,
+  optionally by `name`, `type` and `enabled`. NetBird 0.84 and 0.85 serve these lists without
+  server-side filters, so the provider filters them (#69).
 - `netbird_user_invite`: invite links for new local users of NetBird's embedded identity provider
   (`/api/users/invites`; it needs local authentication enabled, otherwise NetBird refuses invites
   with HTTP 412). `email`, `name`, `role` (any role but `owner`) and `auto_groups` replace the
