@@ -13,6 +13,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
+	eschema "github.com/hashicorp/terraform-plugin-framework/ephemeral/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -25,7 +27,7 @@ var nullElementsPending = map[string]bool{}
 
 // Test_listsRejectNullElements: every list, set or map a configuration can
 // set, at any nesting level, refuses a null element while planning (#185),
-// in resources and in data source inputs. An element validator skips nulls,
+// in resources, data source inputs and ephemeral resource inputs. An element validator skips nulls,
 // so ["a", null] or { k = null } would otherwise reach the apply, where it
 // fails after a replacement has deleted the object, or is sent as a null
 // list, which can widen what the object applies to.
@@ -53,6 +55,15 @@ func Test_listsRejectNullElements(t *testing.T) {
 		var sch datasource.SchemaResponse
 		d.Schema(ctx, datasource.SchemaRequest{}, &sch)
 		missing = append(missing, nullElementGaps(ctx, "data."+meta.TypeName+".", dataSourceChildren(sch.Schema.Attributes, sch.Schema.Blocks))...)
+		checked++
+	}
+	for _, newEphemeral := range p.EphemeralResources(ctx) {
+		e := newEphemeral()
+		var meta ephemeral.MetadataResponse
+		e.Metadata(ctx, ephemeral.MetadataRequest{ProviderTypeName: "netbird"}, &meta)
+		var sch ephemeral.SchemaResponse
+		e.Schema(ctx, ephemeral.SchemaRequest{}, &sch)
+		missing = append(missing, nullElementGaps(ctx, "ephemeral."+meta.TypeName+".", ephemeralChildren(sch.Schema.Attributes))...)
 		checked++
 	}
 	if checked < 40 {
@@ -119,6 +130,25 @@ func nullElementGaps(ctx context.Context, prefix string, nodes map[string]schema
 		gaps = append(gaps, nullElementGaps(ctx, path+".", n.children)...)
 	}
 	return gaps
+}
+
+func ephemeralChildren(attrs map[string]eschema.Attribute) map[string]schemaNode {
+	nodes := map[string]schemaNode{}
+	for name, a := range attrs {
+		n := schemaNode{value: a}
+		switch a := a.(type) {
+		case eschema.ListNestedAttribute:
+			n.children = ephemeralChildren(a.NestedObject.Attributes)
+		case eschema.SetNestedAttribute:
+			n.children = ephemeralChildren(a.NestedObject.Attributes)
+		case eschema.MapNestedAttribute:
+			n.children = ephemeralChildren(a.NestedObject.Attributes)
+		case eschema.SingleNestedAttribute:
+			n.children = ephemeralChildren(a.Attributes)
+		}
+		nodes[name] = n
+	}
+	return nodes
 }
 
 func resourceChildren(attrs map[string]schema.Attribute, blocks map[string]schema.Block) map[string]schemaNode {
