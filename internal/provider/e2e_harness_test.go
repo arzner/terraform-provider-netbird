@@ -161,6 +161,10 @@ func testE2E(t *testing.T) *e2eStack {
 		}
 		t.Logf("netbird-server log (tail):\n%s", logTail(e2eEnv.srv.Logs(context.Background()), 60))
 	})
+	// A developer's credential or TLS settings would decide every test.
+	t.Setenv("NB_BEARER_TOKEN", "")
+	t.Setenv("NB_CA_CERTIFICATE", "")
+	t.Setenv("NB_INSECURE_SKIP_VERIFY", "")
 	t.Setenv("NB_PAT", e2eEnv.Token)
 	t.Setenv("NB_MANAGEMENT_URL", e2eEnv.ManagementURL)
 	// An account ID from the developer's environment would fail every test.

@@ -50,7 +50,9 @@ func countingServer(t *testing.T, handle func(w http.ResponseWriter, r *http.Req
 }
 
 // send makes a request the way the NetBird client library does: a
-// bytes.Reader body, so the request carries GetBody.
+// bytes.Reader body, so the request carries GetBody. It goes through do, the
+// transport below Do's rewriting of errors and failed answers, which
+// Test_apiClient_Do covers.
 func send(t *testing.T, c apiClient, method, url, body string) (*http.Response, error) {
 	t.Helper()
 	var r io.Reader
@@ -61,7 +63,7 @@ func send(t *testing.T, c apiClient, method, url, body string) (*http.Response, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c.Do(req)
+	return c.do(req)
 }
 
 type releasedKey struct{}
@@ -438,8 +440,15 @@ func Test_apiClient_mutationsCannotBeReplayed(t *testing.T) {
 				seen = r
 				return &http.Response{StatusCode: 200, Body: http.NoBody, Header: http.Header{}, Request: r}, nil
 			})
-			if _, err := send(t, testAPIClient(&http.Client{Transport: rt}, healthyTimeout, 3), tc.method, "http://management.invalid/api/groups", tc.body); err != nil {
+			c := testAPIClient(&http.Client{Transport: rt}, healthyTimeout, 3)
+			// Configured headers clone the request first; that must not give
+			// a mutation back a way to be replayed.
+			c.headers = http.Header{"X-Proxy-Auth": {"s3cret"}}
+			if _, err := send(t, c, tc.method, "http://management.invalid/api/groups", tc.body); err != nil {
 				t.Fatal(err)
+			}
+			if seen.Header.Get("X-Proxy-Auth") != "s3cret" {
+				t.Errorf("the configured header was not sent")
 			}
 			bodyless := seen.Body == nil || seen.Body == http.NoBody
 			if replayable := seen.GetBody != nil || bodyless; replayable != tc.replayable {
@@ -812,7 +821,10 @@ func Test_retryAfter(t *testing.T) {
 }
 
 func Test_apiClient_backoff(t *testing.T) {
-	c := newAPIClient(time.Second, 4)
+	c, err := newAPIClient(time.Second, 4, connection{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for attempt, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 4: 8 * time.Second, 5: 15 * time.Second, 64: 15 * time.Second} {
 		for range 20 {
 			if got := c.backoff(attempt); got < want/2 || got > want {

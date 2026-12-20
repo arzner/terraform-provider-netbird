@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -179,7 +178,7 @@ func (r *Network) Read(ctx context.Context, req resource.ReadRequest, resp *reso
 
 	network, err := r.client.Networks.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

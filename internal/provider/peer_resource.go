@@ -330,7 +330,7 @@ func (r *Peer) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 	peer, err := r.client.Peers.Get(ctx, data.Id.ValueString())
 
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

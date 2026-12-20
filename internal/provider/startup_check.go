@@ -34,6 +34,9 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 	// The server's message is never repeated: for a revoked PAT it names the
 	// token's hash, and a proxy in front of the server may echo anything.
 	var apiErr *netbird.APIError
+	// Decided by the API client on NetBird's message as sent, before it was
+	// made printable, which a configured secret can change.
+	var denial netbirdDenial
 	switch {
 	case err == nil:
 	case errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusNotFound):
@@ -44,7 +47,7 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 				"objects removed outside Terraform.",
 			endpoint, apiErr.StatusCode))
 		return diags
-	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && isNetBirdDenial(apiErr.Message):
+	case errors.As(err, &denial):
 		// The server accepted the token and denied the read; the role may not
 		// read the account, or the user is blocked. The objects the token can
 		// manage still answer as they are.
@@ -102,9 +105,15 @@ func isNetBirdDenial(message string) bool {
 // failureKind describes a failed request without the error's text.
 func failureKind(err error) string {
 	var urlErr *url.Error
+	var reqErr requestError
 	switch {
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &urlErr) && urlErr.Timeout():
 		return "the request timed out"
+	case untrustedCertificate(err):
+		return "the server's certificate is not trusted; for a server behind a private CA, set ca_certificate (or NB_CA_CERTIFICATE)"
+	case errors.As(err, &reqErr):
+		// The API client's own words, which quote nothing (apiClient.Do).
+		return reqErr.msg
 	case errors.As(err, &urlErr):
 		return "the request did not reach the server or was redirected where it could not follow"
 	default:

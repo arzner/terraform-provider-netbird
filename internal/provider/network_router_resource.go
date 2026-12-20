@@ -190,7 +190,7 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 
 	networkRouter, err := r.client.Networks.Routers(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
