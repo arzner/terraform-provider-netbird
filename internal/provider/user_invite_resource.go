@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -85,8 +86,9 @@ func (r *UserInvite) Schema(ctx context.Context, req resource.SchemaRequest, res
 			"regenerates the invite in place: it keeps its ID and gets a new `invite_token` and `expires_at`, and the link " +
 			"sent before stops working. Accepting the invite deletes it on the server; as long as a user with its " +
 			"email exists, the resource stays in the state with `accepted = true` instead of being created again, and " +
-			"destroying it then deletes nothing. A new `name`, `role` or `auto_groups` for that email is refused at plan " +
-			"(manage the user with `netbird_user`); a new `email` starts a new invite. If that user is deleted, the next " +
+			"destroying it then deletes nothing. A new `name`, `role` or `auto_groups` for that email, or the same email in " +
+			"other case (NetBird compares emails case-insensitively), is refused at plan (manage the user with " +
+			"`netbird_user`); a different `email` starts a new invite. If that user is deleted, the next " +
 			"plan creates the invite again. A regeneration outside Terraform revokes the token in state: the next read sets " +
 			"`invite_token` to null, and a new `expires_in` regenerates it again. " +
 			"Import by the invite ID; the import cannot recover `invite_token` or `expires_in`.",
@@ -185,8 +187,11 @@ func (r *UserInvite) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if state.Accepted.ValueBool() && plan.Email.Equal(state.Email) &&
-		(!plan.Name.Equal(state.Name) || !plan.Role.Equal(state.Role) || !plan.AutoGroups.Equal(state.AutoGroups)) {
+	// NetBird compares emails case-insensitively (strings.EqualFold, without
+	// other normalization), so a new case is still the user's email.
+	sameEmail := !plan.Email.IsUnknown() && strings.EqualFold(plan.Email.ValueString(), state.Email.ValueString())
+	if state.Accepted.ValueBool() && sameEmail && (!plan.Email.Equal(state.Email) ||
+		!plan.Name.Equal(state.Name) || !plan.Role.Equal(state.Role) || !plan.AutoGroups.Equal(state.AutoGroups)) {
 		resp.Diagnostics.AddError("Invite already accepted",
 			"The invite was accepted: NetBird created the user and no longer has the invite, and it refuses a new invite "+
 				"for an email a user has, so replacing it would delete the record of the invite and fail. Manage the user's "+
@@ -221,19 +226,74 @@ func userInviteAPIToTerraform(invite *api.UserInvite, data *UserInviteModel) {
 	data.Accepted = types.BoolValue(false)
 }
 
-// inviteRegenerated reports whether the listed expiry differs from the one in
-// state: a regeneration sets a new expiry from the time it runs. The store may
-// round the time it keeps (to microseconds or milliseconds), so a difference
-// below a millisecond is no regeneration.
-func inviteRegenerated(known types.String, listed time.Time) bool {
-	if known.IsNull() || known.IsUnknown() {
-		return false
+// inviteTokenExpiry is the expiry the token in state was issued with, kept in
+// private state. A regeneration, also one outside Terraform, sets a new
+// expiry and revokes the token, so the token stays only while the listed
+// expiry is this one. A write answer carries the server's full precision,
+// which the store may round to microseconds or milliseconds, so it matches a
+// listed expiry within a millisecond; after the first match the listed value
+// is kept, and matches only exactly.
+type inviteTokenExpiry struct {
+	At        time.Time `json:"at"`
+	FromWrite bool      `json:"from_write"`
+}
+
+const inviteTokenExpiryKey = "token_expiry"
+
+// next reports whether the token stays with the listed expiry, and the
+// expiry it is issued with from then on.
+func (e inviteTokenExpiry) next(listed time.Time) (inviteTokenExpiry, bool) {
+	same := e.At.Equal(listed)
+	if e.FromWrite {
+		same = e.At.Sub(listed).Abs() < time.Millisecond
 	}
-	prior, err := time.Parse(time.RFC3339Nano, known.ValueString())
-	if err != nil {
-		return false
+	return inviteTokenExpiry{At: listed}, same
+}
+
+// applyListed takes the listed invite with the token only when its expiry is
+// the one the token was issued with, and returns the issued expiry to keep,
+// nil when no token is left.
+func applyListed(invite *api.UserInvite, data *UserInviteModel, issued *inviteTokenExpiry) *inviteTokenExpiry {
+	userInviteAPIToTerraform(invite, data)
+	if issued == nil || data.InviteToken.IsNull() || data.InviteToken.IsUnknown() {
+		data.InviteToken = types.StringNull()
+		return nil
 	}
-	return prior.Sub(listed).Abs() >= time.Millisecond
+	next, keep := issued.next(invite.ExpiresAt)
+	if !keep {
+		data.InviteToken = types.StringNull()
+		return nil
+	}
+	return &next
+}
+
+// loadTokenExpiry reads the issued expiry from private state. A state without
+// one holds no token from this provider, or one whose expiry is expires_at
+// as a write answer gave it.
+func loadTokenExpiry(ctx context.Context, private interface {
+	GetKey(context.Context, string) ([]byte, diag.Diagnostics)
+}, data UserInviteModel) *inviteTokenExpiry {
+	if b, d := private.GetKey(ctx, inviteTokenExpiryKey); !d.HasError() && len(b) > 0 {
+		var e inviteTokenExpiry
+		if json.Unmarshal(b, &e) == nil {
+			return &e
+		}
+	}
+	if at, err := time.Parse(time.RFC3339Nano, data.ExpiresAt.ValueString()); err == nil {
+		return &inviteTokenExpiry{At: at, FromWrite: true}
+	}
+	return nil
+}
+
+// storeTokenExpiry writes the issued expiry to private state, or removes it.
+func storeTokenExpiry(ctx context.Context, private interface {
+	SetKey(context.Context, string, []byte) diag.Diagnostics
+}, e *inviteTokenExpiry, diags *diag.Diagnostics) {
+	var b []byte
+	if e != nil {
+		b, _ = json.Marshal(e)
+	}
+	diags.Append(private.SetKey(ctx, inviteTokenExpiryKey, b)...)
 }
 
 // findUserInvite returns the invite with the given ID, or nil when the
@@ -293,7 +353,10 @@ func (r *UserInvite) Create(ctx context.Context, req resource.CreateRequest, res
 	// The answer to the create carries the time of the answer as created_at,
 	// not the stored one, and the expiry before the store rounds it; the list
 	// has both. Without it the state keeps the answer and its one-time token.
-	r.readBack(ctx, &data, &resp.Diagnostics)
+	issued := r.readBack(ctx, &data, inviteTokenExpiry{At: created.ExpiresAt, FromWrite: true}, &resp.Diagnostics)
+	if resp.Private != nil {
+		storeTokenExpiry(ctx, resp.Private, issued, &resp.Diagnostics)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -309,11 +372,10 @@ func (r *UserInvite) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		return
 	}
 	if invite != nil {
-		if inviteRegenerated(data.ExpiresAt, invite.ExpiresAt) {
-			// The regeneration revoked the token in state.
-			data.InviteToken = types.StringNull()
+		issued := applyListed(invite, &data, loadTokenExpiry(ctx, req.Private, data))
+		if resp.Private != nil {
+			storeTokenExpiry(ctx, resp.Private, issued, &resp.Diagnostics)
 		}
-		userInviteAPIToTerraform(invite, &data)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 		return
 	}
@@ -360,25 +422,37 @@ func (r *UserInvite) Update(ctx context.Context, req resource.UpdateRequest, res
 	data.ExpiresAt = types.StringValue(regenerated.InviteExpiresAt.UTC().Format(time.RFC3339Nano))
 	data.Expired = types.BoolValue(false)
 	data.Accepted = types.BoolValue(false)
-	r.readBack(ctx, &data, &resp.Diagnostics)
+	issued := r.readBack(ctx, &data, inviteTokenExpiry{At: regenerated.InviteExpiresAt, FromWrite: true}, &resp.Diagnostics)
+	if resp.Private != nil {
+		storeTokenExpiry(ctx, resp.Private, issued, &resp.Diagnostics)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// readBack takes the invite as the list holds it after a write, keeping the
-// token. A failure keeps what the write returned and warns: the write took
-// effect, and its token is returned only once.
-func (r *UserInvite) readBack(ctx context.Context, data *UserInviteModel, diags *diag.Diagnostics) {
+// readBack takes the invite as the list holds it after a write, with the
+// write's token only while the listed expiry is the one the write returned
+// (applyListed): a regeneration in between revoked it. A failed read keeps
+// what the write returned and warns: the write took effect, and its token is
+// returned only once. It returns the issued expiry to keep.
+func (r *UserInvite) readBack(ctx context.Context, data *UserInviteModel, written inviteTokenExpiry, diags *diag.Diagnostics) *inviteTokenExpiry {
 	listed, err := r.findUserInvite(ctx, data.Id.ValueString())
 	switch {
 	case err != nil:
 		diags.AddWarning("Could not read the invite back",
 			"The invite was written and is saved with what NetBird answered; the next refresh reads it again.\n\n"+apiErrorDetail(err))
+		return &written
 	case listed == nil:
 		diags.AddWarning("Could not read the invite back",
 			"The invite was written, but NetBird does not list it; it is saved with what NetBird answered, and the next refresh reads it again.")
-	default:
-		userInviteAPIToTerraform(listed, data)
+		return &written
 	}
+	issued := applyListed(listed, data, &written)
+	if issued == nil {
+		diags.AddWarning("Invite regenerated meanwhile",
+			"The invite was regenerated outside Terraform right after this write, which revoked the token it returned, so "+
+				"invite_token is null. Change expires_in to regenerate it again.")
+	}
+	return issued
 }
 
 func (r *UserInvite) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -195,6 +197,12 @@ func Test_UserInvite_ModifyPlan_accepted(t *testing.T) {
 			m.Email = types.StringValue("b@example.com")
 			m.Name = types.StringValue("Other")
 		}},
+		// NetBird compares emails case-insensitively: still the user's.
+		"email case only": {change: func(m *UserInviteModel) { m.Email = types.StringValue("A@Example.com") }, wantErr: true},
+		"email case and name": {change: func(m *UserInviteModel) {
+			m.Email = types.StringValue("A@example.com")
+			m.Name = types.StringValue("Other")
+		}, wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			prior := testUserInviteModel("a@example.com", types.Int64Null())
@@ -258,5 +266,72 @@ func Test_UserInvite_Create_readBackFails(t *testing.T) {
 	}
 	if got.Id.ValueString() != "inv" || got.InviteToken.ValueString() != "nbi_created" || got.CreatedAt.IsUnknown() {
 		t.Errorf("expected the created invite with its token in state (id %s, token kept: %v)", got.Id, got.InviteToken.ValueString() == "nbi_created")
+	}
+}
+
+// Test_inviteTokenKept: the token stays only while the listed expiry is the
+// one it was issued with. A write answer has the server's full precision,
+// which the store may round, so it matches within a millisecond; a listed
+// expiry matches only exactly.
+func Test_inviteTokenKept(t *testing.T) {
+	at := time.Date(2026, 12, 23, 0, 0, 0, 123456789, time.UTC)
+	for name, tc := range map[string]struct {
+		issued   inviteTokenExpiry
+		listed   time.Time
+		wantKeep bool
+	}{
+		"write, stored as is":        {issued: inviteTokenExpiry{At: at, FromWrite: true}, listed: at, wantKeep: true},
+		"write, rounded by store":    {issued: inviteTokenExpiry{At: at, FromWrite: true}, listed: at.Round(time.Millisecond), wantKeep: true},
+		"write, rotated before read": {issued: inviteTokenExpiry{At: at, FromWrite: true}, listed: at.Add(time.Hour)},
+		"listed, ordinary refresh":   {issued: inviteTokenExpiry{At: at}, listed: at, wantKeep: true},
+		"listed, rotated 400µs on":   {issued: inviteTokenExpiry{At: at}, listed: at.Add(400 * time.Microsecond)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			next, keep := tc.issued.next(tc.listed)
+			if keep != tc.wantKeep {
+				t.Fatalf("expected keep %v, found %v", tc.wantKeep, keep)
+			}
+			if keep && (next.FromWrite || !next.At.Equal(tc.listed)) {
+				t.Errorf("a kept token is issued with the listed expiry from then on, found %+v", next)
+			}
+		})
+	}
+}
+
+// Test_UserInvite_readBack_rotated: the invite was regenerated outside
+// Terraform between the write and the list that follows: the state takes the
+// listed expiry, but not with the token of the write, which is revoked.
+func Test_UserInvite_readBack_rotated(t *testing.T) {
+	ctx := context.Background()
+	written := time.Date(2026, 12, 23, 0, 0, 0, 123456789, time.UTC)
+	for name, tc := range map[string]struct {
+		listed    time.Time
+		wantToken bool
+	}{
+		"not rotated": {listed: written.Round(time.Microsecond), wantToken: true},
+		"rotated":     {listed: written.Add(time.Hour)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[{"id":"inv","email":"a@example.com","name":"N","role":"user","auto_groups":[],"expires_at":"`+
+					tc.listed.Format(time.RFC3339Nano)+`","created_at":"2026-12-20T00:00:00Z","expired":false}]`)
+			}))
+			defer srv.Close()
+			r := &UserInvite{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			data := testUserInviteModel("a@example.com", types.Int64Null())
+			data.InviteToken = types.StringValue("nbi_written")
+			var diags diag.Diagnostics
+			issued := r.readBack(ctx, &data, inviteTokenExpiry{At: written, FromWrite: true}, &diags)
+			if kept := data.InviteToken.ValueString() == "nbi_written"; kept != tc.wantToken {
+				t.Fatalf("expected the token kept: %v, found kept: %v", tc.wantToken, kept)
+			}
+			if !tc.wantToken && (issued != nil || !data.InviteToken.IsNull() || diags.WarningsCount() != 1) {
+				t.Errorf("a rotated invite keeps no token and no issued expiry, and warns (warnings %d)", diags.WarningsCount())
+			}
+			if data.ExpiresAt.ValueString() != tc.listed.Format(time.RFC3339Nano) {
+				t.Errorf("expected the listed expiry %s, found %s", tc.listed.Format(time.RFC3339Nano), data.ExpiresAt)
+			}
+		})
 	}
 }

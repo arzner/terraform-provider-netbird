@@ -154,9 +154,11 @@ func Test_UserInvite(t *testing.T) {
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"invite_token", "expires_in"},
 				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					// Null attributes are absent from the flattened state; an
+					// empty string would be a value.
 					for _, attr := range []string{"invite_token", "expires_in"} {
-						if v, ok := states[0].Attributes[attr]; ok && v != "" {
-							return fmt.Errorf("%s is set after the import", attr)
+						if _, ok := states[0].Attributes[attr]; ok {
+							return fmt.Errorf("%s is not null after the import", attr)
 						}
 					}
 					return nil
@@ -224,6 +226,12 @@ func Test_UserInvite(t *testing.T) {
 			// The user has the email now: a new role for it is refused at
 			// plan, before the replacement could delete the record.
 			{Config: config("admin", "3600"), ExpectError: regexp.MustCompile(`Invite already accepted`)},
+			// NetBird compares emails case-insensitively: a new case is still
+			// the user's email.
+			{
+				Config:      strings.Replace(config("auditor", "3600"), email, strings.ToUpper(email), 1),
+				ExpectError: regexp.MustCompile(`Invite already accepted`),
+			},
 		},
 	})
 }
