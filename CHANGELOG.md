@@ -65,6 +65,25 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
+  target access action check when `ignore_changes` keeps a target's `access_action` or `path`
+  that the new target does not fit: "Path not usable with an access action", "Duplicate target
+  path" and "Bypass not allowed on a private service". On the first plan, against the current
+  service, such a problem is now a warning when it depends on an `access_action` or `path` that
+  the current target at the same index has, and the new service's create plan refuses what
+  still applies (#147).
+- `netbird_reverse_proxy_service`: the same for a stored `http` mode that `ignore_changes = [mode]`
+  keeps while the configuration replaces the service with an L4 one: a host problem only HTTP
+  has (an IPv6 zone in a subnet host, a loopback direct upstream of a subnet
+  target) is a warning on the first plan, as it already was for a stored L4 mode. A host problem
+  stays an error only when every mode refuses it whatever the kept target values are. A private
+  service is HTTP only, so with `private = true` configured every check of the mode treats the
+  service as HTTP, also when the mode is not known at plan time (#148).
+- `netbird_reverse_proxy_service`: in both cases, an in-place update with such a problem gets the
+  warning instead of the plan error, and its apply stops before sending the update, now also for
+  every access action problem of the request, which the server would refuse quoting the path.
+  With `mode` left out, a stored HTTP mode is the new service's too and its problems stay errors
+  (#147, #148).
 - `netbird_policy`: a rule with the same group twice in `sources` is refused at plan time. The
   server stores the list as sent but reports each source group once, so the apply failed with an
   inconsistent result. A group listed twice in `destinations` is reported as stored and stays

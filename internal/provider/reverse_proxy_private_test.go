@@ -638,10 +638,20 @@ func Test_reverseProxyService_targetAccessActionPlan(t *testing.T) {
 			plan:   vals{"private": off, "mode": http, "targets": targets(target("/", "inherit"), target("/admin", "block"))},
 		},
 		"update with a path left out next to a controlled one": {
+			state:     vals{"private": off, "mode": http, "targets": targets(target("/", "inherit"), target("/admin", "inherit"))},
+			config:    vals{"name": tftypes.NewValue(tftypes.String, "new"), "targets": targets(target("", "inherit"), target("", "block"))},
+			plan:      vals{"private": off, "mode": http, "name": tftypes.NewValue(tftypes.String, "new"), "targets": targets(target(unknownPath, "inherit"), target(unknownPath, "block"))},
+			wantError: "targets[1].path",
+		},
+		// The same with the stored action: ignore_changes may keep it on the
+		// first plan of a -replace whose new target inherits, so a warning,
+		// and Update refuses it (Test_requestActionProblems).
+		"update with a path left out next to a stored controlled one": {
 			state:     vals{"private": off, "mode": http, "targets": targets(target("/", "inherit"), target("/admin", "block"))},
 			config:    vals{"name": tftypes.NewValue(tftypes.String, "new"), "targets": targets(target("", "inherit"), target("", "block"))},
 			plan:      vals{"private": off, "mode": http, "name": tftypes.NewValue(tftypes.String, "new"), "targets": targets(target(unknownPath, "inherit"), target(unknownPath, "block"))},
 			wantError: "targets[1].path",
+			inPlace:   true,
 		},
 		"a path left out while only a name not known yet may change": {
 			state:  vals{"private": off, "mode": http, "name": tftypes.NewValue(tftypes.String, "a"), "targets": targets(target("/", "inherit"), target("/admin", "block"))},
@@ -1137,7 +1147,7 @@ func Test_targetActionDiagnosticsOmitPaths(t *testing.T) {
 	}
 }
 
-func Test_keptActionProblems(t *testing.T) {
+func Test_requestActionProblems(t *testing.T) {
 	ctx := context.Background()
 	block, inherit, admin := api.ServiceTargetAccessAction("block"), api.ServiceTargetAccessAction("inherit"), "/admin"
 	live := &api.Service{Id: "s", Targets: []api.ServiceTarget{
@@ -1145,16 +1155,49 @@ func Test_keptActionProblems(t *testing.T) {
 		{TargetId: "p1", Enabled: true, Path: &admin, AccessAction: &block},
 	}}
 	only := func(targets ...api.ServiceTarget) api.ServiceRequest { return api.ServiceRequest{Targets: &targets} }
-	if d := keptActionProblems(ctx, only(api.ServiceTarget{TargetId: "p1", Enabled: true}), live); !d.HasError() {
+	if d := requestActionProblems(ctx, only(api.ServiceTarget{TargetId: "p1", Enabled: true}), live); !d.HasError() {
 		t.Error("dropping /admin (block) with no action set must stop the update")
 	}
 	// ignore_changes = [targets]: the request carries the current targets
 	// with their actions, whatever the configuration lists.
-	if d := keptActionProblems(ctx, only(live.Targets...), live); d.HasError() {
+	if d := requestActionProblems(ctx, only(live.Targets...), live); d.HasError() {
 		t.Errorf("the request keeps /admin with its action, found %v", d)
 	}
-	if d := keptActionProblems(ctx, only(api.ServiceTarget{TargetId: "p1", Enabled: true, AccessAction: &inherit}), live); d.HasError() {
+	if d := requestActionProblems(ctx, only(api.ServiceTarget{TargetId: "p1", Enabled: true, AccessAction: &inherit}), live); d.HasError() {
 		t.Errorf("an action in the request lets the server drop /admin, found %v", d)
+	}
+	// What the plan only warns about, since ignore_changes may have kept the
+	// action or the path from the current target on the first plan of a
+	// -replace: the update refuses it before the write.
+	bypass, notCanonical, x := api.ServiceTargetAccessAction("bypass"), "/a;secret", "/x"
+	for name, tc := range map[string]struct {
+		req     api.ServiceRequest
+		summary string
+	}{
+		"block on a path not canonical": {
+			req:     only(api.ServiceTarget{TargetId: "p1", Enabled: true, Path: &notCanonical, AccessAction: &block}),
+			summary: "Path not usable with an access action",
+		},
+		"two enabled targets on one path with block": {
+			req: only(api.ServiceTarget{TargetId: "p1", Enabled: true, Path: &x, AccessAction: &block},
+				api.ServiceTarget{TargetId: "p2", Enabled: true, Path: &x, AccessAction: &inherit}),
+			summary: "Duplicate target path",
+		},
+		"bypass on a private service": {
+			req: api.ServiceRequest{Private: func() *bool { b := true; return &b }(),
+				Targets: &[]api.ServiceTarget{{TargetId: "p1", Enabled: true, AccessAction: &bypass}}},
+			summary: "Bypass not allowed on a private service",
+		},
+	} {
+		d := requestActionProblems(ctx, tc.req, live)
+		if !d.HasError() || d.Errors()[0].Summary() != tc.summary {
+			t.Errorf("%s: expected %q, found %v", name, tc.summary, d)
+		}
+		for _, e := range d {
+			if strings.Contains(e.Detail(), "secret") {
+				t.Errorf("%s: a path must not be repeated in a diagnostic: %s", name, e.Detail())
+			}
+		}
 	}
 }
 
@@ -1286,11 +1329,19 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 	attrs["path"] = types.StringValue("/")
 	attrs["access_action"] = types.StringValue("block")
 	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
-	targets, err := list.ToTerraformValue(ctx)
+	configured, err := list.ToTerraformValue(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	build := func(mode tftypes.Value, name string) tftypes.Value {
+	// The current target inherits: an action equal to the stored one may
+	// be kept by ignore_changes and is a warning for that reason alone.
+	attrs["access_action"] = types.StringValue("inherit")
+	list = types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{types.ObjectValueMust(target.AttributeTypes(ctx), attrs)})
+	stored, err := list.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(mode tftypes.Value, name string, targets tftypes.Value) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range typ.AttributeTypes {
 			values[n] = tftypes.NewValue(at, nil)
@@ -1303,7 +1354,7 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 		return tftypes.NewValue(typ, values)
 	}
 	tcp := tftypes.NewValue(tftypes.String, "tcp")
-	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old")}
+	state := tfsdk.State{Schema: sch.Schema, Raw: build(tcp, "old", stored)}
 	// A left-out mode is planned from state.
 	planned := func(config tftypes.Value) tftypes.Value {
 		if config.IsNull() {
@@ -1320,8 +1371,8 @@ func Test_reverseProxyService_storedModeTargetChecksWarn(t *testing.T) {
 		"another mode, L4 too": {tftypes.NewValue(tftypes.String, "udp"), true},
 	} {
 		req := resource.ModifyPlanRequest{
-			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new")},
-			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(planned(tc.config), "new")},
+			Config: tfsdk.Config{Schema: sch.Schema, Raw: build(tc.config, "new", configured)},
+			Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: build(planned(tc.config), "new", configured)},
 			State:  state,
 		}
 		resp := resource.ModifyPlanResponse{Plan: req.Plan}
