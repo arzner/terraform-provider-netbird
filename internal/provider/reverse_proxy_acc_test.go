@@ -3579,8 +3579,9 @@ resource "netbird_reverse_proxy_service" %[1]q {
 					}
 				},
 				Config: config(8081),
-				// The plan refuses it before this change, the update after.
-				ExpectError: regexp.MustCompile(`Blank group ID|Private service not usable`),
+				// The plan only warns (private = true may be kept), so the
+				// update runs and refuses it before the PUT.
+				ExpectError: regexp.MustCompile(`(?s)Error running apply.*Private service not usable`),
 			},
 			{
 				PreConfig: func() {
@@ -3609,7 +3610,9 @@ resource "netbird_reverse_proxy_service" %[1]q {
 // HTTP refuses, and access_action = "block", which every L4 mode refuses.
 // The first plan only warns (the kept private and mode say nothing about the
 // new service), but no mode accepts the new one, so its create plan fails
-// and the current service stays.
+// and the current service stays. The same for a valid subnet host with a
+// bypass, which every L4 mode refuses, and a Host custom header, which HTTP
+// refuses (every L4 mode refuses any custom header).
 func Test_ReverseProxyService_ReplaceUnknownModeNoModeAccepts(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -3635,6 +3638,17 @@ func Test_ReverseProxyService_ReplaceUnknownModeNoModeAccepts(t *testing.T) {
     port          = 8080
     protocol      = "http"
     access_action = "block"
+  }]`, e2eResourceSubnetID())
+	hostHeader := fmt.Sprintf(`private = false
+
+  targets = [{
+    target_id     = %q
+    target_type   = "subnet"
+    host          = "192.168.10.5"
+    port          = 8080
+    protocol      = "http"
+    access_action = "bypass"
+    options       = { custom_headers = { Host = "backend.example" } }
   }]`, e2eResourceSubnetID())
 	config := func(trigger, body string) string {
 		return fmt.Sprintf(`
@@ -3674,6 +3688,10 @@ resource "netbird_reverse_proxy_service" %[1]q {
 			{
 				Config:      config("b", replacement),
 				ExpectError: regexp.MustCompile(`No mode accepts this service`),
+			},
+			{
+				Config:      config("c", hostHeader),
+				ExpectError: regexp.MustCompile(`(?s)Error running pre-apply plan.*Custom header not usable`),
 			},
 			{
 				// Nothing was applied: the current service is still there.

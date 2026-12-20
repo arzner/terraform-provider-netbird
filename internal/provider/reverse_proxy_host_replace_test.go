@@ -82,6 +82,10 @@ type hostTarget struct {
 	action         string
 	protocol       string
 	proxyProtocol  *bool
+	disabled       bool
+	headers        map[string]string
+	skipTLSVerify  bool
+	pathRewrite    string
 }
 
 func hostOf(s string) *string { return &s }
@@ -118,7 +122,10 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	if tg.unknownHost {
 		values["host"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	}
-	if tg.direct != nil || tg.proxyProtocol != nil {
+	if tg.disabled {
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, false)
+	}
+	if tg.direct != nil || tg.proxyProtocol != nil || tg.headers != nil || tg.skipTLSVerify || tg.pathRewrite != "" {
 		opts := map[string]tftypes.Value{}
 		for n, at := range p.optsType.AttributeTypes {
 			opts[n] = tftypes.NewValue(at, nil)
@@ -128,6 +135,19 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 		}
 		if tg.proxyProtocol != nil {
 			opts["proxy_protocol"] = tftypes.NewValue(tftypes.Bool, *tg.proxyProtocol)
+		}
+		if tg.headers != nil {
+			headers := map[string]tftypes.Value{}
+			for k, v := range tg.headers {
+				headers[k] = tftypes.NewValue(tftypes.String, v)
+			}
+			opts["custom_headers"] = tftypes.NewValue(p.optsType.AttributeTypes["custom_headers"], headers)
+		}
+		if tg.skipTLSVerify {
+			opts["skip_tls_verify"] = tftypes.NewValue(tftypes.Bool, true)
+		}
+		if tg.pathRewrite != "" {
+			opts["path_rewrite"] = tftypes.NewValue(tftypes.String, tg.pathRewrite)
 		}
 		values["options"] = tftypes.NewValue(p.optsType, opts)
 	}

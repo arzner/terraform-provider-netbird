@@ -98,7 +98,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   plan with "No mode accepts this service" when every mode refuses its known settings, for
   example a subnet host with an IPv6 zone (refused by HTTP) together with `access_action =
   "block"` (refused by TCP, UDP and TLS). Such a create used to fail at apply, after a replacement
-  had deleted the current service (#160).
+  had deleted the current service. The check for each mode is the one the plan runs when it
+  knows the mode (#160).
+- `netbird_reverse_proxy_service`: custom headers NetBird refuses fail the plan: `Host` (use
+  `pass_host_header`), hop-by-hop headers, headers the proxy sets, invalid or too long names, too
+  long values, line breaks, names that differ only in case, and more than 16 headers. The apply
+  used to fail, for a replacement after the current service was deleted (#160).
 - `netbird_reverse_proxy_service`: `-replace` and `replace_triggered_by` no longer stop on a
   target access action check when `ignore_changes` keeps a target's `access_action` or `path`
   that the new target does not fit: "Path not usable with an access action", "Duplicate target
