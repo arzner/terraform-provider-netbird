@@ -98,7 +98,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			"last_used": schema.StringAttribute{
 				MarkdownDescription: "Last usage time",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"key": schema.StringAttribute{
 				MarkdownDescription: "Plaintext setup key",
@@ -125,7 +125,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			"used_times": schema.Int32Attribute{
 				MarkdownDescription: "Number of times Setup Key was used",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Int32{int32planmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"state": schema.StringAttribute{
 				MarkdownDescription: "Setup key state (valid or expired)",
