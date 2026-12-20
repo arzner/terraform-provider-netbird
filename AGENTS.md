@@ -240,8 +240,12 @@ through the shared harness in `e2e_harness_test.go`.
   `oneOf` or `anyOf` counts as `allOf`; an attribute must hold what its
   property holds (one value, an object, a list or set, or a map, down
   through the items and values), compared from the attribute's type before
-  any member. A shape the check recognises but does not compare (a choice
-  between several branches, two item schemas for one property, a shape from
+  any member. Every keyword on a schema the check visits is classified once
+  in `specKeywords` (followed, annotation, constraint); any other keyword, and
+  a `$ref` that is not `#/components/schemas/<name>`, fails the test. Two
+  declarations of one property merge only when they are written alike up to
+  annotations, or one of them only annotates. A shape the check recognises
+  but does not compare (a choice between several branches, two item schemas for one property, a shape from
   more than one source, such as a map, an array or members under any name
   beside named members, or two declarations of a property that disagree, a
   collection of collections of objects, anything but an object on the
