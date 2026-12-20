@@ -332,8 +332,14 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				},
 			},
 			"targets": schema.ListNestedAttribute{
-				MarkdownDescription: "List of target backends for this service, at least one",
-				Required:            true,
+				MarkdownDescription: "List of target backends for this service, at least one. " +
+					"A target that is a whole object not known yet, such as `targets = [var.target]` during `terraform validate` " +
+					"or with an object output of a resource in the same plan, fails validation with " +
+					"\"Missing Configuration for Required Attribute\" for each required target attribute " +
+					"([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). " +
+					"Set the target attribute by attribute (`targets = [{ target_id = var.target.target_id, ... }]`) " +
+					"or pass the whole list (`targets = var.targets`) instead.",
+				Required: true,
 				// The server refuses no targets and a blank target ID in every
 				// mode. A destroy-before-create replacement deletes the service
 				// and then creates it from the configuration as written, whatever

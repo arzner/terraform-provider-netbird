@@ -150,7 +150,7 @@ resource "netbird_reverse_proxy_service" "tls_backend" {
 - `auth` (Attributes) Authentication configuration (see [below for nested schema](#nestedatt--auth))
 - `domain` (String) Domain for the service
 - `name` (String) Service name
-- `targets` (Attributes List) List of target backends for this service, at least one (see [below for nested schema](#nestedatt--targets))
+- `targets` (Attributes List) List of target backends for this service, at least one. A target that is a whole object not known yet, such as `targets = [var.target]` during `terraform validate` or with an object output of a resource in the same plan, fails validation with "Missing Configuration for Required Attribute" for each required target attribute ([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). Set the target attribute by attribute (`targets = [{ target_id = var.target.target_id, ... }]`) or pass the whole list (`targets = var.targets`) instead. (see [below for nested schema](#nestedatt--targets))
 
 ### Optional
 
