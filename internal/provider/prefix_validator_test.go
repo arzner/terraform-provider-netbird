@@ -63,6 +63,28 @@ func Test_canonicalAddress(t *testing.T) {
 	}
 }
 
+// Test_canonicalAddress_ipv4: the peer's ip takes dotted IPv4 only, as the
+// API documents it; an IPv4-mapped IPv6 form is refused, not stored as written.
+func Test_canonicalAddress_ipv4(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{"100.64.0.7", true},
+		{"100.64.0.07", false},
+		{"::ffff:100.64.0.7", false},
+		{"fd00::7", false},
+		{"100.64.0.0/10", false},
+	} {
+		var resp validator.StringResponse
+		canonicalAddress{}.ValidateString(context.Background(),
+			validator.StringRequest{ConfigValue: types.StringValue(tc.value)}, &resp)
+		if ok := !resp.Diagnostics.HasError(); ok != tc.ok {
+			t.Errorf("%q: expected valid %v, found %v %v", tc.value, tc.ok, ok, resp.Diagnostics)
+		}
+	}
+}
+
 func Test_peerIPv6Request(t *testing.T) {
 	cur := "fd00::7"
 	if got := peerIPv6Request(types.StringNull(), &cur); got != nil {

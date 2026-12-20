@@ -38,6 +38,7 @@ resource "netbird_peer" "example" {
 
 - `approval_required` (Boolean) Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`. Set to `false` to approve a pending peer; NetBird refuses that for a peer an EDR integration covers. `true` does not revoke a peer's approval: an apply that sets it on a peer the server reports as approved fails before it changes anything. Only the server marks a peer as requiring approval, for example a new peer while peer approval is enabled, and it evaluates approval again whenever it reports the peer: an apply whose result differs from the planned value fails, and on an update the state keeps what the server reported.
 - `inactivity_expiration_enabled` (Boolean) Enable inactivity expiration for peer
+- `ip` (String) Peer IPv4 overlay address, inside the account's `network_range`. Left out, the server-assigned address is kept; set, the peer is moved to this address, which NetBird refuses outside the range, for a reserved address or one another peer has. The move is sent on its own, before the other changes of the same apply. The peer's DNS records and the NetBird network maps of the other peers update to the new address; anything that uses the old address literally, such as a firewall rule, a script or a configuration outside NetBird, does not follow the change. Dotted IPv4 only (such as `100.64.0.10`), in canonical form as the server returns it; an IPv4-mapped IPv6 form such as `::ffff:100.64.0.10` is refused.
 - `ipv6` (String) Peer IPv6 overlay address, inside the account's `network_range_v6`. Null when the server has not assigned the peer an IPv6 address (an assigned address does not mean the agent uses IPv6; it can disable it locally). Left out, the server-assigned address is kept; set, it is moved to this address. Canonical form only (lower case, shortest form), the way the server returns it.
 - `login_expiration_enabled` (Boolean) Indicates whether login expiration is enabled for peer
 - `name` (String) Peer Name
@@ -57,7 +58,6 @@ resource "netbird_peer" "example" {
 - `geoname_id` (Number) Peer Location ID
 - `groups` (List of String) Peer groups
 - `hostname` (String) Peer's HOSTNAME
-- `ip` (String) Peer  IP
 - `kernel_version` (String) Peer Kernel Version
 - `last_login` (String) Time of peer last login
 - `last_seen` (String) Peer Last Seen timedate
