@@ -457,6 +457,14 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError:     regexp.MustCompile(`Stored secret kept`),
 			},
 			{
+				// ignore_changes on an ancestor of value: the plan keeps the
+				// stored value, which only the apply's configuration shows;
+				// the update stops before the write.
+				Config:          migrated("  lifecycle {\n    ignore_changes = [auth.header_auths]\n  }"),
+				ConfigVariables: vars,
+				ExpectError:     regexp.MustCompile(`Stored secret kept`),
+			},
+			{
 				Config:          migrated(""),
 				ConfigVariables: vars,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -523,6 +531,11 @@ resource "netbird_reverse_proxy_service" %q {
 				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key" }]`),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+			{
+				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key", value_wo = "a-value" }, { enabled = true, header = "x-key", value = "b-value" }]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Header auth names repeat`),
 			},
 			{
 				Config:      service(`    password_auth = { enabled = true, password_wo_version = 1 }`),

@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -434,5 +435,140 @@ func Test_preserveAuthSecrets_headersByName(t *testing.T) {
 	})
 	if !got.Equal(want) {
 		t.Errorf("expected\n%v\nfound\n%v", want, got)
+	}
+}
+
+// Test_reverseProxyWriteOnlySecrets_refused: before the update, a write-only
+// rotation or keep that cannot be matched by canonical header name is
+// refused rather than guessed. The configuration is the apply's, which
+// ignore_changes does not touch, so it can differ from the plan.
+func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	live := &api.Service{Auth: api.ServiceAuthConfig{
+		PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+		HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Old"}},
+	}}
+	type auth struct {
+		password *woSecret
+		headers  []woHeader
+	}
+	for name, tc := range map[string]struct {
+		config, planned, prior auth
+		create                 bool
+		wantError              string // empty: no error
+		want                   sentSecrets
+	}{
+		"repeated header names": {
+			// NetBird keeps both values by the same name, so neither can be
+			// kept apart.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("a-value")}, {enabled: true, header: "x-key", wo: s("b-value")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "x-key"}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "x-key"}}},
+			wantError: "Header auth names repeat",
+		},
+		"repeated header names on create": {
+			create:    true,
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("a-value")}, {enabled: true, header: "x-key", value: s("b-value")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "x-key", value: s("b-value")}}},
+			wantError: "Header auth names repeat",
+		},
+		"rename hidden by ignore_changes": {
+			// ignore_changes on the header name: the plan keeps X-Old with
+			// the new version, the configuration's secret is X-New's.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value"), version: v(2)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(2)}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Old", version: v(1)}}},
+			wantError: "Write-only secret not matched",
+		},
+		"stored value kept by an ignored ancestor": {
+			// ignore_changes on auth.header_auths: the plan keeps the
+			// stored value while the configuration moved to value_wo.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("old-value")}}},
+			wantError: "Stored secret kept",
+		},
+		"stored password kept by an ignored ancestor": {
+			config:    auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned:   auth{password: &woSecret{enabled: true, stored: s("old-password")}},
+			prior:     auth{password: &woSecret{enabled: true, stored: s("old-password")}},
+			wantError: "Stored secret kept",
+		},
+		"password rotation without the secret": {
+			config:    auth{password: &woSecret{enabled: true}},
+			planned:   auth{password: &woSecret{enabled: true, version: v(2)}},
+			prior:     auth{password: &woSecret{enabled: true, version: v(1)}},
+			wantError: "Write-only secret not matched",
+		},
+		"ignored list kept": {
+			// ignore_changes on auth.header_auths with nothing to rotate:
+			// the plan's header keeps its value, matched by name.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Other", wo: s("other-value"), version: v(1)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"matched by name, not index": {
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Old", wo: s("old-value"), version: v(1)}, {enabled: true, header: "X-Key", wo: s("key-value"), version: v(2)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(2)}, {enabled: true, header: "X-Old", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}, {enabled: true, header: "X-Old", version: v(1)}}},
+			want:    sentSecrets{headers: []string{"key-value", ""}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := woAuth(t, tc.config.password, nil, tc.config.headers)
+			plan := woAuth(t, tc.planned.password, nil, tc.planned.headers)
+			prior := types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes)
+			l := live
+			if !tc.create {
+				prior = woAuth(t, tc.prior.password, nil, tc.prior.headers)
+			} else {
+				l = nil
+			}
+			req := woRequest(tc.planned.password, nil, tc.planned.headers)
+			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, &req)
+			text := diagText(d)
+			for _, secret := range []string{"a-value", "b-value", "new-value", "old-value", "new-password", "old-password", "key-value", "other-value"} {
+				if strings.Contains(text, secret) {
+					t.Fatalf("a diagnostic holds a secret: %s", text)
+				}
+			}
+			if tc.wantError != "" {
+				if !d.HasError() || !strings.Contains(text, tc.wantError) {
+					t.Fatalf("expected an error %q, found %s", tc.wantError, text)
+				}
+				return
+			}
+			if d.HasError() {
+				t.Fatalf("unexpected diagnostics: %s", text)
+			}
+			if got := sentOf(req); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("expected %+v, found %+v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_headerAuthRepeatProblems: a configuration whose header auth names
+// repeat (without regard to letter case) is refused at plan when one of them
+// is write-only; with stored values only, each is sent and kept apart.
+func Test_headerAuthRepeatProblems(t *testing.T) {
+	s := types.StringValue
+	for name, tc := range map[string]struct {
+		headers []woHeader
+		refused bool
+	}{
+		"write-only repeated": {headers: []woHeader{{enabled: true, header: "X-Key", wo: s("a")}, {enabled: true, header: "x-key", value: s("b")}}, refused: true},
+		"unknown write-only":  {headers: []woHeader{{enabled: true, header: "X-Key", wo: types.StringUnknown()}, {enabled: true, header: "X-KEY", wo: s("b")}}, refused: true},
+		"stored repeated":     {headers: []woHeader{{enabled: true, header: "X-Key", value: s("a")}, {enabled: true, header: "x-key", value: s("b")}}},
+		"write-only distinct": {headers: []woHeader{{enabled: true, header: "X-Key", wo: s("a")}, {enabled: true, header: "X-Other", wo: s("b")}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := headerAuthRepeatProblems(context.Background(), woAuth(t, nil, nil, tc.headers))
+			if d.HasError() != tc.refused {
+				t.Errorf("expected refused %v, found %s", tc.refused, diagText(d))
+			}
+		})
 	}
 }

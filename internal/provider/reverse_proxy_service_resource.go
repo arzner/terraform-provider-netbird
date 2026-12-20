@@ -285,7 +285,12 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version " +
 			"(any number, for example 1), and remove the stored attribute from `ignore_changes` if it is listed there: the next apply updates the " +
 			"service in place, sends the secret and removes the stored one from the state. A plan that keeps a stored secret in the state through " +
-			"`ignore_changes` while its write-only variant is set is refused. An import sets no secret and no version.",
+			"`ignore_changes` while its write-only variant is set is refused. " +
+			"`ignore_changes` on an attribute above a write-only one (`auth`, `auth.header_auths`, a header's `header`) makes the plan keep the " +
+			"state's values while the configuration has moved on: the update then checks the plan against the configuration by header name and " +
+			"stops before writing anything when a stored secret would stay in the state, or a secret to send cannot be matched to the planned " +
+			"header or method. Header auth names that repeat (without regard to letter case) are refused while one of them is write-only, " +
+			"since NetBird keeps the values by name. An import sets no secret and no version.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -2093,6 +2098,7 @@ func (r *ReverseProxyService) ValidateConfig(ctx context.Context, req resource.V
 		return
 	}
 	resp.Diagnostics.Append(headerAuthProblems(data.Auth)...)
+	resp.Diagnostics.Append(headerAuthRepeatProblems(ctx, data.Auth)...)
 	resp.Diagnostics.Append(lookedUpHostProblems(data.Targets)...)
 	private := !data.Private.IsUnknown() && data.Private.ValueBool()
 	// The target checks run in ModifyPlan on the planned targets, which are
