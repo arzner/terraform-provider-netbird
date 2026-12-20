@@ -272,7 +272,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"mode": schema.StringAttribute{
-				MarkdownDescription: "Service mode: \"http\" for L7 reverse proxy, \"tcp\"/\"udp\"/\"tls\" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a target problem that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; an in-place update stops before sending the update.",
+				MarkdownDescription: "Service mode: \"http\" for L7 reverse proxy, \"tcp\"/\"udp\"/\"tls\" for L4 passthrough. Left out, a new service is HTTP and an existing one keeps its mode. The server does not change the mode of a service: a change is a plan warning and the update stops before writing; replace the service instead (`-replace`). On an existing service whose configured mode equals the stored one, a host or access action problem of a target that another mode would not have is a plan warning, since `ignore_changes` may keep the stored mode on the first plan of a `-replace`; the apply of an in-place update then stops before sending the update. A private service is HTTP only, so with `private = true` its targets are checked as HTTP.",
 				Optional:            true,
 				Computed:            true,
 				Validators:          []validator.String{stringvalidator.OneOf("http", "tcp", "udp", "tls")},
@@ -2059,6 +2059,20 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		}
 	}
 	private := !plan.Private.IsUnknown() && plan.Private.ValueBool()
+	// A private service is HTTP only (validatePrivateRequirements, v0.85.2):
+	// a mode not known yet is HTTP for the target checks, and a replacement
+	// cannot have an L4 mode. Taking one for it would let a host problem
+	// pass the first plan of a -replace whose create then fails after the
+	// current service is deleted.
+	targetMode := modeKnown
+	if private {
+		if targetMode == "" {
+			targetMode = "http"
+		}
+		if otherMode != "http" {
+			otherMode = ""
+		}
+	}
 	var existing []ReverseProxyServiceTargetModel
 	if !create && !state.Targets.IsNull() && !state.Targets.IsUnknown() {
 		resp.Diagnostics.Append(state.Targets.ElementsAs(ctx, &existing, false)...)
@@ -2075,16 +2089,22 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	if writes {
 		resp.Diagnostics.Append(planOmittedPaths(ctx, config.Targets, plan.Targets, resp)...)
 		var updateOnly diag.Diagnostics
-		targetPrivacy, targetProblems, updateOnly = actions.problems(private, modeKnown)
+		targetPrivacy, targetProblems, updateOnly = actions.problems(private, targetMode)
 		resp.Diagnostics.Append(inPlaceOnly(updateOnly)...)
-		hostProblems := targetHostProblems(config.Targets, modeKnown, nil)
+		hostProblems := targetHostProblems(config.Targets, targetMode, nil)
 		if otherMode != "" {
 			// Checked against the stored mode, which a replacement may not
 			// have: a problem the other mode has too stays an error, the
 			// others are warnings.
-			_, otherTargetProblems, _ := actions.problems(private, otherMode)
-			targetProblems = currentModeOnly(targetProblems, otherTargetProblems)
 			hostProblems = currentModeOnly(hostProblems, targetHostProblems(config.Targets, otherMode, nil))
+		}
+		if otherMode == "http" {
+			// An L4 mode refuses every access action but inherit, which
+			// HTTP takes. An HTTP access action problem needs an action
+			// other than inherit, which every L4 mode refuses as well, so
+			// another mode never takes it; only a kept value can (below).
+			_, httpTargetProblems, _ := actions.problems(private, "http")
+			targetProblems = currentModeOnly(targetProblems, httpTargetProblems)
 		}
 		if !create {
 			// A value the current target has too may be one ignore_changes
@@ -2093,19 +2113,17 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 			// finds whatever stands in its place stays an error, the others
 			// are warnings, and the update refuses them before it sends its
 			// request.
-			apart := []diag.Diagnostics{targetHostProblems(config.Targets, modeKnown, existing)}
+			apart := []diag.Diagnostics{targetHostProblems(config.Targets, targetMode, existing)}
 			if otherMode != "" {
 				apart = append(apart, targetHostProblems(config.Targets, otherMode, existing))
 			}
 			hostProblems = storedTargetOnly(hostProblems, "a target_type, host or direct_upstream", apart...)
-			// No action problem is shared by HTTP and L4, so with another
-			// mode they are all warnings already.
 			plannedApart, configuredApart, d := withoutStoredActions(ctx, plan.Targets, config.Targets, existing)
 			resp.Diagnostics.Append(d...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
-			privacyApart, problemsApart, _ := targetActions(plannedApart, configuredApart, existing, writes).problems(private, modeKnown)
+			privacyApart, problemsApart, _ := targetActions(plannedApart, configuredApart, existing, writes).problems(private, targetMode)
 			targetProblems = storedTargetOnly(targetProblems, "an access_action or path", problemsApart)
 			targetPrivacy = storedTargetOnly(targetPrivacy, "an access_action or path", privacyApart)
 		}

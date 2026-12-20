@@ -81,7 +81,9 @@ func Test_ReverseProxyService_replacePlansWithKeptActionOrMode(t *testing.T) {
 	for name, tc := range map[string]struct {
 		// mode is the stored one; ignoredMode and writtenMode are the
 		// configured ones as the first and the second plan see them, the
-		// stored mode when empty.
+		// stored mode when empty. Without mode, the service is HTTP and
+		// both configurations leave the mode out, so a kept mode cannot
+		// explain a warning.
 		mode, ignoredMode, writtenMode string
 		private                        bool // configured private, with a group
 		// state holds the current targets, written the configured ones, and
@@ -165,16 +167,16 @@ func Test_ReverseProxyService_replacePlansWithKeptActionOrMode(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
-			mode := tc.mode
+			mode, ignoredMode, writtenMode := tc.mode, tc.ignoredMode, tc.writtenMode
 			if mode == "" {
 				mode = "http"
-			}
-			ignoredMode, writtenMode := tc.ignoredMode, tc.writtenMode
-			if ignoredMode == "" {
-				ignoredMode = mode
-			}
-			if writtenMode == "" {
-				writtenMode = mode
+			} else {
+				if ignoredMode == "" {
+					ignoredMode = mode
+				}
+				if writtenMode == "" {
+					writtenMode = mode
+				}
 			}
 			state := p.service(mode, true, tc.state...)
 			ignored, written := p.service(ignoredMode, false, tc.ignored...), p.service(writtenMode, false, tc.written...)
@@ -203,9 +205,11 @@ func Test_ReverseProxyService_actionProblemOfConfigurationStaysError(t *testing.
 		return hostTarget{id: id, targetType: "peer", path: hostOf(path), action: action}
 	}
 	for name, tc := range map[string]struct {
-		// configMode is the configured mode; "" leaves it out.
+		// configMode is the configured mode; "" leaves it out, "unknown"
+		// is one not known at plan time.
 		mode, configMode string
 		private          bool
+		madePrivate      bool         // private configured on a public service
 		state, config    []hostTarget // state nil for a create plan
 		want             map[string]int
 	}{
@@ -262,6 +266,29 @@ func Test_ReverseProxyService_actionProblemOfConfigurationStaysError(t *testing.
 			config: []hostTarget{{id: "res1", targetType: "subnet"}},
 			want:   map[string]int{"Host not usable @ targets[0].host": hostError},
 		},
+		// A private service is HTTP only, so neither ignore_changes = [mode]
+		// nor a mode not known yet can stand for one that takes the host:
+		// the replacement's create would fail after the delete.
+		"made private, http mode kept, subnet with a zoned host": {
+			mode: "http", configMode: "http", madePrivate: true,
+			state:  []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")}},
+			config: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")}},
+			want:   map[string]int{"Host not usable @ targets[0].host": hostError},
+		},
+		"new private service, mode unknown, subnet with a zoned host": {
+			mode: "http", configMode: "unknown", private: true,
+			config: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")}},
+			want:   map[string]int{"Host not usable @ targets[0].host": hostError},
+		},
+		// The HTTP mode configured, which ignore_changes may keep, but every
+		// L4 mode refuses block, and the appended target has no stored
+		// action or path.
+		"http mode configured, appended block on a path not canonical": {
+			mode: "http", configMode: "http",
+			state:  []hostTarget{at("peer1", "/", "inherit")},
+			config: []hostTarget{at("peer1", "/", "inherit"), at("peer2", "/new//path", "block")},
+			want:   map[string]int{"Path not usable with an access action @ targets[1].path": hostError},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
@@ -273,11 +300,11 @@ func Test_ReverseProxyService_actionProblemOfConfigurationStaysError(t *testing.
 			if tc.state == nil && tc.configMode == "" {
 				config = p.service(tc.mode, false, tc.config...)
 			}
-			if tc.private {
+			if tc.private || tc.madePrivate {
 				config = p.private(config)
-				if tc.state != nil {
-					prior = p.private(prior)
-				}
+			}
+			if tc.private && tc.state != nil {
+				prior = p.private(prior)
 			}
 			checkPlanDiagnostics(t, p.plan(prior, config), tc.want)
 		})

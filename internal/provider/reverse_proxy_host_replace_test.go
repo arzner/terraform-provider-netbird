@@ -136,7 +136,8 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 }
 
 // service is a configuration (stored false) or a state of the service. A
-// configuration with mode "" leaves the mode out.
+// configuration with mode "" leaves the mode out; with "unknown" the mode is
+// not known at plan time.
 func (p hostPlanner) service(mode string, stored bool, targets ...hostTarget) tftypes.Value {
 	values := map[string]tftypes.Value{}
 	for n, at := range p.typ.AttributeTypes {
@@ -152,7 +153,11 @@ func (p hostPlanner) service(mode string, stored bool, targets ...hostTarget) tf
 	}
 	values["name"] = tftypes.NewValue(tftypes.String, "svc")
 	values["domain"] = tftypes.NewValue(tftypes.String, "svc.example")
-	if mode != "" {
+	switch mode {
+	case "":
+	case "unknown":
+		values["mode"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	default:
 		values["mode"] = tftypes.NewValue(tftypes.String, mode)
 	}
 	values["targets"] = tftypes.NewValue(p.typ.AttributeTypes["targets"], list)
