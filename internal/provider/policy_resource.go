@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
@@ -978,6 +979,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
 }
 
 func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -1076,6 +1078,51 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
+}
+
+// missingPolicyIDs reports the group and posture check IDs a request sent that
+// the policy the server answers with does not hold. The server stores a policy
+// without the IDs that name no object (validatePolicy, v0.84.1 and v0.85.2), so
+// the apply fails with the IDs named, after the state has taken the policy.
+func missingPolicyIDs(rules []api.PolicyRuleUpdate, postureChecks *[]string, got *api.Policy) diag.Diagnostics {
+	var diags diag.Diagnostics
+	groupIDs := func(groups *[]api.GroupMinimum) []string {
+		var ids []string
+		if groups != nil {
+			for _, g := range *groups {
+				ids = append(ids, g.Id)
+			}
+		}
+		return ids
+	}
+	report := func(at path.Path, kind string, sent *[]string, stored []string) {
+		if sent == nil {
+			return
+		}
+		var missing []string
+		for _, id := range *sent {
+			if !slices.Contains(stored, id) && !slices.Contains(missing, id) {
+				missing = append(missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			return
+		}
+		diags.AddAttributeError(at, kind+" not found",
+			fmt.Sprintf("The server has no %s with the ID %s and stored the policy without it. Remove the ID from the configuration or create the object, then apply again.",
+				kind, strings.Join(missing, ", ")))
+	}
+	report(path.Root("source_posture_checks"), "posture check", postureChecks, got.SourcePostureChecks)
+	for i, rule := range rules {
+		if i >= len(got.Rules) {
+			break
+		}
+		at := path.Root("rule").AtListIndex(i)
+		report(at.AtName("sources"), "group", rule.Sources, groupIDs(got.Rules[i].Sources))
+		report(at.AtName("destinations"), "group", rule.Destinations, groupIDs(got.Rules[i].Destinations))
+	}
+	return diags
 }
 
 // netbirdSSHRules lists the rules the update sends as netbird-ssh, the only

@@ -46,6 +46,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: a group or posture check ID that names no object fails the apply with an
+  error that names it, instead of "Provider produced inconsistent result after apply". The server
+  stores the policy without such IDs; the state takes what it stored, so a failed create is
+  tracked (tainted) and a failed update plans the change again (#171).
 - `netbird_policy`: a rule with the same group twice in `sources` is refused at plan time. The
   server stores the list as sent but reports each source group once, so the apply failed with an
   inconsistent result. A group listed twice in `destinations` is reported as stored and stays

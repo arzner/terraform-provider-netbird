@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -824,5 +825,50 @@ func Test_policyRuleGroupsUnique(t *testing.T) {
 		if found != refused {
 			t.Errorf("%s: duplicate refused = %v, expected %v", name, found, refused)
 		}
+	}
+}
+
+// The server stores a policy without the IDs that name no object: every ID
+// sent and not answered is named once, on its attribute.
+func Test_missingPolicyIDs(t *testing.T) {
+	groups := func(ids ...string) *[]api.GroupMinimum {
+		g := []api.GroupMinimum{}
+		for _, id := range ids {
+			g = append(g, api.GroupMinimum{Id: id})
+		}
+		return &g
+	}
+	rules := []api.PolicyRuleUpdate{{
+		Sources:      &[]string{"g1", "gone", "gone"},
+		Destinations: &[]string{"g2"},
+	}}
+	got := &api.Policy{
+		SourcePostureChecks: []string{"pc1"},
+		Rules:               []api.PolicyRule{{Sources: groups("g1"), Destinations: groups("g2")}},
+	}
+	diags := missingPolicyIDs(rules, &[]string{"pc1", "pc-gone"}, got)
+	want := map[string]string{
+		`rule[0].sources`:       "gone",
+		`source_posture_checks`: "pc-gone",
+	}
+	if len(diags) != len(want) {
+		t.Fatalf("expected %d errors, found %v", len(want), diags)
+	}
+	for _, d := range diags {
+		wd, ok := d.(diag.DiagnosticWithPath)
+		if !ok {
+			t.Fatalf("expected an attribute error, found %v", d)
+		}
+		id, ok := want[wd.Path().String()]
+		if !ok || !strings.Contains(d.Detail(), "ID "+id+" ") {
+			t.Errorf("%s: unexpected detail %q", wd.Path(), d.Detail())
+		}
+	}
+	// Nothing sent, nothing missing; a resource selector sends no groups.
+	if d := missingPolicyIDs([]api.PolicyRuleUpdate{{}}, nil, &api.Policy{Rules: []api.PolicyRule{{}}}); d.HasError() {
+		t.Errorf("expected no error, found %v", d)
+	}
+	if d := missingPolicyIDs(rules, nil, got); len(d) != 1 {
+		t.Errorf("expected one error for the sources, found %v", d)
 	}
 }

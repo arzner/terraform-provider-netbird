@@ -2387,7 +2387,7 @@ func Test_Policy_MissingIDs(t *testing.T) {
 				// The update was written without the missing IDs; the
 				// stored values plan no change.
 				PreConfig:        func() { wantErr = nil },
-				Config:           config(fmt.Sprintf("[%q]", all), fmt.Sprintf("[%q]", notAll), "source_posture_checks = []"),
+				Config:           valid,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
