@@ -125,8 +125,9 @@ When adding one, complete all of these:
 
 ## Sensitive attributes
 
-This provider does **not** use the write-only (`_wo` / `_wo_version`) pattern.
-Its convention, and the thing to get right, is:
+A secret the user supplies is a `Sensitive` attribute and, where it should
+stay out of the state, also has a write-only variant (below). The rules for
+`Sensitive` attributes are:
 
 - Mark any attribute whose value is a credential `Sensitive: true` on **both**
   the resource and the same-named data source. Terraform then redacts it from
@@ -146,11 +147,45 @@ Its convention, and the thing to get right, is:
   `Sensitive` but do **not** add preserve logic or `ImportStateVerifyIgnore` —
   it round-trips on its own, and an acceptance test should assert that it does.
   `reverse_proxy_service` target `custom_headers` is the current example.
-- **Never log a secret**, and never put one in an error message.
+- **Never log a secret**, and never put one in an error message. A request that
+  carries a user-supplied secret marks it with `withRequestSecrets`, so the API
+  client withholds a NetBird error message that echoes it.
 
 Before marking a field, confirm which of the two cases applies by checking
 whether the API blanks it on read; the treatment differs and getting it wrong
 produces either a perpetual diff or a failing import.
+
+### Write-only secrets (`_wo` / `_wo_version`)
+
+`identity_provider.client_secret_wo` and `agent_network_provider.api_key_wo`
+follow HashiCorp's write-only convention. A new one follows the same rules,
+and `Test_writeOnlySecrets` checks most of them:
+
+- The stored attribute stays (`Optional`, `Sensitive`). The `_wo` attribute is
+  `WriteOnly`, `Sensitive` and `Optional`, with `ExactlyOneOf` on the stored
+  one, so one of the two is required where the secret is. Both refuse an
+  empty or blank value (`nonBlankString`); validation sees write-only values.
+- `<name>_wo_version` is an optional number with `AlsoRequires` on `_wo`. A
+  write-only value is null in every plan and state, so the version is the
+  only change the provider sees.
+- Send the secret with `writeOnlySecret`: the stored value when set,
+  otherwise the `_wo` value read from the configuration, on create and on an
+  update whose version differs from the state. Otherwise leave it out of the
+  request; check against the server code that a request without it keeps the
+  stored secret.
+- Refuse a plan that keeps the stored value while `_wo` is set
+  (`refuseStoredKept` in `ModifyPlan`): only `ignore_changes` does that, and the
+  old value would be sent again on the next version bump.
+- List the pair in `writeOnlySecrets`; the stored attribute is the request
+  member both send.
+- Acceptance tests pass the secret in an `ephemeral = true` variable and check
+  the whole saved plan (`testPlanLacks`) and the state (`testStateLacks`), the
+  secret where the server stores it, a changed value with the same version
+  (no change, and an update for another attribute keeps the stored secret), a
+  version bump, import and the migration from the stored attribute.
+- Document the migration in the resource description and the examples: an
+  ephemeral variable, replacing the stored attribute, setting the version, and
+  removing the stored attribute from `ignore_changes`.
 
 ## Plan behavior: unknown vs null, replacement
 
