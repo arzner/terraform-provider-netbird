@@ -1060,17 +1060,20 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError: regexp.MustCompile(`Header auth names repeat`),
 			},
 			{
-				// The second x-a removed on the server: X-B rotates.
+				// The second x-a removed on the server, X-A's value set again
+				// there (NetBird would keep the last nonempty value of the
+				// name, x-a's): X-B rotates, X-A is kept.
 				PreConfig: func() {
 					if err := changeServiceOutside(context.Background(), id, func(req *api.ServiceRequest) {
 						*req.Auth.HeaderAuths = slices.DeleteFunc(*req.Auth.HeaderAuths, func(h api.HeaderAuthConfig) bool { return h.Header == "x-a" })
+						rotateA(aCred2)(req)
 					}); err != nil {
 						t.Fatalf("remove x-a on the server: %v", err)
 					}
 				},
 				Config:          service(rName, storedA(aCred2)+", "+woBv(2), ""),
 				ConfigVariables: config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(otherRotated)},
-				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-B": otherRotated}, []string{"X-A"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated}, nil, hashes),
 			},
 			{
 				Config:          service(rName, "", ""),
