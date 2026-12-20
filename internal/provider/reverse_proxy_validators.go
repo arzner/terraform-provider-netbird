@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -267,52 +268,6 @@ func lookedUpFrom(targetType string) string {
 	return "the network resource's domain"
 }
 
-// noTargetTypeTakesHost refuses a known host on a target whose target_type is
-// not known at plan time when no type takes it: a peer, host or domain
-// target takes no host (lookedUpHostProblems), so only a subnet target
-// could, in one of modes, the modes the service may have (as noModeAccepts
-// does for an unknown mode). While one takes it the plan goes on, and the
-// create or update checks the type known by then.
-func noTargetTypeTakesHost(targets types.List, modes []string) diag.Diagnostics {
-	var diags diag.Diagnostics
-	if targets.IsNull() || targets.IsUnknown() {
-		return diags
-	}
-	for i, e := range targets.Elements() {
-		obj, ok := e.(types.Object)
-		if !ok || obj.IsNull() || obj.IsUnknown() {
-			continue
-		}
-		attrs := obj.Attributes()
-		targetType, _ := attrs["target_type"].(types.String)
-		host, _ := attrs["host"].(types.String)
-		if !targetType.IsUnknown() || host.IsNull() || host.IsUnknown() {
-			continue
-		}
-		direct := 0
-		if opts, ok := attrs["options"].(types.Object); ok {
-			direct = directUpstreamOf(opts)
-		}
-		var refused []string
-		for _, mode := range modes {
-			problem := hostProblem(mode, "subnet", host.ValueString(), direct)
-			if problem == "" {
-				refused = nil
-				break
-			}
-			refused = append(refused, fmt.Sprintf("%s: %s", mode, problem))
-		}
-		if refused == nil {
-			continue
-		}
-		diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "No target type takes this host",
-			"target_type is not known at plan time, and no type takes this host: a peer, host or domain target takes no host, "+
-				"as NetBird uses the address it looks up, and a subnet target refuses this one ("+strings.Join(refused, "; ")+
-				"). The create or update would fail, for a replacement after the current service is deleted.")
-	}
-	return diags
-}
-
 // hostKeptFromAnotherTarget warns about a host of a peer, host or domain
 // target that is planned known while the target is not the current one at
 // that index: only ignore_changes can keep it (the configuration takes no
@@ -349,11 +304,14 @@ func hostKeptFromAnotherTarget(targets types.List, existing []ReverseProxyServic
 }
 
 // keptHostProblems refuses, before an update is sent, a host the plan holds
-// for a peer, host or domain target that NetBird does not use for that
-// target now (live): NetBird answers with the address it looks up, which
-// would contradict the plan after the write. Only ignore_changes puts such a
-// host in the plan.
-func keptHostProblems(targets types.List, live *api.Service) diag.Diagnostics {
+// for a peer, host or domain target that NetBird will not use for it:
+// NetBird answers with the address it looks up, which would contradict the
+// plan after the write. Only ignore_changes puts such a host in the plan.
+// The live service shows the address of a target it has; for another one,
+// the address is looked up as NetBird does (lookupTargetHost, v0.85.2 and
+// v0.84.1): two targets may share it. A lookup that fails refuses too, as
+// nothing could be checked.
+func (r *ReverseProxyService) keptHostProblems(ctx context.Context, targets types.List, live *api.Service) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if targets.IsNull() || targets.IsUnknown() || live == nil {
 		return diags
@@ -367,23 +325,69 @@ func keptHostProblems(targets types.List, live *api.Service) diag.Diagnostics {
 		targetType, _ := attrs["target_type"].(types.String)
 		targetID, _ := attrs["target_id"].(types.String)
 		host, _ := attrs["host"].(types.String)
-		if targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
+		if targetType.IsUnknown() || targetID.IsUnknown() || host.IsNull() || host.IsUnknown() ||
+			!serverResolvesHost(targetType.ValueString()) {
 			continue
 		}
-		used := false
+		used := ""
 		for _, t := range live.Targets {
-			if t.TargetId == targetID.ValueString() && string(t.TargetType) == targetType.ValueString() &&
-				t.Host != nil && *t.Host == host.ValueString() {
-				used = true
+			if t.TargetId == targetID.ValueString() && string(t.TargetType) == targetType.ValueString() && t.Host != nil {
+				used = *t.Host
 				break
 			}
 		}
-		if !used {
-			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host kept from another target",
+		at := path.Root("targets").AtListIndex(i).AtName("host")
+		if used == "" {
+			address, err := r.lookUpTargetHost(ctx, targetType.ValueString(), targetID.ValueString())
+			if err != nil {
+				diags.AddAttributeError(at, "Could not check the kept host",
+					"The plan holds a host for this target, kept by ignore_changes, and NetBird uses the address it looks up "+
+						"for the target instead; looking that address up failed, so the update could contradict the plan. "+
+						"Nothing was changed; remove this host from ignore_changes.\n\n"+apiErrorDetail(err))
+				continue
+			}
+			used = address
+		}
+		if used != host.ValueString() {
+			diags.AddAttributeError(at, "Host kept from another target",
 				"The plan holds a host for this target that NetBird does not use for it: it uses the address it looks up, so "+
 					"the update would contradict the plan. The host is kept by ignore_changes from another target or an earlier "+
 					"address. Nothing was changed; remove this host from ignore_changes.")
 		}
 	}
 	return diags
+}
+
+// lookUpTargetHost is the address NetBird uses for a peer, host or domain
+// target: the peer's IP, the host resource's address without its prefix
+// length, or the domain resource's domain.
+func (r *ReverseProxyService) lookUpTargetHost(ctx context.Context, targetType, targetID string) (string, error) {
+	if targetType == "peer" {
+		peer, err := r.client.Peers.Get(ctx, targetID)
+		if err != nil {
+			return "", err
+		}
+		return peer.Ip, nil
+	}
+	networks, err := r.client.Networks.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, n := range networks {
+		if !slices.Contains(n.Resources, targetID) {
+			continue
+		}
+		res, err := r.client.Networks.Resources(n.Id).Get(ctx, targetID)
+		if err != nil {
+			return "", err
+		}
+		if targetType == "domain" {
+			return res.Address, nil
+		}
+		if prefix, err := netip.ParsePrefix(res.Address); err == nil {
+			return prefix.Addr().String(), nil
+		}
+		return res.Address, nil
+	}
+	return "", providerErrorf("no network holds the resource %s", targetID)
 }

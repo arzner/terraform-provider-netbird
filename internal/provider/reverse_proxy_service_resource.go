@@ -1883,7 +1883,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	// A host the plan holds for a peer, host or domain target (kept by
 	// ignore_changes) has to be the one NetBird looks up for it, or the
 	// answer contradicts the plan after the write.
-	if d := keptHostProblems(data.Targets, live); d.HasError() {
+	if d := r.keptHostProblems(ctx, data.Targets, live); d.HasError() {
 		resp.Diagnostics.Append(d...)
 		return
 	}
@@ -2248,16 +2248,6 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		}
 		if create && modeKnown == "" {
 			resp.Diagnostics.Append(noModeAccepts(checks)...)
-		}
-		modes := plannedModes
-		if modeKnown != "" {
-			modes = []string{modeKnown}
-		}
-		// A host the host check refuses already needs no second error.
-		for _, d := range noTargetTypeTakesHost(config.Targets, modes) {
-			if wp, ok := d.(diag.DiagnosticWithPath); !ok || !hasErrorAt(resp.Diagnostics, wp.Path()) {
-				resp.Diagnostics.Append(d)
-			}
 		}
 		if !create {
 			resp.Diagnostics.Append(hostKeptFromAnotherTarget(config.Targets, existing)...)
@@ -3191,6 +3181,12 @@ func targetHostProblems(configured types.List, mode string, stored []ReverseProx
 		if opts, ok := attrs["options"].(types.Object); ok {
 			direct = directUpstreamOf(opts)
 		}
+		// A target_type the configuration leaves unknown: a peer, host or
+		// domain target takes no host (lookedUpHostProblems, #51), so a host
+		// set here works only for a subnet target, whose rules decide.
+		if targetType.IsUnknown() && !host.IsNull() {
+			targetType = types.StringValue("subnet")
+		}
 		if i < len(stored) {
 			// Equal also when both are null, which ignore_changes keeps
 			// like any other value; a value not known yet equals none.
@@ -3585,14 +3581,4 @@ func serviceMetaAPIToTerraform(meta api.ServiceMeta) (types.Object, diag.Diagnos
 	return types.ObjectValue(serviceMetaAttrTypes, map[string]attr.Value{
 		"created_at": types.StringValue(meta.CreatedAt.UTC().Format(time.RFC3339Nano)),
 	})
-}
-
-// hasErrorAt reports whether diags holds an error at p.
-func hasErrorAt(diags diag.Diagnostics, p path.Path) bool {
-	for _, d := range diags.Errors() {
-		if wp, ok := d.(diag.DiagnosticWithPath); ok && wp.Path().Equal(p) {
-			return true
-		}
-	}
-	return false
 }

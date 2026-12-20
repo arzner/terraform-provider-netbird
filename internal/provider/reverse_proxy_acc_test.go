@@ -3975,7 +3975,9 @@ resource "netbird_reverse_proxy_service" %[1]q {
 					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_type", "peer"),
 				),
 			},
-			{Config: config("b", `host = ""`), ExpectError: regexp.MustCompile(`No target type takes this host`)},
+			// At plan: with the type unknown, the host check reads the host as
+			// a subnet target's, the only type that takes one.
+			{Config: config("b", `host = ""`), ExpectError: regexp.MustCompile(`(?s)Error running pre-apply plan.*Host not usable`)},
 			{
 				// Nothing was applied: the current service is still there.
 				Config:           config("a", ""),

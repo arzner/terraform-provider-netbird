@@ -638,7 +638,10 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			// The live service on a GET; a PUT is answered as NetBird does,
 			// with the targets it was sent.
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests[r.Method]++
+				// A peer looked up for a kept host is no read of the service.
+				if !strings.HasPrefix(r.URL.Path, "/api/peers/") {
+					requests[r.Method]++
+				}
 				targets := json.RawMessage(`[]`)
 				if r.Method == http.MethodPut {
 					var sent struct {

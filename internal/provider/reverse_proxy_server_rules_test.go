@@ -226,7 +226,7 @@ func serverRules() []serverRule {
 		// A subnet target needs a host and the other types take none, so a
 		// type known only at apply cannot make "" work.
 		{rule: "host no target type takes, type not known yet", source: "service.go:1031 validateSubnetTarget, manager/manager.go:187",
-			check: "ModifyPlan: noTargetTypeTakesHost",
+			check: "modeChecks.hosts (a host on an unknown type is a subnet target's)",
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", unknownType: true, host: hostOf("")})
 			}},
