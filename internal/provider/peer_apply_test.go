@@ -436,14 +436,18 @@ func Test_samePeerUseState(t *testing.T) {
 		planID    types.String
 		config    types.String
 		noState   bool
+		nullValue bool
 		wantKeeps bool
 		wantPlan  types.String
 	}{
-		"same id":          {planID: types.StringValue("p"), config: types.StringNull(), wantKeeps: true},
-		"new id":           {planID: types.StringValue("q"), config: types.StringNull()},
-		"id not known yet": {planID: types.StringUnknown(), config: types.StringNull()},
-		"first adoption":   {planID: types.StringValue("p"), config: types.StringNull(), noState: true},
-		"configured value": {planID: types.StringValue("q"), config: types.StringValue("set"), wantPlan: types.StringValue("set")},
+		"same id": {planID: types.StringValue("p"), config: types.StringNull(), wantKeeps: true},
+		// A peer without an IPv6 address keeps the known null, so a plan
+		// that only renames does not turn it unknown.
+		"same id, null value": {planID: types.StringValue("p"), config: types.StringNull(), nullValue: true, wantKeeps: true},
+		"new id":              {planID: types.StringValue("q"), config: types.StringNull()},
+		"id not known yet":    {planID: types.StringUnknown(), config: types.StringNull()},
+		"first adoption":      {planID: types.StringValue("p"), config: types.StringNull(), noState: true},
+		"configured value":    {planID: types.StringValue("q"), config: types.StringValue("set"), wantPlan: types.StringValue("set")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stateModel := testPeerModel("p", "old", types.BoolValue(false))
@@ -460,6 +464,9 @@ func Test_samePeerUseState(t *testing.T) {
 					t.Fatal(d)
 				}
 				stateValue = types.StringValue("old")
+				if tc.nullValue {
+					stateValue = types.StringNull()
+				}
 			}
 			planValue := types.StringUnknown()
 			if !tc.config.IsNull() {
@@ -486,6 +493,53 @@ func Test_samePeerUseState(t *testing.T) {
 				StateValue: stateModel.SshEnabled, PlanValue: types.BoolUnknown(), ConfigValue: types.BoolNull()}, &bresp)
 			if keeps := !bresp.PlanValue.IsUnknown(); keeps != tc.wantKeeps {
 				t.Errorf("bool: expected keeps %v, found %s", tc.wantKeeps, bresp.PlanValue)
+			}
+		})
+	}
+}
+
+// Test_peerRetargetKeepsPrior checks the guard against a plan, after a new id,
+// that carries a value of the previous peer: what ignore_changes plans for an
+// attribute the configuration leaves out, or for a configured one whose state
+// value moved away from the configuration.
+func Test_peerRetargetKeepsPrior(t *testing.T) {
+	live := &api.Peer{Id: "q", Name: "dest", Ipv6: ptr("fd00::2"), SshEnabled: true}
+	unknown := func(m *PeerModel) {
+		m.Name, m.Ipv6 = types.StringUnknown(), types.StringUnknown()
+		m.SshEnabled, m.LoginExpirationEnabled = types.BoolUnknown(), types.BoolUnknown()
+		m.InactivityExpirationEnabled, m.ApprovalRequired = types.BoolUnknown(), types.BoolUnknown()
+	}
+	for name, tc := range map[string]struct {
+		plan, config func(*PeerModel)
+		want         []string
+	}{
+		"left out, adopted":   {plan: unknown},
+		"configured":          {plan: func(m *PeerModel) { unknown(m); m.Name = types.StringValue("set") }, config: func(m *PeerModel) { m.Name = types.StringValue("set") }},
+		"left out, ignored":   {plan: func(m *PeerModel) { unknown(m); m.Name = types.StringValue("source") }, want: []string{"name"}},
+		"configured, drifted": {plan: func(m *PeerModel) { unknown(m); m.Name = types.StringValue("source-drift") }, config: func(m *PeerModel) { m.Name = types.StringValue("set") }, want: []string{"name"}},
+		"ignored, same value": {plan: func(m *PeerModel) { unknown(m); m.SshEnabled = types.BoolValue(true) }},
+		"several ignored": {plan: func(m *PeerModel) {
+			unknown(m)
+			m.Ipv6, m.ApprovalRequired = types.StringValue("fd00::1"), types.BoolValue(true)
+		}, want: []string{"ipv6", "approval_required"}},
+		"null ipv6 ignored": {plan: func(m *PeerModel) { unknown(m); m.Ipv6 = types.StringNull() }, want: []string{"ipv6"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var plan, config PeerModel
+			tc.plan(&plan)
+			config = PeerModel{Name: types.StringNull(), Ipv6: types.StringNull(), SshEnabled: types.BoolNull(),
+				LoginExpirationEnabled: types.BoolNull(), InactivityExpirationEnabled: types.BoolNull(), ApprovalRequired: types.BoolNull()}
+			if tc.config != nil {
+				tc.config(&config)
+			}
+			got := peerRetargetKeepsPrior(plan, config, live)
+			if len(got) != len(tc.want) {
+				t.Fatalf("expected %v, found %v", tc.want, got)
+			}
+			for i, w := range tc.want {
+				if !strings.HasPrefix(got[i], "- "+w+":") {
+					t.Errorf("expected %s at %d, found %q", w, i, got[i])
+				}
 			}
 		})
 	}
