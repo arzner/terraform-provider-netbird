@@ -158,6 +158,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- IDs that are not in Unicode normal form C (NFC) are refused instead of reaching the state
+  altered. Terraform keeps every string in NFC, so a user ID from an identity provider or an
+  integration group ID in another form became another ID, which could refer to no object or to
+  another one. Every state a resource or data source returns is checked once, at the provider's
+  server: an ID attribute (`id`, `user_id`, `auto_groups`, `groups`, `sources`, ...) holding a
+  string that is not NFC fails with "ID not in Unicode normal form C", naming the attribute but not
+  the ID. Objects a list read skips are not checked. `terraform state rm` and
+  `terraform destroy -refresh=false` still remove such an object; the provider documentation
+  describes the limitation (#117).
 - An in-place update no longer overwrites a change made on the server after the plan, or ends
   with "Provider produced inconsistent result after apply" after writing: it reads the object
   first and stops, writing nothing, when a value the server holds is neither the one the plan was
