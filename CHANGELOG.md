@@ -84,6 +84,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
+  same update after every apply. The server takes an update that only changes the list from none
+  to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now
+  stays (#177).
 - `netbird_policy`: an ID in a rule's `sources` or `destinations`, or in `source_posture_checks`,
   that names no group or posture check fails the apply with an error on that attribute that names
   it, instead of "Provider produced inconsistent result after apply". The server stores the policy

@@ -2493,3 +2493,69 @@ func Test_Policy_MissingIDs(t *testing.T) {
 		})
 	})
 }
+
+// Test_Policy_EmptyPostureChecks: an update that only changes
+// source_posture_checks from none to [] is one the server finds equal to the
+// stored policy (Policy.Equal matches the lists as elements, v0.84.1 and
+// v0.85.2), so it writes nothing and keeps none, which a read reports as null.
+// The planned [] is kept, as for the other empty lists of the policy.
+func Test_Policy_EmptyPostureChecks(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	var createdID string
+	config := func(postureChecks string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+  %s
+
+  rule {
+    name         = %q
+    action       = "accept"
+    protocol     = "all"
+    sources      = [%q]
+    destinations = [%q]
+  }
+}`, rName, rName, postureChecks, rName, e2eGroupAllID(), e2eGroupNotAllID())
+	}
+	empty := config("source_posture_checks = []")
+	emptyInState := statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("source_posture_checks"), knownvalue.ListExact([]knownvalue.Check{}))
+	noneOnServer := func(*terraform.State) error {
+		p, err := testClient().Policies.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if len(p.SourcePostureChecks) != 0 {
+			return fmt.Errorf("expected no posture checks on the server, found %v", p.SourcePostureChecks)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config(""),
+				ConfigStateChecks: []statecheck.StateCheck{
+					statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("source_posture_checks"), knownvalue.Null()),
+				},
+				Check: testRecordID(rNameFull, &createdID),
+			},
+			{
+				Config:            empty,
+				ConfigPlanChecks:  updatesInPlace(rNameFull),
+				ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+				Check:             noneOnServer,
+			},
+			{
+				// Refreshed, the empty list stays.
+				Config:            empty,
+				ConfigPlanChecks:  resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				ConfigStateChecks: []statecheck.StateCheck{emptyInState},
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
