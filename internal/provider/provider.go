@@ -79,7 +79,21 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 			"An in-place update reads the object before it writes and stops, writing nothing, when a setting " +
 			"the plan keeps changed on the server after the plan was made (\"... changed after the plan\"; run " +
 			"plan again). The NetBird API has no conditional updates, so a change made while an apply is " +
-			"writing, after that read, is not detected.",
+			"writing, after that read, is not detected.\n\n" +
+			"**IDs outside Unicode normal form C.** Terraform keeps every string in Unicode normal form C " +
+			"(NFC), while NetBird keeps IDs as they come. The IDs NetBird makes itself are ASCII, but a regular " +
+			"user's ID is the identity provider's user-ID claim, and an integration group's ID comes from the " +
+			"integration. An ID in another form would reach the state altered, and could then refer to no " +
+			"object or to another one, so the provider stops with an error (\"ID not in Unicode normal form " +
+			"C\") naming the attribute that holds it, does not show the ID, and keeps nothing of the result: a " +
+			"refused create leaves the object in NetBird and out of the state, a refused update or refresh " +
+			"leaves the state as it was. A read of a list stops only for the objects it returns, not for the " +
+			"others it skips. Have the identity provider issue IDs in NFC. To stop managing such an object, " +
+			"remove it from the state (`terraform state rm`) and clean it up in NetBird by hand. A destroy is not " +
+			"safe in general: a state from before this check may hold the object's ID normalized, and even an " +
+			"ASCII ID there may be the normalized form of another (a Kelvin sign becomes the letter K), naming " +
+			"another object. Use `terraform destroy` only after checking in NetBird that the object's ID is, " +
+			"byte for byte, the one in the state.",
 		Attributes: map[string]schema.Attribute{
 			"management_url": schema.StringAttribute{
 				MarkdownDescription: "NetBird Management API URL, can be also set through NB_MANAGEMENT_URL Environment Variable, value defined in Terraform files takes precedence",
