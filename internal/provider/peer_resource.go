@@ -96,8 +96,11 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
 			},
 			"ip": schema.StringAttribute{
-				MarkdownDescription: "Peer  IP",
+				MarkdownDescription: "Peer IPv4 overlay address, inside the account's `network_range`. Left out, the server-assigned address is kept; set, the peer is moved to this address, which NetBird refuses outside the range, for a reserved address or one another peer has. Anything that reaches the peer by its overlay address follows the change: its DNS records resolve to the new address, and the agents of other peers get it with their next network map; a firewall rule, a script or a configuration outside NetBird that names the old address does not. Canonical form only, the way the server returns it.",
+				Optional:            true,
 				Computed:            true,
+				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
+				Validators:          []validator.String{canonicalAddress{}},
 			},
 			"ipv6": schema.StringAttribute{
 				MarkdownDescription: "Peer IPv6 overlay address, inside the account's `network_range_v6`. Null when the server has not assigned the peer an IPv6 address (an assigned address does not mean the agent uses IPv6; it can disable it locally). Left out, the server-assigned address is kept; set, it is moved to this address. Canonical form only (lower case, shortest form), the way the server returns it.",
@@ -495,6 +498,7 @@ func peerChangedSincePlan(prior, plan PeerModel, live *api.Peer) []string {
 		}
 	}
 	str("name", prior.Name, plan.Name, types.StringValue(live.Name))
+	str("ip", prior.Ip, plan.Ip, types.StringValue(live.Ip))
 	str("ipv6", prior.Ipv6, plan.Ipv6, types.StringPointerValue(live.Ipv6))
 	boolean("ssh_enabled", prior.SshEnabled, plan.SshEnabled, live.SshEnabled)
 	boolean("login_expiration_enabled", prior.LoginExpirationEnabled, plan.LoginExpirationEnabled, live.LoginExpirationEnabled)
@@ -522,12 +526,23 @@ func peerRetargetKeepsPrior(plan, config PeerModel, live *api.Peer) []string {
 		}
 	}
 	check("name", plan.Name, config.Name, types.StringValue(live.Name))
+	check("ip", plan.Ip, config.Ip, types.StringValue(live.Ip))
 	check("ipv6", plan.Ipv6, config.Ipv6, types.StringPointerValue(live.Ipv6))
 	check("ssh_enabled", plan.SshEnabled, config.SshEnabled, types.BoolValue(live.SshEnabled))
 	check("login_expiration_enabled", plan.LoginExpirationEnabled, config.LoginExpirationEnabled, types.BoolValue(live.LoginExpirationEnabled))
 	check("inactivity_expiration_enabled", plan.InactivityExpirationEnabled, config.InactivityExpirationEnabled, types.BoolValue(live.InactivityExpirationEnabled))
 	check("approval_required", plan.ApprovalRequired, config.ApprovalRequired, types.BoolValue(live.ApprovalRequired))
 	return kept
+}
+
+// peerIPv4Request returns the IPv4 address to send when the plan sets one that
+// differs from the current address, and nil otherwise: the server keeps the
+// address when the field is omitted.
+func peerIPv4Request(planned types.String, current string) *string {
+	if planned.IsNull() || planned.IsUnknown() || planned.ValueString() == current {
+		return nil
+	}
+	return planned.ValueStringPointer()
 }
 
 // peerIPv6Request returns the IPv6 address to send when the plan sets one that
@@ -576,11 +591,11 @@ func peerRequest(live *api.Peer, plan, config PeerModel) (api.PeerRequest, bool)
 }
 
 // applyPeer applies the plan to a live peer in one request: the attributes the
-// configuration sets, a new IPv6 address if one is configured, and every other
-// field as the server has it. The server checks and moves the address first
-// and stops on a refused address before it touches anything else
-// (peers_handler.go), so a refused address changes nothing; a refusal of the
-// other settings comes after the address moved. Refusals the provider can
+// configuration sets, a new IPv4 or IPv6 address if one is configured, and
+// every other field as the server has it. The server checks and moves the
+// IPv4 address first, then the IPv6 address, and stops on a refused address
+// before it touches anything after it (peers_handler.go), so a refused IPv4
+// address changes nothing; a later refusal comes after an address moved. Refusals the provider can
 // predict are reported before the request (peerRequestRefused).
 //
 // A failed request may still have taken effect: the server commits a peer
@@ -596,6 +611,9 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		return nil, false, providerError(peerApprovalTrueRefused)
 	}
 	req, changed := peerRequest(live, plan, config)
+	if ip := peerIPv4Request(configuredOnly(plan.Ip, config.Ip), live.Ip); ip != nil {
+		req.Ip, changed = ip, true
+	}
 	if ipv6 := peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), live.Ipv6); ipv6 != nil {
 		req.Ipv6, changed = ipv6, true
 	}
