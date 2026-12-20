@@ -75,6 +75,32 @@ func (maskedPrefix) ValidateString(_ context.Context, req validator.StringReques
 	}
 }
 
+// countryCode accepts a country code NetBird takes (normalizeCountryList,
+// v0.85.2 and v0.84.1): 2 bytes, and still 2 bytes once upper-cased.
+// NetBird checks the length, upper-cases the code in place and validates the
+// service again before it stores it (Manager.CreateService), so a code whose
+// upper case has another length, such as "ı" (2 bytes) to "I" (1 byte), is
+// refused only then. Not restricted to ASCII: NetBird does not do that
+// either, and a stricter check would refuse what it stores.
+type countryCode struct{}
+
+func (countryCode) Description(context.Context) string {
+	return "must be a 2-byte country code, also in upper case"
+}
+
+func (v countryCode) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (countryCode) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	if len(value) != 2 || len(strings.ToUpper(value)) != 2 {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid country code",
+			fmt.Sprintf("%q is not a 2-letter ISO 3166-1 alpha-2 code as NetBird reads it: 2 bytes, also once upper-cased.", value))
+	}
+}
+
 // customHeadersValidator refuses custom headers NetBird refuses in every
 // mode: HTTP refuses these names and values (validateCustomHeaders), every L4
 // mode any custom header. It checks the configuration as written, so a map

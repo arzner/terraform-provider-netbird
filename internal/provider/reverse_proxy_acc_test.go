@@ -3612,8 +3612,9 @@ resource "netbird_reverse_proxy_service" %[1]q {
 // new service), but no mode accepts the new one, so its create plan fails
 // and the current service stays. The same for a valid subnet host with a
 // bypass, which every L4 mode refuses, and a Host custom header, which HTTP
-// refuses (every L4 mode refuses any custom header), and for a negative
-// request_timeout, which every mode refuses.
+// refuses (every L4 mode refuses any custom header), for a negative
+// request_timeout, which every mode refuses, and for a null CIDR in the
+// access restrictions, which the request cannot carry.
 func Test_ReverseProxyService_ReplaceUnknownModeNoModeAccepts(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -3662,6 +3663,16 @@ func Test_ReverseProxyService_ReplaceUnknownModeNoModeAccepts(t *testing.T) {
     access_action = "bypass"
     options       = { request_timeout = "-1s" }
   }]`, e2eResourceSubnetID())
+	nullCIDR := fmt.Sprintf(`private = false
+
+  access_restrictions = { allowed_cidrs = [null] }
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]`, peerID)
 	config := func(trigger, body string) string {
 		return fmt.Sprintf(`
 resource "terraform_data" "mode" {
@@ -3710,6 +3721,12 @@ resource "netbird_reverse_proxy_service" %[1]q {
 				// validateL4Target).
 				Config:      config("d", negativeTimeout),
 				ExpectError: regexp.MustCompile(`(?s)Error running pre-apply plan.*Invalid duration`),
+			},
+			{
+				// The request cannot carry a null CIDR, so the create would
+				// fail after the delete.
+				Config:      config("e", nullCIDR),
+				ExpectError: regexp.MustCompile(`(?s)Error running pre-apply plan.*Null List Value`),
 			},
 			{
 				// Nothing was applied: the current service is still there.

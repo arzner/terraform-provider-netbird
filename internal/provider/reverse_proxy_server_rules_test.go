@@ -148,6 +148,34 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return p.withRestriction(svc(p, "http"), "blocked_countries", "DEU")
 			}},
+		{rule: "country code of 2 bytes once upper-cased", source: "service.go:1377 normalizeCountryList, manager/manager.go:778",
+			check: "schema: countryCode",
+			// "ı" is 2 bytes, its upper case "I" one; NetBird upper-cases
+			// the codes and validates them again.
+			probe: func(p hostPlanner) tftypes.Value { return p.withRestriction(svc(p, "http"), "allowed_countries", "ı") }},
+		{rule: "domain required", source: "service.go:924, service.go:934, service.go:950", check: "schema: domain LengthAtLeast(1)",
+			probe: func(p hostPlanner) tftypes.Value {
+				return p.set(svc(p, "http"), "domain", tftypes.NewValue(tftypes.String, ""))
+			}},
+		{rule: "access_action known when sent", source: "target_access.go:71 validatedTargetAccessAction", check: "schema: access_action OneOf",
+			probe: func(p hostPlanner) tftypes.Value {
+				// access_action = "": sent, but not one NetBird knows.
+				var values map[string]tftypes.Value
+				if err := p.target(peer, false).As(&values); err != nil {
+					p.t.Fatal(err)
+				}
+				values["access_action"] = tftypes.NewValue(tftypes.String, "")
+				targetsType, _ := p.typ.AttributeTypes["targets"].(tftypes.List)
+				return p.set(svc(p, "http"), "targets", tftypes.NewValue(targetsType, []tftypes.Value{tftypes.NewValue(p.targetType, values)}))
+			}},
+		{rule: "private service without bearer auth", source: "service.go:917", check: "ValidateConfig: privateServiceProblems",
+			probe: func(p hostPlanner) tftypes.Value {
+				bearerType, _ := p.authType.AttributeTypes["bearer_auth"].(tftypes.Object)
+				return p.withAuth(p.private(p.service("http", false, peer)), "bearer_auth", tftypes.NewValue(bearerType, map[string]tftypes.Value{
+					"enabled":             tftypes.NewValue(tftypes.Bool, true),
+					"distribution_groups": tftypes.NewValue(bearerType.AttributeTypes["distribution_groups"], nil),
+				}))
+			}},
 		{rule: "private service is HTTP", source: "service.go:911 validatePrivateRequirements", check: "ValidateConfig, modeChecks.privateService",
 			probe: func(p hostPlanner) tftypes.Value { return p.private(p.service("tcp", false, peer)) }},
 		{rule: "private service has access groups", source: "service.go:914", check: "ValidateConfig, ModifyPlan",

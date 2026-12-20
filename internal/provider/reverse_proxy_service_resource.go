@@ -17,6 +17,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -350,7 +351,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				// mode. A destroy-before-create replacement deletes the service
 				// and then creates it from the configuration as written, whatever
 				// ignore_changes says.
-				Validators: []validator.List{listvalidator.SizeAtLeast(1)},
+				Validators: []validator.List{listvalidator.SizeAtLeast(1), listvalidator.NoNullValues()},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"target_id": schema.StringAttribute{
@@ -418,7 +419,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 									Optional:            true,
 									ElementType:         types.StringType,
 									Sensitive:           true,
-									Validators:          []validator.Map{customHeadersValidator{}},
+									Validators:          []validator.Map{mapvalidator.NoNullValues(), customHeadersValidator{}},
 								},
 								"proxy_protocol": schema.BoolAttribute{
 									MarkdownDescription: "Send PROXY Protocol v2 header to this backend (TCP/TLS only)",
@@ -486,6 +487,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								MarkdownDescription: "List of group IDs that can use bearer auth",
 								Optional:            true,
 								ElementType:         types.StringType,
+								Validators:          []validator.List{listvalidator.NoNullValues()},
 							},
 						},
 					},
@@ -501,6 +503,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 					"header_auths": schema.ListNestedAttribute{
 						MarkdownDescription: "Static header-value authentication rules",
 						Optional:            true,
+						Validators:          []validator.List{listvalidator.NoNullValues()},
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"enabled": schema.BoolAttribute{
@@ -528,25 +531,25 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						MarkdownDescription: "CIDR allowlist",
 						Optional:            true,
 						ElementType:         types.StringType,
-						Validators:          []validator.List{listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
+						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"blocked_cidrs": schema.ListAttribute{
 						MarkdownDescription: "CIDR blocklist",
 						Optional:            true,
 						ElementType:         types.StringType,
-						Validators:          []validator.List{listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
+						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"allowed_countries": schema.ListAttribute{
 						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to allow",
 						Optional:            true,
 						ElementType:         types.StringType,
-						Validators:          []validator.List{listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(stringvalidator.LengthBetween(2, 2))},
+						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(countryCode{})},
 					},
 					"blocked_countries": schema.ListAttribute{
 						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to block",
 						Optional:            true,
 						ElementType:         types.StringType,
-						Validators:          []validator.List{listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(stringvalidator.LengthBetween(2, 2))},
+						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(countryCode{})},
 					},
 					"crowdsec_mode": schema.StringAttribute{
 						MarkdownDescription: "CrowdSec IP reputation mode: `off`, `enforce` or `observe`. The server accepts each mode whether or not the cluster supports CrowdSec: with `enforce`, a proxy without a ready CrowdSec checker denies every request from outside the tunnel, while `observe` lets them through. Requests over the NetBird tunnel, including all access to a private service, are not checked against CrowdSec. Left out, the server treats it as `off`.",

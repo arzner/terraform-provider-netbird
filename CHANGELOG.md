@@ -118,7 +118,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   not a Go duration or are negative, `name` over 255 bytes, enabled `header_auths` with a
   refused header name, a value over 4096 bytes or, on a new service, an empty value, and
   `access_restrictions` with more than 200 CIDRs or 50 countries per list, a CIDR that is not a
-  prefix or has host bits set, or a country code that is not 2 letters. The custom headers are
+  prefix or has host bits set, or a country code that is not 2 bytes, also once upper-cased as
+  NetBird does (`"ı"` becomes `"I"`). A null element in any list or map of the resource
+  (`targets`, `access_groups`, `access_restrictions`, `header_auths`, `distribution_groups`,
+  `custom_headers`) fails the plan too; the request cannot carry it. The custom headers are
   checked as configured, so `ignore_changes` on one header no longer makes a valid replacement
   fail, and an in-place update checks the headers it would send before sending them (#160).
 - `netbird_route` (`groups`, `peer_groups`, `access_control_groups`, `domains`),
