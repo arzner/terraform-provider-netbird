@@ -59,6 +59,8 @@ func Test_IdentityProvider_Create(t *testing.T) {
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"client_secret"},
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 		},
 	})
 }

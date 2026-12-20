@@ -286,6 +286,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -317,6 +318,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -363,6 +365,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -382,7 +385,7 @@ func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest
 }
 
 func (r *NameserverGroup) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
 }
 
 // nameserverDomain checks a match domain the way the management server does
@@ -419,4 +422,9 @@ func nameserverDomainProblem(d string) string {
 		return fmt.Sprintf("%q is not a valid domain: %s.", d, err) // not an API error: parsing a configured domain
 	}
 	return ""
+}
+
+// IdentitySchema names the object by its ID (#209).
+func (r *NameserverGroup) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = idIdentity("the nameserver group")
 }

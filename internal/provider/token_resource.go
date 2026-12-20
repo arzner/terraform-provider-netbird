@@ -7,12 +7,10 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32planmodifier"
@@ -198,6 +196,7 @@ func (r *Token) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Token) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -230,6 +229,7 @@ func (r *Token) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Token) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -270,11 +270,10 @@ func (r *Token) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 }
 
 func (r *Token) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	splitID := strings.Split(req.ID, "/")
-	if len(splitID) != 2 {
-		resp.Diagnostics.AddError("Error importing Token", "Invalid import ID, must be in format `userID/tokenID`")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), splitID[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), splitID[1])...)
+	importComposite(ctx, req, resp, "user_id", "userID/tokenID")
+}
+
+// IdentitySchema names the object by its ID, within its parent's (#209).
+func (r *Token) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = identitySchema(identityPart{"user_id", "the user who owns the token"}, identityPart{"id", "the personal access token"})
 }

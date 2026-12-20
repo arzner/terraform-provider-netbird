@@ -216,6 +216,7 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -238,6 +239,7 @@ func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -270,6 +272,7 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AgentNetworkBudgetRule) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -285,5 +288,10 @@ func (r *AgentNetworkBudgetRule) Delete(ctx context.Context, req resource.Delete
 }
 
 func (r *AgentNetworkBudgetRule) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
+}
+
+// IdentitySchema names the object by its ID (#209).
+func (r *AgentNetworkBudgetRule) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = idIdentity("the Agent Network budget rule")
 }

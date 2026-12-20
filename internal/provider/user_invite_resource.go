@@ -367,6 +367,7 @@ func (r *UserInvite) Create(ctx context.Context, req resource.CreateRequest, res
 		storeTokenExpiry(ctx, resp.Private, issued, &resp.Diagnostics)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *UserInvite) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -386,6 +387,7 @@ func (r *UserInvite) Read(ctx context.Context, req resource.ReadRequest, resp *r
 			storeTokenExpiry(ctx, resp.Private, issued, &resp.Diagnostics)
 		}
 		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+		resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 		return
 	}
 	// Accepting an invite deletes it and creates the user. Removing the
@@ -404,6 +406,7 @@ func (r *UserInvite) Read(ctx context.Context, req resource.ReadRequest, resp *r
 	data.Expired = types.BoolValue(false)
 	data.InviteToken = types.StringNull()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 // Update regenerates the invite: expires_in is the only attribute that
@@ -436,6 +439,7 @@ func (r *UserInvite) Update(ctx context.Context, req resource.UpdateRequest, res
 		storeTokenExpiry(ctx, resp.Private, issued, &resp.Diagnostics)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 // readBack takes the invite as the list holds it after a write, with the
@@ -477,7 +481,7 @@ func (r *UserInvite) Delete(ctx context.Context, req resource.DeleteRequest, res
 }
 
 func (r *UserInvite) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
 }
 
 // intPointer returns the value as the API's *int, nil when null.
@@ -487,4 +491,9 @@ func intPointer(v types.Int64) *int {
 	}
 	i := int(v.ValueInt64())
 	return &i
+}
+
+// IdentitySchema names the object by its ID (#209).
+func (r *UserInvite) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = idIdentity("the user invite")
 }

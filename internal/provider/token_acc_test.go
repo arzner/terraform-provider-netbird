@@ -57,6 +57,8 @@ func Test_Token_Create(t *testing.T) {
 				ImportStateIdFunc:       testImportIDFrom(rNameFull, "/", "user_id", "id"),
 				ImportStateVerifyIgnore: []string{"token"},
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 		},
 	})
 }

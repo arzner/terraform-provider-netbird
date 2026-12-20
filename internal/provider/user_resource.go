@@ -343,6 +343,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -371,6 +372,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 			// Save updated data into Terraform state
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 			return
 		}
 	}
@@ -538,6 +540,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	if resp.Diagnostics.HasError() {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+		resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 		return
 	}
 
@@ -551,6 +554,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *User) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -570,7 +574,7 @@ func (r *User) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 }
 
 func (r *User) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
 }
 
 // ModifyPlan refuses what the API cannot do. UserRequest (v0.83, v0.82)
@@ -819,3 +823,8 @@ func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) 
 // no block flag for a user an external identity provider does not return
 // (#112), so a null one is not a change.
 var userChangedAfterPlanOptions = changedAfterPlanOptions{unreported: []string{"is_blocked"}}
+
+// IdentitySchema names the object by its ID (#209).
+func (r *User) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = idIdentity("the user")
+}

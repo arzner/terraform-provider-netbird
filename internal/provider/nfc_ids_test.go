@@ -313,6 +313,17 @@ type fakeServer struct {
 	tfprotov6.ProviderServer
 	schemaFails int // GetProviderSchema fails this many times first
 	result      *tfprotov6.DynamicValue
+	identity    *tfprotov6.ResourceIdentityData // returned with a resource result
+}
+
+func fakeIdentitySchema() *tfprotov6.ResourceIdentitySchema {
+	return &tfprotov6.ResourceIdentitySchema{IdentityAttributes: []*tfprotov6.ResourceIdentitySchemaAttribute{
+		{Name: "id", Type: tftypes.String, RequiredForImport: true},
+	}}
+}
+
+func (f *fakeServer) GetResourceIdentitySchemas(context.Context, *tfprotov6.GetResourceIdentitySchemasRequest) (*tfprotov6.GetResourceIdentitySchemasResponse, error) {
+	return &tfprotov6.GetResourceIdentitySchemasResponse{IdentitySchemas: map[string]*tfprotov6.ResourceIdentitySchema{"test_type": fakeIdentitySchema()}}, nil
 }
 
 func fakeSchema() *tfprotov6.Schema {
@@ -335,15 +346,15 @@ func (f *fakeServer) GetProviderSchema(context.Context, *tfprotov6.GetProviderSc
 }
 
 func (f *fakeServer) ApplyResourceChange(context.Context, *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result}, nil
+	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result, NewIdentity: f.identity}, nil
 }
 
 func (f *fakeServer) ReadResource(context.Context, *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
-	return &tfprotov6.ReadResourceResponse{NewState: f.result}, nil
+	return &tfprotov6.ReadResourceResponse{NewState: f.result, NewIdentity: f.identity}, nil
 }
 
 func (f *fakeServer) ImportResourceState(context.Context, *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
-	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result}}}, nil
+	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result, Identity: f.identity}}}, nil
 }
 
 func (f *fakeServer) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
@@ -508,6 +519,20 @@ func Test_idAttributes_declared(t *testing.T) {
 			walk(name, sch.Block.Attributes, sch.Block.BlockTypes)
 		}
 	}
+	identities, err := server.GetResourceIdentitySchemas(context.Background(), &tfprotov6.GetResourceIdentitySchemasRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, sch := range identities.IdentitySchemas {
+		for _, a := range sch.IdentityAttributes {
+			// Every attribute of an identity is an ID: declared, never exempted.
+			path := name + "#identity." + a.Name
+			found[path] = a.Type
+			if _, ok := idAttributes[path]; !ok {
+				t.Errorf("%s is an identity attribute: declare it in idAttributes", path)
+			}
+		}
+	}
 	strings := func(typ tftypes.Type) bool {
 		switch v := typ.(type) {
 		case tftypes.List:
@@ -630,5 +655,59 @@ func Test_nfcIDServer_undecodable(t *testing.T) {
 	}
 	if strings.Contains(resp.Diagnostics[0].Detail, "Jose") {
 		t.Errorf("the diagnostic quotes the decoder: %s", resp.Diagnostics[0].Detail)
+	}
+}
+
+// Test_nfcIDServer_refusedIdentity: an identity is checked like a state (its
+// attributes are IDs, #209), and a refused one goes with the state: a read
+// keeps the current identity, an update the planned one, a create and an
+// import return none.
+func Test_nfcIDServer_refusedIdentity(t *testing.T) {
+	idAttributes["test_type#identity.id"] = idValues
+	defer delete(idAttributes, "test_type#identity.id")
+	ctx := context.Background()
+	typ := fakeSchema().ValueType()
+	idTyp := fakeIdentitySchema().ValueType()
+	identity := func(id string) *tfprotov6.ResourceIdentityData {
+		dv, err := tfprotov6.NewDynamicValue(idTyp, tftypes.NewValue(idTyp, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, id)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &tfprotov6.ResourceIdentityData{IdentityData: &dv}
+	}
+	state := protocolValue(t, typ, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, "a")})
+	null, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The state is in NFC, the identity is not.
+	server := &nfcIDServer{ProviderServer: &fakeServer{result: state, identity: identity(decomposed)}}
+	refused := func(t *testing.T, diags []*tfprotov6.Diagnostic) {
+		t.Helper()
+		if len(diags) != 1 || diags[0].Summary != "ID not in Unicode normal form C" || !strings.Contains(diags[0].Detail, "resource identity test_type") {
+			t.Fatalf("expected the identity refused, found %+v", diags)
+		}
+	}
+	current := identity("current")
+	read, _ := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "test_type", CurrentState: state, CurrentIdentity: current})
+	refused(t, read.Diagnostics)
+	if read.NewIdentity != current {
+		t.Error("read: expected the current identity kept")
+	}
+	planned := identity("planned")
+	update, _ := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type", PriorState: state, PlannedState: state, PlannedIdentity: planned})
+	refused(t, update.Diagnostics)
+	if update.NewIdentity != planned {
+		t.Error("update: expected the planned identity kept")
+	}
+	create, _ := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type", PriorState: &null, PlannedState: state})
+	refused(t, create.Diagnostics)
+	if create.NewIdentity != nil {
+		t.Error("create: expected no identity")
+	}
+	imported, _ := server.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "test_type"})
+	refused(t, imported.Diagnostics)
+	if len(imported.ImportedResources) != 0 {
+		t.Error("import: expected nothing imported")
 	}
 }

@@ -164,6 +164,8 @@ func Test_UserInvite(t *testing.T) {
 					return nil
 				},
 			},
+			// Import by identity (#209).
+			{ResourceName: address, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 			// A new role replaces the invite; the old one is gone.
 			{
 				Config: config("auditor", "3600"),

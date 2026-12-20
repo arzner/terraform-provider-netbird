@@ -333,6 +333,7 @@ func (r *Peer) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Peer) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -365,6 +366,7 @@ func (r *Peer) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -428,6 +430,7 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 			resp.Diagnostics.Append(mapped...)
 			if !mapped.HasError() {
 				resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+				resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 			}
 			resp.Diagnostics.AddError("Error updating Peer", apiErrorDetail(err)+"\n\nThe peer as the server last reported it is saved to state.")
 			return
@@ -456,6 +459,7 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Peer) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -474,7 +478,7 @@ func (r *Peer) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 }
 
 func (r *Peer) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	resource.ImportStatePassthroughWithIdentity(ctx, path.Root("id"), path.Root("id"), req, resp)
 }
 
 // peerChangedSincePlan lists the attributes the plan shows unchanged whose
@@ -802,4 +806,9 @@ func (m samePeerUseState) PlanModifyBool(ctx context.Context, req planmodifier.B
 	if keep {
 		resp.PlanValue = req.StateValue
 	}
+}
+
+// IdentitySchema names the object by its ID (#209).
+func (r *Peer) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
+	resp.IdentitySchema = idIdentity("the peer")
 }

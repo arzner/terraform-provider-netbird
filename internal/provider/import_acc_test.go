@@ -49,10 +49,10 @@ func Test_Import_RejectsWrongIDs(t *testing.T) {
 	}{
 		// The four composite IDs, each parsed by hand in its own resource.
 		{
-			name:    "dns_record without the colon",
+			name:    "dns_record without the separator",
 			address: "netbird_dns_record." + n,
 			id:      "onlyonepart",
-			want:    badFormat("zone_id:record_id"),
+			want:    badFormat("zone_id/record_id"),
 			config: fmt.Sprintf(`
 resource "netbird_dns_record" "%[1]s" {
   zone_id = "z"
