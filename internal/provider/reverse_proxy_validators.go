@@ -292,7 +292,7 @@ func hostKeptFromAnotherTarget(targets types.List, existing []ReverseProxyServic
 		if targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
 			continue
 		}
-		if targetType.Equal(existing[i].TargetType) && targetID.Equal(existing[i].TargetId) {
+		if targetType.Equal(existing[i].TargetType) && sameText(targetID.ValueString(), existing[i].TargetId.ValueString()) {
 			continue
 		}
 		diags.AddAttributeWarning(path.Root("targets").AtListIndex(i).AtName("host"), "Host kept from another target",
@@ -331,7 +331,7 @@ func (r *ReverseProxyService) keptHostProblems(ctx context.Context, targets type
 		}
 		used := ""
 		for _, t := range live.Targets {
-			if t.TargetId == targetID.ValueString() && string(t.TargetType) == targetType.ValueString() && t.Host != nil {
+			if sameText(t.TargetId, targetID.ValueString()) && string(t.TargetType) == targetType.ValueString() && t.Host != nil {
 				used = *t.Host
 				break
 			}
@@ -348,7 +348,7 @@ func (r *ReverseProxyService) keptHostProblems(ctx context.Context, targets type
 			}
 			used = address
 		}
-		if used != host.ValueString() {
+		if !sameText(used, host.ValueString()) {
 			diags.AddAttributeError(at, "Host kept from another target",
 				"The plan holds a host for this target that NetBird does not use for it: it uses the address it looks up, so "+
 					"the update would contradict the plan. The host is kept by ignore_changes from another target or an earlier "+
