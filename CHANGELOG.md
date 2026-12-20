@@ -25,6 +25,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   Terraform) and `expires_at`. Accepting the invite deletes it on the server; while a user with its
   email exists, the resource stays with `accepted = true` instead of being created again, and a new
   `name`, `role` or `auto_groups` for that email is refused at plan (#71).
+- `netbird_agent_network_budget_rule` resource and data source: account-level Agent Network budget
+  rules, token and USD caps bound to groups and users that apply across all Agent Network
+  policies, the lowest cap winning; with no targets a rule applies to every caller. A per-user cap
+  applies to every caller the rule applies to, while a group cap only counts against a target
+  group the caller is in. The caps have the same shape and plan-time checks as a policy's (#156). NetBird 0.84 and 0.85 serve the same
+  API. The target lists keep the order they are given in the resource and are sorted in the data
+  source, as for routes (#76).
+- `netbird_agent_network_policy`: the descriptions of `token_limit` and `budget_limit` say that
+  leaving the block out keeps the cap from the state the plan was made with, which the apply
+  writes back, so a change made in NetBird in between is overwritten. An enabled limit with a cap
+  known only at apply is no longer refused while planning for having no positive cap.
 - Provider: connection settings for a self-hosted Management API behind a private CA or an
   authenticating proxy (#157). `ca_certificate` (or `NB_CA_CERTIFICATE`) takes PEM certificates the
   server's chain may end in, besides the system's. `insecure_skip_verify` (or
