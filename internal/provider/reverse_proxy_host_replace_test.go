@@ -581,6 +581,7 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 		mode    string
 		target  hostTarget
 		refused bool
+		summary string // "Host not usable" when empty
 	}{
 		// What the plan has when the configuration leaves the host out.
 		"http subnet, host left out": {
@@ -599,9 +600,13 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 		// The request leaves the host of a peer target out: NetBird uses
 		// the peer's address (#51), and the configuration refuses a host
 		// there (lookedUpHostProblems), so the update is sent.
+		// A host planned for a peer target can only come from ignore_changes,
+		// and NetBird uses the peer's address instead (#51), so the answer
+		// would contradict the plan: refused before the PUT.
 		"http peer, direct_upstream and loopback": {
-			mode:   "http",
-			target: hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)},
+			mode:    "http",
+			target:  hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)},
+			refused: true, summary: "Host kept from another target",
 		},
 		"tcp cluster, host with a port": {
 			mode:    "tcp",
@@ -620,6 +625,7 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 		},
 		"http peer, loopback without direct_upstream": {
 			mode: "http", target: hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1")},
+			refused: true, summary: "Host kept from another target",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -658,9 +664,13 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 				Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State:  tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)
+			summary := tc.summary
+			if summary == "" {
+				summary = "Host not usable"
+			}
 			var hostErrors []diag.Diagnostic
 			for _, d := range resp.Diagnostics.Errors() {
-				if d.Summary() == "Host not usable" {
+				if d.Summary() == summary {
 					hostErrors = append(hostErrors, d)
 				}
 			}

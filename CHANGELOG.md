@@ -143,8 +143,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)
   in every mode and also with `direct_upstream`, so a configured one was never used, but the
-  state showed it as if it were. The request leaves it out. `subnet` targets keep their `host`
-  (#51).
+  state showed it as if it were. The request leaves it out. `subnet` targets keep their `host`.
+  With `target_type` not known at plan time, a host no type takes (`""`, or one a subnet target
+  refuses in every mode the service may have) fails the plan too. A host that `ignore_changes`
+  keeps while the target changes gets a plan warning, and an in-place update stops before
+  sending the update, as NetBird would answer with the new target's address (#51).
 
   Migration: remove `host` from `peer`, `host` and `domain` targets. The next refresh replaces
   the configured value in state with the looked-up address, and the plan shows no change. An

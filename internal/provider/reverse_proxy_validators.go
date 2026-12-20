@@ -266,3 +266,124 @@ func lookedUpFrom(targetType string) string {
 	}
 	return "the network resource's domain"
 }
+
+// noTargetTypeTakesHost refuses a known host on a target whose target_type is
+// not known at plan time when no type takes it: a peer, host or domain
+// target takes no host (lookedUpHostProblems), so only a subnet target
+// could, in one of modes, the modes the service may have (as noModeAccepts
+// does for an unknown mode). While one takes it the plan goes on, and the
+// create or update checks the type known by then.
+func noTargetTypeTakesHost(targets types.List, modes []string) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if !targetType.IsUnknown() || host.IsNull() || host.IsUnknown() {
+			continue
+		}
+		direct := 0
+		if opts, ok := attrs["options"].(types.Object); ok {
+			direct = directUpstreamOf(opts)
+		}
+		var refused []string
+		for _, mode := range modes {
+			problem := hostProblem(mode, "subnet", host.ValueString(), direct)
+			if problem == "" {
+				refused = nil
+				break
+			}
+			refused = append(refused, fmt.Sprintf("%s: %s", mode, problem))
+		}
+		if refused == nil {
+			continue
+		}
+		diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "No target type takes this host",
+			"target_type is not known at plan time, and no type takes this host: a peer, host or domain target takes no host, "+
+				"as NetBird uses the address it looks up, and a subnet target refuses this one ("+strings.Join(refused, "; ")+
+				"). The create or update would fail, for a replacement after the current service is deleted.")
+	}
+	return diags
+}
+
+// hostKeptFromAnotherTarget warns about a host of a peer, host or domain
+// target that is planned known while the target is not the current one at
+// that index: only ignore_changes can keep it (the configuration takes no
+// host there), and NetBird answers with the new target's address. A plan
+// against the current service may be the first one of a -replace, whose
+// new service takes the configuration as written, so it is a warning, and
+// Update refuses the write (keptHostProblems).
+func hostKeptFromAnotherTarget(targets types.List, existing []ReverseProxyServiceTargetModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() || i >= len(existing) {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		targetID, _ := attrs["target_id"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		if targetType.Equal(existing[i].TargetType) && targetID.Equal(existing[i].TargetId) {
+			continue
+		}
+		diags.AddAttributeWarning(path.Root("targets").AtListIndex(i).AtName("host"), "Host kept from another target",
+			"This host is the one NetBird uses for the current target at this index, kept by ignore_changes, but the target "+
+				"changes, and NetBird uses the address it looks up for the new one. An in-place update stops before sending the "+
+				"update: remove this host from ignore_changes. A replacement creates the service from the configuration as written.")
+	}
+	return diags
+}
+
+// keptHostProblems refuses, before an update is sent, a host the plan holds
+// for a peer, host or domain target that NetBird does not use for that
+// target now (live): NetBird answers with the address it looks up, which
+// would contradict the plan after the write. Only ignore_changes puts such a
+// host in the plan.
+func keptHostProblems(targets types.List, live *api.Service) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() || live == nil {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		targetID, _ := attrs["target_id"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		used := false
+		for _, t := range live.Targets {
+			if t.TargetId == targetID.ValueString() && string(t.TargetType) == targetType.ValueString() &&
+				t.Host != nil && *t.Host == host.ValueString() {
+				used = true
+				break
+			}
+		}
+		if !used {
+			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host kept from another target",
+				"The plan holds a host for this target that NetBird does not use for it: it uses the address it looks up, so "+
+					"the update would contradict the plan. The host is kept by ignore_changes from another target or an earlier "+
+					"address. Nothing was changed; remove this host from ignore_changes.")
+		}
+	}
+	return diags
+}

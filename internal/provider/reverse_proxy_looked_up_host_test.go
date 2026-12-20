@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -151,5 +152,138 @@ func Test_reverseProxyService_upgradedHostPlansUnknown(t *testing.T) {
 	}
 	if v, ok := host.(tftypes.Value); !ok || v.IsKnown() {
 		t.Errorf("expected the host planned unknown, found %v", host)
+	}
+}
+
+// Test_reverseProxyService_hostOfUnknownTypeRefusedWhenNoTypeTakesIt: with
+// target_type not known at plan time, a known host is refused when no type
+// could take it. A peer, host or domain target takes no host at all, so it
+// comes down to a subnet target in every mode the service may have, as the
+// unknown-mode check of #175 does. While one takes it, the plan goes on.
+func Test_reverseProxyService_hostOfUnknownTypeRefusedWhenNoTypeTakesIt(t *testing.T) {
+	p := newHostPlanner(t)
+	for name, tc := range map[string]struct {
+		mode    string // "unknown" for a mode not known at plan time
+		private bool
+		host    string
+		refused bool
+	}{
+		"empty host":                        {mode: "http", host: "", refused: true},
+		"empty host, tcp":                   {mode: "tcp", host: "", refused: true},
+		"usable host":                       {mode: "http", host: "10.0.0.5"},
+		"zoned host, http":                  {mode: "http", host: "fe80::1%eth0", refused: true},
+		"zoned host, tcp":                   {mode: "tcp", host: "fe80::1%eth0"},
+		"zoned host, mode unknown":          {mode: "unknown", host: "fe80::1%eth0"},
+		"zoned host, private, mode unknown": {mode: "unknown", private: true, host: "fe80::1%eth0", refused: true},
+		"host with a port, mode unknown":    {mode: "unknown", host: "10.0.0.5:80"}, // an L4 subnet target only needs a host
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			target := hostTarget{id: "res1", unknownType: true, host: hostOf(tc.host)}
+			config := p.public(p.service(tc.mode, false, target))
+			if tc.private {
+				config = p.private(p.service(tc.mode, false, target))
+			}
+			want := map[string]int(nil)
+			if tc.refused {
+				want = map[string]int{"No target type takes this host @ targets[0].host": hostError}
+			}
+			checkPlanDiagnostics(t, p.validatedPlan(tftypes.NewValue(p.typ, nil), config, config), want)
+		})
+	}
+}
+
+// Test_reverseProxyService_createRefusesLookedUpHost: a target_type known
+// only at apply may turn out peer, host or domain while the plan holds a
+// host: NetBird would answer with the looked-up address, which contradicts
+// the plan, so Create stops before it sends anything.
+func Test_reverseProxyService_createRefusesLookedUpHost(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	writes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writes++
+		}
+		http.Error(w, "unexpected", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
+	plan := p.public(p.service("http", false, hostTarget{id: "peer1", targetType: "peer", host: hostOf("10.0.0.5")}))
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: p.schema, Raw: tftypes.NewValue(p.typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan}}, &resp)
+	if writes != 0 || !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != "Host not used" {
+		t.Errorf("expected the create refused before any write, found %d writes and %v", writes, resp.Diagnostics)
+	}
+}
+
+// Test_reverseProxyService_keptHostOfAnotherTarget: ignore_changes =
+// [targets[0].host] keeps the address of the current peer while the target
+// moves to another peer. NetBird answers with the new peer's address, which
+// contradicts the plan. The plan warns (it may be the first plan of a
+// -replace, whose new service takes the configuration as written), and the
+// update refuses before the PUT.
+func Test_reverseProxyService_keptHostOfAnotherTarget(t *testing.T) {
+	p := newHostPlanner(t)
+	state := p.service("http", true, hostTarget{id: "peerA", targetType: "peer", host: hostOf("100.64.0.5")})
+	kept := p.service("http", false, hostTarget{id: "peerB", targetType: "peer", host: hostOf("100.64.0.5")})
+	written := p.service("http", false, hostTarget{id: "peerB", targetType: "peer"})
+	checkPlanDiagnostics(t, p.validatedPlan(state, written, kept), map[string]int{"Host kept from another target @ targets[0].host": hostWarning})
+	// The same peer keeps its address: nothing to warn about.
+	same := p.service("http", false, hostTarget{id: "peerA", targetType: "peer", host: hostOf("100.64.0.5"), port: 8081})
+	for _, d := range p.validatedPlan(state, p.service("http", false, hostTarget{id: "peerA", targetType: "peer", port: 8081}), same) {
+		if d.Summary == "Host kept from another target" {
+			t.Errorf("expected no warning for the same target, found %s", d.Detail)
+		}
+	}
+
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		planned hostTarget
+		refused bool
+	}{
+		"another peer":                   {hostTarget{id: "peerB", targetType: "peer", host: hostOf("100.64.0.5")}, true},
+		"same peer, another address now": {hostTarget{id: "peerA", targetType: "peer", host: hostOf("100.64.0.9"), port: 8081}, true},
+		"same peer, same address":        {hostTarget{id: "peerA", targetType: "peer", host: hostOf("100.64.0.5"), port: 8081}, false},
+		"another peer, host not kept":    {hostTarget{id: "peerB", targetType: "peer", unknownHost: true}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			puts := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				target, host, port := "peerA", "100.64.0.5", "8080"
+				if r.Method == http.MethodPut {
+					puts++
+					target, host = tc.planned.id, "100.64.0.7"
+					if tc.planned.id == "peerA" {
+						host = "100.64.0.5"
+					}
+					if tc.planned.port != 0 {
+						port = strconv.Itoa(tc.planned.port)
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","terminated":false,`+
+					`"targets":[{"target_id":"`+target+`","target_type":"peer","port":`+port+`,"protocol":"http","enabled":true,"host":"`+host+`"}],`+
+					`"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
+			}))
+			defer srv.Close()
+			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
+			plan := p.service("http", true, tc.planned)
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+			r.Update(ctx, resource.UpdateRequest{
+				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
+				State: tfsdk.State{Schema: p.schema, Raw: state},
+			}, &resp)
+			if tc.refused {
+				if puts != 0 || !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != "Host kept from another target" {
+					t.Errorf("expected the update refused before the PUT, found %d PUTs and %v", puts, resp.Diagnostics)
+				}
+				return
+			}
+			if puts != 1 || resp.Diagnostics.HasError() {
+				t.Errorf("expected the update sent once, found %d PUTs and %v", puts, resp.Diagnostics)
+			}
+		})
 	}
 }

@@ -3925,6 +3925,134 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_UnknownTargetTypeHostNoTypeTakes: a replacement
+// through replace_triggered_by whose target_type comes from terraform_data
+// and is not known at plan time, with host = "". A subnet target needs a
+// host and a peer, host or domain target takes none, so no type takes it:
+// the plan fails, before the destroy-before-create deletes the current
+// service, which stays.
+func Test_ReverseProxyService_UnknownTargetTypeHostNoTypeTakes(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID, firstID string
+	config := func(trigger, host string) string {
+		return fmt.Sprintf(`
+resource "terraform_data" "type" {
+  input            = "peer"
+  triggers_replace = [%[2]q]
+}
+
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = "%[1]s.%[3]s"
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = terraform_data.type.output
+    port        = 8080
+    protocol    = "http"
+    %[5]s
+  }]
+
+  auth = {}
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.type]
+  }
+}`, rName, trigger, cluster.Address, peerID, host)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: config("a", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(rNameFull, &createdID), testRecordID(rNameFull, &firstID),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_type", "peer"),
+				),
+			},
+			{Config: config("b", `host = ""`), ExpectError: regexp.MustCompile(`No target type takes this host`)},
+			{
+				// Nothing was applied: the current service is still there.
+				Config:           config("a", ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &firstID),
+					func(*terraform.State) error {
+						_, err := testClient().ReverseProxyServices.Get(context.Background(), firstID)
+						return err
+					},
+				),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_KeptHostOfAnotherPeer: ignore_changes =
+// [targets[0].host] keeps peer1's address while the target moves to peer2.
+// NetBird would answer with peer2's address, which contradicts the plan, so
+// the plan warns and the update stops before it sends anything: the service
+// keeps peer1, and removing the move plans nothing.
+func Test_ReverseProxyService_KeptHostOfAnotherPeer(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peer1, peer2 := testPeerID(t, "peer1"), testPeerID(t, "peer2")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(peerID string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = "%[1]s.%[2]s"
+
+  targets = [{
+    target_id   = %[3]q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {}
+
+  lifecycle {
+    ignore_changes = [targets[0].host]
+  }
+}`, rName, cluster.Address, peerID)
+	}
+	onPeer1 := func() error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if len(svc.Targets) != 1 || svc.Targets[0].TargetId != peer1 {
+			return fmt.Errorf("expected the service to keep peer1, found %+v", svc.Targets)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{Config: config(peer1), Check: testRecordID(rNameFull, &createdID)},
+			{Config: config(peer2), ExpectError: regexp.MustCompile(`(?s)Error running apply.*Host kept from another target`)},
+			{
+				PreConfig: func() {
+					if err := onPeer1(); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:           config(peer1),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace

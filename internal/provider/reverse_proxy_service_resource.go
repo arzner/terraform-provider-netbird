@@ -1664,6 +1664,13 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
+	// A target_type known only at apply may be peer, host or domain while
+	// the plan holds a host: NetBird answers with the looked-up address,
+	// which would contradict the plan.
+	if d := lookedUpHostProblems(data.Targets); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
 	svc, err := r.client.ReverseProxyServices.Create(ctx, serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
@@ -1870,6 +1877,13 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	// The headers it sends, which ignore_changes on one key may merge from
 	// stored and configured ones; the plan checks the configured map only.
 	if d := requestHeaderProblems(serviceReq); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
+	// A host the plan holds for a peer, host or domain target (kept by
+	// ignore_changes) has to be the one NetBird looks up for it, or the
+	// answer contradicts the plan after the write.
+	if d := keptHostProblems(data.Targets, live); d.HasError() {
 		resp.Diagnostics.Append(d...)
 		return
 	}
@@ -2234,6 +2248,19 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 		}
 		if create && modeKnown == "" {
 			resp.Diagnostics.Append(noModeAccepts(checks)...)
+		}
+		modes := plannedModes
+		if modeKnown != "" {
+			modes = []string{modeKnown}
+		}
+		// A host the host check refuses already needs no second error.
+		for _, d := range noTargetTypeTakesHost(config.Targets, modes) {
+			if wp, ok := d.(diag.DiagnosticWithPath); !ok || !hasErrorAt(resp.Diagnostics, wp.Path()) {
+				resp.Diagnostics.Append(d)
+			}
+		}
+		if !create {
+			resp.Diagnostics.Append(hostKeptFromAnotherTarget(config.Targets, existing)...)
 		}
 	}
 	if !private {
@@ -3558,4 +3585,14 @@ func serviceMetaAPIToTerraform(meta api.ServiceMeta) (types.Object, diag.Diagnos
 	return types.ObjectValue(serviceMetaAttrTypes, map[string]attr.Value{
 		"created_at": types.StringValue(meta.CreatedAt.UTC().Format(time.RFC3339Nano)),
 	})
+}
+
+// hasErrorAt reports whether diags holds an error at p.
+func hasErrorAt(diags diag.Diagnostics, p path.Path) bool {
+	for _, d := range diags.Errors() {
+		if wp, ok := d.(diag.DiagnosticWithPath); ok && wp.Path().Equal(p) {
+			return true
+		}
+	}
+	return false
 }
