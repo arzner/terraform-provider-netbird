@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
@@ -489,5 +490,63 @@ func Test_writeOnlyNotGuarded(t *testing.T) {
 	}
 	if len(stale) != 0 {
 		t.Errorf("expected no stale attribute, found %v", staleNames(stale))
+	}
+}
+
+// Test_writeOnlyNotGuarded_nested: the changed-after-plan guard skips a
+// write-only leaf at any depth, in a nested object and in the elements of a
+// nested list, by schema; the leaves next to it are compared.
+func Test_writeOnlyNotGuarded_nested(t *testing.T) {
+	ctx := context.Background()
+	sch := rschema.Schema{Attributes: map[string]rschema.Attribute{
+		"id": rschema.StringAttribute{Computed: true},
+		"auth": rschema.SingleNestedAttribute{Optional: true, Attributes: map[string]rschema.Attribute{
+			"name":      rschema.StringAttribute{Optional: true},
+			"secret_wo": rschema.StringAttribute{Optional: true, WriteOnly: true, Sensitive: true},
+			"items": rschema.ListNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{Attributes: map[string]rschema.Attribute{
+				"header":   rschema.StringAttribute{Optional: true},
+				"value_wo": rschema.StringAttribute{Optional: true, WriteOnly: true, Sensitive: true},
+			}}},
+		}},
+	}}
+	typ := sch.Type().TerraformType(ctx).(tftypes.Object)
+	authType := typ.AttributeTypes["auth"].(tftypes.Object)
+	itemsType := authType.AttributeTypes["items"].(tftypes.List)
+	itemType := itemsType.ElementType.(tftypes.Object)
+	value := func(name, secret, item string) tftypes.Value {
+		str := func(s string) tftypes.Value {
+			if s == "" {
+				return tftypes.NewValue(tftypes.String, nil)
+			}
+			return tftypes.NewValue(tftypes.String, s)
+		}
+		return tftypes.NewValue(typ, map[string]tftypes.Value{
+			"id": tftypes.NewValue(tftypes.String, "s1"),
+			"auth": tftypes.NewValue(authType, map[string]tftypes.Value{
+				"name":      str(name),
+				"secret_wo": str(secret),
+				"items": tftypes.NewValue(itemsType, []tftypes.Value{tftypes.NewValue(itemType, map[string]tftypes.Value{
+					"header": tftypes.NewValue(tftypes.String, "X-Key"), "value_wo": str(item),
+				})}),
+			}),
+		})
+	}
+	state := func(v tftypes.Value) tfsdk.State { return tfsdk.State{Schema: sch, Raw: v} }
+	prior := state(value("n", "", ""))
+	plan := tfsdk.Plan(state(value("n", "", "")))
+	config := tfsdk.Config(state(value("n", "new-secret", "new-item")))
+	// Live write-only values no plan or state can hold.
+	live := state(value("n", "other-secret", "other-item"))
+	stale, diags := changedAfterPlan(ctx, prior, plan, config, live, changedAfterPlanOptions{})
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if len(stale) != 0 {
+		t.Errorf("expected no stale attribute, found %v", staleNames(stale))
+	}
+	// The leaf next to them is still compared.
+	stale, _ = changedAfterPlan(ctx, prior, plan, config, state(value("changed", "", "")), changedAfterPlanOptions{})
+	if names := staleNames(stale); len(names) != 1 || names[0] != "auth.name" {
+		t.Errorf("expected auth.name stale, found %v", names)
 	}
 }

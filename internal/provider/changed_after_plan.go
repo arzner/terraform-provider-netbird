@@ -160,12 +160,13 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 	}
 }
 
-// settable reports whether the value at p is one the configuration sets: a
-// computed-only attribute is not written. A path that names no attribute
-// (a block, an element) is settable.
+// settable reports whether the value at p is one the configuration sets
+// and the guard can compare: a computed-only attribute is not written, and a
+// write-only one, at any depth, is null in every plan and state. A path that
+// names no attribute (a block, an element) is settable.
 func (w *leafWalker) settable(p path.Path) bool {
 	attribute, d := w.schema.Schema.AttributeAtPath(w.ctx, p)
-	return d.HasError() || attribute.IsRequired() || attribute.IsOptional()
+	return d.HasError() || (attribute.IsRequired() || attribute.IsOptional()) && !attribute.IsWriteOnly()
 }
 
 // presenceStale reports whether a value appeared or went away after the
