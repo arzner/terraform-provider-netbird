@@ -249,12 +249,12 @@ func (r *SetupKey) Configure(ctx context.Context, req resource.ConfigureRequest,
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -306,7 +306,7 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 
 	setupKey, err := r.client.SetupKeys.Create(ctx, createRequest)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating SetupKey", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating SetupKey", err)
 		return
 	}
 
@@ -354,7 +354,7 @@ func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *res
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting SetupKey", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting SetupKey", err)
 		}
 		return
 	}
@@ -389,7 +389,7 @@ func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp 
 	})
 
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Setup Key", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Setup Key", err)
 		return
 	}
 
@@ -415,7 +415,7 @@ func (r *SetupKey) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 
 	err := r.client.SetupKeys.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting SetupKey", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting SetupKey", err)
 	}
 }
 

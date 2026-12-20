@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -423,6 +425,85 @@ func Test_Peer_Update_approval(t *testing.T) {
 			t.Errorf("expected the state to keep peer p, found %s", saved.Id)
 		}
 	})
+}
+
+// Test_applyPeer_disapprovalReasonChecked: the reason the server gives for
+// withholding approval is shown, as NetBird's error messages are: without
+// control characters, and not at all when it repeats a configured secret,
+// as written or once its control characters are replaced, or is overlong.
+// The secrets reach the peer the way they do in production: Configure hands
+// them over with the client, also for an alias that impersonates an account.
+func Test_applyPeer_disapprovalReasonChecked(t *testing.T) {
+	const secret = "nbp_SECRET_CREDENTIAL_1234"
+	const headerValue = "gateway SECRET value"
+	for name, tc := range map[string]struct {
+		reason   string
+		want     string
+		withheld bool
+	}{
+		"plain":              {reason: "EDR check failed", want: ": EDR check failed"},
+		"control characters": {reason: "EDR\r\nX-Injected: 1\x1b[31m", want: ": EDR  X-Injected: 1 [31m"},
+		"repeats the token":  {reason: "token " + secret + " seen", withheld: true},
+		"repeats a header":   {reason: "seen " + headerValue, withheld: true},
+		// The tab becomes the space the header value has.
+		"header with a tab": {reason: "seen gateway\tSECRET value", withheld: true},
+		"overlong":          {reason: strings.Repeat("x", maxErrorMessage+1), withheld: true},
+	} {
+		for _, alias := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/impersonating %v", name, alias), func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.URL.Path == "/api/accounts" {
+						// The startup check.
+						_, _ = w.Write([]byte(`[{"id":"acc-1"}]`))
+						return
+					}
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					b, _ := json.Marshal(map[string]any{"id": "p", "name": body["name"], "approval_required": true, "disapproval_reason": tc.reason})
+					_, _ = w.Write(b)
+				}))
+				defer srv.Close()
+				clearConnectionEnv(t, nil)
+				values := map[string]tftypes.Value{
+					"management_url": tftypes.NewValue(tftypes.String, srv.URL),
+					"token":          tftypes.NewValue(tftypes.String, secret),
+					"headers": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String},
+						map[string]tftypes.Value{"X-Gateway": tftypes.NewValue(tftypes.String, headerValue)}),
+				}
+				if alias {
+					values["tenant_account"] = tftypes.NewValue(tftypes.String, "acc-1")
+				}
+				resp := configureProvider(t, values)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Configure failed: %s", diagText(resp.Diagnostics))
+				}
+				r := &Peer{}
+				var cr resource.ConfigureResponse
+				r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: resp.ResourceData}, &cr)
+				if cr.Diagnostics.HasError() {
+					t.Fatal(cr.Diagnostics)
+				}
+				live := &api.Peer{Id: "p", Name: "old", ApprovalRequired: true, UserId: "u"}
+				plan := PeerModel{Name: types.StringValue("new"), ApprovalRequired: types.BoolValue(false)}
+				_, _, err := r.applyPeer(context.Background(), live, plan, plan)
+				// What Create and Update put into the diagnostic.
+				got := apiErrorDetail(err)
+				if !strings.Contains(got, "approval_required = false did not take effect") {
+					t.Fatalf("unexpected detail %q", got)
+				}
+				if strings.Contains(got, "SECRET") || strings.ContainsAny(got, "\r\n\t\x1b") {
+					t.Errorf("the detail repeats a secret or a control character: %q", got)
+				}
+				if tc.withheld != strings.Contains(got, "the reason the server gave is not shown") {
+					t.Errorf("expected the reason withheld %v: %q", tc.withheld, got)
+				}
+				if !tc.withheld && !strings.HasSuffix(got, tc.want) {
+					t.Errorf("expected the detail to end in %q, found %q", tc.want, got)
+				}
+			})
+		}
+	}
 }
 
 // Test_samePeerUseState checks that an attribute left out keeps the state's

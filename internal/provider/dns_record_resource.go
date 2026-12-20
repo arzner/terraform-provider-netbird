@@ -112,12 +112,12 @@ func (r *DNSRecord) Configure(ctx context.Context, req resource.ConfigureRequest
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -154,7 +154,7 @@ func (r *DNSRecord) Create(ctx context.Context, req resource.CreateRequest, resp
 
 	record, err := r.client.DNSZones.CreateRecord(ctx, data.ZoneId.ValueString(), recordReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating DNS record", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating DNS record", err)
 		return
 	}
 
@@ -180,7 +180,7 @@ func (r *DNSRecord) Read(ctx context.Context, req resource.ReadRequest, resp *re
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting DNS Record", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting DNS Record", err)
 		}
 		return
 	}
@@ -215,7 +215,7 @@ func (r *DNSRecord) Update(ctx context.Context, req resource.UpdateRequest, resp
 
 	record, err := r.client.DNSZones.UpdateRecord(ctx, data.ZoneId.ValueString(), data.Id.ValueString(), recordReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating DNS Record", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating DNS Record", err)
 		return
 	}
 
@@ -237,7 +237,7 @@ func (r *DNSRecord) Delete(ctx context.Context, req resource.DeleteRequest, resp
 
 	err := r.client.DNSZones.DeleteRecord(ctx, data.ZoneId.ValueString(), data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting DNS Record", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting DNS Record", err)
 	}
 }
 

@@ -165,6 +165,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Security
 
+- Resources and data sources no longer quote an error's text in their diagnostics unless the
+  provider controls it: the API client's errors, NetBird's error answers, and the provider's own
+  messages. An answer the client library cannot decode, such as a timestamp of an unexpected form,
+  is reported as unreadable without the value, which a server or a gateway may have filled with a
+  credential or a signed URL; other unknown errors are reported by a fixed text too. The reason
+  NetBird gives for withholding a peer's approval is still shown, after the same check as
+  NetBird's error messages: control characters removed, and left out when it repeats a configured
+  secret or is overlong (#176).
 - Provider: no redirect away from the Management API's scheme, host and port is followed, for any
   request. Go's HTTP client sent the token along to the same host on another port, to a subdomain,
   and from HTTPS to plain HTTP (#157).

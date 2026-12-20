@@ -111,12 +111,12 @@ func (r *NetworkResource) Configure(ctx context.Context, req resource.ConfigureR
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -158,7 +158,7 @@ func (r *NetworkResource) Create(ctx context.Context, req resource.CreateRequest
 
 	networkResource, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Create(ctx, networkResourceReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating networkResource", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating networkResource", err)
 		return
 	}
 
@@ -190,7 +190,7 @@ func (r *NetworkResource) Read(ctx context.Context, req resource.ReadRequest, re
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting NetworkResource", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting NetworkResource", err)
 		}
 		return
 	}
@@ -239,7 +239,7 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	unchanged := !data.Groups.IsUnknown() && data.Groups.Equal(prior.Groups)
 	live, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading NetworkResource", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading NetworkResource", err)
 		return
 	}
 	if unmanaged || unchanged {
@@ -292,7 +292,7 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 
 	networkResource, err := r.client.Networks.Resources(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkResourceReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating NetworkResource", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating NetworkResource", err)
 		return
 	}
 
@@ -335,7 +335,7 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 		if networkResourceGone(err, data.Id.ValueString()) {
 			return
 		}
-		resp.Diagnostics.AddError("Error reading NetworkResource before deleting it", err.Error()+". Nothing was deleted.")
+		resp.Diagnostics.AddError("Error reading NetworkResource before deleting it", apiErrorDetail(err)+" Nothing was deleted.")
 		return
 	}
 	if dup := duplicateGroupIDs(live.Groups); len(dup) > 0 {
@@ -346,7 +346,7 @@ func (r *NetworkResource) Delete(ctx context.Context, req resource.DeleteRequest
 
 	err = r.client.Networks.Resources(data.NetworkId.ValueString()).Delete(ctx, data.Id.ValueString())
 	if err != nil && !networkResourceGone(err, data.Id.ValueString()) {
-		resp.Diagnostics.AddError("Error deleting NetworkResource", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting NetworkResource", err)
 	}
 }
 

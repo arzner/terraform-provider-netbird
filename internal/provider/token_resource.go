@@ -120,12 +120,12 @@ func (r *Token) Configure(ctx context.Context, req resource.ConfigureRequest, re
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -183,7 +183,7 @@ func (r *Token) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	token, err := r.client.Tokens.Create(ctx, data.UserID.ValueString(), createRequest)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating Token", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating Token", err)
 		return
 	}
 
@@ -215,7 +215,7 @@ func (r *Token) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting Token", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting Token", err)
 		}
 		return
 	}
@@ -263,7 +263,7 @@ func (r *Token) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 
 	err := r.client.Tokens.Delete(ctx, data.UserID.ValueString(), data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting Token", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Token", err)
 	}
 }
 

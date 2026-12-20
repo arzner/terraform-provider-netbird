@@ -89,11 +89,11 @@ func (r *IdentityProvider) Configure(ctx context.Context, req resource.Configure
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 		return
 	}
@@ -131,7 +131,7 @@ func (r *IdentityProvider) Create(ctx context.Context, req resource.CreateReques
 
 	idp, err := r.client.IdentityProviders.Create(ctx, idpReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating Identity Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating Identity Provider", err)
 		return
 	}
 
@@ -154,7 +154,7 @@ func (r *IdentityProvider) Read(ctx context.Context, req resource.ReadRequest, r
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error getting Identity Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting Identity Provider", err)
 		return
 	}
 
@@ -180,7 +180,7 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 
 	idp, err := r.client.IdentityProviders.Update(ctx, data.Id.ValueString(), idpReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Identity Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Identity Provider", err)
 		return
 	}
 
@@ -199,7 +199,7 @@ func (r *IdentityProvider) Delete(ctx context.Context, req resource.DeleteReques
 
 	err := r.client.IdentityProviders.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting Identity Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Identity Provider", err)
 	}
 }
 

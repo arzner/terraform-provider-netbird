@@ -177,12 +177,12 @@ func (r *User) Configure(ctx context.Context, req resource.ConfigureRequest, res
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -319,7 +319,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	user, err := r.client.Users.Create(ctx, userReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating user", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating user", err)
 		return
 	}
 	// The answer to the create leaves idp_id out, which the listing derives
@@ -356,7 +356,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 	users, err := r.client.Users.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing users", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing users", err)
 		return
 	}
 	for _, u := range users {
@@ -402,7 +402,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// a saved plan can be applied after the user changed on the server.
 	live, err := findUser(ctx, r.client, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error reading User", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading User", err)
 		return
 	}
 	if !blockReported(live) && (config.IsBlocked.IsNull() || !data.IsBlocked.Equal(config.IsBlocked)) {
@@ -484,7 +484,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	user, err := r.client.Users.Update(ctx, data.Id.ValueString(), userReq)
 
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating User", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating User", err)
 		return
 	}
 
@@ -500,7 +500,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		if !blockReported(user) && !sentPlanned {
 			unverified = "NetBird took the update, but its answer did not report the user's block flag (#112), and "
 			if err != nil {
-				unverified += "reading the user again failed: " + err.Error() + "."
+				unverified += "reading the user again failed: " + apiErrorDetail(err)
 			} else {
 				unverified += "neither did a new read."
 			}
@@ -564,7 +564,7 @@ func (r *User) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 
 	err := r.client.Users.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting User", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting User", err)
 	}
 }
 
@@ -773,7 +773,7 @@ func findUser(ctx context.Context, client *netbird.Client, id string) (*api.User
 			return &users[i], nil
 		}
 	}
-	return nil, fmt.Errorf("user %s not found", id)
+	return nil, providerErrorf("user %s not found", id)
 }
 
 // staleUserPlan reports an attribute the plan shows unchanged that changed on
