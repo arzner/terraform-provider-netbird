@@ -139,6 +139,71 @@ func Test_updateAccountSettings_keepsSettingsUnknownToTheClient(t *testing.T) {
 	}
 }
 
+// An account without extra settings keeps them absent on an update that sets
+// none: the request carries no extra object, which NetBird would store as an
+// update of every extra setting.
+func Test_updateAccountSettings_withoutExtra(t *testing.T) {
+	const account = `[{"id":"acc1","settings":{"peer_login_expiration_enabled":true,"peer_login_expiration":86400,` +
+		`"peer_inactivity_expiration_enabled":false,"peer_inactivity_expiration":600,"regular_users_view_blocked":true,` +
+		`"peer_expose_enabled":false,"peer_expose_groups":[]}}]`
+	cases := map[string]struct {
+		data      AccountSettingsModel
+		wantExtra bool
+	}{
+		"unrelated change": {
+			data: AccountSettingsModel{
+				Id:                       types.StringValue("acc1"),
+				PeerLoginExpiration:      types.Int32Value(3600),
+				NetworkTrafficLogsGroups: types.ListNull(types.StringType),
+				PeerExposeGroups:         types.ListNull(types.StringType),
+				JwtAllowGroups:           types.ListNull(types.StringType),
+			},
+		},
+		"extra setting configured": {
+			data: AccountSettingsModel{
+				Id:                       types.StringValue("acc1"),
+				UserApprovalRequired:     types.BoolValue(true),
+				NetworkTrafficLogsGroups: types.ListNull(types.StringType),
+				PeerExposeGroups:         types.ListNull(types.StringType),
+				JwtAllowGroups:           types.ListNull(types.StringType),
+			},
+			wantExtra: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var put map[string]map[string]json.RawMessage
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/accounts":
+					_, _ = io.WriteString(w, account)
+				case r.Method == http.MethodPut && r.URL.Path == "/api/accounts/acc1":
+					body, _ := io.ReadAll(r.Body)
+					if err := json.Unmarshal(body, &put); err != nil {
+						t.Errorf("request body is not a JSON object: %v", err)
+					}
+					_, _ = io.WriteString(w, `{"id":"acc1","settings":{}}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			if _, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", tc.data, nil); err != nil {
+				t.Fatalf("update: %v", err)
+			}
+			extra, sent := put["settings"]["extra"]
+			if sent != tc.wantExtra {
+				t.Fatalf("extra: expected sent %v, found %v (%s)", tc.wantExtra, sent, extra)
+			}
+			if tc.wantExtra && !strings.Contains(compact(t, extra), `"user_approval_required":true`) {
+				t.Errorf("extra: expected user_approval_required true, found %s", extra)
+			}
+		})
+	}
+}
+
 func Test_updateAccountSettings_refusesAMissingAccount(t *testing.T) {
 	for name, tc := range map[string]struct{ list, id string }{
 		"empty list on create":    {`[]`, ""},
