@@ -284,15 +284,18 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"Pass the secrets in variables declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored " +
 			"in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version " +
 			"(any number, for example 1), and remove the stored attribute from `ignore_changes` if it is listed there: the next apply updates the " +
-			"service in place, sends the secret and removes the stored one from the state. A plan that keeps a stored secret in the state through " +
-			"`ignore_changes` while its write-only variant is set is refused. " +
+			"service in place, sends the secret and removes the stored one from the state. An update that would keep a stored secret in the state " +
+			"through `ignore_changes` while its write-only variant is set stops before writing anything. " +
 			"`ignore_changes` on an attribute above a write-only one (`auth`, `auth.header_auths`, a header's `header`) makes the plan keep the " +
-			"state's values while the configuration has moved on: the update then checks the plan against the configuration by header name and " +
-			"stops before writing anything when a stored secret would stay in the state, or a secret to send cannot be matched to the planned " +
-			"header or method. A password or PIN method that was disabled (NetBird hashes only enabled ones, so it holds none) is enabled only " +
-			"with a new secret: `password` / `pin`, or the write-only one with a changed version. Header auth names that repeat (without regard " +
-			"to letter case) are refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated " +
-			"names, those header auths get no value or version from the state, and the next apply has to set them. An import sets no secret and no version.",
+			"state's values while the configuration has moved on: the update then reads the write-only values and their versions from the " +
+			"configuration by header name, never by list position, and stops before writing anything when a stored secret would stay in the " +
+			"state, or a secret to send cannot be matched to the planned header or method. A password or PIN method that is new or was disabled " +
+			"(NetBird hashes only enabled ones, so it holds none) is enabled only with a new secret: `password` / `pin`, or the write-only one with " +
+			"a changed version. Removing a `*_wo_version` sends nothing. Header auth names that repeat (without regard to letter case) are " +
+			"refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated names, those header " +
+			"auths get no value or version from the state, and the next apply has to set them. The checks that depend on the state run before an " +
+			"update is sent rather than at plan, since a `-replace` first plans an update that it never applies. " +
+			"An import sets no secret and no version.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -1785,6 +1788,10 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(requestHeaderAuthProblems(serviceReq)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	svc, err := r.client.ReverseProxyServices.Create(withReverseProxyRequestSecrets(ctx, serviceReq), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
@@ -2029,6 +2036,10 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(requestHeaderAuthProblems(serviceReq)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
 	svc, err := r.client.ReverseProxyServices.Update(withReverseProxyRequestSecrets(ctx, serviceReq), data.Id.ValueString(), serviceReq)
 	if err != nil {
@@ -2139,27 +2150,19 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The secrets of a new service, from the configuration alone. What
+	// depends on the state or the live service (a method enabled again
+	// without a new secret, a stored secret kept by ignore_changes, names
+	// that repeat once ignore_changes merges stored ones in) is checked
+	// before the update is sent (reverseProxyWriteOnlySecrets): the first
+	// plan of a -replace is an update plan that the replacement never
+	// applies, and refusing it would stop the replacement.
 	if create {
 		resp.Diagnostics.Append(headerAuthValueMissing(config.Auth)...)
-	}
-	// Header auth names that repeat in the plan (a name ignore_changes
-	// keeps, for example), and a method enabled without a new secret.
-	resp.Diagnostics.Append(headerAuthRepeatProblems(ctx, plan.Auth, "the plan")...)
-	var stateAuth types.Object
-	if create {
-		stateAuth = types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes)
-	} else {
-		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("auth"), &stateAuth)...)
-	}
-	resp.Diagnostics.Append(methodEnableProblems(config.Auth, plan.Auth, stateAuth)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	// A stored secret that ignore_changes keeps while the configuration sets
-	// its write-only variant.
-	refuseReverseProxyStoredKept(ctx, req.Config, req.Plan, min(len(objectListAttr(config.Auth, "header_auths").Elements()), len(objectListAttr(plan.Auth, "header_auths").Elements())), &resp.Diagnostics)
-	if resp.Diagnostics.HasError() {
-		return
+		resp.Diagnostics.Append(methodEnableProblems(config.Auth, plan.Auth)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 	if create && config.Private.IsNull() {
 		// The server creates a service public unless told otherwise; show

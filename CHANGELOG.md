@@ -180,11 +180,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 ### Changed
 
 - `netbird_reverse_proxy_service`: header auths whose names repeat (without regard to letter case)
-  are refused at plan and before the update, whether their values are stored or write-only: NetBird
-  keeps only the last nonempty value of a name, so a repeated name has no meaning. A password or PIN
-  method that was disabled, or is new, is enabled only with a secret (`password` / `pin`, or the
-  write-only one with a changed version); NetBird holds none for a disabled method, and an empty one
-  would enable it without a secret (#198).
+  are refused, whether their values are stored or write-only: NetBird keeps only the last nonempty
+  value of a name, so a repeated name has no meaning. A password or PIN method that was disabled,
+  or is new, is enabled only with a secret (`password` / `pin`, or the write-only one with a changed
+  version); NetBird holds none for a disabled method, and an empty one would enable it without a
+  secret. An enabled header auth is checked as the update sends it, also where `ignore_changes`
+  keeps it enabled while the configuration disables it (#198).
 - Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
   `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
   with a warning for one minor release and removed in the next (#209).

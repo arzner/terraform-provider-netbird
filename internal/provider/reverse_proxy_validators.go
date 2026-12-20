@@ -192,6 +192,35 @@ func headerAuthProblems(auth types.Object) diag.Diagnostics {
 	return diags
 }
 
+// requestHeaderAuthProblems is headerAuthProblems on the header auths a
+// create or update sends: the plan's, with the write-only values put in.
+// ignore_changes can make them differ from the configuration that
+// ValidateConfig checks (an enabled kept from the state with a configured
+// name, for one), and NetBird quotes a refused header name in its answer.
+// Diagnostics name list indices only.
+func requestHeaderAuthProblems(req api.ServiceRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if req.Auth == nil || req.Auth.HeaderAuths == nil {
+		return diags
+	}
+	for i, h := range *req.Auth.HeaderAuths {
+		if !h.Enabled {
+			continue
+		}
+		at := path.Root("auth").AtName("header_auths").AtListIndex(i)
+		if problem := headerAuthNameProblem(h.Header); problem != "" {
+			diags.AddAttributeError(at.AtName("header"), "Header auth not usable",
+				fmt.Sprintf("NetBird refuses the header auth at index %d as the request sends it (enabled, which ignore_changes may keep from the state): %s. Nothing was changed.", i, problem))
+		}
+		if len(h.Value) > maxCustomHeaderValLen {
+			diags.AddAttributeError(at, "Header auth not usable",
+				fmt.Sprintf("NetBird refuses the header auth at index %d as the request sends it (enabled, which ignore_changes may keep from the state): "+
+					"its value is longer than %d bytes. Nothing was changed.", i, maxCustomHeaderValLen))
+		}
+	}
+	return diags
+}
+
 func headerAuthNameProblem(name string) string {
 	switch {
 	case name == "":

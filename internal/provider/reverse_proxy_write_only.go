@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -33,11 +32,17 @@ import (
 // write-only one with a changed version (any on create); enabling it with ""
 // is refused. A held method sends its write-only secret when the version
 // changed. A header auth sends its write-only value on create, when NetBird
-// holds no enabled header of that name, and when its version changed.
-// Header auths are matched by canonical header name throughout: the
-// configuration's to the plan's, and the plan's to the state's for the
-// version. A disabled method or header carries no write-only secret: NetBird
-// hashes only enabled ones.
+// holds no enabled header of that name, and when the configuration's version
+// for that name differs from the state's (a version removed is no rotation).
+// Header auths are matched by canonical header name throughout, never by
+// list index: the configuration's to the plan's for the secret and the
+// version, and those to the state's. A disabled method or header carries no
+// write-only secret: NetBird hashes only enabled ones.
+//
+// These checks depend on the state and the live service, so they run here,
+// before the update is sent, and not at plan: the first plan of a -replace
+// is an update plan of the current service that the replacement never
+// applies.
 //
 // What cannot be matched that way is refused rather than guessed, since
 // ignore_changes can make the plan differ from the configuration: header
@@ -117,10 +122,18 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		if !h.Enabled {
 			continue
 		}
+		// A rotation is the configured version of this name against the
+		// state's version of it: under ignore_changes the plan's elements
+		// can take their versions from other names' configured elements by
+		// index. A version removed is no rotation.
 		send := create || !liveHeaderEnabled(live, h.Header)
 		if !send {
 			before, ok := headerByName(stored, p.Header)
-			send = !ok || !p.ValueWoVersion.Equal(before.ValueWoVersion)
+			version := types.Int64Null()
+			if found {
+				version = cfg.ValueWoVersion
+			}
+			send = !ok || (!version.IsNull() && !version.Equal(before.ValueWoVersion))
 		}
 		if !send {
 			if liveRepeated[http.CanonicalHeaderKey(h.Header)] {
@@ -257,12 +270,13 @@ func methodNewSecretText(name string) string {
 		"empty %[1]s would enable it without one. Set %[1]s, or set %[1]s_wo and change %[1]s_wo_version.", name)
 }
 
-// methodEnableProblems refuses, at plan, a password or pin method that the
-// plan enables while the state does not hold it enabled (or the service is
-// new) without a new secret: a stored one, or a write-only one whose
-// version changed (any write-only one where the state has no such method).
-// config is the configuration's auth, plan the plan's, prior the state's.
-func methodEnableProblems(config, plan, prior types.Object) diag.Diagnostics {
+// methodEnableProblems refuses, at plan, a password or pin method that a new
+// service enables without a secret: a stored one, or a write-only one.
+// NetBird hashes only the secrets of enabled methods and requires one on
+// create. config is the configuration's auth, plan the plan's. An update
+// checks this against the live service before it is sent
+// (writeOnlyMethodSecret).
+func methodEnableProblems(config, plan types.Object) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for _, m := range []struct{ method, name string }{{"password_auth", "password"}, {"pin_auth", "pin"}} {
 		planned := objectAttr(plan, m.method)
@@ -273,13 +287,6 @@ func methodEnableProblems(config, plan, prior types.Object) diag.Diagnostics {
 		if !enabled.Equal(types.BoolValue(true)) {
 			continue
 		}
-		before := objectAttr(prior, m.method)
-		if before != nil {
-			wasEnabled, _ := before["enabled"].(types.Bool)
-			if !wasEnabled.Equal(types.BoolValue(false)) {
-				continue
-			}
-		}
 		stored, _ := planned[m.name].(types.String)
 		if storedSecret(stored) || stored.IsUnknown() {
 			continue
@@ -289,14 +296,7 @@ func methodEnableProblems(config, plan, prior types.Object) diag.Diagnostics {
 			wo, _ = cfg[m.name+"_wo"].(types.String)
 		}
 		if !wo.IsNull() {
-			version, _ := planned[m.name+"_wo_version"].(types.Int64)
-			var beforeVersion types.Int64
-			if before != nil {
-				beforeVersion, _ = before[m.name+"_wo_version"].(types.Int64)
-			}
-			if before == nil || version.IsUnknown() || !version.Equal(beforeVersion) {
-				continue
-			}
+			continue
 		}
 		diags.AddAttributeError(path.Root("auth").AtName(m.method), "New secret required", methodNewSecretText(m.name))
 	}
@@ -353,26 +353,6 @@ func liveHeaderEnabled(live *api.Service, name string) bool {
 		}
 	}
 	return false
-}
-
-// refuseReverseProxyStoredKept is refuseStoredKept for the secrets of a
-// reverse proxy service: the password, the pin and each header auth value.
-func refuseReverseProxyStoredKept(ctx context.Context, config tfsdk.Config, plan tfsdk.Plan, headers int, diags *diag.Diagnostics) {
-	auth := path.Root("auth")
-	for _, m := range []struct{ method, name string }{{"password_auth", "password"}, {"pin_auth", "pin"}} {
-		at := auth.AtName(m.method)
-		refuseStoredKept(ctx, config, plan, at.AtName(m.name), at.AtName(m.name+"_wo"), diags)
-	}
-	for i := range headers {
-		at := auth.AtName("header_auths").AtListIndex(i)
-		// An empty value is what an import reads, not a stored secret.
-		var planned types.String
-		diags.Append(plan.GetAttribute(ctx, at.AtName("value"), &planned)...)
-		if diags.HasError() || !storedSecret(planned) {
-			continue
-		}
-		refuseStoredKept(ctx, config, plan, at.AtName("value"), at.AtName("value_wo"), diags)
-	}
 }
 
 // withoutWriteOnlyAttrs drops the write-only attributes and their versions
@@ -448,19 +428,16 @@ func writeOnlyName(name string) bool {
 	return strings.HasSuffix(name, "_wo") || strings.HasSuffix(name, "_wo_version")
 }
 
-// headerAuthRepeatProblems refuses, at plan, header auths whose canonical
-// names repeat (headerRepeatProblems), in the configuration's auth (or the
-// plan's: where says which).
-func headerAuthRepeatProblems(ctx context.Context, auth types.Object, where ...string) diag.Diagnostics {
+// headerAuthRepeatProblems refuses header auths of the configuration whose
+// canonical names repeat (headerRepeatProblems). It depends on the
+// configuration alone; names that repeat only once ignore_changes merges
+// stored ones into the plan are refused before the update is sent.
+func headerAuthRepeatProblems(ctx context.Context, auth types.Object) diag.Diagnostics {
 	var headers []ReverseProxyHeaderAuthModel
 	diags := headerAuthModels(ctx, auth, &headers)
 	if diags.HasError() {
 		return diags
 	}
-	w := "the configuration"
-	if len(where) > 0 {
-		w = where[0]
-	}
-	diags.Append(headerRepeatProblems(headers, w)...)
+	diags.Append(headerRepeatProblems(headers, "the configuration")...)
 	return diags
 }

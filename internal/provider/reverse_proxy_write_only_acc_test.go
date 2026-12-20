@@ -307,10 +307,11 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 			},
 			{
 				// Enabled again with the version unchanged: NetBird holds no
-				// pin to keep, and the plan carries no new one.
+				// pin to keep, and the request would carry no new one. The
+				// update stops before the write (the plan cannot tell an
+				// update from the first plan of a -replace).
 				Config:          bumped.String(),
 				ConfigVariables: third.variables(),
-				PlanOnly:        true,
 				ExpectError:     regexp.MustCompile(`New secret required`),
 			},
 			{
@@ -377,7 +378,8 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 
 // Test_ReverseProxyService_WriteOnlyMigration moves a service's password and
 // header value to their write-only variants: ignore_changes on the stored
-// password, which would keep it in the state, is refused; without it the
+// password, which would keep it in the state, is refused before the write;
+// without it the
 // update sends the new secrets and the stored ones leave the state.
 func Test_ReverseProxyService_WriteOnlyMigration(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
@@ -471,9 +473,10 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{
+				// ignore_changes on the stored password keeps it in the plan;
+				// the update stops before the write.
 				Config:          migrated("  lifecycle {\n    ignore_changes = [auth.password_auth.password]\n  }"),
 				ConfigVariables: vars,
-				PlanOnly:        true,
 				ExpectError:     regexp.MustCompile(`Stored secret kept`),
 			},
 			{
@@ -496,6 +499,164 @@ resource "netbird_reverse_proxy_service" %q {
 					resource.TestCheckNoResourceAttr(address, "auth.header_auths.0.value"),
 					testStateLacks(storedPassword, storedKey, wo.password, wo.key),
 					testStoredSecrets(t, env, &id, map[string]string{"password": wo.password, "X-Key": wo.key}, nil, hashes),
+				),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_WriteOnlyIgnoredReplace: a -replace (here a
+// taint) first plans an update of the current service with ignore_changes
+// applied, which the replacement never applies, so the checks that depend on
+// the state wait for a real update: a replacement whose ignored password
+// leaves the plan without a secret for a method the state has disabled, and
+// one whose ignored header name repeats a name only in that merged plan,
+// both go through. An in-place enable with an ignored password_wo and a new
+// version sends the write-only password from the configuration as written.
+func Test_ReverseProxyService_WriteOnlyIgnoredReplace(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	fresh := "fresh-pw-" + acctest.RandString(12)
+	secrets := newRPSecrets("ignored")
+	service := func(password, headers, ignored string) string {
+		lifecycle := ""
+		if ignored != "" {
+			lifecycle = "\n  lifecycle {\n    ignore_changes = [" + ignored + "]\n  }"
+		}
+		return fmt.Sprintf(`
+variable "password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "other" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = %s
+    header_auths  = %s
+  }%s
+}
+`, rName, rName, domain, peerID, password, headers, lifecycle)
+	}
+	key := `{ enabled = true, header = "X-Key", value_wo = var.key, value_wo_version = 1 }`
+	other := `{ enabled = true, header = "X-Other", value_wo = var.other, value_wo_version = 1 }`
+	inOrder, reversed := "["+key+", "+other+"]", "["+other+", "+key+"]"
+	stored := fmt.Sprintf(`{ enabled = true, password = %q }`, fresh)
+	vars := config.Variables{
+		"password": config.StringVariable(secrets.password),
+		"key":      config.StringVariable(secrets.key),
+		"other":    config.StringVariable(secrets.other),
+	}
+	hashes := map[string]string{}
+	var id, firstID, secondID, thirdID string
+	replaced := func(prev *string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if id == *prev {
+				return fmt.Errorf("expected a new service, found the same ID %s", id)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(s *terraform.State) error {
+			for _, gone := range []*string{&firstID, &secondID, &thirdID} {
+				if err := testCheckGone(testClient().ReverseProxyServices.Get, gone)(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config:          service(`{ enabled = false }`, inOrder, ""),
+				ConfigVariables: vars,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testRecordID(address, &firstID),
+					resource.TestCheckResourceAttr(address, "auth.password_auth.enabled", "false"),
+				),
+			},
+			{
+				// The first plan has the method enabled with the stored
+				// password ignored: no secret, against a disabled method.
+				Config:          service(stored, inOrder, "auth.password_auth.password"),
+				ConfigVariables: vars,
+				Taint:           []string{address},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testRecordID(address, &secondID),
+					replaced(&firstID),
+					testStoredSecrets(t, env, &id, map[string]string{"password": fresh, "X-Key": secrets.key, "X-Other": secrets.other}, nil, hashes),
+				),
+			},
+			{
+				// The first plan keeps the stored name at index 0, which
+				// the configuration has at index 1: X-Key twice.
+				Config:          service(stored, reversed, "auth.header_auths[0].header"),
+				ConfigVariables: vars,
+				Taint:           []string{address},
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testRecordID(address, &thirdID),
+					replaced(&secondID),
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "X-Other"),
+					testStoredSecrets(t, env, &id, map[string]string{"password": fresh, "X-Key": secrets.key, "X-Other": secrets.other}, nil, hashes),
+				),
+			},
+			{
+				Config:          service(`{ enabled = false, password_wo = var.password, password_wo_version = 1 }`, reversed, ""),
+				ConfigVariables: vars,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(address, "id", &thirdID),
+					resource.TestCheckResourceAttr(address, "auth.password_auth.enabled", "false"),
+				),
+			},
+			{
+				// Enabled in place with a new version while password_wo is
+				// ignored: the plan holds no write-only password, the
+				// configuration as written does.
+				Config:          service(`{ enabled = true, password_wo = var.password, password_wo_version = 2 }`, reversed, "auth.password_auth.password_wo"),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(secrets.all()...),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(address, "id", &thirdID),
+					resource.TestCheckResourceAttr(address, "auth.password_auth.enabled", "true"),
+					testStateLacks(secrets.all()...),
+					testStoredSecrets(t, env, &id, map[string]string{"password": secrets.password}, []string{"X-Key", "X-Other"}, hashes),
 				),
 			},
 		},
