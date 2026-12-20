@@ -4,11 +4,14 @@ page_title: "netbird_setup_key Resource - netbird"
 subcategory: ""
 description: |-
   Create and Manage Setup Keys, see NetBird Docs https://docs.netbird.io/how-to/register-machines-using-setup-keys for more information.
+  The plaintext key is stored in the state. For a key needed only during one run, such as one a provisioner registers a machine with, the netbird_setup_key ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.
 ---
 
 # netbird_setup_key (Resource)
 
 Create and Manage Setup Keys, see [NetBird Docs](https://docs.netbird.io/how-to/register-machines-using-setup-keys) for more information.
+
+The plaintext `key` is stored in the state. For a key needed only during one run, such as one a provisioner registers a machine with, the `netbird_setup_key` ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.
 
 ## Example Usage
 

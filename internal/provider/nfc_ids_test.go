@@ -314,6 +314,7 @@ type fakeServer struct {
 	schemaFails int // GetProviderSchema fails this many times first
 	result      *tfprotov6.DynamicValue
 	identity    *tfprotov6.ResourceIdentityData // returned with a resource result
+	closed      [][]byte                        // the private data of each CloseEphemeralResource
 }
 
 func fakeIdentitySchema() *tfprotov6.ResourceIdentitySchema {
@@ -362,7 +363,12 @@ func (f *fakeServer) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRe
 }
 
 func (f *fakeServer) OpenEphemeralResource(context.Context, *tfprotov6.OpenEphemeralResourceRequest) (*tfprotov6.OpenEphemeralResourceResponse, error) {
-	return &tfprotov6.OpenEphemeralResourceResponse{Result: f.result}, nil
+	return &tfprotov6.OpenEphemeralResourceResponse{Result: f.result, Private: []byte(`{"created":"k1"}`)}, nil
+}
+
+func (f *fakeServer) CloseEphemeralResource(_ context.Context, req *tfprotov6.CloseEphemeralResourceRequest) (*tfprotov6.CloseEphemeralResourceResponse, error) {
+	f.closed = append(f.closed, req.Private)
+	return &tfprotov6.CloseEphemeralResourceResponse{}, nil
 }
 
 // Test_nfcIDServer_refusedResults: a result refused never reaches Terraform.
@@ -408,7 +414,8 @@ func Test_nfcIDServer_refusedResults(t *testing.T) {
 		_ = m["id"].As(&id)
 		return id
 	}
-	server := &nfcIDServer{ProviderServer: &fakeServer{result: state(decomposed)}}
+	fake := &fakeServer{result: state(decomposed)}
+	server := &nfcIDServer{ProviderServer: fake}
 
 	create, _ := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type", PriorState: &null, PlannedState: state("x")})
 	refused(t, create.Diagnostics, true)
@@ -437,8 +444,13 @@ func Test_nfcIDServer_refusedResults(t *testing.T) {
 	}
 	ephemeral, _ := server.OpenEphemeralResource(ctx, &tfprotov6.OpenEphemeralResourceRequest{TypeName: "test_type"})
 	refused(t, ephemeral.Diagnostics, false)
-	if ephemeral.Result != nil {
-		t.Error("ephemeral resource: expected no result")
+	if ephemeral.Result != nil || ephemeral.Private != nil {
+		t.Error("ephemeral resource: expected no result and no private data")
+	}
+	// Terraform calls Close only after a successful Open: the refused Open
+	// closes what it opened, such as a credential it created.
+	if len(fake.closed) != 1 || string(fake.closed[0]) != `{"created":"k1"}` {
+		t.Errorf("ephemeral resource: expected one close with the private data, found %q", fake.closed)
 	}
 }
 

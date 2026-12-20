@@ -23,6 +23,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `netbird_network_router`, `user_id` of `netbird_token`). Import IDs keep working; each
   resource's documentation shows both forms. Identities go through the check for IDs outside
   Unicode normal form C like states do.
+- Ephemeral resources `netbird_setup_key` and `netbird_token` (Terraform 1.10+, OpenTofu
+  1.11+) create a setup key or a personal access token for one run, without storing it in the
+  plan or the state: Open creates it, and Close revokes and deletes the setup key or deletes the
+  token. Each plan and each apply creates one (unless an argument is unknown until the apply), so
+  use them for a secret needed only during the run, such as a provisioner that registers a
+  machine or a second provider configuration; the resources of the same names stay for keys and
+  tokens that have to outlive the run. A key or token already gone counts as closed, a failed
+  close warns with its ID and the HTTP status only, a create that may have succeeded without a
+  readable answer is cleaned up, or reported for a lookup by its configured name, and the setup
+  key is reusable with `usage_limit` uses (default 1) (#67).
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
