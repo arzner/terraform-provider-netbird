@@ -86,6 +86,9 @@ type hostTarget struct {
 	headers        map[string]string
 	skipTLSVerify  bool
 	pathRewrite    string
+	zeroPort       bool
+	requestTimeout string
+	sessionIdle    string
 }
 
 func hostOf(s string) *string { return &s }
@@ -100,7 +103,7 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 		values[n] = tftypes.NewValue(at, nil)
 	}
 	port := tg.port
-	if port == 0 {
+	if port == 0 && !tg.zeroPort {
 		port = 8080
 	}
 	values["target_id"] = tftypes.NewValue(tftypes.String, tg.id)
@@ -125,7 +128,8 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	if tg.disabled {
 		values["enabled"] = tftypes.NewValue(tftypes.Bool, false)
 	}
-	if tg.direct != nil || tg.proxyProtocol != nil || tg.headers != nil || tg.skipTLSVerify || tg.pathRewrite != "" {
+	if tg.direct != nil || tg.proxyProtocol != nil || tg.headers != nil || tg.skipTLSVerify || tg.pathRewrite != "" ||
+		tg.requestTimeout != "" || tg.sessionIdle != "" {
 		opts := map[string]tftypes.Value{}
 		for n, at := range p.optsType.AttributeTypes {
 			opts[n] = tftypes.NewValue(at, nil)
@@ -148,6 +152,12 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 		}
 		if tg.pathRewrite != "" {
 			opts["path_rewrite"] = tftypes.NewValue(tftypes.String, tg.pathRewrite)
+		}
+		if tg.requestTimeout != "" {
+			opts["request_timeout"] = tftypes.NewValue(tftypes.String, tg.requestTimeout)
+		}
+		if tg.sessionIdle != "" {
+			opts["session_idle_timeout"] = tftypes.NewValue(tftypes.String, tg.sessionIdle)
 		}
 		values["options"] = tftypes.NewValue(p.optsType, opts)
 	}
@@ -291,6 +301,19 @@ func (p hostPlanner) plan(prior, config tftypes.Value) []*tfprotov6.Diagnostic {
 		p.t.Fatal(err)
 	}
 	return resp.Diagnostics
+}
+
+// validatedPlan is what Terraform reports for a plan: the validation of the
+// configuration as written and, when that passes, the plan.
+func (p hostPlanner) validatedPlan(prior, written, config tftypes.Value) []*tfprotov6.Diagnostic {
+	p.t.Helper()
+	diags := p.validate(written)
+	for _, d := range diags {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			return diags
+		}
+	}
+	return append(diags, p.plan(prior, config)...)
 }
 
 const (

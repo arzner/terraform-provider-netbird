@@ -149,7 +149,7 @@ resource "netbird_reverse_proxy_service" "tls_backend" {
 
 - `auth` (Attributes) Authentication configuration (see [below for nested schema](#nestedatt--auth))
 - `domain` (String) Domain for the service
-- `name` (String) Service name
+- `name` (String) Service name, at most 255 bytes.
 - `targets` (Attributes List) List of target backends for this service, at least one. A target that is a whole object not known yet, such as `targets = [var.target]` during `terraform validate` or with an object output of a resource in the same plan, fails validation with "Missing Configuration for Required Attribute" for each required target attribute ([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). Set the target attribute by attribute (`targets = [{ target_id = var.target.target_id, ... }]`), which always works. Passing a list as a whole (`targets = var.targets`) only helps while the list itself is unknown: a known list with a target that is an unknown object, such as a module input `[terraform_data.src.output]`, fails the same way at plan. (see [below for nested schema](#nestedatt--targets))
 
 ### Optional
@@ -258,12 +258,12 @@ Optional:
 
 Optional:
 
-- `custom_headers` (Map of String, Sensitive) Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 characters without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode.
+- `custom_headers` (Map of String, Sensitive) Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 bytes without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode.
 - `direct_upstream` (Boolean) Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a subnet target of a TCP, UDP or TLS service, where it only requires a host), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns. Defaults to false.
 - `path_rewrite` (String) Controls how the request path is rewritten before forwarding. Default strips the matched prefix. "preserve" keeps the full original path. (HTTP only)
 - `proxy_protocol` (Boolean) Send PROXY Protocol v2 header to this backend (TCP/TLS only)
-- `request_timeout` (String) Per-target response timeout as a Go duration string (e.g. "30s", "2m")
-- `session_idle_timeout` (String) Idle timeout before a UDP session is reaped, as a Go duration string (e.g. "30s", "2m"). Maximum 10m. (UDP only)
+- `request_timeout` (String) Per-target response timeout as a Go duration string (e.g. "30s", "2m"), not negative.
+- `session_idle_timeout` (String) Idle timeout before a UDP session is reaped, as a Go duration string (e.g. "30s", "2m"), not negative. Maximum 10m. (UDP only)
 - `skip_tls_verify` (Boolean) Skip TLS certificate verification for this backend (HTTPS targets only)
 
 

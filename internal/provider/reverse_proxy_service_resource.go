@@ -265,9 +265,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "Service name",
+				MarkdownDescription: "Service name, at most 255 bytes.",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+				// Service.Validate (v0.85.2) refuses a longer one.
+				Validators: []validator.String{stringvalidator.LengthBetween(1, 255)},
 			},
 			"domain": schema.StringAttribute{
 				MarkdownDescription: "Domain for the service",
@@ -403,8 +404,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 									Optional:            true,
 								},
 								"request_timeout": schema.StringAttribute{
-									MarkdownDescription: "Per-target response timeout as a Go duration string (e.g. \"30s\", \"2m\")",
+									MarkdownDescription: "Per-target response timeout as a Go duration string (e.g. \"30s\", \"2m\"), not negative.",
 									Optional:            true,
+									Validators:          []validator.String{nonNegativeDuration{}},
 								},
 								"path_rewrite": schema.StringAttribute{
 									MarkdownDescription: "Controls how the request path is rewritten before forwarding. Default strips the matched prefix. \"preserve\" keeps the full original path. (HTTP only)",
@@ -412,18 +414,20 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 									Validators:          []validator.String{stringvalidator.OneOf("preserve")},
 								},
 								"custom_headers": schema.MapAttribute{
-									MarkdownDescription: "Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 characters without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode.",
+									MarkdownDescription: "Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 bytes without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode.",
 									Optional:            true,
 									ElementType:         types.StringType,
 									Sensitive:           true,
+									Validators:          []validator.Map{customHeadersValidator{}},
 								},
 								"proxy_protocol": schema.BoolAttribute{
 									MarkdownDescription: "Send PROXY Protocol v2 header to this backend (TCP/TLS only)",
 									Optional:            true,
 								},
 								"session_idle_timeout": schema.StringAttribute{
-									MarkdownDescription: "Idle timeout before a UDP session is reaped, as a Go duration string (e.g. \"30s\", \"2m\"). Maximum 10m. (UDP only)",
+									MarkdownDescription: "Idle timeout before a UDP session is reaped, as a Go duration string (e.g. \"30s\", \"2m\"), not negative. Maximum 10m. (UDP only)",
 									Optional:            true,
+									Validators:          []validator.String{nonNegativeDuration{}},
 								},
 								"direct_upstream": schema.BoolAttribute{
 									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a subnet target of a TCP, UDP or TLS service, where it only requires a host), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns. Defaults to false.",
@@ -524,21 +528,25 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						MarkdownDescription: "CIDR allowlist",
 						Optional:            true,
 						ElementType:         types.StringType,
+						Validators:          []validator.List{listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"blocked_cidrs": schema.ListAttribute{
 						MarkdownDescription: "CIDR blocklist",
 						Optional:            true,
 						ElementType:         types.StringType,
+						Validators:          []validator.List{listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"allowed_countries": schema.ListAttribute{
 						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to allow",
 						Optional:            true,
 						ElementType:         types.StringType,
+						Validators:          []validator.List{listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(stringvalidator.LengthBetween(2, 2))},
 					},
 					"blocked_countries": schema.ListAttribute{
 						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to block",
 						Optional:            true,
 						ElementType:         types.StringType,
+						Validators:          []validator.List{listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(stringvalidator.LengthBetween(2, 2))},
 					},
 					"crowdsec_mode": schema.StringAttribute{
 						MarkdownDescription: "CrowdSec IP reputation mode: `off`, `enforce` or `observe`. The server accepts each mode whether or not the cluster supports CrowdSec: with `enforce`, a proxy without a ready CrowdSec checker denies every request from outside the tunnel, while `observe` lets them through. Requests over the NetBird tunnel, including all access to a private service, are not checked against CrowdSec. Left out, the server treats it as `off`.",
@@ -1811,6 +1819,12 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		resp.Diagnostics.Append(d...)
 		return
 	}
+	// The headers it sends, which ignore_changes on one key may merge from
+	// stored and configured ones; the plan checks the configured map only.
+	if d := requestHeaderProblems(serviceReq); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
 	keepLiveUnknownAccess(&serviceReq, data, live)
 	// Everything a private service cannot have, whatever the plan warned
 	// about (ignore_changes = [private] makes these warnings there). Only a
@@ -1906,6 +1920,7 @@ func (r *ReverseProxyService) ValidateConfig(ctx context.Context, req resource.V
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(headerAuthProblems(data.Auth)...)
 	private := !data.Private.IsUnknown() && data.Private.ValueBool()
 	// The target checks run in ModifyPlan on the planned targets, which are
 	// what the request sends: with ignore_changes they can differ from the
@@ -1936,6 +1951,9 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	if create {
+		resp.Diagnostics.Append(headerAuthValueMissing(config.Auth)...)
 	}
 	if create && config.Private.IsNull() {
 		// The server creates a service public unless told otherwise; show
@@ -2165,8 +2183,6 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 				}
 			}
 		}
-		// Refused in every mode, so a replacement cannot avoid it either.
-		resp.Diagnostics.Append(checks.headers(modeKnown)...)
 		if create && modeKnown == "" {
 			resp.Diagnostics.Append(noModeAccepts(checks)...)
 		}
@@ -2271,13 +2287,6 @@ func (c modeChecks) targetActions(mode string) (privacy, diags, updateOnly diag.
 	return c.actions.problems(c.private, mode)
 }
 
-// headers refuses custom headers no mode takes: HTTP refuses these names
-// (validateCustomHeaders), every L4 mode any custom header. So the result is
-// the same for every mode.
-func (c modeChecks) headers(string) diag.Diagnostics {
-	return customHeaderProblems(c.config.Targets)
-}
-
 // privateService is the private-service contract for the mode; "" is not
 // known.
 func (c modeChecks) privateService(mode string) diag.Diagnostics {
@@ -2291,7 +2300,9 @@ func (c modeChecks) privateService(mode string) diag.Diagnostics {
 	return privateServiceProblems(m, c.groups, c.auth, c.checkBlank)
 }
 
-// all is every mode-dependent check for a new service in mode.
+// all is every mode-dependent check for a new service in mode. The private
+// contract is not among them: a service known private is planned as HTTP,
+// so noModeAccepts never sees one.
 func (c modeChecks) all(mode string) diag.Diagnostics {
 	var d diag.Diagnostics
 	d.Append(c.listenPort(mode)...)
@@ -2302,8 +2313,6 @@ func (c modeChecks) all(mode string) diag.Diagnostics {
 	privacy, problems, _ := c.targetActions(mode)
 	d.Append(privacy...)
 	d.Append(problems...)
-	d.Append(c.headers(mode)...)
-	d.Append(c.privateService(mode)...)
 	return d
 }
 
@@ -2363,35 +2372,6 @@ var (
 	}
 )
 
-// customHeaderProblems refuses the custom headers of a target that NetBird
-// refuses (validateCustomHeaders, v0.85.2). Neither names nor values are
-// repeated: the attribute is sensitive.
-func customHeaderProblems(configured types.List) diag.Diagnostics {
-	var diags diag.Diagnostics
-	if configured.IsNull() || configured.IsUnknown() {
-		return diags
-	}
-	for i, e := range configured.Elements() {
-		obj, ok := e.(types.Object)
-		if !ok || obj.IsNull() || obj.IsUnknown() {
-			continue
-		}
-		opts, ok := obj.Attributes()["options"].(types.Object)
-		if !ok || opts.IsNull() || opts.IsUnknown() {
-			continue
-		}
-		headers, ok := opts.Attributes()["custom_headers"].(types.Map)
-		if !ok || headers.IsNull() || headers.IsUnknown() {
-			continue
-		}
-		if problem := customHeadersProblem(headers); problem != "" {
-			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("options").AtName("custom_headers"),
-				"Custom header not usable", fmt.Sprintf("NetBird refuses a custom header of this target: %s.", problem))
-		}
-	}
-	return diags
-}
-
 // customHeadersProblem returns why NetBird refuses headers, or "". A value
 // not known yet is only checked once known.
 func customHeadersProblem(headers types.Map) string {
@@ -2410,7 +2390,7 @@ func customHeadersProblem(headers types.Map) string {
 		case len(name) > maxCustomHeaderNameLen:
 			return fmt.Sprintf("a name is longer than %d characters", maxCustomHeaderNameLen)
 		case !value.IsUnknown() && len(value.ValueString()) > maxCustomHeaderValLen:
-			return fmt.Sprintf("a value is longer than %d characters", maxCustomHeaderValLen)
+			return fmt.Sprintf("a value is longer than %d bytes", maxCustomHeaderValLen)
 		case !value.IsUnknown() && strings.ContainsAny(value.ValueString(), "\r\n"):
 			return "a value contains a line break"
 		case seen[canonical]:

@@ -1,0 +1,202 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/netbirdio/netbird/shared/management/http/api"
+)
+
+// The checks of netbird_reverse_proxy_service that every mode shares. They
+// run on the configuration as written (schema validators, ValidateConfig):
+// a replacement plans its new service from it, and values ignore_changes
+// keeps from state were accepted by the server already.
+
+// nonNegativeDuration accepts a Go duration of zero or more, as NetBird
+// parses request_timeout and session_idle_timeout (targetOptionsFromAPI) and
+// refuses a negative one in every mode (validateTargetOptions,
+// validateL4Target, v0.85.2).
+type nonNegativeDuration struct{}
+
+func (nonNegativeDuration) Description(context.Context) string {
+	return "must be a Go duration (e.g. \"30s\") that is not negative"
+}
+
+func (v nonNegativeDuration) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (nonNegativeDuration) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	d, err := time.ParseDuration(req.ConfigValue.ValueString())
+	switch {
+	case err != nil:
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid duration",
+			"NetBird expects a Go duration such as \"30s\" or \"2m\".")
+	case d < 0:
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid duration", "NetBird refuses a negative duration.")
+	}
+}
+
+// maskedPrefix accepts a CIDR prefix of either family without host bits, as
+// NetBird requires for access restrictions (validateCIDRList, v0.85.2).
+type maskedPrefix struct{}
+
+func (maskedPrefix) Description(context.Context) string {
+	return "must be a CIDR prefix without host bits"
+}
+
+func (v maskedPrefix) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (maskedPrefix) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	value := req.ConfigValue.ValueString()
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid network range", fmt.Sprintf("%q is not a CIDR prefix.", value))
+		return
+	}
+	if prefix != prefix.Masked() {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid network range",
+			fmt.Sprintf("%q has host bits set; NetBird refuses it. Write %q.", value, prefix.Masked().String()))
+	}
+}
+
+// customHeadersValidator refuses custom headers NetBird refuses in every
+// mode: HTTP refuses these names and values (validateCustomHeaders), every L4
+// mode any custom header. It checks the configuration as written, so a map
+// that ignore_changes merges from stored and configured keys is not taken
+// for one; Update checks the map it would send.
+type customHeadersValidator struct{}
+
+func (customHeadersValidator) Description(context.Context) string {
+	return "must hold headers NetBird accepts"
+}
+
+func (v customHeadersValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (customHeadersValidator) ValidateMap(_ context.Context, req validator.MapRequest, resp *validator.MapResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if problem := customHeadersProblem(req.ConfigValue); problem != "" {
+		resp.Diagnostics.Append(customHeaderNotUsable(req.Path, problem))
+	}
+}
+
+// customHeaderNotUsable names the problem, never a header: the attribute is
+// sensitive.
+func customHeaderNotUsable(at path.Path, problem string) diag.Diagnostic {
+	return diag.NewAttributeErrorDiagnostic(at, "Custom header not usable",
+		fmt.Sprintf("NetBird refuses a custom header of this target: %s.", problem))
+}
+
+// requestHeaderProblems is the custom header check on the targets an update
+// request carries, which may merge stored and configured headers
+// (ignore_changes on one key).
+func requestHeaderProblems(req api.ServiceRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for i, t := range sentTargets(req) {
+		if t.Options == nil || t.Options.CustomHeaders == nil {
+			continue
+		}
+		elements := map[string]attr.Value{}
+		for k, v := range *t.Options.CustomHeaders {
+			elements[k] = types.StringValue(v)
+		}
+		headers, d := types.MapValue(types.StringType, elements)
+		diags.Append(d...)
+		if problem := customHeadersProblem(headers); problem != "" {
+			diags.Append(customHeaderNotUsable(path.Root("targets").AtListIndex(i).AtName("options").AtName("custom_headers"), problem))
+		}
+	}
+	return diags
+}
+
+// headerAuthProblems refuses an enabled header auth that NetBird refuses in
+// every mode (validateHeaderAuths, v0.85.2): a missing, invalid, hop-by-hop,
+// proxy-managed or Host header name, or a value longer than 4096 bytes. A
+// disabled one is not checked, nor a value not known yet. Neither name nor
+// value is repeated.
+func headerAuthProblems(auth types.Object) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if auth.IsNull() || auth.IsUnknown() {
+		return diags
+	}
+	list, ok := auth.Attributes()["header_auths"].(types.List)
+	if !ok || list.IsNull() || list.IsUnknown() {
+		return diags
+	}
+	for i, e := range list.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() || !knownTrue(obj, "enabled") {
+			continue
+		}
+		at := path.Root("auth").AtName("header_auths").AtListIndex(i)
+		attrs := obj.Attributes()
+		if header, ok := attrs["header"].(types.String); ok && !header.IsNull() && !header.IsUnknown() {
+			if problem := headerAuthNameProblem(header.ValueString()); problem != "" {
+				diags.AddAttributeError(at.AtName("header"), "Header auth not usable",
+					fmt.Sprintf("NetBird refuses this header auth: %s.", problem))
+			}
+		}
+		if value, ok := attrs["value"].(types.String); ok && !value.IsNull() && !value.IsUnknown() && len(value.ValueString()) > maxCustomHeaderValLen {
+			diags.AddAttributeError(at.AtName("value"), "Header auth not usable",
+				fmt.Sprintf("NetBird refuses a header auth value longer than %d bytes.", maxCustomHeaderValLen))
+		}
+	}
+	return diags
+}
+
+func headerAuthNameProblem(name string) string {
+	switch {
+	case name == "":
+		return "the header name is empty"
+	case !customHeaderNameRe.MatchString(name):
+		return "the header name is not a valid HTTP header name"
+	}
+	if why, refused := refusedCustomHeaders[http.CanonicalHeaderKey(name)]; refused {
+		return fmt.Sprintf("the header is %s", strings.TrimSuffix(why, "; use pass_host_header"))
+	}
+	return ""
+}
+
+// headerAuthValueMissing refuses an enabled header auth whose configured
+// value is empty on a new service: NetBird requires one on create and only
+// keeps the stored one on an update (validateHeaderAuthValues, v0.85.2).
+func headerAuthValueMissing(auth types.Object) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if auth.IsNull() || auth.IsUnknown() {
+		return diags
+	}
+	list, ok := auth.Attributes()["header_auths"].(types.List)
+	if !ok || list.IsNull() || list.IsUnknown() {
+		return diags
+	}
+	for i, e := range list.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() || !knownTrue(obj, "enabled") {
+			continue
+		}
+		if value, ok := obj.Attributes()["value"].(types.String); ok && value.Equal(types.StringValue("")) {
+			diags.AddAttributeError(path.Root("auth").AtName("header_auths").AtListIndex(i).AtName("value"), "Header auth value required",
+				"NetBird needs a value for an enabled header auth of a new service.")
+		}
+	}
+	return diags
+}
