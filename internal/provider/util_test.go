@@ -288,3 +288,38 @@ func Test_errorSummary(t *testing.T) {
 		}
 	}
 }
+
+// Test_apiOrderStringList: a list the server keeps in the order it was given
+// is read in that order when there is no prior list, as after an import, and
+// a prior list with the same elements, sorted by an older version or in the
+// configured order, is kept as it is.
+func Test_apiOrderStringList(t *testing.T) {
+	ctx := context.Background()
+	list := func(v ...string) types.List {
+		l, _ := types.ListValueFrom(ctx, types.StringType, v)
+		return l
+	}
+	for name, tc := range map[string]struct {
+		prior types.List
+		api   []string
+		want  types.List
+	}{
+		"no prior list":         {types.ListNull(types.StringType), []string{"g2", "g1"}, list("g2", "g1")},
+		"unknown prior":         {types.ListUnknown(types.StringType), []string{"g2", "g1"}, list("g2", "g1")},
+		"sorted state kept":     {list("g1", "g2"), []string{"g2", "g1"}, list("g1", "g2")},
+		"configured order kept": {list("g2", "g1"), []string{"g1", "g2"}, list("g2", "g1")},
+		"changed elements":      {list("g1", "g3"), []string{"g2", "g1"}, list("g2", "g1")},
+		"null from the server":  {list("g1"), nil, types.ListNull(types.StringType)},
+		"empty from the server": {list("g1"), []string{}, types.ListValueMust(types.StringType, []attr.Value{})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, d := apiOrderStringList(ctx, tc.prior, tc.api)
+			if d.HasError() || !got.Equal(tc.want) {
+				t.Errorf("expected %v, found %v (%v)", tc.want, got, d)
+			}
+		})
+	}
+	if got, _ := apiOrderStringListPointer(ctx, list("g1"), nil); !got.IsNull() {
+		t.Errorf("expected a nil slice to map to null, found %v", got)
+	}
+}

@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"reflect"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
@@ -39,6 +41,7 @@ func Test_Peer_Create(t *testing.T) {
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
 					testPeerCreatedEphemeralOnServer(rNameFull),
+					testPeerReportedOnServer(rNameFull),
 					func(s *terraform.State) error {
 						pID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 						peer, err := testClient().Peers.Get(context.Background(), pID)
@@ -92,15 +95,83 @@ func Test_Peer_Create(t *testing.T) {
 				ImportStateVerifyIgnore: []string{"last_seen"},
 			},
 			{
-				// An update keeps them as the server reports them.
+				// An update keeps them as the server reports them: created_at
+				// and ephemeral are planned from the state, what the agent
+				// reports and the server decides is known after apply.
 				Config: testPeerResource(rName, peerID, rName+"x"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("created_at"), knownvalue.NotNull()),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("ephemeral"), knownvalue.NotNull()),
+					plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("disapproval_reason")),
+					plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("local_flags")),
+					plancheck.ExpectUnknownValue(rNameFull, tfjsonpath.New("network_addresses")),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "name", rName+"x"),
 					testPeerCreatedEphemeralOnServer(rNameFull),
+					testPeerReportedOnServer(rNameFull),
 				),
 			},
 		},
 	})
+}
+
+// testPeerReportedOnServer compares disapproval_reason, local_flags and
+// network_addresses in state with the server. The harness agents report their
+// settings and at least one interface, so a missing value fails.
+func testPeerReportedOnServer(name string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("not found: %s", name)
+		}
+		attrs := rs.Primary.Attributes
+		peer, err := testClient().Peers.Get(context.Background(), rs.Primary.ID)
+		if err != nil {
+			return err
+		}
+		if peer.LocalFlags == nil || peer.NetworkAddresses == nil || len(*peer.NetworkAddresses) == 0 {
+			return fmt.Errorf("peer %s: the server reports no local flags or no interfaces", peer.Id)
+		}
+		value := func(key string) any {
+			if v, ok := attrs[key]; ok {
+				return v
+			}
+			return nil
+		}
+		pairs := map[string][]any{
+			"disapproval_reason":  {value("disapproval_reason"), peer.DisapprovalReason},
+			"network_addresses.#": {attrs["network_addresses.#"], strconv.Itoa(len(*peer.NetworkAddresses))},
+		}
+		// The flags as the API object encodes them, independent of the
+		// provider's own list: each one the server reports must be in
+		// state with its value, and state may hold no other flag.
+		raw, err := json.Marshal(peer.LocalFlags)
+		if err != nil {
+			return err
+		}
+		var flags map[string]bool
+		if err := json.Unmarshal(raw, &flags); err != nil {
+			return err
+		}
+		for flag, v := range flags {
+			key := "local_flags." + flag
+			pairs[key] = []any{value(key), strconv.FormatBool(v)}
+		}
+		for key, v := range attrs {
+			if flag, ok := strings.CutPrefix(key, "local_flags."); ok && flag != "%" && v != "" {
+				if _, reported := flags[flag]; !reported {
+					return fmt.Errorf("%s is %s in state, but the server does not report it", key, v)
+				}
+			}
+		}
+		for i, a := range *peer.NetworkAddresses {
+			pairs[fmt.Sprintf("network_addresses.%d.net_ip", i)] = []any{attrs[fmt.Sprintf("network_addresses.%d.net_ip", i)], a.NetIp}
+			pairs[fmt.Sprintf("network_addresses.%d.mac", i)] = []any{attrs[fmt.Sprintf("network_addresses.%d.mac", i)], a.Mac}
+		}
+		return matchPairs(pairs)
+	}
 }
 
 // testPeerCreatedEphemeralOnServer compares created_at and ephemeral in
@@ -548,8 +619,9 @@ func testUnusedPeerIPv6(t *testing.T, addr string, except ...string) string {
 // Test_Peer_Retarget adopts peer8, then changes only the id to peer9 with every
 // optional attribute left out: the peers differ in name and IPv6 address, and
 // the new peer's values are adopted (planned as known after apply) instead of
-// keeping the old peer's. With ignore_changes on name, the plan keeps peer8's
-// name, so the apply refuses before it writes anything. The destroy deletes
+// keeping the old peer's. With ignore_changes on name, or on the interfaces and
+// created_at the server decides, the plan keeps peer8's values, so the apply
+// refuses before it writes anything. The destroy deletes
 // peer9; peer8 stays registered as it was.
 func Test_Peer_Retarget(t *testing.T) {
 	testE2E(t)
@@ -627,6 +699,13 @@ func Test_Peer_Retarget(t *testing.T) {
 			{
 				Config:      config(ids[1], "  lifecycle {\n    ignore_changes = [name]\n  }\n"),
 				ExpectError: regexp.MustCompile(`Adopting the peer would carry over the previous peer's values`),
+			},
+			// ignore_changes keeps a read-only attribute the server decides
+			// too: peer8's interfaces and created_at are refused for peer9
+			// before anything is written.
+			{
+				Config:      config(ids[1], "  lifecycle {\n    ignore_changes = [network_addresses, created_at]\n  }\n"),
+				ExpectError: regexp.MustCompile(`Plan holds values the server decides`),
 			},
 			{
 				PreConfig: func() {

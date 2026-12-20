@@ -72,6 +72,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
     proxies of the domain's cluster report; null while none has reported them, and
     `require_subdomain` is always null for a custom domain. The resource reads them by listing the
     domain after creating it, since the answer to the create leaves them out.
+  - `netbird_peer` resource and data source: `disapproval_reason` (why the server reports the
+    peer as requiring approval, null while it is approved), `local_flags` (the settings the
+    peer's agent last reported, such as `block_inbound` or `rosenpass_enabled`; a flag the server
+    does not report is null, as `pq_mlkem_enabled` and `pq_mlkem_strict` before NetBird 0.85) and
+    `network_addresses` (the interfaces the agent last reported, each with `net_ip` and `mac`).
+    They change with what the agent reports, so an update plans them as known after apply.
+    `created_at` and `ephemeral`, which do not change for a peer, are now planned from the state
+    while the `id` stays the same (and the state has them) instead of as known after apply. When
+    `ignore_changes` keeps a value of one of these five that the peer no longer has, the apply
+    refuses before it changes anything. `netbird_peers` returns IDs only and is unchanged.
 
 ### Changed
 
@@ -90,6 +100,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_route` (`groups`, `peer_groups`, `access_control_groups`, `domains`),
+  `netbird_network_router` (`peer_groups`) and `netbird_account_settings` (`jwt_allow_groups`,
+  `ipv6_enabled_groups`, `peer_expose_groups`) plan nothing after an import of a configuration that
+  lists them in an order that does not sort. NetBird keeps these lists in the order it was given,
+  and the resources now read them in that order when the state holds no list with the same
+  elements, as after an import; a state that does, sorted by an earlier version included, is kept
+  as it is. The data sources still return these lists sorted. One exception is NetBird's: a change
+  of a network router's `peer_groups` order alone is not stored by NetBird, which compares the
+  groups ignoring their order and skips the write; the state holds the new order, an import
+  afterwards shows the server's, and the apply reads the router back and warns when this happened
+  (#76).
 - `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
   same update after every apply. The server takes an update that only changes the list from none
   to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now
