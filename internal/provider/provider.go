@@ -456,6 +456,7 @@ func (p *NetBirdProvider) Resources(ctx context.Context) []func() resource.Resou
 		NewUser,
 		NewAgentNetworkProvider,
 		NewAgentNetworkPolicy,
+		NewAgentNetworkBudgetRule,
 		NewAgentNetworkGuardrail,
 		NewAgentNetworkSettings,
 	}
@@ -493,6 +494,7 @@ func (p *NetBirdProvider) DataSources(ctx context.Context) []func() datasource.D
 		NewUsersDataSource,
 		NewAgentNetworkProviderDataSource,
 		NewAgentNetworkPolicyDataSource,
+		NewAgentNetworkBudgetRuleDataSource,
 		NewAgentNetworkGuardrailDataSource,
 	}
 }

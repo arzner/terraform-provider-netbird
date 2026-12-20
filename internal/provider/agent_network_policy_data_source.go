@@ -65,26 +65,8 @@ func (d *AgentNetworkPolicyDataSource) Schema(_ context.Context, _ datasource.Sc
 				Computed:            true,
 				ElementType:         types.StringType,
 			},
-			"token_limit": schema.SingleNestedAttribute{
-				MarkdownDescription: "Per-policy token cap",
-				Computed:            true,
-				Attributes: map[string]schema.Attribute{
-					"enabled":        schema.BoolAttribute{Computed: true},
-					"group_cap":      schema.Int64Attribute{Computed: true},
-					"user_cap":       schema.Int64Attribute{Computed: true},
-					"window_seconds": schema.Int64Attribute{Computed: true},
-				},
-			},
-			"budget_limit": schema.SingleNestedAttribute{
-				MarkdownDescription: "Per-policy USD spend cap",
-				Computed:            true,
-				Attributes: map[string]schema.Attribute{
-					"enabled":        schema.BoolAttribute{Computed: true},
-					"group_cap_usd":  schema.Float64Attribute{Computed: true},
-					"user_cap_usd":   schema.Float64Attribute{Computed: true},
-					"window_seconds": schema.Int64Attribute{Computed: true},
-				},
-			},
+			"token_limit":  agentNetworkTokenLimitDataSourceAttribute("Per-policy token cap"),
+			"budget_limit": agentNetworkBudgetLimitDataSourceAttribute("Per-policy USD spend cap"),
 		},
 	}
 }
