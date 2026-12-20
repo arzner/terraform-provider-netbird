@@ -226,3 +226,43 @@ func headerAuthValueMissing(auth types.Object) diag.Diagnostics {
 	}
 	return diags
 }
+
+// lookedUpHostProblems refuses a configured host on a peer, host or domain
+// target. NetBird replaces it with the address it looks up (the peer's IP,
+// the resource's address or domain) before it answers or maps the service,
+// in every mode and also with direct_upstream (replaceHostByLookup, v0.85.2
+// and v0.84.1), so it is never used. A target type not known yet is not
+// judged.
+func lookedUpHostProblems(targets types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		host, _ := attrs["host"].(types.String)
+		if targetType.IsNull() || targetType.IsUnknown() || host.IsNull() || host.IsUnknown() || !serverResolvesHost(targetType.ValueString()) {
+			continue
+		}
+		diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host not used",
+			fmt.Sprintf("NetBird replaces the host of a %s target with the address it looks up, %s, in every mode and also with "+
+				"direct_upstream, so a configured host is never used. Remove host; the state shows the address NetBird uses.",
+				targetType.ValueString(), lookedUpFrom(targetType.ValueString())))
+	}
+	return diags
+}
+
+func lookedUpFrom(targetType string) string {
+	switch targetType {
+	case "peer":
+		return "the peer's NetBird IP"
+	case "host":
+		return "the network resource's address"
+	}
+	return "the network resource's domain"
+}

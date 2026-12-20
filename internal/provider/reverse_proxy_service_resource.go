@@ -368,7 +368,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend IP or domain for this target. If omitted, the API resolves it from the target peer; a subnet target needs one. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
+							MarkdownDescription: "Backend host of a `subnet` target, which needs one. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -1114,12 +1114,9 @@ func copyTargetValues(planModels, apiModels []ReverseProxyServiceTargetModel, pa
 	var ret diag.Diagnostics
 	for i, j := range pairs {
 		planModel, apiModel := planModels[j], apiModels[i]
-		// For peer, host and domain targets the server reports the address it
-		// looked up, not the configured one; subnet and cluster targets keep
-		// theirs, so the server's value stands and a change shows.
-		if !planModel.Host.IsNull() && !planModel.Host.IsUnknown() && serverResolvesHost(apiModel.TargetType.ValueString()) {
-			apiModels[i].Host = planModel.Host
-		}
+		// The host is the server's: for a peer, host or domain target the
+		// address it looked up and the proxy uses, which the configuration
+		// cannot set (lookedUpHostProblems).
 		// The planned spelling of the path, where it routes the same.
 		if !planModel.Path.IsNull() && !planModel.Path.IsUnknown() && routePath(planModel.Path) == routePath(apiModel.Path) {
 			apiModels[i].Path = planModel.Path
@@ -1522,7 +1519,10 @@ func reverseProxyServiceTerraformToAPI(ctx context.Context, data *ReverseProxySe
 			Protocol:   api.ServiceTargetProtocol(t.Protocol.ValueString()),
 			Enabled:    t.Enabled.ValueBool(),
 		}
-		if !t.Host.IsNull() && !t.Host.IsUnknown() {
+		// NetBird replaces the host of a peer, host or domain target with the
+		// address it looks up, so one held in state (read back, or kept from
+		// an earlier version) is not sent.
+		if !t.Host.IsNull() && !t.Host.IsUnknown() && !serverResolvesHost(t.TargetType.ValueString()) {
 			v := t.Host.ValueString()
 			target.Host = &v
 		}
@@ -1969,6 +1969,7 @@ func (r *ReverseProxyService) ValidateConfig(ctx context.Context, req resource.V
 		return
 	}
 	resp.Diagnostics.Append(headerAuthProblems(data.Auth)...)
+	resp.Diagnostics.Append(lookedUpHostProblems(data.Targets)...)
 	private := !data.Private.IsUnknown() && data.Private.ValueBool()
 	// The target checks run in ModifyPlan on the planned targets, which are
 	// what the request sends: with ignore_changes they can differ from the

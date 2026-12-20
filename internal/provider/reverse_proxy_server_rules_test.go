@@ -208,6 +208,14 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")})
 			}},
+		// Not a refusal: NetBird replaces the host with the address it looks
+		// up and never uses a configured one, so the configuration cannot
+		// set one (#51).
+		{rule: "no host on a peer, host or domain target", source: "manager/manager.go:187 replaceHostByLookup",
+			check: "ValidateConfig: lookedUpHostProblems",
+			probe: func(p hostPlanner) tftypes.Value {
+				return svc(p, "http", with(func(t *hostTarget) { t.host = hostOf("10.0.0.5") }))
+			}},
 		{rule: "target type known", source: "service.go:1018, service.go:1142", check: "schema: target_type OneOf",
 			probe: func(p hostPlanner) tftypes.Value {
 				return svc(p, "http", hostTarget{id: "res1", targetType: "network"})

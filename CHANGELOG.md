@@ -129,6 +129,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
+  ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
+  with the address it looks up (the peer's NetBird IP, the network resource's address or domain)
+  in every mode and also with `direct_upstream`, so a configured one was never used, but the
+  state showed it as if it were. The request leaves it out. `subnet` targets keep their `host`
+  (#51).
+
+  Migration: remove `host` from `peer`, `host` and `domain` targets. The next refresh replaces
+  the configured value in state with the looked-up address, and the plan shows no change. An
+  update planned without a refresh plans the host as known after apply.
 - `netbird_reverse_proxy_service`: `access_groups` keeps the order NetBird returns, which is the
   order it was sent in, so an import of a configuration whose groups do not sort plans nothing.
   A state with the same groups in another order is kept as it is. The data source still returns

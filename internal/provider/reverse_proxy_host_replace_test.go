@@ -596,9 +596,12 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 		"http subnet, zoned address": {
 			mode: "http", target: hostTarget{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")}, refused: true,
 		},
+		// The request leaves the host of a peer target out: NetBird uses
+		// the peer's address (#51), and the configuration refuses a host
+		// there (lookedUpHostProblems), so the update is sent.
 		"http peer, direct_upstream and loopback": {
 			mode:   "http",
-			target: hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)}, refused: true,
+			target: hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)},
 		},
 		"tcp cluster, host with a port": {
 			mode:    "tcp",

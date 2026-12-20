@@ -3863,6 +3863,68 @@ data "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_PeerTargetHost: NetBird replaces the host of a
+// peer target with the peer's NetBird IP, in every mode and also with
+// direct_upstream, so a configured host is never used (#51). The plan
+// refuses one, and without it the state holds the address NetBird reports
+// and the proxy uses.
+func Test_ReverseProxyService_PeerTargetHost(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(extra string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[1]q
+  domain = "%[1]s.%[2]s"
+
+  targets = [{
+    target_id   = %[3]q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+    %[4]s
+  }]
+
+  auth = {}
+}`, rName, cluster.Address, peerID, extra)
+	}
+	peerAddress := func(s *terraform.State) error {
+		peer, err := testClient().Peers.Get(context.Background(), peerID)
+		if err != nil {
+			return err
+		}
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		got := s.RootModule().Resources[rNameFull].Primary.Attributes["targets.0.host"]
+		if peer.Ip == "" || got != peer.Ip || len(svc.Targets) != 1 || svc.Targets[0].Host == nil || *svc.Targets[0].Host != peer.Ip {
+			return fmt.Errorf("expected the peer's address %s in state and on the server, found %q and %+v", peer.Ip, got, svc.Targets)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{Config: config(`host = "10.0.0.5"`), ExpectError: regexp.MustCompile(`Host not used`)},
+			{
+				Config:      config(`host = "10.0.0.5"` + "\n    options = { direct_upstream = true }"),
+				ExpectError: regexp.MustCompile(`Host not used`),
+			},
+			{
+				Config: config(""),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), peerAddress),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace

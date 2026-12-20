@@ -66,12 +66,13 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{orderTarget("b", b, "", false), orderTarget("a", a, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", a, "", true), orderTarget("b", b, "", false)},
 		},
-		// Each configured host stays on its own target: "" and "/" are
-		// different stored paths, so each pairs with its own.
-		"hosts stay on their targets after a disable and a reorder": {
+		// Each target keeps its position after a disable and a reorder: ""
+		// and "/" are different stored paths, so each pairs with its own.
+		// The host is the server's (#51).
+		"targets stay in place after a disable and a reorder": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "one.example", true), orderTarget("a", root, "two.example", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", false)},
-			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "one.example", false), orderTarget("a", root, "two.example", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true)},
 		},
 		// A left-out path and "/" serve alike, but each keeps its spelling.
 		"a left-out path stays left out": {
@@ -118,7 +119,7 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("b", b, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
 			},
 			[]ReverseProxyServiceTargetModel{
-				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("b", b, "b.example", true),
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("b", b, "100.64.0.2", true),
 			},
 		},
 		"a path moved outside Terraform keeps the server order": {
@@ -138,7 +139,7 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", true),
 			},
 			[]ReverseProxyServiceTargetModel{
-				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "one.example", true), orderTarget("a", root, "100.64.0.1", true),
+				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", true),
 			},
 		},
 		// The same backend serves "" and "/", so their order routes alike
@@ -336,7 +337,9 @@ func Test_reverseProxyService_applyPairsByPosition(t *testing.T) {
 		{"a", "one.example", 80, root, true}, {"a", "two.example", 80, root, false}, {"b", "b.example", 80, b, true},
 	}
 	inOrder := func(ts []api.ServiceTarget) []api.ServiceTarget { return ts }
-	want := []string{"a one.example true", "a two.example false", "b b.example true"}
+	// In the planned order, with the server's hosts: NetBird looks up the
+	// host of a peer target (#51).
+	want := []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b 100.64.0.1 true"}
 	for name, stored := range map[string][]applyTarget{
 		"create": nil,
 		// The stored order differs from the planned one.
@@ -392,11 +395,11 @@ func Test_reverseProxyService_applyKeepsServerTargetsOnAnotherOrder(t *testing.T
 // outside Terraform and B moved first, so A serves "/" now.
 func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T) {
 	// B on "/": A serves "/" now and the server order stands.
-	if got, want := readAmbiguous(t, "/"), []string{"b b.example true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
+	if got, want := readAmbiguous(t, "/"), []string{"b 100.64.0.2 true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
 		t.Errorf("B on /: expected %q, found %q", want, got)
 	}
 	// B on "/b": the stored order routes alike and is restored.
-	if got, want := readAmbiguous(t, "/b"), []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b b.example true"}; !slices.Equal(got, want) {
+	if got, want := readAmbiguous(t, "/b"), []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b 100.64.0.2 true"}; !slices.Equal(got, want) {
 		t.Errorf("B on /b: expected %q, found %q", want, got)
 	}
 }
