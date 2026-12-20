@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -59,6 +61,11 @@ type UserInviteModel struct {
 // (types.MinInviteExpirationSeconds, NetBird 0.84 and 0.85).
 const minInviteExpiresIn = 3600
 
+// maxInviteExpiresIn bounds expires_in so that it fits the API's int on any
+// platform and the server's seconds-to-Duration conversion, which overflows
+// above 9223372036 into an invite that expired already.
+const maxInviteExpiresIn = math.MaxInt32
+
 // inviteRoles are the roles an invite can carry: NetBird refuses owner.
 var inviteRoles = slices.DeleteFunc(slices.Clone(userRoles), func(r string) bool { return r == "owner" })
 
@@ -70,14 +77,18 @@ func (r *UserInvite) Schema(ctx context.Context, req resource.SchemaRequest, res
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	keep := []planmodifier.String{stringplanmodifier.UseStateForUnknown()}
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "An invite link for a new local user of NetBird's embedded identity provider; with an external " +
-			"identity provider NetBird refuses invites. The user is created when they accept the invite with `invite_token` " +
+		MarkdownDescription: "An invite link for a new local user of NetBird's embedded identity provider. It needs the " +
+			"embedded identity provider with local authentication enabled; otherwise NetBird refuses to create or accept " +
+			"an invite (HTTP 412). The user is created when they accept the invite with `invite_token` " +
 			"and a password; until then the invite is pending. NetBird has no update for an invite: changing `email`, `name`, " +
 			"`role` or `auto_groups` replaces it, which invalidates the link sent before. Changing `expires_in` " +
 			"regenerates the invite in place: it keeps its ID and gets a new `invite_token` and `expires_at`, and the link " +
 			"sent before stops working. Accepting the invite deletes it on the server; as long as a user with its " +
 			"email exists, the resource stays in the state with `accepted = true` instead of being created again, and " +
-			"destroying it then deletes nothing. If that user is deleted too, the next plan creates the invite again. " +
+			"destroying it then deletes nothing. A new `name`, `role` or `auto_groups` for that email is refused at plan " +
+			"(manage the user with `netbird_user`); a new `email` starts a new invite. If that user is deleted, the next " +
+			"plan creates the invite again. A regeneration outside Terraform revokes the token in state: the next read sets " +
+			"`invite_token` to null, and a new `expires_in` regenerates it again. " +
 			"Import by the invite ID; the import cannot recover `invite_token` or `expires_in`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -110,24 +121,25 @@ func (r *UserInvite) Schema(ctx context.Context, req resource.SchemaRequest, res
 				ElementType:   types.StringType,
 				Required:      true,
 				PlanModifiers: []planmodifier.Set{setplanmodifier.RequiresReplace()},
-				Validators:    []validator.Set{setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+				Validators:    []validator.Set{setvalidator.NoNullValues(), setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"expires_in": schema.Int64Attribute{
-				MarkdownDescription: "How long the invite is valid, in seconds, from its creation or regeneration; at least " +
-					"3600. Left out, NetBird uses 259200 (72 hours). NetBird does not return it, so it stays as configured; " +
+				MarkdownDescription: "How long the invite is valid, in seconds, from its creation or regeneration; 3600 to " +
+					"2147483647. Left out, NetBird uses 259200 (72 hours). NetBird does not return it, so it stays as configured; " +
 					"a change regenerates the invite.",
 				Optional:   true,
-				Validators: []validator.Int64{int64validator.AtLeast(minInviteExpiresIn)},
+				Validators: []validator.Int64{int64validator.Between(minInviteExpiresIn, maxInviteExpiresIn)},
 			},
 			"invite_token": schema.StringAttribute{
 				MarkdownDescription: "The invite token to share with the user. NetBird returns it only when the invite is " +
-					"created or regenerated: an import cannot recover it, and it is null once the invite is accepted.",
+					"created or regenerated: an import cannot recover it, and it is null once the invite is accepted or was " +
+					"regenerated outside Terraform.",
 				Computed:      true,
 				Sensitive:     true,
 				PlanModifiers: keep,
 			},
 			"expires_at": schema.StringAttribute{
-				MarkdownDescription: "When the invite expires (RFC 3339 in UTC)",
+				MarkdownDescription: "When the invite expires (RFC 3339 in UTC, with fractional seconds when the server has them)",
 				Computed:            true,
 				PlanModifiers:       keep,
 			},
@@ -170,7 +182,18 @@ func (r *UserInvite) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequ
 	var state, plan UserInviteModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	if resp.Diagnostics.HasError() || plan.ExpiresIn.Equal(state.ExpiresIn) {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if state.Accepted.ValueBool() && plan.Email.Equal(state.Email) &&
+		(!plan.Name.Equal(state.Name) || !plan.Role.Equal(state.Role) || !plan.AutoGroups.Equal(state.AutoGroups)) {
+		resp.Diagnostics.AddError("Invite already accepted",
+			"The invite was accepted: NetBird created the user and no longer has the invite, and it refuses a new invite "+
+				"for an email a user has, so replacing it would delete the record of the invite and fail. Manage the user's "+
+				"name, role and groups with netbird_user. A new email starts a new invite.")
+		return
+	}
+	if plan.ExpiresIn.Equal(state.ExpiresIn) {
 		return
 	}
 	plan.InviteToken = types.StringUnknown()
@@ -192,10 +215,25 @@ func userInviteAPIToTerraform(invite *api.UserInvite, data *UserInviteModel) {
 		groups = append(groups, types.StringValue(g))
 	}
 	data.AutoGroups = types.SetValueMust(types.StringType, groups)
-	data.ExpiresAt = types.StringValue(invite.ExpiresAt.UTC().Format(time.RFC3339))
+	data.ExpiresAt = types.StringValue(invite.ExpiresAt.UTC().Format(time.RFC3339Nano))
 	data.CreatedAt = types.StringValue(invite.CreatedAt.UTC().Format(time.RFC3339))
 	data.Expired = types.BoolValue(invite.Expired)
 	data.Accepted = types.BoolValue(false)
+}
+
+// inviteRegenerated reports whether the listed expiry differs from the one in
+// state: a regeneration sets a new expiry from the time it runs. The store may
+// round the time it keeps (to microseconds or milliseconds), so a difference
+// below a millisecond is no regeneration.
+func inviteRegenerated(known types.String, listed time.Time) bool {
+	if known.IsNull() || known.IsUnknown() {
+		return false
+	}
+	prior, err := time.Parse(time.RFC3339Nano, known.ValueString())
+	if err != nil {
+		return false
+	}
+	return prior.Sub(listed).Abs() >= time.Millisecond
 }
 
 // findUserInvite returns the invite with the given ID, or nil when the
@@ -253,10 +291,9 @@ func (r *UserInvite) Create(ctx context.Context, req resource.CreateRequest, res
 	data.InviteToken = types.StringPointerValue(created.InviteToken)
 	userInviteAPIToTerraform(created, &data)
 	// The answer to the create carries the time of the answer as created_at,
-	// not the stored one; the list has that.
-	if listed, err := r.findUserInvite(ctx, created.Id); err == nil && listed != nil {
-		userInviteAPIToTerraform(listed, &data)
-	}
+	// not the stored one, and the expiry before the store rounds it; the list
+	// has both. Without it the state keeps the answer and its one-time token.
+	r.readBack(ctx, &data, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -272,6 +309,10 @@ func (r *UserInvite) Read(ctx context.Context, req resource.ReadRequest, resp *r
 		return
 	}
 	if invite != nil {
+		if inviteRegenerated(data.ExpiresAt, invite.ExpiresAt) {
+			// The regeneration revoked the token in state.
+			data.InviteToken = types.StringNull()
+		}
 		userInviteAPIToTerraform(invite, &data)
 		resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 		return
@@ -316,13 +357,28 @@ func (r *UserInvite) Update(ctx context.Context, req resource.UpdateRequest, res
 		return
 	}
 	data.InviteToken = types.StringValue(regenerated.InviteToken)
-	data.ExpiresAt = types.StringValue(regenerated.InviteExpiresAt.UTC().Format(time.RFC3339))
+	data.ExpiresAt = types.StringValue(regenerated.InviteExpiresAt.UTC().Format(time.RFC3339Nano))
 	data.Expired = types.BoolValue(false)
 	data.Accepted = types.BoolValue(false)
-	if listed, err := r.findUserInvite(ctx, data.Id.ValueString()); err == nil && listed != nil {
-		userInviteAPIToTerraform(listed, &data)
-	}
+	r.readBack(ctx, &data, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// readBack takes the invite as the list holds it after a write, keeping the
+// token. A failure keeps what the write returned and warns: the write took
+// effect, and its token is returned only once.
+func (r *UserInvite) readBack(ctx context.Context, data *UserInviteModel, diags *diag.Diagnostics) {
+	listed, err := r.findUserInvite(ctx, data.Id.ValueString())
+	switch {
+	case err != nil:
+		diags.AddWarning("Could not read the invite back",
+			"The invite was written and is saved with what NetBird answered; the next refresh reads it again.\n\n"+apiErrorDetail(err))
+	case listed == nil:
+		diags.AddWarning("Could not read the invite back",
+			"The invite was written, but NetBird does not list it; it is saved with what NetBird answered, and the next refresh reads it again.")
+	default:
+		userInviteAPIToTerraform(listed, data)
+	}
 }
 
 func (r *UserInvite) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

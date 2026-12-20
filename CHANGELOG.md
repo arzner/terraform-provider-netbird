@@ -17,12 +17,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 ### Added
 
 - `netbird_user_invite`: invite links for new local users of NetBird's embedded identity provider
-  (`/api/users/invites`; NetBird refuses invites with an external identity provider). `email`,
-  `name`, `role` (any role but `owner`) and `auto_groups` replace the invite when changed, since
-  NetBird has no update for it; a new `expires_in` regenerates it in place with a new
-  `invite_token` (sensitive, returned only on create and regenerate, so an import cannot recover
-  it) and `expires_at`. Accepting the invite deletes it on the server; while a user with its email
-  exists, the resource stays with `accepted = true` instead of being created again (#71).
+  (`/api/users/invites`; it needs local authentication enabled, otherwise NetBird refuses invites
+  with HTTP 412). `email`, `name`, `role` (any role but `owner`) and `auto_groups` replace the
+  invite when changed, since NetBird has no update for it; a new `expires_in` (3600 to
+  2147483647 seconds) regenerates it in place with a new `invite_token` (sensitive, returned only
+  on create and regenerate, so an import cannot recover it, and null after a regeneration outside
+  Terraform) and `expires_at`. Accepting the invite deletes it on the server; while a user with its
+  email exists, the resource stays with `accepted = true` instead of being created again, and a new
+  `name`, `role` or `auto_groups` for that email is refused at plan (#71).
 - Provider: connection settings for a self-hosted Management API behind a private CA or an
   authenticating proxy (#157). `ca_certificate` (or `NB_CA_CERTIFICATE`) takes PEM certificates the
   server's chain may end in, besides the system's. `insecure_skip_verify` (or

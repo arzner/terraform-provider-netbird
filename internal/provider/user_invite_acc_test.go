@@ -28,14 +28,17 @@ func Test_UserInvite(t *testing.T) {
 	address := "netbird_user_invite." + rName
 	email := rName + "@example.com"
 	groupID := e2eGroupNotAllID()
-	config := func(role, expiresIn string) string {
+	configGroups := func(role, groups, expiresIn string) string {
 		return fmt.Sprintf(`resource "netbird_user_invite" %q {
   email       = %q
   name        = "Invited User"
   role        = %q
-  auto_groups = [%q]
+  auto_groups = %s
   expires_in  = %s
-}`, rName, email, role, groupID, expiresIn)
+}`, rName, email, role, groups, expiresIn)
+	}
+	config := func(role, expiresIn string) string {
+		return configGroups(role, fmt.Sprintf("[%q]", groupID), expiresIn)
 	}
 	var id, token string
 	record := func(s *terraform.State) error {
@@ -70,7 +73,7 @@ func Test_UserInvite(t *testing.T) {
 				"server role":   {invite.Role, role},
 				"auto_groups.#": {attrs["auto_groups.#"], fmt.Sprint(len(invite.AutoGroups))},
 				"auto_groups.0": {attrs["auto_groups.0"], invite.AutoGroups[0]},
-				"expires_at":    {attrs["expires_at"], invite.ExpiresAt.UTC().Format(time.RFC3339)},
+				"expires_at":    {attrs["expires_at"], invite.ExpiresAt.UTC().Format(time.RFC3339Nano)},
 				"created_at":    {attrs["created_at"], invite.CreatedAt.UTC().Format(time.RFC3339)},
 				"expired":       {attrs["expired"], "false"},
 				"accepted":      {attrs["accepted"], "false"},
@@ -94,8 +97,8 @@ func Test_UserInvite(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		// The destroy leaves neither an invite for the email nor, while it
-		// was pending, the invite itself.
+		// The destroy leaves no invite for the email, and the user who
+		// accepted it stays.
 		CheckDestroy: func(*terraform.State) error {
 			invites, err := testClient().Users.ListInvites(context.Background())
 			if err != nil {
@@ -106,11 +109,23 @@ func Test_UserInvite(t *testing.T) {
 					return fmt.Errorf("invite %s for %s is still on the server", inv.Id, email)
 				}
 			}
-			return nil
+			users, err := testClient().Users.List(context.Background())
+			if err != nil {
+				return err
+			}
+			for _, u := range users {
+				if strings.EqualFold(u.Email, email) {
+					return nil
+				}
+			}
+			return fmt.Errorf("the user who accepted the invite is gone")
 		},
 		Steps: []resource.TestStep{
 			{Config: config("user", "60"), ExpectError: regexp.MustCompile(`expires_in`)},
 			{Config: config("owner", "7200"), ExpectError: regexp.MustCompile(`(?s)role.*value must be one of`)},
+			// Beyond what the server can turn into a duration.
+			{Config: config("user", "9223372037"), ExpectError: regexp.MustCompile(`(?s)expires_in.*between`)},
+			{Config: configGroups("user", "[null]", "7200"), ExpectError: regexp.MustCompile(`(?s)auto_groups.*null`)},
 			{
 				Config: config("user", "7200"),
 				Check:  resource.ComposeAggregateTestCheckFunc(onServer("user", 2*time.Hour), record),
@@ -138,6 +153,14 @@ func Test_UserInvite(t *testing.T) {
 				ImportState:             true,
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"invite_token", "expires_in"},
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					for _, attr := range []string{"invite_token", "expires_in"} {
+						if v, ok := states[0].Attributes[attr]; ok && v != "" {
+							return fmt.Errorf("%s is set after the import", attr)
+						}
+					}
+					return nil
+				},
 			},
 			// A new role replaces the invite; the old one is gone.
 			{
@@ -157,13 +180,30 @@ func Test_UserInvite(t *testing.T) {
 					record,
 				),
 			},
+			// Regenerated in NetBird: the token in state is revoked, so the
+			// refresh clears it, and nothing is planned.
+			{
+				PreConfig: func() {
+					regenerated, err := testClient().Users.RegenerateInvite(context.Background(), id, api.UserInviteRegenerateRequest{})
+					if err != nil {
+						t.Fatal("regenerate the invite outside Terraform failed")
+					}
+					token = regenerated.InviteToken
+				},
+				Config: config("auditor", "3600"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(),
+				}},
+				Check: resource.TestCheckNoResourceAttr(address, "invite_token"),
+			},
 			// The user accepts: NetBird deletes the invite and creates the
 			// user. The resource stays, accepted, and plans nothing.
 			{
 				PreConfig: func() {
+					// The error would quote the URL, which holds the token.
 					if _, err := testClient().Users.AcceptInvite(context.Background(), token,
 						api.UserInviteAcceptRequest{Password: "Accept-" + acctest.RandString(8) + "1"}); err != nil {
-						t.Fatalf("accept the invite: %v", err)
+						t.Fatal("accept the invite failed")
 					}
 				},
 				Config: config("auditor", "3600"),
@@ -181,6 +221,9 @@ func Test_UserInvite(t *testing.T) {
 					},
 				),
 			},
+			// The user has the email now: a new role for it is refused at
+			// plan, before the replacement could delete the record.
+			{Config: config("admin", "3600"), ExpectError: regexp.MustCompile(`Invite already accepted`)},
 		},
 	})
 }

@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -80,10 +82,10 @@ func Test_UserInvite_Read(t *testing.T) {
 				t.Errorf("expected accepted %v, found %s", tc.wantAccepted, got.Accepted)
 			}
 			if tc.wantAccepted && !got.InviteToken.IsNull() {
-				t.Errorf("an accepted invite keeps no token, found %s", got.InviteToken)
+				t.Error("an accepted invite keeps no token")
 			}
 			if !tc.wantAccepted && (got.InviteToken.ValueString() != "nbi_old" || !got.Expired.ValueBool()) {
-				t.Errorf("a listed invite keeps its token and reads expired, found %s %s", got.InviteToken, got.Expired)
+				t.Errorf("a listed invite keeps its token (%v) and reads expired (%s)", got.InviteToken.ValueString() == "nbi_old", got.Expired)
 			}
 		})
 	}
@@ -120,8 +122,141 @@ func Test_UserInvite_ModifyPlan(t *testing.T) {
 				t.Fatal(d)
 			}
 			if got.InviteToken.IsUnknown() != tc.wantUnknown || got.ExpiresAt.IsUnknown() != tc.wantUnknown {
-				t.Errorf("expected unknown %v, found token %s expires_at %s", tc.wantUnknown, got.InviteToken, got.ExpiresAt)
+				t.Errorf("expected unknown %v, found token unknown %v, expires_at %s", tc.wantUnknown, got.InviteToken.IsUnknown(), got.ExpiresAt)
 			}
 		})
+	}
+}
+
+// Test_UserInvite_Read_regeneratedElsewhere: an expiry the list reports that
+// differs from the state's, even within the same second, means the invite was
+// regenerated outside Terraform, which revoked the token in state. A
+// difference below a millisecond is a database rounding, not a rotation.
+func Test_UserInvite_Read_regeneratedElsewhere(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		listed    string
+		wantToken bool
+	}{
+		"same expiry":             {listed: "2026-12-23T00:00:00.123456Z", wantToken: true},
+		"rounded by the store":    {listed: "2026-12-23T00:00:00.1234Z", wantToken: true},
+		"rounded up to a ms":      {listed: "2026-12-23T00:00:00.124Z", wantToken: true},
+		"regenerated same second": {listed: "2026-12-23T00:00:00.523456Z"},
+		"regenerated later":       {listed: "2026-12-24T00:00:00Z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `[{"id":"inv","email":"a@example.com","name":"N","role":"user","auto_groups":[],"expires_at":"`+
+					tc.listed+`","created_at":"2026-12-20T00:00:00Z","expired":false}]`)
+			}))
+			defer srv.Close()
+			r := &UserInvite{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			m := testUserInviteModel("a@example.com", types.Int64Null())
+			m.ExpiresAt = types.StringValue("2026-12-23T00:00:00.123456Z")
+			state := tfsdk.State{Schema: sch.Schema}
+			if d := state.Set(ctx, m); d.HasError() {
+				t.Fatal(d)
+			}
+			resp := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+			var got UserInviteModel
+			if d := resp.State.Get(ctx, &got); d.HasError() {
+				t.Fatal(d)
+			}
+			if kept := !got.InviteToken.IsNull(); kept != tc.wantToken {
+				t.Errorf("expected the token kept: %v, found kept: %v", tc.wantToken, kept)
+			}
+		})
+	}
+}
+
+// Test_UserInvite_ModifyPlan_accepted: once accepted, the email belongs to a
+// user, so a new name, role or auto_groups for it cannot become an invite
+// again; a new email starts a new invite.
+func Test_UserInvite_ModifyPlan_accepted(t *testing.T) {
+	ctx := context.Background()
+	r := &UserInvite{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	for name, tc := range map[string]struct {
+		change  func(*UserInviteModel)
+		wantErr bool
+	}{
+		"nothing": {change: func(*UserInviteModel) {}},
+		"name":    {change: func(m *UserInviteModel) { m.Name = types.StringValue("Other") }, wantErr: true},
+		"role":    {change: func(m *UserInviteModel) { m.Role = types.StringValue("admin") }, wantErr: true},
+		"groups": {change: func(m *UserInviteModel) {
+			m.AutoGroups = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("g")})
+		}, wantErr: true},
+		"new email": {change: func(m *UserInviteModel) {
+			m.Email = types.StringValue("b@example.com")
+			m.Name = types.StringValue("Other")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := testUserInviteModel("a@example.com", types.Int64Null())
+			prior.Accepted, prior.InviteToken = types.BoolValue(true), types.StringNull()
+			planned := prior
+			tc.change(&planned)
+			state := tfsdk.State{Schema: sch.Schema}
+			plan := tfsdk.Plan{Schema: sch.Schema}
+			if d := state.Set(ctx, prior); d.HasError() {
+				t.Fatal(d)
+			}
+			if d := plan.Set(ctx, planned); d.HasError() {
+				t.Fatal(d)
+			}
+			resp := resource.ModifyPlanResponse{Plan: plan}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{State: state, Plan: plan}, &resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Fatalf("expected error %v, found %v", tc.wantErr, resp.Diagnostics)
+			}
+			if tc.wantErr && !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "netbird_user") {
+				t.Errorf("expected a pointer to netbird_user, found %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// Test_UserInvite_Create_readBackFails: the invite is created, but the list
+// that follows fails: the state keeps the created invite and its one-time
+// token, with a warning, instead of losing the token.
+func Test_UserInvite_Create_readBackFails(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = io.WriteString(w, `{"id":"inv","email":"a@example.com","name":"N","role":"user","auto_groups":[],"expires_at":"2026-12-23T00:00:00Z","created_at":"2026-12-20T00:00:00Z","expired":false,"invite_token":"nbi_created"}`)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"message":"unavailable","code":500}`)
+	}))
+	defer srv.Close()
+	r := &UserInvite{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	planned := testUserInviteModel("a@example.com", types.Int64Null())
+	planned.Id, planned.InviteToken = types.StringUnknown(), types.StringUnknown()
+	planned.ExpiresAt, planned.CreatedAt = types.StringUnknown(), types.StringUnknown()
+	planned.Expired, planned.Accepted = types.BoolUnknown(), types.BoolUnknown()
+	plan := tfsdk.Plan{Schema: sch.Schema}
+	if d := plan.Set(ctx, planned); d.HasError() {
+		t.Fatal(d)
+	}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("expected one warning and no error, found %v", resp.Diagnostics)
+	}
+	var got UserInviteModel
+	if d := resp.State.Get(ctx, &got); d.HasError() {
+		t.Fatal(d)
+	}
+	if got.Id.ValueString() != "inv" || got.InviteToken.ValueString() != "nbi_created" || got.CreatedAt.IsUnknown() {
+		t.Errorf("expected the created invite with its token in state (id %s, token kept: %v)", got.Id, got.InviteToken.ValueString() == "nbi_created")
 	}
 }

@@ -3,12 +3,12 @@
 page_title: "netbird_user_invite Resource - netbird"
 subcategory: ""
 description: |-
-  An invite link for a new local user of NetBird's embedded identity provider; with an external identity provider NetBird refuses invites. The user is created when they accept the invite with invite_token and a password; until then the invite is pending. NetBird has no update for an invite: changing email, name, role or auto_groups replaces it, which invalidates the link sent before. Changing expires_in regenerates the invite in place: it keeps its ID and gets a new invite_token and expires_at, and the link sent before stops working. Accepting the invite deletes it on the server; as long as a user with its email exists, the resource stays in the state with accepted = true instead of being created again, and destroying it then deletes nothing. If that user is deleted too, the next plan creates the invite again. Import by the invite ID; the import cannot recover invite_token or expires_in.
+  An invite link for a new local user of NetBird's embedded identity provider. It needs the embedded identity provider with local authentication enabled; otherwise NetBird refuses to create or accept an invite (HTTP 412). The user is created when they accept the invite with invite_token and a password; until then the invite is pending. NetBird has no update for an invite: changing email, name, role or auto_groups replaces it, which invalidates the link sent before. Changing expires_in regenerates the invite in place: it keeps its ID and gets a new invite_token and expires_at, and the link sent before stops working. Accepting the invite deletes it on the server; as long as a user with its email exists, the resource stays in the state with accepted = true instead of being created again, and destroying it then deletes nothing. A new name, role or auto_groups for that email is refused at plan (manage the user with netbird_user); a new email starts a new invite. If that user is deleted, the next plan creates the invite again. A regeneration outside Terraform revokes the token in state: the next read sets invite_token to null, and a new expires_in regenerates it again. Import by the invite ID; the import cannot recover invite_token or expires_in.
 ---
 
 # netbird_user_invite (Resource)
 
-An invite link for a new local user of NetBird's embedded identity provider; with an external identity provider NetBird refuses invites. The user is created when they accept the invite with `invite_token` and a password; until then the invite is pending. NetBird has no update for an invite: changing `email`, `name`, `role` or `auto_groups` replaces it, which invalidates the link sent before. Changing `expires_in` regenerates the invite in place: it keeps its ID and gets a new `invite_token` and `expires_at`, and the link sent before stops working. Accepting the invite deletes it on the server; as long as a user with its email exists, the resource stays in the state with `accepted = true` instead of being created again, and destroying it then deletes nothing. If that user is deleted too, the next plan creates the invite again. Import by the invite ID; the import cannot recover `invite_token` or `expires_in`.
+An invite link for a new local user of NetBird's embedded identity provider. It needs the embedded identity provider with local authentication enabled; otherwise NetBird refuses to create or accept an invite (HTTP 412). The user is created when they accept the invite with `invite_token` and a password; until then the invite is pending. NetBird has no update for an invite: changing `email`, `name`, `role` or `auto_groups` replaces it, which invalidates the link sent before. Changing `expires_in` regenerates the invite in place: it keeps its ID and gets a new `invite_token` and `expires_at`, and the link sent before stops working. Accepting the invite deletes it on the server; as long as a user with its email exists, the resource stays in the state with `accepted = true` instead of being created again, and destroying it then deletes nothing. A new `name`, `role` or `auto_groups` for that email is refused at plan (manage the user with `netbird_user`); a new `email` starts a new invite. If that user is deleted, the next plan creates the invite again. A regeneration outside Terraform revokes the token in state: the next read sets `invite_token` to null, and a new `expires_in` regenerates it again. Import by the invite ID; the import cannot recover `invite_token` or `expires_in`.
 
 ## Example Usage
 
@@ -44,16 +44,16 @@ output "invite_token" {
 
 ### Optional
 
-- `expires_in` (Number) How long the invite is valid, in seconds, from its creation or regeneration; at least 3600. Left out, NetBird uses 259200 (72 hours). NetBird does not return it, so it stays as configured; a change regenerates the invite.
+- `expires_in` (Number) How long the invite is valid, in seconds, from its creation or regeneration; 3600 to 2147483647. Left out, NetBird uses 259200 (72 hours). NetBird does not return it, so it stays as configured; a change regenerates the invite.
 
 ### Read-Only
 
 - `accepted` (Boolean) Whether the invite was accepted: NetBird no longer has it, and a user with its email exists
 - `created_at` (String) When the invite was created (RFC 3339 in UTC)
 - `expired` (Boolean) Whether the invite has expired, as of the last read
-- `expires_at` (String) When the invite expires (RFC 3339 in UTC)
+- `expires_at` (String) When the invite expires (RFC 3339 in UTC, with fractional seconds when the server has them)
 - `id` (String) Invite ID
-- `invite_token` (String, Sensitive) The invite token to share with the user. NetBird returns it only when the invite is created or regenerated: an import cannot recover it, and it is null once the invite is accepted.
+- `invite_token` (String, Sensitive) The invite token to share with the user. NetBird returns it only when the invite is created or regenerated: an import cannot recover it, and it is null once the invite is accepted or was regenerated outside Terraform.
 
 ## Import
 
