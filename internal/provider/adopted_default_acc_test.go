@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/netbirdio/netbird/e2e/harness"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -796,6 +797,75 @@ resource "netbird_agent_network_policy" %[1]q {
 			{Config: config(100)},
 			{Config: config(0), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid token_limit`)},
 			{Config: config(0), Destroy: true},
+		},
+	})
+}
+
+// A key also existed when a peer last used it, which can be before its
+// updated_at: a peer joins with the key, then an update of its groups moves
+// updated_at. A configured lifetime shorter than expires - last_used
+// replaces the key, although it fits expires - updated_at.
+func Test_Adopted_SetupKeyExpiryImportUsedBeforeUpdate(t *testing.T) {
+	env := testE2E(t)
+	ctx := context.Background()
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_setup_key." + rName
+	key, err := testClient().SetupKeys.Create(ctx, api.CreateSetupKeyRequest{
+		Name: rName, Type: "reusable", ExpiresIn: 1800, AutoGroups: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testClient().SetupKeys.Delete(ctx, key.Id) })
+	c, err := harness.StartClient(ctx, env.srv, key.Key, harness.WithClientName(rName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = c.Terminate(ctx)
+		peers, err := testClient().Peers.List(ctx)
+		if err == nil {
+			for _, p := range peers {
+				if p.Hostname == rName {
+					_ = testClient().Peers.Delete(ctx, p.Id)
+				}
+			}
+		}
+	})
+	var used *api.SetupKey
+	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(2 * time.Second) {
+		if used, err = testClient().SetupKeys.Get(ctx, key.Id); err != nil {
+			t.Fatal(err)
+		}
+		if !used.LastUsed.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the peer did not use the key")
+		}
+	}
+	time.Sleep(10 * time.Second)
+	updated, err := testClient().SetupKeys.Update(ctx, key.Id, api.SetupKeyRequest{AutoGroups: []string{e2eGroupNotAllID()}, Revoked: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shorter than the key has provably existed, but within its updated_at.
+	lifetime := int(updated.Expires.Sub(used.LastUsed).Seconds()) - 3
+	if time.Duration(lifetime)*time.Second < updated.Expires.Sub(updated.UpdatedAt) {
+		t.Fatalf("updated_at %v did not move past last_used %v", updated.UpdatedAt, used.LastUsed)
+	}
+	config := fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  auto_groups = [%q]\n  %%s\n}", rName, rName, e2eGroupNotAllID())
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: fmt.Sprintf(config, ""), ResourceName: address, ImportState: true, ImportStateId: key.Id, ImportStatePersist: true},
+			{
+				Config: fmt.Sprintf(config, fmt.Sprintf("expiry_seconds = %d", lifetime)),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(address, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+			},
 		},
 	})
 }

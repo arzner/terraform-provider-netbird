@@ -191,7 +191,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   no lifetime) and keeps none while the configuration leaves it out. A value set later is checked
   against the key's timestamps: one the key cannot have been created with (a lifetime for a key
   that never expires, `0` for one that does, or a lifetime shorter than the time from its
-  `updated_at` to its expiry) replaces the key, since an update cannot send it, and so does a
+  `updated_at` or `last_used`, whichever is earlier, to its expiry) replaces the key, since an update cannot send it, and so does a
   value known only at apply; any other is recorded as configured, which the provider cannot
   verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
   key with one NetBird refuses to create.

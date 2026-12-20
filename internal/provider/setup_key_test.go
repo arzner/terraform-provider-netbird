@@ -94,3 +94,22 @@ func Test_expiryContradicts(t *testing.T) {
 		}
 	}
 }
+
+// The key existed at the earliest time NetBird reports it at.
+func Test_earliest(t *testing.T) {
+	a := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	b := a.Add(time.Minute)
+	for name, tc := range map[string]struct {
+		times []time.Time
+		want  time.Time
+	}{
+		"none":                {nil, time.Time{}},
+		"zero only":           {[]time.Time{{}, {}}, time.Time{}},
+		"used before updated": {[]time.Time{b, a}, a},
+		"never used":          {[]time.Time{b, {}}, b},
+	} {
+		if got := earliest(tc.times...); !got.Equal(tc.want) {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
+		}
+	}
+}
