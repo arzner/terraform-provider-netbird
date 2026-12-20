@@ -257,9 +257,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   while an apply is writing is still not detected (#74).
 - `netbird_reverse_proxy_service` follows the same rule: an in-place update stops before writing
   when a setting changed on the server after the plan, checked against the read the update is
-  built from. Targets pair by their endpoint (target, type, protocol, port and path), and as a
-  whole where two share one. The host of a `peer`, `host` or `domain` target, which NetBird looks
-  up, `meta` and the auth secrets NetBird does not return are left out (#204).
+  built from. Targets are compared the way NetBird uses them: each by its endpoint (target,
+  type, protocol, port and path), targets that share an endpoint as a group of their own; the
+  access action by path; and, for each path, which target serves it (the last enabled one), so
+  a reversed order of two targets on one path counts and an order across paths does not.
+  Durations compare by length (`2m` and `2m0s`), and the `mode` an older version stored as `""`
+  as HTTP. The host of a `peer`, `host` or `domain` target, which NetBird looks up, `meta` and
+  the auth secrets NetBird does not return are left out (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after

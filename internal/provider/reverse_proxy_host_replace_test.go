@@ -89,6 +89,7 @@ type hostTarget struct {
 	zeroPort       bool
 	requestTimeout string
 	sessionIdle    string
+	unknownAction  bool
 }
 
 func hostOf(s string) *string { return &s }
@@ -167,6 +168,9 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	}
 	if tg.action != "" {
 		values["access_action"] = tftypes.NewValue(tftypes.String, tg.action)
+	}
+	if tg.unknownAction {
+		values["access_action"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	}
 	return tftypes.NewValue(p.targetType, values)
 }

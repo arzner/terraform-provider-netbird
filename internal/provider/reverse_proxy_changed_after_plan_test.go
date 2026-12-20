@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -123,4 +124,178 @@ func refreshedServiceState(t *testing.T, r *ReverseProxyService, sch schema.Sche
 		t.Fatalf("refresh: %v", resp.Diagnostics)
 	}
 	return resp.State.Raw
+}
+
+// liveTarget is a target of the stub's live service.
+type liveTarget struct {
+	id, path, action, host, timeout string
+	port                            int
+	disabled                        bool
+}
+
+func liveTargetsJSON(targets ...liveTarget) string {
+	var out []string
+	for _, t := range targets {
+		port := t.port
+		if port == 0 {
+			port = 8080
+		}
+		host := t.host
+		if host == "" {
+			host = "100.64.0.1"
+		}
+		action := t.action
+		if action == "" {
+			action = "inherit"
+		}
+		options := ""
+		if t.timeout != "" {
+			options = `,"options":{"request_timeout":"` + t.timeout + `"}`
+		}
+		out = append(out, `{"target_id":"`+t.id+`","target_type":"peer","port":`+itoa(port)+`,"protocol":"http","enabled":`+
+			strconv.FormatBool(!t.disabled)+`,"access_action":"`+action+`","host":"`+host+`","path":"`+t.path+`"`+options+`}`)
+	}
+	return strings.Join(out, ",")
+}
+
+// Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes: the guard
+// compares the targets the way the resource and NetBird identify them: the
+// target that serves a path is the last enabled one there, so a reversed
+// order on a shared path is a change, one across paths is not; access_action
+// is NetBird's per path; targets that share an endpoint compare as a group
+// of their own; durations compare by length; the legacy mode "" is HTTP; and
+// the looked-up host of a peer target is left to the kept-host check.
+func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	at := func(id, path string) hostTarget {
+		return hostTarget{id: id, targetType: "peer", host: hostOf("100.64.0.1"), path: hostOf(path), action: "inherit"}
+	}
+	withTimeout := func(tg hostTarget, timeout string) hostTarget { tg.requestTimeout = timeout; return tg }
+	planOf := func(tgs ...hostTarget) []hostTarget {
+		// An update plans the computed host unknown.
+		out := make([]hostTarget, len(tgs))
+		for i, tg := range tgs {
+			tg.host, tg.unknownHost = nil, true
+			out[i] = tg
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		mode         string // "" for http
+		stored, plan []hostTarget
+		live         string
+		refused      string // the summary, "" when sent
+		stalePath    string // a path the guard must name
+		noFreshState bool   // the plan was made without a refresh
+		legacyEmpty  bool   // state and plan hold the legacy mode ""
+	}{
+		"targets on separate paths in another order": {
+			stored: []hostTarget{at("peer1", "/a"), at("peer2", "/b")},
+			live:   liveTargetsJSON(liveTarget{id: "peer2", path: "/b"}, liveTarget{id: "peer1", path: "/a"}),
+		},
+		"two enabled targets on one path reversed": {
+			stored:  []hostTarget{at("peer1", "/shared"), at("peer2", "/shared")},
+			live:    liveTargetsJSON(liveTarget{id: "peer2", path: "/shared"}, liveTarget{id: "peer1", path: "/shared"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets",
+		},
+		"a group sharing an endpoint in another order": {
+			stored: []hostTarget{withTimeout(at("peer1", "/dup"), "1m"), withTimeout(at("peer1", "/dup"), "3m"), at("peer3", "/c")},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"},
+				liveTarget{id: "peer3", path: "/c"}),
+		},
+		"another target changes next to a group sharing an endpoint": {
+			stored: []hostTarget{withTimeout(at("peer1", "/dup"), "1m"), withTimeout(at("peer1", "/dup"), "3m"), at("peer3", "/c")},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"},
+				liveTarget{id: "peer3", path: "/c", disabled: true}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[2].enabled",
+		},
+		"durations by length": {
+			stored: []hostTarget{withTimeout(at("peer1", "/dup"), "2m"), withTimeout(at("peer1", "/dup"), "3m")},
+			live:   liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "2m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"}),
+		},
+		"the action left out while it changed on the path": {
+			stored: []hostTarget{at("peer1", "/p")},
+			plan:   []hostTarget{{id: "peer1", targetType: "peer", path: hostOf("/p"), unknownHost: true, port: 8081, unknownAction: true}},
+			live:   liveTargetsJSON(liveTarget{id: "peer1", path: "/p", action: "block"}),
+		},
+		"the legacy mode kept without a refresh": {
+			stored:       []hostTarget{at("peer1", "/a")},
+			live:         liveTargetsJSON(liveTarget{id: "peer1", path: "/a"}),
+			noFreshState: true, legacyEmpty: true,
+		},
+		// A known planned host (kept by ignore_changes) that is not the
+		// address NetBird uses: the kept-host check refuses it (#197); the
+		// guard leaves the looked-up host alone.
+		"a kept host of a peer that moved": {
+			stored:  []hostTarget{at("peer1", "/a")},
+			plan:    []hostTarget{at("peer1", "/a")},
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/a", host: "100.64.0.9"}),
+			refused: "Host kept from another target",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			mode := "http"
+			liveMode := "http"
+			if tc.legacyEmpty {
+				mode = ""
+			}
+			puts := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				targets := "[" + tc.live + "]"
+				if r.Method == http.MethodPut {
+					// NetBird answers with the targets it was sent.
+					puts++
+					var sent struct {
+						Targets json.RawMessage `json:"targets"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+						t.Error(err)
+					}
+					targets = string(sent.Targets)
+				}
+				_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"`+liveMode+`","terminated":false,`+
+					`"pass_host_header":false,"rewrite_redirects":false,"private":false,"port_auto_assigned":false,"proxy_cluster":"example",`+
+					`"targets":`+targets+`,"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
+			}))
+			defer srv.Close()
+			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
+			stateValue := func(m string, tgs []hostTarget) tftypes.Value {
+				v := p.set(p.public(p.service("http", true, tgs...)), "proxy_cluster", tftypes.NewValue(tftypes.String, "example"))
+				return p.set(p.set(v, "access_groups", tftypes.NewValue(p.typ.AttributeTypes["access_groups"], []tftypes.Value{})),
+					"mode", tftypes.NewValue(tftypes.String, m))
+			}
+			// The state the plan was made from: what a refresh read before
+			// the change made outside, or, without a refresh (noFreshState),
+			// what an earlier version wrote, such as the legacy mode "".
+			state := stateValue(mode, tc.stored)
+			planned := tc.plan
+			if planned == nil {
+				planned = planOf(tc.stored...)
+			}
+			plan := p.set(stateValue(mode, planned), "name", tftypes.NewValue(tftypes.String, "renamed"))
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+			r.Update(ctx, resource.UpdateRequest{
+				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
+				State: tfsdk.State{Schema: p.schema, Raw: state},
+			}, &resp)
+			if tc.refused == "" {
+				for _, d := range resp.Diagnostics.Errors() {
+					t.Errorf("expected the update sent, found %s: %s", d.Summary(), d.Detail())
+				}
+				if puts != 1 {
+					t.Errorf("expected one PUT, found %d", puts)
+				}
+				return
+			}
+			if puts != 0 || !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != tc.refused {
+				t.Fatalf("expected %q before the PUT, found %d PUTs and %v", tc.refused, puts, resp.Diagnostics)
+			}
+			if tc.stalePath != "" && !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "- "+tc.stalePath) {
+				t.Errorf("expected %s named, found %s", tc.stalePath, resp.Diagnostics.Errors()[0].Detail())
+			}
+		})
+	}
 }

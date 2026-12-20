@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -1769,39 +1770,270 @@ func readServiceOnto(ctx context.Context, svc *api.Service, data *ReverseProxySe
 }
 
 // serviceChangedAfterPlan are the options of the changed-after-plan guard
-// for a service. Targets have no id: they pair by their endpoint, as the
-// resource pairs them with the server's (endpointOf); targets that share one
-// compare as a whole. The host of a peer, host or domain target is the
-// address NetBird looks up (#51), which changes with the peer or resource,
-// so it is left out.
+// for a service: it compares the way the resource and NetBird do.
 var serviceChangedAfterPlan = changedAfterPlanOptions{
-	listKeys: map[string]func(attr.Value) (string, bool){"targets": func(e attr.Value) (string, bool) {
-		var key []string
-		for _, name := range []string{"target_id", "target_type", "protocol", "port", "path"} {
-			v := member(e, name)
-			if v == nil || v.IsUnknown() {
-				return "", false
+	normalize: map[string]func(attr.Value) attr.Value{
+		// An older read stored "" for HTTP (normalMode).
+		"mode": func(v attr.Value) attr.Value {
+			if m, ok := v.(types.String); ok && m.Equal(types.StringValue("")) {
+				return types.StringValue("http")
 			}
-			key = append(key, v.String())
-		}
-		return strings.Join(key, "\x00"), true
-	}},
-	listElements: map[string]func(attr.Value) attr.Value{"targets": func(e attr.Value) attr.Value {
+			return v
+		},
+		// NetBird answers durations in Go's spelling ("2m0s"): by length.
+		"targets": normalizeTargetDurations,
+	},
+	compare: map[string]func(context.Context, attr.Value, attr.Value, attr.Value, attr.Value) []string{
+		"targets": targetsChangedAfterPlan,
+	},
+}
+
+// normalizeTargetDurations writes the duration options of each target as Go
+// writes their length, so "2m" and "2m0s" compare alike.
+func normalizeTargetDurations(v attr.Value) attr.Value {
+	l, ok := v.(types.List)
+	if !ok || l.IsNull() || l.IsUnknown() {
+		return v
+	}
+	elements := make([]attr.Value, len(l.Elements()))
+	for i, e := range l.Elements() {
+		elements[i] = e
 		o, ok := e.(types.Object)
 		if !ok || o.IsNull() || o.IsUnknown() {
-			return e
+			continue
 		}
 		attrs := o.Attributes()
-		if t, ok := attrs["target_type"].(types.String); !ok || t.IsUnknown() || !serverResolvesHost(t.ValueString()) {
-			return e
+		opts, ok := attrs["options"].(types.Object)
+		if !ok || opts.IsNull() || opts.IsUnknown() {
+			continue
 		}
-		attrs["host"] = types.StringNull()
-		masked, d := types.ObjectValue(o.AttributeTypes(context.Background()), attrs)
-		if d.HasError() {
-			return e
+		optAttrs := opts.Attributes()
+		for name := range durationOptions {
+			if d, ok := optAttrs[name].(types.String); ok && !d.IsNull() && !d.IsUnknown() {
+				if parsed, err := time.ParseDuration(d.ValueString()); err == nil {
+					optAttrs[name] = types.StringValue(parsed.String())
+				}
+			}
 		}
-		return masked
-	}},
+		ctx := context.Background()
+		attrs["options"] = types.ObjectValueMust(opts.AttributeTypes(ctx), optAttrs)
+		elements[i] = types.ObjectValueMust(o.AttributeTypes(ctx), attrs)
+	}
+	return types.ListValueMust(l.ElementType(context.Background()), elements)
+}
+
+// targetsChangedAfterPlan compares a service's targets the way NetBird and
+// the resource identify them, and lists the stale ones:
+//   - each target by its endpoint (target, type, protocol, port, path), as
+//     the resource pairs its targets with the server's; targets that share
+//     an endpoint are compared as a group of their own, in any order;
+//   - the access action by path, as NetBird keeps it for a path (the first
+//     target there sets it, preserveTargetAccessActions);
+//   - which target serves each path: the last enabled one there
+//     (swapsServing), so an order among targets on one path counts, an order
+//     across paths does not.
+//
+// The host of a peer, host or domain target is the address NetBird looks
+// up (#51) and is left out; a value the plan leaves unknown is the server's.
+func targetsChangedAfterPlan(ctx context.Context, before, planned, _, now attr.Value) []string {
+	models := func(v attr.Value) ([]ReverseProxyServiceTargetModel, bool) {
+		l, ok := v.(types.List)
+		if !ok || l.IsNull() {
+			return nil, true
+		}
+		if l.IsUnknown() {
+			return nil, false
+		}
+		var out []ReverseProxyServiceTargetModel
+		if d := l.ElementsAs(ctx, &out, false); d.HasError() {
+			return nil, false
+		}
+		return out, true
+	}
+	b, okB := models(before)
+	pl, okP := models(planned)
+	n, okN := models(now)
+	if !okB || !okP || !okN {
+		return nil
+	}
+	var stale []string
+	add := func(s string) {
+		if !slices.Contains(stale, s) {
+			stale = append(stale, s)
+		}
+	}
+	// The members of a target the guard compares, by name, by meaning; the
+	// host of a looked-up target is left out.
+	fields := func(t ReverseProxyServiceTargetModel) map[string]string {
+		f := map[string]string{"enabled": canonicalTargetValue(t.Enabled), "options": canonicalTargetOptions(t.Options)}
+		if !serverResolvesHost(t.TargetType.ValueString()) {
+			f["host"] = canonicalTargetValue(t.Host)
+		}
+		return f
+	}
+	key := func(t ReverseProxyServiceTargetModel) (string, bool) {
+		ep, ok := endpointOf(t)
+		if !ok {
+			return "", false
+		}
+		return strings.Join([]string{ep.id, ep.targetType, ep.protocol, strconv.FormatInt(ep.port, 10), ep.path,
+			strconv.FormatBool(ep.pathSet)}, "\x00"), true
+	}
+	groups := func(ts []ReverseProxyServiceTargetModel) (map[string][]int, bool) {
+		out := map[string][]int{}
+		for i, t := range ts {
+			k, ok := key(t)
+			if !ok {
+				return nil, false
+			}
+			out[k] = append(out[k], i)
+		}
+		return out, true
+	}
+	gb, _ := groups(b)
+	gn, _ := groups(n)
+	gp, plannedKeyed := groups(pl)
+	var keys []string
+	for _, g := range []map[string][]int{gb, gp, gn} {
+		for k := range g {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		bi, pi, ni := gb[k], gp[k], gn[k]
+		if !plannedKeyed {
+			pi = nil
+		}
+		at := "targets"
+		switch {
+		case len(pi) > 0:
+			at = fmt.Sprintf("targets[%d]", pi[0])
+		case len(ni) > 0:
+			at = fmt.Sprintf("targets[%d]", ni[0])
+		}
+		if len(bi) <= 1 && len(pi) <= 1 && len(ni) <= 1 {
+			// One target per side: compared member by member.
+			pick := func(ts []ReverseProxyServiceTargetModel, idx []int) map[string]string {
+				if len(idx) == 0 {
+					return nil
+				}
+				return fields(ts[idx[0]])
+			}
+			fb, fp, fn := pick(b, bi), pick(pl, pi), pick(n, ni)
+			if !plannedKeyed {
+				continue
+			}
+			for _, name := range []string{"enabled", "host", "options"} {
+				vp, inPlan := fp[name]
+				if fp != nil && !inPlan {
+					continue // not compared for this target (a looked-up host)
+				}
+				if vp == unknownTargetValue || strings.Contains(vp, unknownTargetValue) {
+					continue // the server's to decide
+				}
+				vb, inBefore := fb[name]
+				vn, inNow := fn[name]
+				if fp == nil {
+					vp = absentTarget // dropped by the update
+				}
+				if !inBefore {
+					vb = absentTarget
+				}
+				if !inNow {
+					vn = absentTarget
+				}
+				if vn != vb && vn != vp {
+					add(at + "." + name)
+				}
+			}
+			continue
+		}
+		// Targets that share an endpoint: as a group, in any order.
+		group := func(ts []ReverseProxyServiceTargetModel, idx []int) []string {
+			var out []string
+			for _, i := range idx {
+				f := fields(ts[i])
+				out = append(out, f["enabled"]+"\x00"+f["host"]+"\x00"+f["options"])
+			}
+			slices.Sort(out)
+			return out
+		}
+		gn := group(n, ni)
+		if !slices.Equal(gn, group(b, bi)) && (!plannedKeyed || !slices.Equal(gn, group(pl, pi))) {
+			add("targets")
+		}
+	}
+	// The access action of each path.
+	actions := func(ts []ReverseProxyServiceTargetModel) (map[string]attr.Value, bool) {
+		out := map[string]attr.Value{}
+		for _, t := range ts {
+			if t.Path.IsUnknown() {
+				return nil, false
+			}
+			loc := targetLocation(t.Path)
+			if _, set := out[loc]; set {
+				continue
+			}
+			a := t.AccessAction
+			if !a.IsUnknown() && (a.IsNull() || a.ValueString() == "") {
+				a = types.StringValue("inherit")
+			}
+			out[loc] = a
+		}
+		return out, true
+	}
+	ab, _ := actions(b)
+	an, _ := actions(n)
+	if ap, ok := actions(pl); ok {
+		for loc, a := range ap {
+			if a.IsUnknown() {
+				continue
+			}
+			if isStale(ctx, ab[loc], a, nil, an[loc]) {
+				add("targets (the access action of a path)")
+			}
+		}
+	}
+	// The target that serves each path.
+	serving := func(ts []ReverseProxyServiceTargetModel) (map[string]string, bool) {
+		out := map[string]string{}
+		for _, t := range ts {
+			if t.Enabled.IsUnknown() || t.Path.IsUnknown() {
+				return nil, false
+			}
+			if !t.Enabled.ValueBool() {
+				continue
+			}
+			k, ok := key(t)
+			if !ok {
+				return nil, false
+			}
+			out[routePath(t.Path)] = k
+		}
+		return out, true
+	}
+	sb, _ := serving(b)
+	sn, _ := serving(n)
+	if sp, ok := serving(pl); ok {
+		var paths []string
+		for _, m := range []map[string]string{sb, sp, sn} {
+			for loc := range m {
+				if !slices.Contains(paths, loc) {
+					paths = append(paths, loc)
+				}
+			}
+		}
+		for _, loc := range paths {
+			if sn[loc] != sb[loc] && sn[loc] != sp[loc] {
+				add("targets (which target serves a path)")
+			}
+		}
+	}
+	slices.Sort(stale)
+	return stale
 }
 
 // Update modifies an existing reverse proxy service.
@@ -3659,4 +3891,68 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 		}
 	}
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+}
+
+// unknownTargetValue and absentTarget mark, in the guard's canonical form
+// of a target member, a value not known yet and a target that is not there.
+const (
+	unknownTargetValue = "\x00unknown"
+	absentTarget       = "\x00absent"
+)
+
+// canonicalTargetValue is a bool or string member of a target as the guard
+// compares it: null as the server's default (false, empty).
+func canonicalTargetValue(v attr.Value) string {
+	switch {
+	case v == nil:
+		return ""
+	case v.IsUnknown():
+		return unknownTargetValue
+	}
+	switch x := v.(type) {
+	case types.Bool:
+		return strconv.FormatBool(x.ValueBool())
+	case types.String:
+		return x.ValueString()
+	case types.Map:
+		var kv []string
+		for k, e := range x.Elements() {
+			kv = append(kv, k+"="+canonicalTargetValue(e))
+		}
+		slices.Sort(kv)
+		return strings.Join(kv, "\x01")
+	}
+	return v.String()
+}
+
+// canonicalTargetOptions is a target's options by meaning, as sameOption
+// compares them: a null option as the server's default, so options left out
+// and the defaults NetBird answers with compare alike; durations are
+// normalized already (normalizeTargetDurations), and "0s" is none.
+func canonicalTargetOptions(o types.Object) string {
+	if o.IsUnknown() {
+		return unknownTargetValue
+	}
+	optionTypes := ReverseProxyTargetOptionsModel{}.TFType().AttrTypes
+	names := make([]string, 0, len(optionTypes))
+	for name := range optionTypes {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var attrs map[string]attr.Value
+	if !o.IsNull() {
+		attrs = o.Attributes()
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		v := canonicalTargetValue(attrs[name])
+		if durationOptions[name] && v == "0s" {
+			v = ""
+		}
+		if v == "false" {
+			v = ""
+		}
+		out = append(out, name+"="+v)
+	}
+	return strings.Join(out, "\x02")
 }

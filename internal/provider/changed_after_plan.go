@@ -46,17 +46,19 @@ type changedAfterPlanOptions struct {
 	// unreported names top-level attributes the server may leave out of
 	// its answer: a null live value there is not a change.
 	unreported []string
-	// listKeys pairs the elements of a top-level list of objects, by its
-	// name, with the key the resource matches them by when they have no
-	// id; false is an element without a key yet.
-	listKeys map[string]func(attr.Value) (string, bool)
-	// listElements maps each element of a top-level list of objects, by its
-	// name, before the comparison, to leave out members the server decides.
-	listElements map[string]func(attr.Value) attr.Value
 	// ordered names top-level lists of objects whose order the server keeps
 	// and uses (an agent network provider's models: the first model per id
 	// wins): they are compared by index, every element, ids or not.
 	ordered []string
+	// normalize maps the values of a top-level attribute, by its name, to
+	// the form the resource and the server compare them in (a duration by
+	// its length, a legacy spelling as what it stands for), after the
+	// canonical form and before any comparison.
+	normalize map[string]func(attr.Value) attr.Value
+	// compare replaces the walk of a top-level attribute, by its name, for
+	// one whose elements the server identifies in its own way: it returns
+	// the stale paths, given the normalized values.
+	compare map[string]func(ctx context.Context, before, planned, configured, now attr.Value) []string
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -85,7 +87,7 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 			names = append(names, name)
 		}
 	}
-	w := leafWalker{ctx: ctx, schema: prior, opts: opts, ordered: opts.ordered}
+	w := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered}
 	for _, name := range names {
 		p := path.Root(name)
 		var before, planned, configured, now attr.Value
@@ -113,6 +115,18 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 		if isNullOrMissing(now) && slices.Contains(opts.unreported, name) {
 			continue
 		}
+		if f := opts.normalize[name]; f != nil {
+			before, planned, configured, now = normalized(f, before), normalized(f, planned), normalized(f, configured), normalized(f, now)
+		}
+		if f := opts.compare[name]; f != nil {
+			if planned != nil && planned.IsUnknown() {
+				continue
+			}
+			for _, stale := range f(ctx, before, planned, configured, now) {
+				w.stale = append(w.stale, staleAttribute{path: stale})
+			}
+			continue
+		}
 		w.walk(p, before, planned, configured, now)
 	}
 	sort.Slice(w.stale, func(i, j int) bool { return w.stale[i].path < w.stale[j].path })
@@ -122,7 +136,6 @@ func changedAfterPlan(ctx context.Context, prior tfsdk.State, plan tfsdk.Plan, c
 type leafWalker struct {
 	ctx     context.Context
 	schema  tfsdk.State
-	opts    changedAfterPlanOptions
 	stale   []staleAttribute
 	ordered []string
 }
@@ -158,39 +171,16 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 }
 
 // walkObjectList matches list elements by their id when the element type has
-// one, by the resource's key where listKeys names one (all of the elements
-// that share such a key are in effect, so then the list is compared whole,
-// as a multiset), and by index otherwise. Of elements sharing an id only the first is
+// one, by index otherwise. Of elements sharing an id only the first is
 // compared: it is the effective one (NetBird uses the first model with an id
 // and ignores the others), and the later ones are matched to nothing. A planned element whose id is unknown is the prior
 // element at its index; one beyond the prior elements is new, and is the
 // plan's to write. Elements are reported at their index in the plan,
 // or where they are found.
 func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, planned, configured, now attr.Value) {
-	if mapElement := w.opts.listElements[p.String()]; mapElement != nil {
-		before, planned, configured, now = mapElements(before, mapElement), mapElements(planned, mapElement),
-			mapElements(configured, mapElement), mapElements(now, mapElement)
-	}
-	elementKey := w.opts.listKeys[p.String()]
-	if elementKey == nil {
-		elementKey = idKey
-	}
 	_, keyed := et.AttrTypes["id"]
 	if len(p.Steps()) == 1 && slices.Contains(w.ordered, p.String()) {
 		keyed = false
-	}
-	if customKey := w.opts.listKeys[p.String()]; customKey != nil {
-		keyed = true
-		if !uniqueKeys(before, customKey) || !uniqueKeys(planned, customKey) || !uniqueKeys(now, customKey) {
-			// Elements sharing a resource's key are all in effect, so none
-			// names one: the list is compared whole, as a multiset.
-			settable := w.settableMembers(p, et)
-			same := func(a, b attr.Value) bool { return sameObjectElements(w.ctx, elements(a), elements(b), settable) }
-			if planned != nil && !planned.IsUnknown() && !same(now, before) && !same(now, planned) {
-				w.stale = append(w.stale, staleAttribute{path: p.String()})
-			}
-			return
-		}
 	}
 	type slot struct {
 		index                            int
@@ -211,7 +201,11 @@ func (w *leafWalker) walkObjectList(p path.Path, et types.ObjectType, before, pl
 		if !keyed {
 			return fmt.Sprint(i), true
 		}
-		return elementKey(e)
+		id, _ := member(e, "id").(types.String)
+		if id.IsNull() || id.IsUnknown() {
+			return "", false
+		}
+		return "id:" + id.ValueString(), true
 	}
 	configuredElems := elements(configured)
 	beforeElems := elements(before)
@@ -364,126 +358,6 @@ func canonical(ctx context.Context, p path.Path, v attr.Value, ambiguous []strin
 		return m, ambiguous
 	}
 	return v, ambiguous
-}
-
-// settableMembers names the members of a list's element object the
-// configuration can set; computed-only ones are the server's.
-func (w *leafWalker) settableMembers(p path.Path, et types.ObjectType) []string {
-	var names []string
-	for name := range et.AttrTypes {
-		a, d := w.schema.Schema.AttributeAtPath(w.ctx, p.AtListIndex(0).AtName(name))
-		if d.HasError() || a.IsRequired() || a.IsOptional() {
-			names = append(names, name)
-		}
-	}
-	return names
-}
-
-// sameObjectElements reports whether two lists of objects hold the same
-// elements in any order, comparing the settable members; an unknown member
-// matches any value. Elements without unknown members are matched first, so
-// one with an unknown member only takes what the known ones left.
-func sameObjectElements(ctx context.Context, a, b []attr.Value, settable []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	hasUnknown := func(x attr.Value) bool {
-		for _, name := range settable {
-			if m := member(x, name); m != nil && m.IsUnknown() {
-				return true
-			}
-		}
-		return false
-	}
-	same := func(x, y attr.Value) bool {
-		for _, name := range settable {
-			mx, my := member(x, name), member(y, name)
-			if mx != nil && mx.IsUnknown() || my != nil && my.IsUnknown() {
-				continue
-			}
-			if !sameValue(ctx, mx, my) {
-				return false
-			}
-		}
-		return true
-	}
-	usedA, usedB := make([]bool, len(a)), make([]bool, len(b))
-	// Known with known, exactly.
-	for i, x := range a {
-		if hasUnknown(x) {
-			continue
-		}
-		for j, y := range b {
-			if !usedB[j] && !hasUnknown(y) && same(x, y) {
-				usedA[i], usedB[j] = true, true
-				break
-			}
-		}
-	}
-	// What is left, an unknown member matching anything.
-	for i, x := range a {
-		if usedA[i] {
-			continue
-		}
-		found := false
-		for j, y := range b {
-			if !usedB[j] && same(x, y) {
-				usedB[j], found = true, true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
-// uniqueKeys reports whether no two elements of a list of objects share a
-// known key.
-func uniqueKeys(v attr.Value, key func(attr.Value) (string, bool)) bool {
-	l, ok := v.(types.List)
-	if !ok {
-		return true
-	}
-	seen := map[string]bool{}
-	for _, e := range l.Elements() {
-		k, ok := key(e)
-		if !ok {
-			continue
-		}
-		if seen[k] {
-			return false
-		}
-		seen[k] = true
-	}
-	return true
-}
-
-// idKey is the key of an element by its id member.
-func idKey(e attr.Value) (string, bool) {
-	id, _ := member(e, "id").(types.String)
-	if id.IsNull() || id.IsUnknown() {
-		return "", false
-	}
-	return "id:" + id.ValueString(), true
-}
-
-// mapElements applies f to each element of a known list.
-func mapElements(v attr.Value, f func(attr.Value) attr.Value) attr.Value {
-	l, ok := v.(types.List)
-	if !ok || l.IsNull() || l.IsUnknown() {
-		return v
-	}
-	out := make([]attr.Value, len(l.Elements()))
-	for i, e := range l.Elements() {
-		out[i] = f(e)
-	}
-	mapped, d := types.ListValue(l.ElementType(context.Background()), out)
-	if d.HasError() {
-		return v
-	}
-	return mapped
 }
 
 func firstValue(values ...attr.Value) attr.Value {
@@ -704,4 +578,12 @@ func diagSummaries(diags diag.Diagnostics) string {
 		parts = append(parts, d.Summary()+": "+d.Detail())
 	}
 	return strings.Join(parts, "; ")
+}
+
+// normalized applies f to a value that is there.
+func normalized(f func(attr.Value) attr.Value, v attr.Value) attr.Value {
+	if v == nil {
+		return nil
+	}
+	return f(v)
 }
