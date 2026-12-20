@@ -15,10 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/float64default"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -140,70 +137,10 @@ func (r *AgentNetworkPolicy) Schema(_ context.Context, _ resource.SchemaRequest,
 					listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 			},
-			"token_limit": schema.SingleNestedAttribute{
-				MarkdownDescription: "Per-policy token cap",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
-				Attributes: map[string]schema.Attribute{
-					"enabled": schema.BoolAttribute{
-						MarkdownDescription: "Whether the token limit is enforced",
-						Optional:            true,
-						Computed:            true,
-						Default:             booldefault.StaticBool(false),
-					},
-					"group_cap": schema.Int64Attribute{
-						MarkdownDescription: "Tokens allowed per source group per window (0 = uncapped)",
-						Optional:            true,
-						Computed:            true,
-						Default:             int64default.StaticInt64(0),
-					},
-					"user_cap": schema.Int64Attribute{
-						MarkdownDescription: "Tokens allowed per individual user per window (0 = uncapped)",
-						Optional:            true,
-						Computed:            true,
-						Default:             int64default.StaticInt64(0),
-					},
-					"window_seconds": schema.Int64Attribute{
-						MarkdownDescription: "Reset frequency in seconds (minimum 60 when enabled)",
-						Optional:            true,
-						Computed:            true,
-						Default:             int64default.StaticInt64(2592000),
-					},
-				},
-			},
-			"budget_limit": schema.SingleNestedAttribute{
-				MarkdownDescription: "Per-policy USD spend cap",
-				Optional:            true,
-				Computed:            true,
-				PlanModifiers:       []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
-				Attributes: map[string]schema.Attribute{
-					"enabled": schema.BoolAttribute{
-						MarkdownDescription: "Whether the budget limit is enforced",
-						Optional:            true,
-						Computed:            true,
-						Default:             booldefault.StaticBool(false),
-					},
-					"group_cap_usd": schema.Float64Attribute{
-						MarkdownDescription: "USD allowed per source group per window (0 = uncapped)",
-						Optional:            true,
-						Computed:            true,
-						Default:             float64default.StaticFloat64(0),
-					},
-					"user_cap_usd": schema.Float64Attribute{
-						MarkdownDescription: "USD allowed per user per window (0 = uncapped)",
-						Optional:            true,
-						Computed:            true,
-						Default:             float64default.StaticFloat64(0),
-					},
-					"window_seconds": schema.Int64Attribute{
-						MarkdownDescription: "Reset frequency in seconds (minimum 60 when enabled)",
-						Optional:            true,
-						Computed:            true,
-						Default:             int64default.StaticInt64(2592000),
-					},
-				},
-			},
+			"token_limit": agentNetworkTokenLimitAttribute("Per-policy token cap",
+				"Tokens allowed per source group per window (0 = uncapped)"),
+			"budget_limit": agentNetworkBudgetLimitAttribute("Per-policy USD spend cap",
+				"USD allowed per source group per window (0 = uncapped)"),
 		},
 	}
 }
@@ -297,8 +234,7 @@ func (r *AgentNetworkPolicy) ValidateConfig(ctx context.Context, req resource.Va
 		return
 	}
 
-	validateLimit(data.TokenLimit, "token_limit", [2]string{"group_cap", "user_cap"}, &resp.Diagnostics)
-	validateLimit(data.BudgetLimit, "budget_limit", [2]string{"group_cap_usd", "user_cap_usd"}, &resp.Diagnostics)
+	validateAgentNetworkLimits(data.TokenLimit, data.BudgetLimit, &resp.Diagnostics)
 }
 
 func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPolicy, data *AgentNetworkPolicyModel) diag.Diagnostics {
@@ -316,22 +252,7 @@ func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPo
 	data.GuardrailIds, d = sortedStringList(ctx, data.GuardrailIds, p.GuardrailIds)
 	ret.Append(d...)
 
-	tl := p.Limits.TokenLimit
-	data.TokenLimit, d = types.ObjectValueFrom(ctx, AgentNetworkTokenLimitModel{}.TFType().AttrTypes, AgentNetworkTokenLimitModel{
-		Enabled:       types.BoolValue(tl.Enabled),
-		GroupCap:      types.Int64Value(tl.GroupCap),
-		UserCap:       types.Int64Value(tl.UserCap),
-		WindowSeconds: types.Int64Value(tl.WindowSeconds),
-	})
-	ret.Append(d...)
-
-	bl := p.Limits.BudgetLimit
-	data.BudgetLimit, d = types.ObjectValueFrom(ctx, AgentNetworkBudgetLimitModel{}.TFType().AttrTypes, AgentNetworkBudgetLimitModel{
-		Enabled:       types.BoolValue(bl.Enabled),
-		GroupCapUsd:   types.Float64Value(bl.GroupCapUsd),
-		UserCapUsd:    types.Float64Value(bl.UserCapUsd),
-		WindowSeconds: types.Int64Value(bl.WindowSeconds),
-	})
+	data.TokenLimit, data.BudgetLimit, d = agentNetworkLimitsToTerraform(ctx, p.Limits)
 	ret.Append(d...)
 	return ret
 }
@@ -360,33 +281,7 @@ func agentNetworkPolicyTerraformToRequest(ctx context.Context, data *AgentNetwor
 		req.GuardrailIds = &gids
 	}
 
-	limits := api.AgentNetworkPolicyLimits{}
-	if !data.TokenLimit.IsNull() && !data.TokenLimit.IsUnknown() {
-		attrs := data.TokenLimit.Attributes()
-		enabled, _ := attrs["enabled"].(types.Bool)
-		groupCap, _ := attrs["group_cap"].(types.Int64)
-		userCap, _ := attrs["user_cap"].(types.Int64)
-		windowSeconds, _ := attrs["window_seconds"].(types.Int64)
-		limits.TokenLimit = api.AgentNetworkPolicyTokenLimit{
-			Enabled:       enabled.ValueBool(),
-			GroupCap:      groupCap.ValueInt64(),
-			UserCap:       userCap.ValueInt64(),
-			WindowSeconds: windowSeconds.ValueInt64(),
-		}
-	}
-	if !data.BudgetLimit.IsNull() && !data.BudgetLimit.IsUnknown() {
-		attrs := data.BudgetLimit.Attributes()
-		enabled, _ := attrs["enabled"].(types.Bool)
-		groupCapUsd, _ := attrs["group_cap_usd"].(types.Float64)
-		userCapUsd, _ := attrs["user_cap_usd"].(types.Float64)
-		windowSeconds, _ := attrs["window_seconds"].(types.Int64)
-		limits.BudgetLimit = api.AgentNetworkPolicyBudgetLimit{
-			Enabled:       enabled.ValueBool(),
-			GroupCapUsd:   groupCapUsd.ValueFloat64(),
-			UserCapUsd:    userCapUsd.ValueFloat64(),
-			WindowSeconds: windowSeconds.ValueInt64(),
-		}
-	}
+	limits := agentNetworkLimitsFromTerraform(data.TokenLimit, data.BudgetLimit)
 	req.Limits = &limits
 	return req, ret
 }

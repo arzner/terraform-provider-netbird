@@ -1,0 +1,5 @@
+terraform import netbird_agent_network_budget_rule.contractors budget_rule_id
+
+# For example
+
+terraform import netbird_agent_network_budget_rule.contractors ainbud_d50mab2tvgfc7398k3d0
