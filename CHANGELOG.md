@@ -172,6 +172,33 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_agent_network_provider`: `models` refuses a repeated `id` at plan time (#200). NetBird
+  accepts the list but routes and prices only the first model with an id, so the others had no
+  effect, and a repeated id listed in an order the provider does not sort into ended the apply
+  with "Provider produced inconsistent result after apply".
+- `netbird_agent_network_provider`: `models` is an ordered list. NetBird keeps the order it is
+  sent and uses it: the first model per id, and per pricing key (ids compared after a Bedrock
+  ARN, geography prefix or version suffix, or a Vertex `@version`, is stripped), wins. The state
+  now holds the models in the server's order instead of sorting them, and the check for changes
+  after the plan compares them by index, every element: models swapped or changed on the server
+  after the plan, also under `ignore_changes`, stop the update instead of being written back
+  (#200).
+
+  **Upgrading:** where the server holds the models in another order than the configuration (or
+  than the sorted state of earlier versions), the first plan after the upgrade proposes to
+  reorder them, and applying it can change which entry NetBird uses and so the effective rate.
+  Review that plan; to keep the current pricing, reorder `models` in the configuration to match
+  the server's order (the order the plan shows as prior), or leave `models` out, before applying.
+- `netbird_agent_network_provider`: `models` left out of the configuration keep what the server
+  has. Before, every plan showed them as known after apply, and any update sent no list, which
+  NetBird reads as empty, so it deleted all models, for instance after an import or a rename
+  (#200). An update now sends the list as read before it, and stops if any of it changed after
+  the plan.
+- `netbird_agent_network_provider` and `netbird_policy` (and their data sources): a read that
+  finds two `extra_values` or `authorized_groups` keys differing only in Unicode normalization
+  (a precomposed and a decomposed accent) fails with an error naming the attribute (#200).
+  NetBird stores keys as written, but Terraform holds strings in normal form C, so the state could
+  keep only one of the two, and which one depended on map order.
 - An in-place update no longer overwrites a change made on the server after the plan, or ends
   with "Provider produced inconsistent result after apply" after writing: it reads the object
   first and stops, writing nothing, when a value the server holds is neither the one the plan was
