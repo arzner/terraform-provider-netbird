@@ -203,11 +203,14 @@ through the shared harness in `e2e_harness_test.go`.
   deferred. Nested objects, and arrays and maps of objects, that a nested
   attribute or block models are compared recursively; a single-branch
   `oneOf` or `anyOf` counts as `allOf`; an attribute must hold what its
-  property holds (one value or object, a list, or a map). A shape the check
-  recognises but does not compare (a choice between several branches, two
-  item schemas for one property, a map or an array beside named members, a
-  collection of collections of objects, an array on the flattening path)
-  fails the test until the check handles it; a shape it does not recognise
+  property holds (one value, an object, a list or set, or a map, down
+  through the items and values), compared from the attribute's type before
+  any member. A shape the check recognises but does not compare (a choice
+  between several branches, two item schemas for one property, a map, an
+  array or members under any name beside named members, a property declared
+  as an array and again as a map, a collection of collections of objects,
+  anything but an object on the flattening path) fails the test until the
+  check handles it; a shape it does not recognise
   can still pass without being compared, so read a new spec construct before
   trusting a green run;
   when the provider spreads an array's item members over the parent block,

@@ -146,9 +146,10 @@ func (w *specWalk) checkRequest(rm specResource, sm specSchema, attrs map[string
 			// The provider spreads this object's members over the
 			// resource; they are checked as the child schema, which must
 			// be what the property refers to and must itself be checked.
-			if prop.array {
-				// The child schema is checked, the items of the array are not.
-				w.t.Errorf("%s: cannot follow %s: an array or a map on the flattening path; the members of its items or values are checked nowhere", rm.typeName, key)
+			if shape, err := w.spec.shapeOf(prop); err != nil || shape.kind != shapeObject {
+				// The child schema is checked, and nothing of the items, the
+				// values or the members under any name beside it.
+				w.t.Errorf("%s: cannot follow %s: %s on the flattening path; only an object's named members are checked there", rm.typeName, key, shape)
 				continue
 			}
 			if prop.ref != child {
@@ -248,25 +249,74 @@ var specResources = []specResource{
 type attrInfo struct {
 	name         string
 	configurable bool
-	// kind is what the attribute holds: one value or object, a list or set,
-	// or a map.
-	kind attrKind
+	// shape is what the attribute holds, from its type; the zero shape (a
+	// fixture attribute written by hand) is not compared.
+	shape valueShape
 	// children are the attributes and blocks of a nested attribute or block;
 	// nil for a plain attribute.
 	children map[string]attrInfo
 }
 
-// attrKind is the container kind of an attribute.
-type attrKind int
+// shapeKind is the structure of a value, in the spec or in Terraform.
+type shapeKind int
 
 const (
-	// attrAnyKind is not compared: a fixture attribute written by hand
-	// without one. Every attribute of a real schema has one of the others.
-	attrAnyKind attrKind = iota
-	attrSingle
-	attrList // a list or set
-	attrMap
+	shapeUnknown shapeKind = iota // not compared
+	shapeScalar
+	shapeObject // named members
+	shapeOpen   // an object with members under any name
+	shapeArray  // a list or set in Terraform
+	shapeMap
 )
+
+// valueShape is the structure of a value, with the structure of the items
+// of an array or the values of a map; members are compared by the walk.
+type valueShape struct {
+	kind shapeKind
+	elem *valueShape
+}
+
+func (v valueShape) String() string {
+	switch v.kind {
+	case shapeScalar:
+		return "a single value"
+	case shapeObject:
+		return "an object"
+	case shapeOpen:
+		return "an object with members under any name"
+	case shapeArray, shapeMap:
+		out := map[shapeKind]string{shapeArray: "an array", shapeMap: "a map"}[v.kind]
+		if v.elem != nil {
+			out += " of (" + v.elem.String() + ")"
+		}
+		return out
+	}
+	return "anything"
+}
+
+// typeShape is the shape of a Terraform type, read from the type alone, so
+// a custom type that embeds a basetypes type, and the type of any schema
+// struct or pointer to one, classify like the type they stand for. A list
+// and a set are arrays.
+func typeShape(typ attr.Type) valueShape {
+	var kind shapeKind
+	switch typ.(type) {
+	case basetypes.ObjectTypable:
+		return valueShape{kind: shapeObject}
+	case basetypes.ListTypable, basetypes.SetTypable:
+		kind = shapeArray
+	case basetypes.MapTypable:
+		kind = shapeMap
+	default:
+		return valueShape{kind: shapeScalar}
+	}
+	out := valueShape{kind: kind}
+	if e, ok := typ.(attr.TypeWithElementType); ok && e.ElementType() != nil {
+		elem := typeShape(e.ElementType())
+		out.elem = &elem
+	}
+	return out
+}
 
 // resourceAttributes returns the resource's attributes and blocks, with the
 // members of nested ones.
@@ -285,85 +335,67 @@ func resourceAttributes(t *testing.T, r resource.Resource) map[string]attrInfo {
 func objectMembers(types map[string]attr.Type, configurable bool) map[string]attrInfo {
 	out := map[string]attrInfo{}
 	for name, typ := range types {
-		info := attrInfo{name: name, configurable: configurable, kind: typeKind(typ)}
+		info := attrInfo{name: name, configurable: configurable, shape: typeShape(typ)}
 		if o, ok := objectElem(typ); ok {
-			info.children = objectMembers(o.AttrTypes, configurable)
+			info.children = objectMembers(o.AttributeTypes(), configurable)
 		}
 		out[name] = info
 	}
 	return out
 }
 
-// typeKind is the container kind of an attribute type.
-func typeKind(typ attr.Type) attrKind {
-	switch typ.(type) {
-	case basetypes.ListType, basetypes.SetType:
-		return attrList
-	case basetypes.MapType:
-		return attrMap
-	}
-	return attrSingle
-}
-
 // objectElem returns the object type of an object, or of a list, set or map
-// of objects.
-func objectElem(typ attr.Type) (basetypes.ObjectType, bool) {
-	switch v := typ.(type) {
-	case basetypes.ObjectType:
-		return v, true
-	case basetypes.ListType:
-		return objectElem(v.ElemType)
-	case basetypes.SetType:
-		return objectElem(v.ElemType)
-	case basetypes.MapType:
-		return objectElem(v.ElemType)
+// of objects, custom types included.
+func objectElem(typ attr.Type) (attr.TypeWithAttributeTypes, bool) {
+	for range 16 {
+		if o, ok := typ.(attr.TypeWithAttributeTypes); ok {
+			return o, true
+		}
+		e, ok := typ.(attr.TypeWithElementType)
+		if !ok {
+			break
+		}
+		typ = e.ElementType()
 	}
-	return basetypes.ObjectType{}, false
+	return nil, false
 }
 
+// schemaMembers returns the attributes and blocks of a schema or nested
+// object. Nested ones are read through the framework's interfaces, never
+// the schema structs, so a pointer to a block or attribute is read alike.
 func schemaMembers(attributes map[string]rschema.Attribute, blocks map[string]rschema.Block) map[string]attrInfo {
 	out := map[string]attrInfo{}
 	for name, a := range attributes {
-		info := attrInfo{name: name, configurable: a.IsRequired() || a.IsOptional(), kind: typeKind(a.GetType())}
-		switch n := a.(type) {
-		case rschema.SingleNestedAttribute:
-			info.children = schemaMembers(n.Attributes, nil)
-		case rschema.ListNestedAttribute:
-			info.children = schemaMembers(n.NestedObject.Attributes, nil)
-		case rschema.SetNestedAttribute:
-			info.children = schemaMembers(n.NestedObject.Attributes, nil)
-		case rschema.MapNestedAttribute:
-			info.children = schemaMembers(n.NestedObject.Attributes, nil)
-		case rschema.ObjectAttribute:
-			info.children = objectMembers(n.AttributeTypes, info.configurable)
-		case rschema.ListAttribute:
-			if o, ok := objectElem(n.ElementType); ok {
-				info.children = objectMembers(o.AttrTypes, info.configurable)
-			}
-		case rschema.MapAttribute:
-			if o, ok := objectElem(n.ElementType); ok {
-				info.children = objectMembers(o.AttrTypes, info.configurable)
-			}
-		case rschema.SetAttribute:
-			if o, ok := objectElem(n.ElementType); ok {
-				info.children = objectMembers(o.AttrTypes, info.configurable)
-			}
+		info := attrInfo{name: name, configurable: a.IsRequired() || a.IsOptional(), shape: typeShape(a.GetType())}
+		if n, ok := a.(rschema.NestedAttribute); ok {
+			info.children = schemaMembers(nestedAttributes(n.GetNestedObject().GetAttributes()), nil)
+		} else if o, ok := objectElem(a.GetType()); ok {
+			info.children = objectMembers(o.AttributeTypes(), info.configurable)
 		}
 		out[name] = info
 	}
 	for name, b := range blocks {
-		info := attrInfo{name: name, configurable: true, kind: attrSingle}
-		switch n := b.(type) {
-		case rschema.SingleNestedBlock:
-			info.children = schemaMembers(n.Attributes, n.Blocks)
-		case rschema.ListNestedBlock:
-			info.kind = attrList
-			info.children = schemaMembers(n.NestedObject.Attributes, n.NestedObject.Blocks)
-		case rschema.SetNestedBlock:
-			info.kind = attrList
-			info.children = schemaMembers(n.NestedObject.Attributes, n.NestedObject.Blocks)
+		object := b.GetNestedObject()
+		inner := map[string]rschema.Block{}
+		for n, nb := range object.GetBlocks() {
+			if rb, ok := nb.(rschema.Block); ok {
+				inner[n] = rb
+			}
 		}
-		out[name] = info
+		out[name] = attrInfo{name: name, configurable: true, shape: typeShape(b.Type()),
+			children: schemaMembers(nestedAttributes(object.GetAttributes()), inner)}
+	}
+	return out
+}
+
+// nestedAttributes returns the attributes of a nested object as resource
+// schema attributes.
+func nestedAttributes[M ~map[string]A, A any](attributes M) map[string]rschema.Attribute {
+	out := map[string]rschema.Attribute{}
+	for n, na := range attributes {
+		if ra, ok := any(na).(rschema.Attribute); ok {
+			out[n] = ra
+		}
 	}
 	return out
 }
@@ -543,7 +575,9 @@ func (d *schemaDoc) UnmarshalYAML(n *yaml.Node) error {
 	for ap.Kind == yaml.AliasNode && ap.Alias != nil {
 		ap = ap.Alias
 	}
-	if ap.Kind == yaml.ScalarNode && ap.Value == "true" {
+	var open bool
+	if ap.Kind == yaml.ScalarNode && ap.Decode(&open) == nil && open {
+		// true in any spelling YAML reads as a boolean (True, TRUE).
 		d.OpenMap = true
 	}
 	if ap.Kind == yaml.MappingNode {
@@ -726,6 +760,12 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	}
 	if hasMap && hasNamed {
 		return specProperty{}, errMapNamed
+	}
+	if out.openMap && (hasNamed || out.array && !out.isMap) {
+		// Members under any name beside named members (by reference, in
+		// another part) or beside an array's items: the walk would compare
+		// the named members or the items, and nothing of the rest.
+		return specProperty{}, cannotFollow("members under any name (additionalProperties) beside named members or items")
 	}
 	if out.array && hasNamed {
 		// Items in one place and named members in another (beside a reference,
@@ -939,7 +979,9 @@ func (s openAPISpec) redeclared(prev, prop specProperty) error {
 		m := p.members()
 		return !p.array && m != nil && s.declares(*m, 0)
 	}
-	if prev.array && prop.array && prev.isMap != prop.isMap {
+	list := func(p specProperty) bool { return p.array && !p.isMap }
+	mapped := func(p specProperty) bool { return p.isMap || p.openMap }
+	if list(prev) && mapped(prop) || list(prop) && mapped(prev) {
 		// Merged, the two would read as one collection of either kind.
 		return cannotFollow("a property declared as an array and again as a map")
 	}
@@ -1154,6 +1196,8 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				prop.itemReadOnly = prop.itemReadOnly || prev.itemReadOnly
 				prop.isMap = prop.isMap || prev.isMap
 				prop.object = prop.object || prev.object
+				// A declaration that only annotates takes nothing away.
+				prop.openMap = prop.openMap || prev.openMap
 				if prev.owner != "" {
 					prop.owner = prev.owner
 				}
@@ -1422,9 +1466,10 @@ func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrIn
 	w.t.Helper()
 	leaf, projected := specProjected[key]
 	members := prop.members()
-	if members != nil && prop.openMap && !w.spec.declares(*members, 0) {
-		// An object with values under any name and no named members: nothing
-		// to compare, by reference as inline (sameKind compared the kind).
+	if members != nil && w.spec.openOnly(prop) {
+		// An object, or items or values that are objects, with members under
+		// any name and no named ones: nothing to compare, by reference as
+		// inline (checkNested compared the shape).
 		members = nil
 	}
 	var props map[string]specProperty
@@ -1489,40 +1534,126 @@ const specMaxDepth = 12
 // read-only parent makes every member read-only.
 func (w *specWalk) checkNested(typeName, key string, prop specProperty, a attrInfo, depth int) {
 	w.t.Helper()
-	// A list for one object is how the provider models an object one of whose
-	// arrays it spreads over the block (specNestedFlattened): the list holds
-	// that array's items. Without such an array the kinds differ.
-	if a.kind == attrList && a.children != nil && !prop.array && !prop.openMap {
+	spec, err := w.spec.shapeOf(prop)
+	if err != nil {
+		w.t.Errorf("%s: the shape of %s does not resolve in the spec: %v", typeName, key, err)
+		return
+	}
+	if _, projected := specProjected[key]; projected {
+		// The attribute holds the projected member of each object.
+		spec = projectedShape(spec)
+	}
+	if spec.kind == shapeObject && a.shape.kind == shapeArray && a.shape.elem != nil && a.shape.elem.kind == shapeObject {
+		// A list of objects for one object is how the provider models an
+		// object one of whose arrays it spreads over the list
+		// (specNestedFlattened): the list holds that array's items. Without
+		// such an array the shapes differ.
 		if !w.checkNestedVia(typeName, key, key, prop, a, depth, nil) {
-			w.sameKind(typeName, key, prop, a)
+			w.shapeMismatch(typeName, key, spec, a)
 		}
 		return
 	}
-	if !w.sameKind(typeName, key, prop, a) {
+	if !shapesMatch(spec, a.shape) {
+		w.shapeMismatch(typeName, key, spec, a)
 		return
 	}
 	w.checkNestedVia(typeName, key, key, prop, a, depth, nil)
 }
 
-// sameKind reports whether an attribute holds what its spec property holds:
-// one value or object, a list (an array), or a map (an object with values
-// under any name). A list of one kind of member compared with the members of
-// another passes the member comparison, so the container is compared first.
-func (w *specWalk) sameKind(typeName, key string, prop specProperty, a attrInfo) bool {
+// shapeMismatch reports an attribute that holds another structure than its
+// property.
+func (w *specWalk) shapeMismatch(typeName, key string, spec valueShape, a attrInfo) {
 	w.t.Helper()
-	spec, want := "a single value or object", attrSingle
-	switch {
-	case prop.isMap || prop.openMap && !prop.array:
-		spec, want = "a map", attrMap
-	case prop.array:
-		spec, want = "an array", attrList
+	hint := ""
+	if spec.kind == shapeObject && a.shape.kind == shapeScalar {
+		hint = "; name the member it holds in specProjected"
 	}
-	if a.kind == want || a.kind == attrAnyKind {
+	w.t.Errorf("%s: %s is %s in the spec but %q holds %s%s", typeName, key, spec, a.name, a.shape, hint)
+}
+
+// shapesMatch compares the structure of a property with that of an
+// attribute, through the items of arrays and the values of maps, before any
+// member is compared: a list of one kind of member compared with the members
+// of another passes the member comparison. An object with members under any
+// name is a map. The zero shape, of a fixture attribute written by hand, is
+// not compared.
+func shapesMatch(spec, tf valueShape) bool {
+	if spec.kind == shapeUnknown || tf.kind == shapeUnknown {
 		return true
 	}
-	holds := map[attrKind]string{attrSingle: "a single value", attrList: "a list or set", attrMap: "a map"}[a.kind]
-	w.t.Errorf("%s: %s is %s in the spec but %q holds %s", typeName, key, spec, a.name, holds)
-	return false
+	kind := spec.kind
+	if kind == shapeOpen {
+		kind = shapeMap
+	}
+	if kind != tf.kind {
+		return false
+	}
+	if spec.elem != nil && tf.elem != nil {
+		return shapesMatch(*spec.elem, *tf.elem)
+	}
+	return true
+}
+
+// projectedShape is the shape of a property whose objects an attribute holds
+// as their projected member (specProjected): each object becomes one value.
+func projectedShape(spec valueShape) valueShape {
+	switch {
+	case spec.kind == shapeObject:
+		return valueShape{kind: shapeScalar}
+	case spec.elem != nil:
+		elem := projectedShape(*spec.elem)
+		spec.elem = &elem
+	}
+	return spec
+}
+
+// openOnly reports whether a property, or the items or values of a
+// collection, is an object with members under any name and no named ones.
+func (s openAPISpec) openOnly(p specProperty) bool {
+	if p.array {
+		if p.itemSchema == nil {
+			return false
+		}
+		item, err := s.property(*p.itemSchema, 0)
+		if err != nil {
+			return false
+		}
+		p = item
+	}
+	m := p.members()
+	return p.openMap && (m == nil || !s.declares(*m, 0))
+}
+
+// shapeOf is the structure of a resolved property: an array or a map with the
+// shape of its items or values, an object with members under any name, an
+// object with named members, or a single value.
+func (s openAPISpec) shapeOf(p specProperty) (valueShape, error) {
+	m := p.members()
+	named := m != nil && s.declares(*m, 0)
+	switch {
+	case p.array:
+		out := valueShape{kind: shapeArray}
+		if p.isMap {
+			out.kind = shapeMap
+		}
+		if p.itemSchema != nil {
+			item, err := s.property(*p.itemSchema, 0)
+			if err != nil {
+				return valueShape{}, err
+			}
+			elem, err := s.shapeOf(item)
+			if err != nil {
+				return valueShape{}, err
+			}
+			out.elem = &elem
+		}
+		return out, nil
+	case p.openMap && !named:
+		return valueShape{kind: shapeOpen}, nil
+	case p.object || named:
+		return valueShape{kind: shapeObject}, nil
+	}
+	return valueShape{kind: shapeScalar}, nil
 }
 
 // checkNestedVia is checkNested; via is the path of flattened properties
@@ -1547,12 +1678,7 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 		label = w.spec.canonical(prop.items)
 		props, err = w.spec.properties(prop.items)
 	case prop.array:
-		// An array of scalars: only its items' read-only flag to check, and
-		// members of the attribute's would be compared with nothing.
-		if len(a.children) > 0 {
-			w.t.Errorf("%s: %s is an array of single values in the spec but %q has members", typeName, key, a.name)
-			return false
-		}
+		// An array of scalars: only its items' read-only flag to check.
 		if prop.itemReadOnly && a.configurable {
 			w.t.Errorf("%s: the items of %s are read-only in the spec but %q is configurable", typeName, key, a.name)
 		}
@@ -1567,11 +1693,6 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 	case prop.inline != nil:
 		props, err = w.spec.propertiesOf(*prop.inline)
 	default:
-		// A single value, or an object without declared members: the
-		// attribute's members would be compared with nothing.
-		if len(a.children) > 0 {
-			w.t.Errorf("%s: %s has no members in the spec but %q has members", typeName, key, a.name)
-		}
 		return false
 	}
 	if err != nil {
@@ -1611,6 +1732,11 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 			// The provider spreads this array's item members over the parent.
 			if !p.array || p.isMap || !w.objectItems(p) {
 				w.t.Errorf("%s: %s is listed in specNestedFlattened but is not an array of objects", typeName, key)
+				continue
+			}
+			if a.shape.kind != shapeUnknown && (a.shape.kind != shapeArray || a.shape.elem == nil || a.shape.elem.kind != shapeObject) {
+				// The items are spread over a, which must hold a list of them.
+				w.t.Errorf("%s: %s is listed in specNestedFlattened, so %q holds its items, but %q holds %s", typeName, key, a.name, a.name, a.shape)
 				continue
 			}
 			w.expanded[key] = true
@@ -3432,7 +3558,8 @@ schemas:
 			attrs: specFixtureAttrs(leaf("labels")),
 		},
 		{
-			// The open object's named members are compared through the reference.
+			// The reference's named members could be compared, the members under
+			// any name beside them not: refused (#149).
 			name: "an open object beside a reference with named members",
 			fixture: `
 schemas:
@@ -3443,7 +3570,7 @@ schemas:
         $ref: '#/components/schemas/Body'
         additionalProperties: true` + body,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  "Request.labels is an object in the spec but \"labels\" holds a single value",
+			want:  "cannot follow members under any name (additionalProperties) beside named members or items",
 		},
 		{
 			name: "a property declared twice with the same item schema",
