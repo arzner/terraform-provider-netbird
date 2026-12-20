@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -138,12 +139,12 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"extra_values": schema.MapAttribute{
-				MarkdownDescription: "Catalog-specific extra header values (e.g. `x-portkey-config` for Portkey gateways). Omit to leave the stored values unchanged. Empty values are dropped by the API.",
+				MarkdownDescription: "Catalog-specific extra header values (e.g. `x-portkey-config` for Portkey gateways). Omit to leave the stored values unchanged. NetBird trims values and drops empty ones, so a value must not be empty or start or end with whitespace. `{}` clears them; NetBird stores no map then, and the provider keeps `{}` as configured (an import reads null).",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
 				PlanModifiers:       []planmodifier.Map{mapplanmodifier.UseStateForUnknown()},
-				Validators:          []validator.Map{mapvalidator.NoNullValues()},
+				Validators:          []validator.Map{mapvalidator.NoNullValues(), extraValuesStoredAsWritten{}},
 			},
 			"models": schema.ListNestedAttribute{
 				MarkdownDescription: "Models exposed through this endpoint with per-1k token prices. Empty means all catalog models at catalog prices. Each `id` may appear once. Order matters: NetBird prices a model by the first entry whose id matches after it strips provider-specific parts (a Bedrock ARN, geography prefix or version suffix, a Vertex `@version`), so list the entry that should win first. The list is kept and read in the order given. Earlier provider versions sorted it in the state: after upgrading, a plan that reorders `models` changes which entry wins; to keep the current pricing, list `models` in the order NetBird holds them, or leave `models` out, before applying.",
@@ -217,12 +218,18 @@ func agentNetworkProviderAPIToTerraform(ctx context.Context, p *api.AgentNetwork
 	data.IdentityHeaderGroups = types.StringValue(p.IdentityHeaderGroups)
 	data.MetadataDisabled = types.BoolValue(p.MetadataDisabled)
 
-	if p.ExtraValues != nil {
+	switch {
+	case p.ExtraValues != nil && len(*p.ExtraValues) > 0:
 		ret.Append(checkNFCKeys("extra_values", *p.ExtraValues)...)
 		m, d := types.MapValueFrom(ctx, types.StringType, *p.ExtraValues)
 		ret.Append(d...)
 		data.ExtraValues = m
-	} else {
+	case !data.ExtraValues.IsNull() && !data.ExtraValues.IsUnknown() && len(data.ExtraValues.Elements()) == 0:
+		// NetBird stores an empty map as absent: a planned or stored {}
+		// stays {}, as for a rule's authorized_groups and a target's
+		// custom_headers.
+		data.ExtraValues = types.MapValueMust(types.StringType, map[string]attr.Value{})
+	default:
 		data.ExtraValues = types.MapNull(types.StringType)
 	}
 
@@ -440,4 +447,33 @@ func (r *AgentNetworkProvider) Delete(ctx context.Context, req resource.DeleteRe
 
 func (r *AgentNetworkProvider) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+}
+
+// extraValuesStoredAsWritten refuses an extra value NetBird would not store as
+// written: it trims every value and drops one that is empty after trimming
+// (Provider.FromAPIRequest, v0.85.2 and v0.84.1), so the value read back
+// would contradict the plan.
+type extraValuesStoredAsWritten struct{}
+
+func (extraValuesStoredAsWritten) Description(context.Context) string {
+	return "each value is not empty and has no leading or trailing whitespace"
+}
+
+func (v extraValuesStoredAsWritten) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (extraValuesStoredAsWritten) ValidateMap(_ context.Context, req validator.MapRequest, resp *validator.MapResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	for k, e := range req.ConfigValue.Elements() {
+		s, ok := e.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() || s.ValueString() != "" && strings.TrimSpace(s.ValueString()) == s.ValueString() {
+			continue
+		}
+		resp.Diagnostics.AddAttributeError(req.Path.AtMapKey(k), "Extra value not stored as written",
+			"NetBird trims extra_values and drops a value that is empty after trimming, so this value would not be "+
+				"stored as written. Remove the leading or trailing whitespace, or leave the key out.")
+	}
 }

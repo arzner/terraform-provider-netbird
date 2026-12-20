@@ -172,6 +172,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_agent_network_provider`: `extra_values = {}` no longer ends the apply with "Provider
+  produced inconsistent result after apply" (#206). NetBird stores an empty map as no map; the
+  provider now keeps a planned or stored `{}` as `{}`, as it already does for a rule's
+  `authorized_groups` and a target's `custom_headers`, and an import reads null. A value NetBird
+  would trim or drop (empty, or with leading or trailing whitespace) is refused at plan time
+  instead of being read back changed.
 - `netbird_agent_network_provider`: `models` refuses a repeated `id` at plan time (#200). NetBird
   accepts the list but routes and prices only the first model with an id, so the others had no
   effect, and a repeated id listed in an order the provider does not sort into ended the apply

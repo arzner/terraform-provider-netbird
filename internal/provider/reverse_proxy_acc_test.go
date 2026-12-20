@@ -4208,3 +4208,58 @@ resource "netbird_reverse_proxy_service" "%[1]s-tcp" {
 		},
 	})
 }
+
+// NetBird leaves an empty custom_headers map out of its answer. A configured
+// {} reads back as {} (the planned form), alone or next to another option.
+func Test_ReverseProxyService_EmptyCustomHeaders(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	config := func(options string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" "%s" {
+  name   = %q
+  domain = %q
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8443
+    protocol    = "https"
+    options     = %s
+  }]
+
+  auth = {
+    link_auth = {
+      enabled = true
+    }
+  }
+}`, rName, rName, domain, peerID, options)
+	}
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testReverseProxyServiceDestroyed(rName),
+		Steps: []resource.TestStep{
+			{
+				Config: config(`{ skip_tls_verify = true, custom_headers = {} }`),
+				Check:  resource.TestCheckResourceAttr(rNameFull, "targets.0.options.custom_headers.%", "0"),
+			},
+			{
+				Config: config(`{ custom_headers = {} }`),
+				Check:  resource.TestCheckResourceAttr(rNameFull, "targets.0.options.custom_headers.%", "0"),
+			},
+			{
+				Config: config(`{ custom_headers = { "X-Custom" = "v" } }`),
+				Check:  resource.TestCheckResourceAttr(rNameFull, "targets.0.options.custom_headers.X-Custom", "v"),
+			},
+			{
+				Config: config(`{ custom_headers = {} }`),
+				Check:  resource.TestCheckResourceAttr(rNameFull, "targets.0.options.custom_headers.%", "0"),
+			},
+		},
+	})
+}
