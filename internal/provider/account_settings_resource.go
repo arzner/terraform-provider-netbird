@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -118,6 +119,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"jwt_groups_claim_name": schema.StringAttribute{
 				MarkdownDescription: "Name of the claim from which we extract groups names to add it to account groups.",
@@ -233,6 +235,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"lazy_connection_enabled": schema.BoolAttribute{
 				MarkdownDescription: "Enables or disables experimental lazy connection",
@@ -307,6 +310,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 			"peer_expose_enabled": schema.BoolAttribute{
 				MarkdownDescription: "Enables or disables peer expose. If enabled, peers can expose local services through the reverse proxy using the CLI.",
@@ -320,6 +324,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.List{listplanmodifier.UseStateForUnknown()},
+				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 		},
 	}

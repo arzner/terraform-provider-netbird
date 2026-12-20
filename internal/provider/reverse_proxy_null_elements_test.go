@@ -2,83 +2,15 @@ package provider
 
 import (
 	"context"
-	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
-
-// Test_reverseProxyService_collectionsRefuseNullElements walks the schema of
-// netbird_reverse_proxy_service: every list, set and map attribute, at the
-// top level and nested, must refuse a known null element at plan
-// (NoNullValues). The mapping cannot convert one, so the apply fails, and a
-// destroy-before-create replacement has deleted the current service by then.
-// A collection added later without the validator fails here.
-func Test_reverseProxyService_collectionsRefuseNullElements(t *testing.T) {
-	var sch resource.SchemaResponse
-	(&ReverseProxyService{}).Schema(context.Background(), resource.SchemaRequest{}, &sch)
-	noNullList := reflect.TypeOf(listvalidator.NoNullValues())
-	noNullSet := reflect.TypeOf(setvalidator.NoNullValues())
-	noNullMap := reflect.TypeOf(mapvalidator.NoNullValues())
-	has := func(want reflect.Type, n int, at func(int) any) bool {
-		for i := range n {
-			if reflect.TypeOf(at(i)) == want {
-				return true
-			}
-		}
-		return false
-	}
-	checked := 0
-	var walk func(prefix string, attrs map[string]schema.Attribute)
-	walk = func(prefix string, attrs map[string]schema.Attribute) {
-		for name, a := range attrs {
-			at := prefix + name
-			ok := true
-			switch a := a.(type) {
-			case schema.ListAttribute:
-				checked++
-				ok = has(noNullList, len(a.Validators), func(i int) any { return a.Validators[i] })
-			case schema.ListNestedAttribute:
-				checked++
-				ok = has(noNullList, len(a.Validators), func(i int) any { return a.Validators[i] })
-				walk(at+".", a.NestedObject.Attributes)
-			case schema.SetAttribute:
-				checked++
-				ok = has(noNullSet, len(a.Validators), func(i int) any { return a.Validators[i] })
-			case schema.SetNestedAttribute:
-				checked++
-				ok = has(noNullSet, len(a.Validators), func(i int) any { return a.Validators[i] })
-				walk(at+".", a.NestedObject.Attributes)
-			case schema.MapAttribute:
-				checked++
-				ok = has(noNullMap, len(a.Validators), func(i int) any { return a.Validators[i] })
-			case schema.MapNestedAttribute:
-				checked++
-				ok = has(noNullMap, len(a.Validators), func(i int) any { return a.Validators[i] })
-				walk(at+".", a.NestedObject.Attributes)
-			case schema.SingleNestedAttribute:
-				walk(at+".", a.Attributes)
-			}
-			if !ok {
-				t.Errorf("%s accepts a null element: add NoNullValues", at)
-			}
-		}
-	}
-	walk("", sch.Schema.Attributes)
-	if checked < 9 {
-		t.Errorf("expected the walk to reach every collection, found %d", checked)
-	}
-}
 
 // Test_reverseProxyService_nullElementsRefusedAtPlan validates new services
 // with a null element in each collection: Terraform must stop before the

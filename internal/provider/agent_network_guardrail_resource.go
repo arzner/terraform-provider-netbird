@@ -6,6 +6,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -100,6 +102,7 @@ func (r *AgentNetworkGuardrail) Schema(_ context.Context, _ resource.SchemaReque
 						MarkdownDescription: "Allowed catalog model IDs",
 						Required:            true,
 						ElementType:         types.StringType,
+						Validators:          []validator.List{listvalidator.NoNullValues()},
 					},
 				},
 			},
