@@ -81,6 +81,9 @@ type attempt struct {
 // request carried or the server answered (see describe and errorBody), and
 // keep the error types and statuses the provider decides on.
 func (c apiClient) Do(req *http.Request) (*http.Response, error) {
+	if emptyPathSegment(req.URL.Path) {
+		return nil, requestError{msg: errEmptyPathSegment.Error(), err: errEmptyPathSegment}
+	}
 	resp, err := c.do(req)
 	if err == nil && resp.StatusCode > 299 {
 		// do read the whole body into memory.
@@ -341,6 +344,28 @@ func (c apiClient) describe(err error) string {
 	default:
 		return "the request did not reach the management API, or was redirected where it could not follow"
 	}
+}
+
+// errEmptyPathSegment refuses a request whose path has an empty or blank
+// segment: an ID that is not set, interpolated into the path, as in
+// /api/networks//resources. NetBird's router redirects such a path to
+// another endpoint, an account-wide list say, so it is never sent.
+var errEmptyPathSegment = safeError("the request's path has an empty or blank segment, an ID that is not set, " +
+	"so the provider did not send it")
+
+// emptyPathSegment reports an empty or blank segment in the API path, the
+// part from "/api/" on; what comes before is management_url's own path.
+func emptyPathSegment(p string) bool {
+	i := strings.Index(p, "/api/")
+	if i < 0 {
+		return false
+	}
+	for _, segment := range strings.Split(p[i+len("/api/"):], "/") {
+		if strings.TrimSpace(segment) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // maxErrorMessage bounds the length of a server's message passed on.
