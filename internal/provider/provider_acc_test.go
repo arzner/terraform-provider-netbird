@@ -6,8 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"regexp"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -209,6 +217,159 @@ data "netbird_groups" "all" {
 				// The block wins over the variable the previous step left set.
 				Config: withAccount(accountID),
 				Check:  resource.TestCheckResourceAttr("data.netbird_groups.all", "ids.0", e2eGroupAllID()),
+			},
+		},
+	})
+}
+
+// faultProxy forwards to the deployment and spoils the next group read the
+// test asks for: it answers 503 or holds the request until the client gives
+// up. Group creation and everything else pass unchanged.
+type faultProxy struct {
+	*httptest.Server
+	mu    sync.Mutex
+	fault string // "", "503" or "stall"
+	hits  int    // group reads that met a fault
+}
+
+func newFaultProxy(t *testing.T, target string) *faultProxy {
+	t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &faultProxy{}
+	forward := httputil.NewSingleHostReverseProxy(u)
+	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/groups/") {
+			p.mu.Lock()
+			fault := p.fault
+			p.fault = ""
+			if fault != "" {
+				p.hits++
+			}
+			p.mu.Unlock()
+			switch fault {
+			case "503":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"message":"injected-503","code":503}`)
+				return
+			case "stall":
+				select {
+				case <-r.Context().Done():
+				case <-time.After(time.Minute):
+				}
+				return
+			}
+		}
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *faultProxy) inject(fault string) func() {
+	return func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.fault = fault
+	}
+}
+
+func (p *faultProxy) wantHits(n int) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.hits != n {
+			return fmt.Errorf("%d group reads met a fault, want %d", p.hits, n)
+		}
+		return nil
+	}
+}
+
+// request_timeout and max_retries are refused out of range at plan, and the
+// values in the provider block are the ones the requests follow: a read that
+// gets one 503 fails with max_retries = 0 and passes with 1, and a read that
+// stalls is given up after request_timeout, which the error names.
+func Test_Provider_RequestSettings(t *testing.T) {
+	env := testE2E(t)
+	rName := "tf_" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_group." + rName
+	var proxy *faultProxy
+	config := func(settings string) string {
+		return fmt.Sprintf(`
+provider "netbird" {
+  management_url = %[1]q
+  %[2]s
+}
+
+resource "netbird_group" %[3]q {
+  name = %[3]q
+}
+`, proxy.URL, settings, rName)
+	}
+	proxy = newFaultProxy(t, env.ManagementURL)
+	var groupID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &groupID),
+		Steps: []resource.TestStep{
+			{
+				Config:      config("request_timeout = 0"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)request_timeout.*value must be between 1 and 86400`),
+			},
+			{
+				Config:      config("max_retries = -1"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)max_retries.*value must be between 0 and 100`),
+			},
+			{
+				Config: config("max_retries = 0"),
+				Check: resource.ComposeTestCheckFunc(
+					testRecordID(address, &groupID),
+					func(*terraform.State) error {
+						g, err := testClient().Groups.Get(context.Background(), groupID)
+						if err != nil {
+							return err
+						}
+						if g.Name != rName {
+							return fmt.Errorf("the server holds the group as %q, want %q", g.Name, rName)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// Without retries the refresh meets the 503.
+				PreConfig:   proxy.inject("503"),
+				Config:      config("max_retries = 0"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`injected-503`),
+			},
+			{
+				// With one retry it reads the group on the second attempt.
+				PreConfig: proxy.inject("503"),
+				Config:    config("max_retries = 1"),
+				PlanOnly:  true,
+			},
+			{
+				PreConfig:   proxy.inject("stall"),
+				Config:      config("request_timeout = 2\n  max_retries = 0"),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`request_timeout\s+\(2s\)`),
+			},
+			{
+				// A stalled attempt is retried like a connection error.
+				PreConfig: proxy.inject("stall"),
+				Config:    config("request_timeout = 2\n  max_retries = 1"),
+				PlanOnly:  true,
+			},
+			{
+				// Every injected fault met a read: the steps above saw them.
+				Config: config(""),
+				Check:  proxy.wantHits(4),
 			},
 		},
 	})
