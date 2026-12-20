@@ -17,11 +17,15 @@ resource "terraform_data" "enroll" {
   # shell in an environment variable, printf (a shell builtin) writes it to
   # ssh's standard input, and netbird reads it from there. A remote-exec
   # inline command would upload a script holding the key, which stays on the
-  # machine when the command fails. Assumes passwordless sudo on the host.
+  # machine when the command fails. The host also goes in an environment
+  # variable: interpolated into the command, a value with shell syntax would
+  # run on this machine, where the key is set. Assumes passwordless sudo on
+  # the host.
   provisioner "local-exec" {
-    command = "printf '%s' \"$NB_SETUP_KEY\" | ssh admin@${var.host} 'sudo netbird up --setup-key-file /dev/stdin'"
+    command = "printf '%s' \"$NB_SETUP_KEY\" | ssh -- \"admin@$NB_HOST\" 'sudo netbird up --setup-key-file /dev/stdin'"
     environment = {
       NB_SETUP_KEY = ephemeral.netbird_setup_key.bootstrap.key
+      NB_HOST      = var.host
     }
   }
 }
