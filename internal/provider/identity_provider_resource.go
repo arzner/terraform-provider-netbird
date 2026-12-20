@@ -77,17 +77,19 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 				Required:            true,
 			},
 			"client_secret": schema.StringAttribute{
-				MarkdownDescription: "OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state.",
+				MarkdownDescription: "OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state. Must not be empty or blank: NetBird reads an empty secret as \"keep the one stored\".",
 				Optional:            true,
 				Sensitive:           true,
+				Validators:          []validator.String{nonBlankString{}},
 			},
 			"client_secret_wo": schema.StringAttribute{
-				MarkdownDescription: "OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both.",
+				MarkdownDescription: "OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both. Must not be empty or blank.",
 				Optional:            true,
 				Sensitive:           true,
 				WriteOnly:           true,
 				Validators: []validator.String{
 					stringvalidator.ExactlyOneOf(path.MatchRoot("client_secret")),
+					nonBlankString{},
 				},
 			},
 			"client_secret_wo_version": schema.Int64Attribute{

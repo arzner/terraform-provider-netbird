@@ -21,7 +21,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
   when its `*_wo_version` changes, since the provider cannot see a changed value. One of the
   stored attribute (`client_secret`, `api_key`, now optional) and its write-only variant is
-  required, not both. To migrate, replace the stored attribute with the write-only one and set
+  required, not both; an empty or blank secret is refused at plan, as NetBird reads an empty
+  client secret as "keep the stored one" and refuses a blank API key only at create. To migrate, replace the stored attribute with the write-only one and set
   the version: the next apply updates in place, sends the secret and removes the old value from
   the state (#67).
 - Data sources `netbird_setup_keys`, `netbird_posture_checks`, `netbird_nameserver_groups` and

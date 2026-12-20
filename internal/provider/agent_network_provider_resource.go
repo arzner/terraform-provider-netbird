@@ -115,17 +115,19 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				Required:            true,
 			},
 			"api_key": schema.StringAttribute{
-				MarkdownDescription: "Upstream provider API key, kept in the state (marked sensitive, which only hides it from the output). NetBird seals it at rest and never returns it. Set this or `api_key_wo`, not both; `api_key_wo` keeps the key out of the state.",
+				MarkdownDescription: "Upstream provider API key, kept in the state (marked sensitive, which only hides it from the output). NetBird seals it at rest and never returns it. Set this or `api_key_wo`, not both; `api_key_wo` keeps the key out of the state. Must not be empty or blank.",
 				Optional:            true,
 				Sensitive:           true,
+				Validators:          []validator.String{nonBlankString{}},
 			},
 			"api_key_wo": schema.StringAttribute{
-				MarkdownDescription: "Upstream provider API key, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `api_key_wo_version` changes, so change the version to send a new key. Set this or `api_key`, not both.",
+				MarkdownDescription: "Upstream provider API key, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `api_key_wo_version` changes, so change the version to send a new key. Set this or `api_key`, not both. Must not be empty or blank.",
 				Optional:            true,
 				Sensitive:           true,
 				WriteOnly:           true,
 				Validators: []validator.String{
 					stringvalidator.ExactlyOneOf(path.MatchRoot("api_key")),
+					nonBlankString{},
 				},
 			},
 			"api_key_wo_version": schema.Int64Attribute{

@@ -302,6 +302,9 @@ func Test_IdentityProvider_WriteOnlyValidation(t *testing.T) {
 			{Config: config(""), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid Attribute Combination`)},
 			{Config: config(`client_secret = "a"` + "\n" + `client_secret_wo = "b"`), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid Attribute Combination`)},
 			{Config: config(`client_secret = "a"` + "\n" + `client_secret_wo_version = 1`), PlanOnly: true, ExpectError: regexp.MustCompile(`Invalid Attribute Combination`)},
+			// An empty secret would keep the stored one on a version bump.
+			{Config: config(`client_secret_wo = ""` + "\n" + `client_secret_wo_version = 2`), PlanOnly: true, ExpectError: regexp.MustCompile(`Blank value`)},
+			{Config: config(`client_secret = " "`), PlanOnly: true, ExpectError: regexp.MustCompile(`Blank value`)},
 		},
 	})
 }
@@ -381,6 +384,21 @@ func Test_AgentNetworkProvider_WriteOnlyAPIKey(t *testing.T) {
 					return nil
 				},
 			},
+		},
+	})
+}
+
+// Test_AgentNetworkProvider_WriteOnlyValidation: a blank key, stored or
+// write-only, is refused at plan, before a replacement could delete the old
+// provider; NetBird refuses it only at create.
+func Test_AgentNetworkProvider_WriteOnlyValidation(t *testing.T) {
+	testE2E(t)
+	rName := "anp" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: testAgentNetworkProviderWriteOnly(rName, " ", 1), PlanOnly: true, ExpectError: regexp.MustCompile(`Blank value`)},
+			{Config: strings.Replace(testAgentNetworkProviderResource(rName, rName, "null", "false"), `"sk-acc-test"`, `""`, 1), PlanOnly: true, ExpectError: regexp.MustCompile(`Blank value`)},
 		},
 	})
 }

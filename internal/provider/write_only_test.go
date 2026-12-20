@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
@@ -57,6 +59,19 @@ func Test_writeOnlySecrets(t *testing.T) {
 			if !ok || s.IsWriteOnly() || !s.IsOptional() || !s.IsSensitive() {
 				t.Errorf("%s.%s: expected an optional, sensitive, stored %s", meta.TypeName, name, stored)
 			}
+			// An empty secret would be sent as "keep the one NetBird has", a
+			// blank one fails only at apply: both are refused at plan, for the
+			// write-only value too, which validation sees.
+			for _, attr := range []string{name, stored} {
+				for _, blank := range []string{"", " \t\u00a0"} {
+					if !refusesString(ctx, sch.Schema.Attributes[attr], blank) {
+						t.Errorf("%s.%s: expected %q to be refused", meta.TypeName, attr, blank)
+					}
+				}
+				if refusesString(ctx, sch.Schema.Attributes[attr], "secret") {
+					t.Errorf("%s.%s: expected a secret to be accepted", meta.TypeName, attr)
+				}
+			}
 			v, ok := sch.Schema.Attributes[name+"_version"].(rschema.Int64Attribute)
 			if !ok || !v.IsOptional() || v.IsComputed() || v.IsWriteOnly() {
 				t.Errorf("%s.%s: expected an optional number %s_version", meta.TypeName, name, name)
@@ -87,6 +102,26 @@ func Test_writeOnlySecrets(t *testing.T) {
 			t.Errorf("writeOnlySecrets lists %s, which has no write-only attribute", typeName)
 		}
 	}
+}
+
+// refusesString reports whether a string attribute's nonBlankString
+// validator refuses value; the others need the whole configuration.
+func refusesString(ctx context.Context, a rschema.Attribute, value string) bool {
+	sa, ok := a.(rschema.StringAttribute)
+	if !ok {
+		return false
+	}
+	for _, v := range sa.Validators {
+		if _, ok := v.(nonBlankString); !ok {
+			continue
+		}
+		var resp validator.StringResponse
+		v.ValidateString(ctx, validator.StringRequest{Path: path.Root("x"), ConfigValue: types.StringValue(value)}, &resp)
+		if resp.Diagnostics.HasError() {
+			return true
+		}
+	}
+	return false
 }
 
 // writeOnlyCase is a create (prior nil) or an update of a resource with a
