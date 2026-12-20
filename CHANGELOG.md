@@ -111,6 +111,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   prefix or has host bits set, or a country code that is not 2 letters. The custom headers are
   checked as configured, so `ignore_changes` on one header no longer makes a valid replacement
   fail, and an in-place update checks the headers it would send before sending them (#160).
+- `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
+  same update after every apply. The server takes an update that only changes the list from none
+  to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now
+  stays (#177).
 - `netbird_policy`: an ID in a rule's `sources` or `destinations`, or in `source_posture_checks`,
   that names no group or posture check fails the apply with an error on that attribute that names
   it, instead of "Provider produced inconsistent result after apply". The server stores the policy
