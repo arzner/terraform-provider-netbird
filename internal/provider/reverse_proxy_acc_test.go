@@ -72,6 +72,9 @@ func Test_ReverseProxyDomain_DataSource(t *testing.T) {
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_domain.free", "type", "free"),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_domain.free", "validated", "true"),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_domain.free", "domain", cluster.Address),
+					// A free domain is the only kind NetBird reports
+					// require_subdomain for.
+					testReverseProxyDomainCapabilities("data.netbird_reverse_proxy_domain.free", cluster, "false"),
 				),
 			},
 		},
@@ -108,6 +111,9 @@ func Test_ReverseProxyDomain_CRUD(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "domain", domainName),
 					resource.TestCheckResourceAttr(rNameFull, "target_cluster", cluster.Address),
 					resource.TestCheckResourceAttr(rNameFull, "type", "custom"),
+					// Read right after the create, whose answer leaves the
+					// capabilities out.
+					testReverseProxyDomainCapabilities(rNameFull, cluster, ""),
 					func(s *terraform.State) error {
 						domains, err := testClient().ReverseProxyDomains.List(context.Background())
 						if err != nil {
@@ -564,6 +570,61 @@ func testReverseProxyDomainResource(rName, domain, cluster string) string {
   domain         = %q
   target_cluster = %q
 }`, rName, domain, cluster)
+}
+
+// testReverseProxyDomainCapabilities checks the capabilities a domain on the
+// harness proxy's cluster reports: the proxy runs with custom ports (its
+// default) and as a private proxy, and CrowdSec is whatever the cluster says.
+// An empty requireSubdomain expects it null, as for a custom domain. The
+// values are also compared with the server's listing of the domain.
+func testReverseProxyDomainCapabilities(name string, cluster api.ProxyCluster, requireSubdomain string) resource.TestCheckFunc {
+	boolCheck := func(attr, want string) resource.TestCheckFunc {
+		if want == "" {
+			return resource.TestCheckNoResourceAttr(name, attr)
+		}
+		return resource.TestCheckResourceAttr(name, attr, want)
+	}
+	crowdsec := ""
+	if cluster.SupportsCrowdsec != nil {
+		crowdsec = fmt.Sprint(*cluster.SupportsCrowdsec)
+	}
+	return resource.ComposeAggregateTestCheckFunc(
+		boolCheck("require_subdomain", requireSubdomain),
+		boolCheck("supports_crowdsec", crowdsec),
+		boolCheck("supports_custom_ports", "true"),
+		boolCheck("supports_private", "true"),
+		func(s *terraform.State) error {
+			rs, ok := s.RootModule().Resources[name]
+			if !ok {
+				return fmt.Errorf("%s not in state", name)
+			}
+			domains, err := testClient().ReverseProxyDomains.List(context.Background())
+			if err != nil {
+				return err
+			}
+			for _, d := range domains {
+				if d.Id != rs.Primary.Attributes["id"] {
+					continue
+				}
+				for attr, want := range map[string]*bool{
+					"require_subdomain":     d.RequireSubdomain,
+					"supports_crowdsec":     d.SupportsCrowdsec,
+					"supports_custom_ports": d.SupportsCustomPorts,
+					"supports_private":      d.SupportsPrivate,
+				} {
+					got, set := rs.Primary.Attributes[attr]
+					switch {
+					case want == nil && set:
+						return fmt.Errorf("%s: %s is %s, the server reports none", name, attr, got)
+					case want != nil && got != fmt.Sprint(*want):
+						return fmt.Errorf("%s: %s is %q, the server reports %v", name, attr, got, *want)
+					}
+				}
+				return nil
+			}
+			return fmt.Errorf("domain %s not listed", rs.Primary.Attributes["id"])
+		},
+	)
 }
 
 func testReverseProxyDomainImportID(rNameFull string) func(*terraform.State) (string, error) {
