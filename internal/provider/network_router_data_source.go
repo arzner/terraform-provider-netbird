@@ -104,7 +104,9 @@ func (d *NetworkRouterDataSource) Read(ctx context.Context, req datasource.ReadR
 		return
 	}
 
+	configured := data
 	resp.Diagnostics.Append(networkRouterAPIToTerraform(ctx, networkRouter, &data)...)
+	resp.Diagnostics.Append(keepSorted(ctx, map[*types.List]types.List{&data.PeerGroups: configured.PeerGroups})...)
 
 	if resp.Diagnostics.HasError() {
 		return

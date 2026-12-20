@@ -40,6 +40,18 @@ func importThenPlan(config, address string, importID resource.ImportStateIdFunc)
 	}
 }
 
+// dataSourceSorted is a step that reads the object through its data source,
+// whose lists stay sorted: it has no prior order, and an index into a list
+// keeps its meaning across versions.
+func dataSourceSorted(config, dataSource, address string, attrs []string, first, second string) resource.TestStep {
+	checks := []resource.TestCheckFunc{}
+	for _, attr := range attrs {
+		// first sorts after second.
+		checks = append(checks, checkOrder(address, attr, second, first))
+	}
+	return resource.TestStep{Config: config + dataSource, Check: resource.ComposeAggregateTestCheckFunc(checks...)}
+}
+
 // checkOrder checks that the list at attr holds first, then second, in the
 // state.
 func checkOrder(address, attr, first, second string) resource.TestCheckFunc {
@@ -100,10 +112,15 @@ func Test_Route_ImportKeepsListOrder(t *testing.T) {
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				CheckDestroy:             testCheckGone(testClient().Routes.Get, &createdID),
-				Steps: append([]resource.TestStep{{
+				Steps: append(append([]resource.TestStep{{
 					Config: config,
 					Check:  resource.ComposeAggregateTestCheckFunc(checks...),
 				}}, importThenPlan(config, address, nil)...),
+					dataSourceSorted(config, fmt.Sprintf(`
+data "netbird_route" "read" {
+  id = netbird_route.%s.id
+}
+`, rName), "data.netbird_route.read", tc.attrs, first, second)),
 			})
 		})
 	}
@@ -128,9 +145,77 @@ func Test_NetworkRouter_ImportKeepsPeerGroupOrder(t *testing.T) {
 				testRecordID(address, &createdID),
 				checkOrder(address, "peer_groups", first, second),
 			),
-		}}, importThenPlan(config, address, func(*terraform.State) (string, error) {
+		}}, append(importThenPlan(config, address, func(*terraform.State) (string, error) {
 			return e2eNetworkID() + "/" + createdID, nil
-		})...),
+		}), dataSourceSorted(config, fmt.Sprintf(`
+data "netbird_network_router" "read" {
+  network_id = %q
+  id         = netbird_network_router.%s.id
+}
+`, e2eNetworkID(), rName), "data.netbird_network_router.read", []string{"peer_groups"}, first, second))...),
+	})
+}
+
+// Test_NetworkRouter_ReorderOnlyNotStored: NetBird compares a router's peer
+// groups ignoring their order and skips a write that changes only the order
+// (NetworkRouter.Equal, UpdateNetworkRouter; v0.85.2 and v0.84.1), and
+// answers with the request. The state then holds the new order while the
+// server keeps the old one, which an import reads. The provider documents
+// this; the test notices when NetBird starts storing the new order.
+func Test_NetworkRouter_ReorderOnlyNotStored(t *testing.T) {
+	testE2E(t)
+	pair, first, second := unsortedPair()
+	reordered := fmt.Sprintf("[%q, %q]", second, first)
+	rName := "nro" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_network_router." + rName
+	var createdID string
+	serverOrder := func(want ...string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			router, err := testClient().Networks.Routers(e2eNetworkID()).Get(context.Background(), createdID)
+			if err != nil {
+				return err
+			}
+			if router.PeerGroups == nil || !slices.Equal(*router.PeerGroups, want) {
+				return fmt.Errorf("the server holds peer groups %v, want %v", router.PeerGroups, want)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: testCheckGone(func(ctx context.Context, id string) (*api.NetworkRouter, error) {
+			return testClient().Networks.Routers(e2eNetworkID()).Get(ctx, id)
+		}, &createdID),
+		Steps: []resource.TestStep{
+			{
+				Config: testNetworkRouterResource(rName, e2eNetworkID(), pair),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(address, &createdID), serverOrder(first, second)),
+			},
+			{
+				// The update plans and applies; NetBird keeps the old order.
+				Config: testNetworkRouterResource(rName, e2eNetworkID(), reordered),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkOrder(address, "peer_groups", second, first),
+					serverOrder(first, second),
+				),
+			},
+			{
+				ResourceName:      address,
+				ImportState:       true,
+				ImportStateIdFunc: func(*terraform.State) (string, error) { return e2eNetworkID() + "/" + createdID, nil },
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected one imported router, found %d", len(states))
+					}
+					got := []string{states[0].Attributes["peer_groups.0"], states[0].Attributes["peer_groups.1"]}
+					if !slices.Equal(got, []string{first, second}) {
+						return fmt.Errorf("the import read peer groups %v, want the server's order [%s %s]", got, first, second)
+					}
+					return nil
+				},
+			},
+		},
 	})
 }
 
@@ -179,9 +264,14 @@ func Test_Account_ImportKeepsGroupOrder(t *testing.T) {
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: append([]resource.TestStep{{
+		Steps: append(append([]resource.TestStep{{
 			Config: config,
 			Check:  resource.ComposeAggregateTestCheckFunc(checks...),
 		}}, importThenPlan(config, address, func(*terraform.State) (string, error) { return env.AccountID, nil })...),
+			dataSourceSorted(config, fmt.Sprintf(`
+data "netbird_account_settings" "read" {
+  depends_on = [netbird_account_settings.%s]
+}
+`, rName), "data.netbird_account_settings.read", attrs, first, second)),
 	})
 }

@@ -180,6 +180,21 @@ func apiOrderStringListPointer(ctx context.Context, prior types.List, values *[]
 	return apiOrderStringList(ctx, prior, *values)
 }
 
+// keepSorted sorts each list in place against its prior value, as
+// sortedList does. Data sources read through the resources' mappings, which
+// take the server's order for some lists (apiOrderStringList); a data source
+// has no prior order to keep, and an index into its lists has to keep its
+// meaning, so they stay sorted.
+func keepSorted(ctx context.Context, lists map[*types.List]types.List) diag.Diagnostics {
+	var ret diag.Diagnostics
+	for l, prior := range lists {
+		sorted, d := sortedList(ctx, prior, *l)
+		ret.Append(d...)
+		*l = sorted
+	}
+	return ret
+}
+
 // sortedList returns current with its elements sorted, so that the order the API happens to
 // return does not leak into state. When prior holds the same elements in any order it is
 // returned unchanged, which keeps a configured order stable and avoids inconsistent results.

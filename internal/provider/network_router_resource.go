@@ -98,10 +98,12 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Validators:          []validator.Int32{int32validator.Between(1, 9999)},
 			},
 			"peer_groups": schema.ListAttribute{
-				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer",
-				Optional:            true,
-				ElementType:         types.StringType,
-				Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
+				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer. " +
+					"NetBird keeps the groups in the order they are given, but does not store a change of their order alone: " +
+					"the state then holds the new order while NetBird keeps the old one, which an import reads.",
+				Optional:    true,
+				ElementType: types.StringType,
+				Validators:  []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
 			},
 		},
 	}

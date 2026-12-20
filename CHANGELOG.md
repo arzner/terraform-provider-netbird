@@ -88,9 +88,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `netbird_network_router` (`peer_groups`) and `netbird_account_settings` (`jwt_allow_groups`,
   `ipv6_enabled_groups`, `peer_expose_groups`) plan nothing after an import of a configuration that
   lists them in an order that does not sort. NetBird keeps these lists in the order it was given,
-  and they are now read in that order when the state holds no list with the same elements, as
-  after an import; a state that does, sorted by an earlier version included, is kept as it is
-  (#76).
+  and the resources now read them in that order when the state holds no list with the same
+  elements, as after an import; a state that does, sorted by an earlier version included, is kept
+  as it is. The data sources still return these lists sorted. One exception is NetBird's: a change
+  of a network router's `peer_groups` order alone is not stored by NetBird, which compares the
+  groups ignoring their order and skips the write; the state holds the new order, and an import
+  afterwards shows the server's (#76).
 - `netbird_peer`: a new `id` that adopts another peer no longer ends with "Provider produced
   inconsistent result after apply" when the peers differ in an attribute left out of the
   configuration (`name`, `ipv6`, `ssh_enabled`, `login_expiration_enabled`,

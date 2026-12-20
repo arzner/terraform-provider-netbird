@@ -216,7 +216,12 @@ func (d *AccountSettingsDataSource) Read(ctx context.Context, req datasource.Rea
 	}
 	account := accounts[0]
 
+	configured := data
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, &account, &data)...)
+	resp.Diagnostics.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.JwtAllowGroups: configured.JwtAllowGroups, &data.Ipv6EnabledGroups: configured.Ipv6EnabledGroups,
+		&data.PeerExposeGroups: configured.PeerExposeGroups,
+	})...)
 
 	if resp.Diagnostics.HasError() {
 		return
