@@ -434,7 +434,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 									Validators:          []validator.String{nonNegativeDuration{}},
 								},
 								"direct_upstream": schema.BoolAttribute{
-									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a TCP, UDP or TLS service: there a subnet target only needs a host, and a cluster target is not checked), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns, also for a cluster target, where NetBird requires the flag in every mode. Defaults to false.",
+									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a TCP, UDP or TLS service: there a subnet target only needs a host, and a cluster target is not checked), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns (not for a cluster target, where NetBird requires the flag in every mode although the proxy does not use it there either). Defaults to false.",
 									Optional:            true,
 									// The server omits false; reading it as false wherever
 									// options exist keeps an import or a refresh in line with
@@ -3444,7 +3444,9 @@ func onlyUnknownDifferences(plan, state tftypes.Value) bool {
 // directUpstreamWarnings flags direct_upstream on an L4 service: NetBird
 // (v0.83, v0.82) stores it but does not pass it to the proxy for TCP, UDP
 // and TLS services, so the target is still dialled through the embedded
-// client.
+// client. A cluster target is left out: NetBird requires the flag there in
+// every mode (validateTargetReferences), so the warning could not be acted
+// on; so is a target whose type is not known yet, which may be a cluster.
 func directUpstreamWarnings(configured types.List, mode string) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if configured.IsNull() || configured.IsUnknown() {
@@ -3453,6 +3455,9 @@ func directUpstreamWarnings(configured types.List, mode string) diag.Diagnostics
 	for i, e := range configured.Elements() {
 		obj, ok := e.(types.Object)
 		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		if tt, ok := obj.Attributes()["target_type"].(types.String); ok && (tt.IsUnknown() || tt.ValueString() == "cluster") {
 			continue
 		}
 		opts, ok := obj.Attributes()["options"].(types.Object)

@@ -799,7 +799,7 @@ func Test_reverseProxyService_targetAccessActionPlan(t *testing.T) {
 
 func Test_directUpstreamWarnings(t *testing.T) {
 	optsType := ReverseProxyTargetOptionsModel{}.TFType()
-	target := func(direct attr.Value) attr.Value {
+	target := func(direct attr.Value, targetTypes ...attr.Value) attr.Value {
 		opts := map[string]attr.Value{}
 		for n, at := range optsType.AttrTypes {
 			opts[n] = nullOf(at.ValueType(context.Background()))
@@ -812,15 +812,29 @@ func Test_directUpstreamWarnings(t *testing.T) {
 			attrs[n] = nullOf(at.ValueType(context.Background()))
 		}
 		attrs["options"] = types.ObjectValueMust(optsType.AttrTypes, opts)
+		for _, tt := range targetTypes {
+			attrs["target_type"] = tt
+		}
 		return types.ObjectValueMust(targetType.AttrTypes, attrs)
 	}
+	// NetBird requires direct_upstream on a cluster target in every mode
+	// (validateTargetReferences), so a warning there could not be acted
+	// on; nor on a type not known yet, which may turn out a cluster.
 	list := types.ListValueMust(ReverseProxyServiceTargetModel{}.TFType(), []attr.Value{
-		target(types.BoolValue(true)), target(types.BoolValue(false)), target(types.BoolUnknown()),
+		target(types.BoolValue(true), types.StringValue("subnet")), target(types.BoolValue(false)), target(types.BoolUnknown()),
+		target(types.BoolValue(true), types.StringValue("cluster")),
+		target(types.BoolValue(true), types.StringUnknown()),
 	})
 	for _, mode := range []string{"tcp", "udp", "tls"} {
 		d := directUpstreamWarnings(list, mode)
 		if d.WarningsCount() != 1 || d.HasError() {
 			t.Errorf("%s: expected one warning for the first target, found %v", mode, d)
+		}
+		if len(d) != 1 {
+			continue
+		}
+		if wp, ok := d[0].(diag.DiagnosticWithPath); !ok || !wp.Path().Equal(path.Root("targets").AtListIndex(0).AtName("options").AtName("direct_upstream")) {
+			t.Errorf("%s: expected the warning on the first target, found %v", mode, d)
 		}
 	}
 }

@@ -63,7 +63,16 @@ func Test_reverseProxyService_clusterTarget(t *testing.T) {
 			if tc.mode == "tls" {
 				config = p.set(config, "listen_port", tftypes.NewValue(tftypes.Number, 15443))
 			}
-			checkPlanDiagnostics(t, p.validatedPlan(tftypes.NewValue(p.typ, nil), config, config), tc.want)
+			diags := p.validatedPlan(tftypes.NewValue(p.typ, nil), config, config)
+			checkPlanDiagnostics(t, diags, tc.want)
+			// NetBird requires direct_upstream on a cluster target in
+			// every mode, so the L4 "no effect" warning would be one the
+			// configuration could not act on.
+			for _, d := range diags {
+				if d.Summary == "direct_upstream has no effect in this mode" {
+					t.Errorf("unexpected warning on a cluster target: %s", diagnosticAt(d))
+				}
+			}
 		})
 	}
 }

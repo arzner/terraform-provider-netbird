@@ -23,7 +23,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `port`. The plan applies NetBird's rules: `options.direct_upstream` must be true in every mode
   (NetBird's refusal would quote the host), and an HTTP service needs a `host` that passes the
   direct upstream rules, while TCP, UDP and TLS services check none (the proxy still dials an L4
-  target through its embedded client, so the plan's `direct_upstream` warning stays). An imported
+  target through its embedded client; the plan does not warn about `direct_upstream` there, since
+  NetBird requires it). An imported
   cluster target of an L4 service is no longer held to the rules of a peer target. A `host` left
   out of a cluster or subnet target keeps the stored one when the target at that index has the
   same `target_type` and `target_id`, so an imported service plans no change and a rename does
