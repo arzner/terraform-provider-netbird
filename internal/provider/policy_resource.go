@@ -538,7 +538,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							},
 							Optional:   true,
 							Computed:   true,
-							Validators: []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("ports"))},
+							Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("ports"))},
 						},
 						"enabled": schema.BoolAttribute{
 							MarkdownDescription: "Policy Rule Enabled",
