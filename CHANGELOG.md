@@ -8,6 +8,12 @@ it is based on.
 
 ## [Unreleased]
 
+### Changed
+
+- Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
+  against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
+  the provider is unchanged.
+
 ## [0.2.0] - 2026-12-19
 
 Based on upstream `4aa1f36` (v0.0.11 plus [#263](https://github.com/netbirdio/terraform-provider-netbird/pull/263)),
