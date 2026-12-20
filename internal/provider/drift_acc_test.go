@@ -569,3 +569,55 @@ func Test_Drift_AgentNetworkPolicy(t *testing.T) {
 		resource.TestCheckResourceAttr(address, "enabled", "true"),
 	)
 }
+
+// Test_Drift_UserInviteDeletedElsewhere: an invite deleted in NetBird, with no
+// user for its email, is gone, and the next apply creates it again.
+func Test_Drift_UserInviteDeletedElsewhere(t *testing.T) {
+	testE2E(t)
+	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_user_invite." + rName
+	cfg := fmt.Sprintf(`resource "netbird_user_invite" %q {
+  email       = "%s@example.com"
+  name        = "Drift"
+  role        = "user"
+  auto_groups = []
+}`, rName, rName)
+	var first string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(s *terraform.State) error {
+			if inv, err := testFindInvite(first); err != nil || inv != nil {
+				return fmt.Errorf("invite %s is still listed (%v)", first, err)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check:  testRecordID(address, &first),
+			},
+			{
+				PreConfig: func() {
+					if err := testClient().Users.DeleteInvite(context.Background(), first); err != nil {
+						t.Fatalf("could not delete the invite behind Terraform's back: %v", err)
+					}
+				},
+				Config: cfg,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "accepted", "false"),
+					testIDChanged(address, &first),
+					func(s *terraform.State) error {
+						id := s.RootModule().Resources[address].Primary.ID
+						inv, err := testFindInvite(id)
+						if err != nil || inv == nil {
+							return fmt.Errorf("the new invite %s is not listed (%v)", id, err)
+						}
+						first = id
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
