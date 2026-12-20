@@ -34,9 +34,7 @@ func Test_ReverseProxyToken_Create(t *testing.T) {
 				Config: testReverseProxyTokenResource(rName, rName, "expires_in = 86400"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
-					// nbx_ and 36 characters (types.ProxyTokenPrefix and
-					// ProxyTokenLength, v0.85.2): the plaintext from create.
-					resource.TestMatchResourceAttr(rNameFull, "token", regexp.MustCompile(`^nbx_.{36}$`)),
+					testReverseProxyTokenFormat(rNameFull),
 					resource.TestCheckResourceAttrSet(rNameFull, "created_at"),
 					resource.TestCheckResourceAttrSet(rNameFull, "expires_at"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
@@ -61,8 +59,10 @@ func Test_ReverseProxyToken_Create(t *testing.T) {
 				ResourceName:      rNameFull,
 				ImportState:       true,
 				ImportStateVerify: true,
-				// The API returns the plaintext token only from create.
+				// The API returns the plaintext token only from create, so
+				// the import leaves it unset.
 				ImportStateVerifyIgnore: []string{"token"},
+				ImportStateCheck:        testImportedAttrAbsent("token"),
 			},
 			{
 				// Imported, expires_in comes from the two timestamps, so the
@@ -200,52 +200,82 @@ func testReverseProxyToken(id string) (*api.ProxyToken, error) {
 	return &tokens[idx], nil
 }
 
-// testReverseProxyTokenReplaced checks a replacement on the server: the token
-// in state is active, and every other token named like the old one is revoked.
-func testReverseProxyTokenReplaced(address, oldName string) resource.TestCheckFunc {
+// testReverseProxyTokenFormat checks that the token in state has the format of
+// a plaintext proxy token: nbx_ and 36 characters (types.ProxyTokenPrefix and
+// ProxyTokenLength, v0.85.2). The error never quotes the value.
+func testReverseProxyTokenFormat(address string) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
-		id := s.RootModule().Resources[address].Primary.Attributes["id"]
-		tokens, err := testClient().ReverseProxyTokens.List(context.Background())
-		if err != nil {
-			return err
+		rs, ok := s.RootModule().Resources[address]
+		if !ok {
+			return fmt.Errorf("%s is not in state", address)
 		}
-		found := false
-		for _, t := range tokens {
-			switch {
-			case t.Id == id && t.Revoked:
-				return fmt.Errorf("the replacement token %s is revoked", id)
-			case t.Id == id:
-				found = true
-			case t.Name == oldName && !t.Revoked:
-				return fmt.Errorf("the replaced token %s is still active", t.Id)
-			}
-		}
-		if !found {
-			return fmt.Errorf("the replacement token %s is not listed", id)
+		token := rs.Primary.Attributes["token"]
+		if !strings.HasPrefix(token, "nbx_") || len(token) != 40 {
+			return fmt.Errorf("%s: token in state is not nbx_ and 36 characters (value not shown)", address)
 		}
 		return nil
 	}
 }
 
-// testCheckReverseProxyTokenRevoked checks the destroy on the server. The API
-// keeps revoked tokens in its list, so gone means revoked, not absent.
+// testReverseProxyTokenReplace changes the configuration from before to after
+// and checks the replacement on the server: the token in state is a new,
+// active one, the original is listed as revoked, and the destroy revokes the
+// new one.
+func testReverseProxyTokenReplace(t *testing.T, address, before, after string, then ...resource.TestCheckFunc) {
+	t.Helper()
+	var first, second string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckReverseProxyTokenRevoked(&second),
+		Steps: []resource.TestStep{
+			{
+				Config: before,
+				Check:  testRecordID(address, &first),
+			},
+			{
+				Config:           after,
+				ConfigPlanChecks: replacesResource(address),
+				Check: resource.ComposeAggregateTestCheckFunc(append([]resource.TestCheckFunc{
+					testIDChanged(address, &first),
+					testRecordID(address, &second),
+					testCheckReverseProxyTokenRevoked(&first),
+					func(*terraform.State) error {
+						token, err := testReverseProxyToken(second)
+						if err != nil {
+							return err
+						}
+						if token.Revoked {
+							return fmt.Errorf("the replacement token %s is revoked", second)
+						}
+						return nil
+					},
+				}, then...)...),
+			},
+		},
+	})
+}
+
+// testCheckReverseProxyTokenRevoked checks on the server that the token is
+// revoked, after a destroy or a replacement. The API keeps revoked tokens in
+// its list, so gone means revoked, not absent.
 func testCheckReverseProxyTokenRevoked(id *string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		if *id == "" {
-			return errors.New("the destroy check has no ID to look up; the test never recorded one")
+			return errors.New("the revocation check has no ID to look up; the test never recorded one")
 		}
 		tokens, err := testClient().ReverseProxyTokens.List(context.Background())
 		if err != nil {
 			return err
 		}
-		// Destroy revokes, and the server keeps revoked tokens in the list, so a
-		// token missing from it means something deleted it instead.
+		// Destroy and replacement revoke, and the server keeps revoked tokens in
+		// the list, so a token missing from it means something deleted it.
 		idx := slices.IndexFunc(tokens, func(t api.ProxyToken) bool { return t.Id == *id })
 		if idx < 0 {
-			return fmt.Errorf("reverse proxy token %s is missing from the list after destroy, expected it to be listed as revoked", *id)
+			return fmt.Errorf("reverse proxy token %s is missing from the list, expected it to be listed as revoked", *id)
 		}
 		if !tokens[idx].Revoked {
-			return fmt.Errorf("reverse proxy token %s is still active on the management server after destroy", *id)
+			return fmt.Errorf("reverse proxy token %s is still active on the management server, expected it revoked", *id)
 		}
 		return nil
 	}
