@@ -203,9 +203,13 @@ func Test_ChangedAfterPlan_DuplicateModelIDs(t *testing.T) {
 	})
 }
 
-// Test_ChangedAfterPlan_DecomposedModelID: a model ID stored in decomposed
-// form is the same model as the composed ID in the configuration; renaming
-// the provider is no reason to stop.
+// Test_ChangedAfterPlan_DecomposedModelID: a value stored in decomposed form
+// is the same value as the composed one in the configuration, so renaming the
+// provider is no reason to stop; the value of an extra_values entry is free
+// text, compared in NFC by the changed-after-plan guard (#189). A model ID is
+// another matter: it is sent upstream as given, and Terraform cannot hold it
+// in another form, so a decomposed model ID on the server is refused (#117)
+// rather than taken for its composed spelling.
 func Test_ChangedAfterPlan_DecomposedModelID(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -217,8 +221,18 @@ func Test_ChangedAfterPlan_DecomposedModelID(t *testing.T) {
   name         = %q
   upstream_url = %q
   api_key      = "sk-acc-test"
+  extra_values = { region = "caf\u00e9" }
   models       = [{ id = "caf\u00e9", input_per_1k = 0.002, output_per_1k = 0.0006 }]
 }`, rName, name, e2eUpstreamURL())
+	}
+	models := func(modelID string) func() {
+		return func() {
+			if err := testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
+				r.Models = &[]api.AgentNetworkProviderModel{{Id: modelID, InputPer1k: 0.002, OutputPer1k: 0.0006}}
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -227,14 +241,26 @@ func Test_ChangedAfterPlan_DecomposedModelID(t *testing.T) {
 		Steps: []resource.TestStep{
 			{Config: config(rName), Check: testRecordID(address, &id)},
 			{
+				// The value in decomposed form: the same value.
 				PreConfig: func() {
 					if err := testUpdateProvider(id, func(r *api.AgentNetworkProviderRequest) {
-						r.Models = &[]api.AgentNetworkProviderModel{{Id: "cafe\u0301", InputPer1k: 0.002, OutputPer1k: 0.0006}}
+						r.ExtraValues = &map[string]string{"region": "cafe\u0301"}
 					}); err != nil {
 						t.Fatal(err)
 					}
 				},
 				Config: config(rName + "-b"),
+			},
+			{
+				// The model ID in decomposed form: refused on the refresh.
+				PreConfig:   models("cafe\u0301"),
+				Config:      config(rName),
+				ExpectError: regexp.MustCompile(`(?s)ID not in Unicode normal form C.*models\[0\]\.id`),
+			},
+			{
+				// Composed again on the server, so the test can clean up.
+				PreConfig: models("caf\u00e9"),
+				Config:    config(rName),
 			},
 		},
 	})
