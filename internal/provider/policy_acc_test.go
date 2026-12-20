@@ -2286,3 +2286,114 @@ func Test_Policy_DuplicateGroups(t *testing.T) {
 		},
 	})
 }
+
+// Test_Policy_MissingIDs: the server stores a policy without the group and
+// posture check IDs that name no object (validatePolicy, v0.84.1 and v0.85.2)
+// and answers with what it stored. The apply fails with an error that names
+// the missing IDs instead of "Provider produced inconsistent result", and the
+// state tracks the policy the server has: a failed create is replaced by the
+// next apply, and after a failed update the stored values plan no change.
+func Test_Policy_MissingIDs(t *testing.T) {
+	testE2E(t)
+	rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	rNameFull := "netbird_policy." + rName
+	missingGroup := "missinggroup" + strings.ToLower(acctest.RandStringFromCharSet(8, acctest.CharSetAlpha))
+	missingDestination := "missingdest" + strings.ToLower(acctest.RandStringFromCharSet(9, acctest.CharSetAlpha))
+	missingCheck := "missingcheck" + strings.ToLower(acctest.RandStringFromCharSet(8, acctest.CharSetAlpha))
+	all, notAll := e2eGroupAllID(), e2eGroupNotAllID()
+	var createdID string
+	config := func(sources, destinations, postureChecks string) string {
+		return fmt.Sprintf(`resource "netbird_policy" %q {
+  name    = %q
+  enabled = true
+  %s
+
+  rule {
+    name         = %q
+    action       = "accept"
+    protocol     = "all"
+    sources      = %s
+    destinations = %s
+  }
+}`, rName, rName, postureChecks, rName, sources, destinations)
+	}
+	// wantErr lists what the error of a failing step has to name; an
+	// unexpected success fails the step through failIfApplied.
+	var wantErr []string
+	failIfApplied := func(*terraform.State) error { return fmt.Errorf("expected the apply to fail") }
+	// policiesNamed counts the policies of this test on the server.
+	policiesNamed := func(want int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			policies, err := testClient().Policies.List(context.Background())
+			if err != nil {
+				return err
+			}
+			n := 0
+			for _, p := range policies {
+				if p.Name == rName {
+					n++
+				}
+			}
+			if n != want {
+				return fmt.Errorf("expected %d policies named %s on the server, found %d", want, rName, n)
+			}
+			return nil
+		}
+	}
+	valid := config(fmt.Sprintf("[%q]", all), fmt.Sprintf("[%q]", notAll), "")
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Policies.Get, &createdID),
+		ErrorCheck: func(err error) error {
+			msg := err.Error()
+			if strings.Contains(msg, "inconsistent result") {
+				return err
+			}
+			for _, w := range wantErr {
+				if !strings.Contains(msg, w) {
+					return fmt.Errorf("expected the error to name %q: %w", w, err)
+				}
+			}
+			if len(wantErr) == 0 {
+				return err
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() { wantErr = []string{missingGroup, missingCheck} },
+				Config: config(fmt.Sprintf("[%q, %q]", all, missingGroup), fmt.Sprintf("[%q]", notAll),
+					fmt.Sprintf("source_posture_checks = [%q]", missingCheck)),
+				Check: failIfApplied,
+			},
+			{
+				// The failed create left the policy on the server and in
+				// state, tainted: this apply replaces it.
+				PreConfig: func() { wantErr = nil },
+				Config:    valid,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(testRecordID(rNameFull, &createdID), policiesNamed(1)),
+			},
+			{
+				PreConfig: func() { wantErr = []string{missingGroup, missingDestination, missingCheck} },
+				Config: config(fmt.Sprintf("[%q, %q]", all, missingGroup), fmt.Sprintf("[%q, %q]", notAll, missingDestination),
+					fmt.Sprintf("source_posture_checks = [%q]", missingCheck)),
+				Check: failIfApplied,
+			},
+			{
+				// The update was written without the missing IDs; the
+				// stored values plan no change.
+				PreConfig:        func() { wantErr = nil },
+				Config:           config(fmt.Sprintf("[%q]", all), fmt.Sprintf("[%q]", notAll), "source_posture_checks = []"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
+					policiesNamed(1),
+				),
+			},
+		},
+	})
+}
