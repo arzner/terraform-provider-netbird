@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -24,6 +25,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &IdentityProvider{}
 var _ resource.ResourceWithImportState = &IdentityProvider{}
+var _ resource.ResourceWithModifyPlan = &IdentityProvider{}
 
 func NewIdentityProvider() resource.Resource {
 	return &IdentityProvider{}
@@ -41,7 +43,11 @@ type IdentityProviderModel struct {
 	Type         types.String `tfsdk:"type"`
 	ClientId     types.String `tfsdk:"client_id"`
 	ClientSecret types.String `tfsdk:"client_secret"`
-	Issuer       types.String `tfsdk:"issuer"`
+	// ClientSecretWo is write-only: always null in the plan and the state;
+	// Create and Update read it from the configuration.
+	ClientSecretWo        types.String `tfsdk:"client_secret_wo"`
+	ClientSecretWoVersion types.Int64  `tfsdk:"client_secret_wo_version"`
+	Issuer                types.String `tfsdk:"issuer"`
 }
 
 func (r *IdentityProvider) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -51,7 +57,7 @@ func (r *IdentityProvider) Metadata(ctx context.Context, req resource.MetadataRe
 func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description:         "Create and manage Identity Providers",
-		MarkdownDescription: "Create and manage Identity Providers, see [NetBird Docs](https://docs.netbird.io/selfhosted/identity-providers) for more information.",
+		MarkdownDescription: "Create and manage Identity Providers, see [NetBird Docs](https://docs.netbird.io/selfhosted/identity-providers) for more information.\n\n**Keeping the client secret out of the state.** `client_secret_wo` is write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends it to NetBird but never stores it in the plan or the state, unlike `client_secret`, which is stored (sensitive only hides it from the output). Since the provider never sees the value again, it sends it on create and then only when `client_secret_wo_version` changes: changing `client_secret_wo` alone plans nothing and NetBird keeps the client secret it has. Pass the client secret in a variable declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables, ephemeral values are not. To move an existing resource, replace `client_secret` with `client_secret_wo` and set `client_secret_wo_version` (any number, for example 1), and remove `client_secret` from `ignore_changes` if it is listed there: the next apply updates the resource in place, sends the client secret and removes `client_secret` from the state. A plan that keeps `client_secret` in the state through `ignore_changes` while `client_secret_wo` is set is refused, since the old value would stay in the state and be sent again on the next version bump. To rotate the client secret later, change `client_secret_wo` and increase `client_secret_wo_version`. An import sets neither.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -73,9 +79,27 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 				Required:            true,
 			},
 			"client_secret": schema.StringAttribute{
-				MarkdownDescription: "OAuth2 client secret",
-				Required:            true,
+				MarkdownDescription: "OAuth2 client secret, kept in the state (marked sensitive, which only hides it from the output). Set this or `client_secret_wo`, not both; `client_secret_wo` keeps the secret out of the state. Must not be empty or blank: NetBird reads an empty secret as \"keep the one stored\".",
+				Optional:            true,
 				Sensitive:           true,
+				Validators:          []validator.String{nonBlankString{}},
+			},
+			"client_secret_wo": schema.StringAttribute{
+				MarkdownDescription: "OAuth2 client secret, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). It is sent on create and, on update, only when `client_secret_wo_version` changes, so change the version to send a new secret. Set this or `client_secret`, not both. Must not be empty or blank.",
+				Optional:            true,
+				Sensitive:           true,
+				WriteOnly:           true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(path.MatchRoot("client_secret")),
+					nonBlankString{},
+				},
+			},
+			"client_secret_wo_version": schema.Int64Attribute{
+				MarkdownDescription: "Any number that you change to send `client_secret_wo` again on the next apply; NetBird does not return the secret, so the provider cannot see when it changes. Left unchanged, an update keeps the secret NetBird has.",
+				Optional:            true,
+				Validators: []validator.Int64{
+					int64validator.AlsoRequires(path.MatchRoot("client_secret_wo")),
+				},
 			},
 			"issuer": schema.StringAttribute{
 				MarkdownDescription: "OIDC issuer URL",
@@ -83,6 +107,12 @@ func (r *IdentityProvider) Schema(ctx context.Context, req resource.SchemaReques
 			},
 		},
 	}
+}
+
+// ModifyPlan refuses a plan that keeps client_secret while client_secret_wo is set
+// (refuseStoredKept).
+func (r *IdentityProvider) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	refuseStoredKept(ctx, req.Config, req.Plan, path.Root("client_secret"), path.Root("client_secret_wo"), &resp.Diagnostics)
 }
 
 func (r *IdentityProvider) Configure(ctx context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
@@ -129,8 +159,14 @@ func (r *IdentityProvider) Create(ctx context.Context, req resource.CreateReques
 	}
 
 	idpReq := identityProviderTerraformToAPI(ctx, data)
+	secret, diags := writeOnlySecret(ctx, req.Config, path.Root("client_secret_wo"), data.ClientSecret, true)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	idpReq.ClientSecret = secret.ValueString()
 
-	idp, err := r.client.IdentityProviders.Create(ctx, idpReq)
+	idp, err := r.client.IdentityProviders.Create(withRequestSecrets(ctx, idpReq.ClientSecret), idpReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating Identity Provider", err)
 		return
@@ -177,6 +213,11 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 
+	var state IdentityProviderModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	if guardFromRead(ctx, "identity provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *IdentityProviderModel) (diag.Diagnostics, error) {
 		idp, err := r.client.IdentityProviders.Get(ctx, live.Id.ValueString())
 		if err != nil {
@@ -189,8 +230,17 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 	}
 
 	idpReq := identityProviderTerraformToAPI(ctx, data)
+	// An empty client secret keeps the one NetBird has (overlayConnectorConfig,
+	// v0.84.1 and v0.85.2).
+	secret, diags := writeOnlySecret(ctx, req.Config, path.Root("client_secret_wo"), data.ClientSecret,
+		!data.ClientSecretWoVersion.Equal(state.ClientSecretWoVersion))
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	idpReq.ClientSecret = secret.ValueString()
 
-	idp, err := r.client.IdentityProviders.Update(ctx, data.Id.ValueString(), idpReq)
+	idp, err := r.client.IdentityProviders.Update(withRequestSecrets(ctx, idpReq.ClientSecret), data.Id.ValueString(), idpReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Identity Provider", err)
 		return
@@ -216,7 +266,7 @@ func (r *IdentityProvider) Delete(ctx context.Context, req resource.DeleteReques
 }
 
 func (r *IdentityProvider) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // identityProviderTypes are the types the management server accepts

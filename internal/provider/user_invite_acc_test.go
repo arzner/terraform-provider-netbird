@@ -164,6 +164,9 @@ func Test_UserInvite(t *testing.T) {
 					return nil
 				},
 			},
+			// Import by identity (#209): expires_in is never read back, so the import plans to set it, as the import by ID
+			// leaves it out of the comparison.
+			{ResourceName: address, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 			// A new role replaces the invite; the old one is gone.
 			{
 				Config: config("auditor", "3600"),

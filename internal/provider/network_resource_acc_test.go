@@ -69,6 +69,8 @@ func Test_NetworkResource_Create(t *testing.T) {
 				ImportStateVerify: true,
 				ImportStateIdFunc: testImportIDFrom(rNameFull, "/", "network_id", "id"),
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 			{
 				// enabled ignored, a rename planned while the resource is
 				// enabled, and the resource disabled in NetBird before the

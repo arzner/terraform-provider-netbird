@@ -156,6 +156,67 @@ func Test_ChangedAfterPlan_Group(t *testing.T) {
 	})
 }
 
+// Test_ChangedAfterPlan_GroupAdoptedPeers: a group's peers left out of the
+// configuration are adopted from the server (#43): the plan keeps the state's
+// peers, quietly. A peer added on the server between the plan and the apply
+// stops the apply before it writes, instead of ending in an inconsistent
+// result after the write; the next plan adopts the new peer and applies.
+func Test_ChangedAfterPlan_GroupAdoptedPeers(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_group." + rName
+	var id string
+	config := func(name string) string {
+		return fmt.Sprintf("resource \"netbird_group\" %q {\n  name = %q\n}", rName, name)
+	}
+	onServer := func(name string, peers int) func() error {
+		return func() error {
+			g, err := testClient().Groups.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			if g.Name != name || len(g.Peers) != peers {
+				return fmt.Errorf("on the server: expected %s with %d peers, found %s with %d", name, peers, g.Name, len(g.Peers))
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &id),
+		Steps: []resource.TestStep{
+			{Config: config(rName), Check: testRecordID(address, &id)},
+			{
+				Config: config(rName + "-b"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(func() error {
+						peer := testPeerID(t, "peer1")
+						_, err := testClient().Groups.Update(context.Background(), id, api.GroupRequest{Name: rName, Peers: &[]string{peer}})
+						return err
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Group\s+changed\s+after\s+the\s+plan.*peers`),
+			},
+			{
+				// Nothing was written: the name is the old one, and the peer
+				// added outside is there. Left out, peers keep it.
+				PreConfig: func() {
+					if err := onServer(rName, 1)(); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: config(rName + "-b"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error { return onServer(rName+"-b", 1)() },
+					resource.TestCheckResourceAttr(address, "peers.#", "1"),
+				),
+			},
+		},
+	})
+}
+
 func Test_ChangedAfterPlan_Network(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -892,6 +953,64 @@ func Test_ChangedAfterPlan_PolicyRule(t *testing.T) {
 	})
 }
 
+// Test_ChangedAfterPlan_ObjectAppears: dashboard_features is left out and
+// null on the server; after the plan it becomes {} there, an object whose
+// only member is null. Its presence is compared before its members, so the
+// apply stops before it writes instead of ending in an inconsistent result
+// (#208).
+func Test_ChangedAfterPlan_ObjectAppears(t *testing.T) {
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_account_settings." + rName
+	keys := []string{"dashboard_features", "peer_login_expiration"}
+	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, keys); err != nil {
+			t.Errorf("could not restore the account settings: %v", err)
+		}
+	})
+	if err := restoreAccountSettingsRaw(env.AccountID, map[string]json.RawMessage{}, []string{"dashboard_features"}); err != nil {
+		t.Fatalf("could not clear the dashboard features: %v", err)
+	}
+	config := func(expiration int) string {
+		return fmt.Sprintf("resource \"netbird_account_settings\" %q {\n  peer_login_expiration = %d\n}", rName, expiration)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(86400), Check: resource.TestCheckNoResourceAttr(address, "dashboard_features.%")},
+			{
+				Config: config(90000),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+					afterPlan(func() error {
+						return restoreAccountSettingsRaw(env.AccountID, map[string]json.RawMessage{"dashboard_features": json.RawMessage(`{}`)}, []string{"dashboard_features"})
+					}),
+				}},
+				ExpectError: regexp.MustCompile(`(?s)changed\s+after\s+the\s+plan.*dashboard_features`),
+			},
+			{
+				// Nothing was written.
+				PreConfig: func() {
+					settings, err := snapshotAccountSettingsRaw(env.AccountID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := string(settings["peer_login_expiration"]); got != "86400" {
+						t.Fatalf("the stopped update wrote: peer_login_expiration is %s on the server", got)
+					}
+				},
+				Config: config(90000),
+				Check:  resource.TestCheckResourceAttr(address, "peer_login_expiration", "90000"),
+			},
+		},
+	})
+}
+
 // Test_ChangedAfterPlan_NullBaseline: an account setting the server reports as
 // null is a baseline like any value. peer_expose_groups is left out and has
 // no value; an expose group is added on the server after the plan, and the
@@ -931,6 +1050,24 @@ func Test_ChangedAfterPlan_NullBaseline(t *testing.T) {
 					}),
 				}},
 				ExpectError: regexp.MustCompile(`peer_expose_groups`),
+			},
+			{
+				// Nothing was written: the configured expiration is still the
+				// old one. The next plan adopts the expose group and applies.
+				PreConfig: func() {
+					settings, err := snapshotAccountSettingsRaw(env.AccountID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := string(settings["peer_login_expiration"]); got != "86400" {
+						t.Fatalf("the stopped update wrote: peer_login_expiration is %s on the server", got)
+					}
+				},
+				Config: config(90000),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "peer_login_expiration", "90000"),
+					resource.TestCheckResourceAttr(address, "peer_expose_groups.#", "1"),
+				),
 			},
 		},
 	})

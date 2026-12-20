@@ -9,7 +9,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
@@ -97,7 +96,7 @@ An import takes ` + "`expires_in`" + ` from the token's creation and expiry time
 			"last_used": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Last usage time",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"token": schema.StringAttribute{
 				Computed:            true,
@@ -252,5 +251,5 @@ func (r *ReverseProxyToken) Delete(ctx context.Context, req resource.DeleteReque
 }
 
 func (r *ReverseProxyToken) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }

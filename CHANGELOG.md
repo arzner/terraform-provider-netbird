@@ -16,6 +16,36 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).
+  An `import` block can name the object by its identity instead of an import ID (Terraform and
+  OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID
+  too (`zone_id` of `netbird_dns_record`, `network_id` of `netbird_network_resource` and
+  `netbird_network_router`, `user_id` of `netbird_token`). Import IDs keep working; each
+  resource's documentation shows both forms. Identities go through the check for IDs outside
+  Unicode normal form C like states do.
+- Ephemeral resources `netbird_setup_key` and `netbird_token` (Terraform 1.10+, OpenTofu
+  1.11+) create a setup key or a personal access token for one run, without storing it in the
+  plan or the state: Open creates it, and Close revokes and deletes the setup key or deletes the
+  token. Each plan and each apply creates one (unless an argument is unknown until the apply), so
+  use them for a secret needed only during the run, such as a provisioner that registers a
+  machine or a second provider configuration; the resources of the same names stay for keys and
+  tokens that have to outlive the run. A key or token already gone counts as closed, a failed
+  close warns with its ID and the HTTP status only, a create that may have succeeded without a
+  readable answer is cleaned up, or reported for a lookup by its configured name, and the setup
+  key is reusable with `usage_limit` uses (default 1) (#67).
+- Write-only secrets: `netbird_identity_provider.client_secret_wo` and
+  `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
+  plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
+  when its `*_wo_version` changes, since the provider cannot see a changed value. One of the
+  stored attribute (`client_secret`, `api_key`, now optional) and its write-only variant is
+  required, not both; an empty or blank secret is refused at plan, as NetBird reads an empty
+  client secret as "keep the stored one" and refuses a blank API key only at create. Pass the
+  secret in a variable declared `ephemeral = true` as well as `sensitive = true`: a variable that
+  is only sensitive is stored in a saved plan's variables. To migrate, replace the stored
+  attribute with the write-only one, set the version and remove the stored attribute from
+  `ignore_changes`: the next apply updates in place, sends the secret and removes the old value
+  from the state. A plan that keeps the stored value through `ignore_changes` is refused, as it
+  would send the old value again on the next version bump (#67).
 - Data sources `netbird_setup_keys`, `netbird_posture_checks`, `netbird_nameserver_groups` and
   `netbird_dns_zones`, in the shape of `netbird_policies` and the others (#188): the items have
   the attributes of the singular data source and are sorted by ID, an empty result is not an
@@ -139,6 +169,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
+  `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
+  with a warning for one minor release and removed in the next (#209).
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)
@@ -172,6 +205,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- The check for changes after the plan compares whether a nested object, map or list of objects
+  is there at all before it compares its members. An account's `dashboard_features` left out and
+  set to `{}` on the server after the plan (an object whose only member is null) passed the
+  check, and the apply ended with "Provider produced inconsistent result after apply"; it now
+  stops before writing anything (#43).
+- `netbird_setup_key`: `last_used` and `used_times`, which the server changes on its own, are
+  known after apply in an update plan instead of keeping the state's values. A peer enrolling
+  with the key between the plan and the apply (of a revocation, say) ended the apply with
+  "Provider produced inconsistent result after apply" (#43). `last_used` of `netbird_token` and
+  `netbird_reverse_proxy_token` follows the same rule.
 - `netbird_agent_network_provider`: `extra_values = {}` no longer ends the apply with "Provider
   produced inconsistent result after apply" (#206). NetBird stores an empty map as no map; the
   provider now keeps a planned or stored `{}` as `{}`, as it already does for a rule's
@@ -378,6 +421,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Security
 
+- A NetBird error message that repeats a secret the request sent is replaced by a fixed text
+  naming the HTTP status: the identity provider client secret, the Agent Network API key (stored
+  or write-only), and a reverse proxy service's password, pin, header auth values and custom
+  header values, from four characters on. Before, a server echoing the submitted value in a 400
+  put it into the diagnostic (#67).
 - Resources and data sources no longer quote an error's text in their diagnostics unless the
   provider controls it: the API client's errors, NetBird's error answers, and the provider's own
   messages. An answer the client library cannot decode, such as a timestamp of an unexpected form,

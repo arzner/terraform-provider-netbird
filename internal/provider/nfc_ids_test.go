@@ -313,6 +313,18 @@ type fakeServer struct {
 	tfprotov6.ProviderServer
 	schemaFails int // GetProviderSchema fails this many times first
 	result      *tfprotov6.DynamicValue
+	identity    *tfprotov6.ResourceIdentityData // returned with a resource result
+	closed      [][]byte                        // the private data of each CloseEphemeralResource
+}
+
+func fakeIdentitySchema() *tfprotov6.ResourceIdentitySchema {
+	return &tfprotov6.ResourceIdentitySchema{IdentityAttributes: []*tfprotov6.ResourceIdentitySchemaAttribute{
+		{Name: "id", Type: tftypes.String, RequiredForImport: true},
+	}}
+}
+
+func (f *fakeServer) GetResourceIdentitySchemas(context.Context, *tfprotov6.GetResourceIdentitySchemasRequest) (*tfprotov6.GetResourceIdentitySchemasResponse, error) {
+	return &tfprotov6.GetResourceIdentitySchemasResponse{IdentitySchemas: map[string]*tfprotov6.ResourceIdentitySchema{"test_type": fakeIdentitySchema()}}, nil
 }
 
 func fakeSchema() *tfprotov6.Schema {
@@ -335,15 +347,15 @@ func (f *fakeServer) GetProviderSchema(context.Context, *tfprotov6.GetProviderSc
 }
 
 func (f *fakeServer) ApplyResourceChange(context.Context, *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result}, nil
+	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result, NewIdentity: f.identity}, nil
 }
 
 func (f *fakeServer) ReadResource(context.Context, *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
-	return &tfprotov6.ReadResourceResponse{NewState: f.result}, nil
+	return &tfprotov6.ReadResourceResponse{NewState: f.result, NewIdentity: f.identity}, nil
 }
 
 func (f *fakeServer) ImportResourceState(context.Context, *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
-	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result}}}, nil
+	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result, Identity: f.identity}}}, nil
 }
 
 func (f *fakeServer) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
@@ -351,7 +363,12 @@ func (f *fakeServer) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRe
 }
 
 func (f *fakeServer) OpenEphemeralResource(context.Context, *tfprotov6.OpenEphemeralResourceRequest) (*tfprotov6.OpenEphemeralResourceResponse, error) {
-	return &tfprotov6.OpenEphemeralResourceResponse{Result: f.result}, nil
+	return &tfprotov6.OpenEphemeralResourceResponse{Result: f.result, Private: []byte(`{"created":"k1"}`)}, nil
+}
+
+func (f *fakeServer) CloseEphemeralResource(_ context.Context, req *tfprotov6.CloseEphemeralResourceRequest) (*tfprotov6.CloseEphemeralResourceResponse, error) {
+	f.closed = append(f.closed, req.Private)
+	return &tfprotov6.CloseEphemeralResourceResponse{}, nil
 }
 
 // Test_nfcIDServer_refusedResults: a result refused never reaches Terraform.
@@ -397,7 +414,8 @@ func Test_nfcIDServer_refusedResults(t *testing.T) {
 		_ = m["id"].As(&id)
 		return id
 	}
-	server := &nfcIDServer{ProviderServer: &fakeServer{result: state(decomposed)}}
+	fake := &fakeServer{result: state(decomposed)}
+	server := &nfcIDServer{ProviderServer: fake}
 
 	create, _ := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type", PriorState: &null, PlannedState: state("x")})
 	refused(t, create.Diagnostics, true)
@@ -426,8 +444,13 @@ func Test_nfcIDServer_refusedResults(t *testing.T) {
 	}
 	ephemeral, _ := server.OpenEphemeralResource(ctx, &tfprotov6.OpenEphemeralResourceRequest{TypeName: "test_type"})
 	refused(t, ephemeral.Diagnostics, false)
-	if ephemeral.Result != nil {
-		t.Error("ephemeral resource: expected no result")
+	if ephemeral.Result != nil || ephemeral.Private != nil {
+		t.Error("ephemeral resource: expected no result and no private data")
+	}
+	// Terraform calls Close only after a successful Open: the refused Open
+	// closes what it opened, such as a credential it created.
+	if len(fake.closed) != 1 || string(fake.closed[0]) != `{"created":"k1"}` {
+		t.Errorf("ephemeral resource: expected one close with the private data, found %q", fake.closed)
 	}
 }
 

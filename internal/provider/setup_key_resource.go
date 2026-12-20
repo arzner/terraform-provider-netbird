@@ -69,7 +69,7 @@ func (r *SetupKey) Metadata(ctx context.Context, req resource.MetadataRequest, r
 func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description:         "Create and Manage Setup Keys",
-		MarkdownDescription: "Create and Manage Setup Keys, see [NetBird Docs](https://docs.netbird.io/how-to/register-machines-using-setup-keys) for more information.",
+		MarkdownDescription: "Create and Manage Setup Keys, see [NetBird Docs](https://docs.netbird.io/how-to/register-machines-using-setup-keys) for more information.\n\nThe plaintext `key` is stored in the state. For a key needed only during one run, such as one a provisioner registers a machine with, the `netbird_setup_key` ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -101,7 +101,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			"last_used": schema.StringAttribute{
 				MarkdownDescription: "Last usage time",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"key": schema.StringAttribute{
 				MarkdownDescription: "Plaintext setup key",
@@ -129,7 +129,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			"used_times": schema.Int32Attribute{
 				MarkdownDescription: "Number of times Setup Key was used",
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Int32{int32planmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"state": schema.StringAttribute{
 				MarkdownDescription: "Setup key state (valid or expired)",
@@ -490,5 +490,5 @@ func (r *SetupKey) Delete(ctx context.Context, req resource.DeleteRequest, resp 
 }
 
 func (r *SetupKey) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }

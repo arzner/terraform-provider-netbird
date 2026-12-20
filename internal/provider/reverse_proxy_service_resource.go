@@ -1671,7 +1671,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		resp.Diagnostics.Append(d...)
 		return
 	}
-	svc, err := r.client.ReverseProxyServices.Create(ctx, serviceReq)
+	svc, err := r.client.ReverseProxyServices.Create(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
 		return
@@ -1907,7 +1907,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	svc, err := r.client.ReverseProxyServices.Update(ctx, data.Id.ValueString(), serviceReq)
+	svc, err := r.client.ReverseProxyServices.Update(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), data.Id.ValueString(), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
 		return
@@ -3599,4 +3599,34 @@ func serviceMetaAPIToTerraform(meta api.ServiceMeta) (types.Object, diag.Diagnos
 	return types.ObjectValue(serviceMetaAttrTypes, map[string]attr.Value{
 		"created_at": types.StringValue(meta.CreatedAt.UTC().Format(time.RFC3339Nano)),
 	})
+}
+
+// reverseProxyRequestSecrets are the user-supplied secrets a service request
+// carries: the password, the pin, the header auth values and the targets'
+// custom header values (see withRequestSecrets).
+func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
+	var out []string
+	if a := req.Auth; a != nil {
+		if a.PasswordAuth != nil {
+			out = append(out, a.PasswordAuth.Password)
+		}
+		if a.PinAuth != nil {
+			out = append(out, a.PinAuth.Pin)
+		}
+		if a.HeaderAuths != nil {
+			for _, h := range *a.HeaderAuths {
+				out = append(out, h.Value)
+			}
+		}
+	}
+	if req.Targets != nil {
+		for _, t := range *req.Targets {
+			if t.Options != nil && t.Options.CustomHeaders != nil {
+				for _, v := range *t.Options.CustomHeaders {
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
 }

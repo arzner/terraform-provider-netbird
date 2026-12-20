@@ -7,12 +7,10 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32planmodifier"
@@ -60,7 +58,9 @@ func (r *Token) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 		Description: "Create and Manage Personal Access Tokens",
 		MarkdownDescription: `Create and Manage Personal Access Tokens, see [NetBird Docs](https://docs.netbird.io/how-to/access-netbird-public-api#creating-an-access-token) for more information.
 
-Personal Access Tokens can only be created for current user if the current user is a Service User.`,
+A user whose role may create tokens can create one for itself, a regular user included. A token for another user needs an admin or owner, and that user must be a service user of the same account.
+
+The plaintext ` + "`token`" + ` is stored in the state. For a token needed only during one run, such as one for a second provider configuration, the ` + "`netbird_token`" + ` ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.`,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -104,7 +104,7 @@ Personal Access Tokens can only be created for current user if the current user 
 			"last_used": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Last usage time",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				// The server changes it on its own: unknown in an update plan (#208).
 			},
 			"token": schema.StringAttribute{
 				Computed:            true,
@@ -270,11 +270,5 @@ func (r *Token) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 }
 
 func (r *Token) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	splitID := strings.Split(req.ID, "/")
-	if len(splitID) != 2 {
-		resp.Diagnostics.AddError("Error importing Token", "Invalid import ID, must be in format `userID/tokenID`")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), splitID[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), splitID[1])...)
+	importComposite(ctx, req, resp, "user_id", "userID/tokenID")
 }
