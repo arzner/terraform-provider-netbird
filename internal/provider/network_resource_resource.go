@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -345,13 +344,7 @@ func duplicateGroupIDs(groups []api.GroupMinimum) []string {
 }
 
 func (r *NetworkResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	splitID := strings.Split(req.ID, "/")
-	if len(splitID) != 2 {
-		resp.Diagnostics.AddError("Error importing NetworkResource", "Invalid import ID, must be in format `networkID/networkResourceID`")
-		return
-	}
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("network_id"), splitID[0])...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), splitID[1])...)
+	importComposite(ctx, req, resp, "network_id", "networkID/networkResourceID")
 }
 
 // resourceGroupIDs returns the IDs of a resource's groups, each once: a group

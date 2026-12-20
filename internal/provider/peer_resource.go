@@ -474,7 +474,7 @@ func (r *Peer) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 }
 
 func (r *Peer) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	importPassthrough(ctx, req, resp)
 }
 
 // peerChangedSincePlan lists the attributes the plan shows unchanged whose
