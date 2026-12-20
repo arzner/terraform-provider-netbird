@@ -13,6 +13,15 @@ it is based on.
 - Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
   against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
   the provider is unchanged.
+- `netbird_reverse_proxy_service`: the `targets` docs name a known limitation. A target that is
+  a whole object not known yet, such as `targets = [var.target]` during `terraform validate`,
+  fails validation with "Missing Configuration for Required Attribute" for `target_id`,
+  `target_type`, `port` and `protocol`. terraform-plugin-framework v1.19.0 validates the
+  attributes of an unknown list element as if they were null
+  ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
+  setting the target attribute by attribute works. Passing a list as a whole
+  (`targets = var.targets`) only helps while the list itself is unknown, not when it holds a
+  target that is an unknown object (#143).
 
 ### Fixed
 
