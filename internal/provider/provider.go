@@ -454,6 +454,7 @@ func (p *NetBirdProvider) Resources(ctx context.Context) []func() resource.Resou
 		NewReverseProxyService,
 		NewToken,
 		NewUser,
+		NewUserInvite,
 		NewAgentNetworkProvider,
 		NewAgentNetworkPolicy,
 		NewAgentNetworkGuardrail,

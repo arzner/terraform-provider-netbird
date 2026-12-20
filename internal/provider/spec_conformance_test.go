@@ -235,6 +235,7 @@ var specResources = []specResource{
 	{"netbird_setup_key", NewSetupKey, []specSchema{{schema: "CreateSetupKeyRequest"}, {schema: "SetupKeyRequest"}}},
 	{"netbird_token", NewToken, []specSchema{{schema: "PersonalAccessTokenRequest"}}},
 	{"netbird_user", NewUser, []specSchema{{schema: "UserCreateRequest"}, {schema: "UserRequest"}}},
+	{"netbird_user_invite", NewUserInvite, []specSchema{{schema: "UserInviteCreateRequest"}, {schema: "UserInviteRegenerateRequest"}}},
 }
 
 type attrInfo struct {
