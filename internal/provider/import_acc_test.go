@@ -325,6 +325,16 @@ resource "netbird_agent_network_guardrail" "%[1]s" {
 }`, n),
 		},
 		{
+			name:    "agent_network_budget_rule that does not exist",
+			address: "netbird_agent_network_budget_rule." + n,
+			id:      "nosuchbudgetrule",
+			want:    gone,
+			config: fmt.Sprintf(`
+resource "netbird_agent_network_budget_rule" "%[1]s" {
+  name = "%[1]s"
+}`, n),
+		},
+		{
 			name:    "agent_network_policy that does not exist",
 			address: "netbird_agent_network_policy." + n,
 			id:      "nosuchagentpolicy",

@@ -564,6 +564,31 @@ func Test_Drift_AgentNetworkGuardrail(t *testing.T) {
 	)
 }
 
+func Test_Drift_AgentNetworkBudgetRule(t *testing.T) {
+	testE2E(t)
+	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_agent_network_budget_rule." + rName
+	driftCase(t, address, testAgentNetworkBudgetRuleResource(rName),
+		func(id string) error {
+			// The update replaces the whole rule, so the targets and limits are
+			// carried through from the rule as it stands.
+			r, err := testAgentNetworkClient().GetBudgetRule(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			off := false
+			_, err = testAgentNetworkClient().UpdateBudgetRule(context.Background(), id,
+				api.AgentNetworkBudgetRuleRequest{
+					Name: rName + "-changed-elsewhere", Enabled: &off,
+					TargetGroups: &r.TargetGroups, TargetUsers: &r.TargetUsers, Limits: r.Limits,
+				})
+			return err
+		},
+		resource.TestCheckResourceAttr(address, "name", rName),
+		resource.TestCheckResourceAttr(address, "enabled", "true"),
+	)
+}
+
 func Test_Drift_AgentNetworkPolicy(t *testing.T) {
 	testE2E(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
