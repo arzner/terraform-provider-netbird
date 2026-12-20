@@ -365,6 +365,8 @@ func pqMlkemPlan(mode types.String) AccountSettingsModel {
 		NetworkTrafficLogsGroups: types.ListNull(types.StringType),
 		PeerExposeGroups:         types.ListNull(types.StringType),
 		JwtAllowGroups:           types.ListNull(types.StringType),
+		Ipv6EnabledGroups:        types.ListNull(types.StringType),
+		DashboardFeatures:        types.ObjectNull(dashboardFeaturesTypes),
 	}
 }
 
@@ -473,7 +475,12 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 			}
 			srv, put := settingsServer(t, accounts)
 			plan, config := pqMlkemPlan(tc.planned), pqMlkemPlan(tc.configured)
-			base := &settingsBaseline{prior: pqMlkemPlan(tc.prior), planned: plan, config: config}
+			// The plan was made from the stub's account (86400) and changes
+			// peer_login_expiration to 3600, so the update has a change to
+			// send whatever the mode does.
+			prior := pqMlkemPlan(tc.prior)
+			prior.PeerLoginExpiration = types.Int32Value(86400)
+			base := &settingsBaseline{prior: prior, planned: plan, config: config}
 			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", nullUnconfigured(plan, config), base)
 			if tc.stops || tc.wantErr != "" {
 				var changed *settingsChangedError

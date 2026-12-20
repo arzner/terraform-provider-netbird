@@ -12,7 +12,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -180,32 +181,39 @@ func (e *settingsChangedError) Error() string {
 	return "changed on the server after the plan was made: " + strings.Join(e.names, ", ")
 }
 
-// settingsChangedSincePlan names the guarded settings that the plan shows
-// unchanged and that changed on the server after the plan was made. Writing
-// the planned value would revert a change the plan never showed, such as a
-// mode someone raised to strict; keeping the server's would end the apply with
-// a result that contradicts the plan, after the other settings were written.
-// A setting the plan changes to its configured value is written as the plan
-// shows, whatever the server holds. A setting the prior state does not hold (a
-// state from before the attribute existed, a server that did not report it)
-// has no baseline and is not checked.
-//
-// Only pq_mlkem_mode is guarded so far; #74 adds the other settings.
-func settingsChangedSincePlan(base settingsBaseline, live api.AccountSettings) []string {
-	var names []string
-	for _, f := range []struct {
-		name                         string
-		prior, planned, config, live attr.Value
-	}{
-		{"pq_mlkem_mode", base.prior.PqMlkemMode, base.planned.PqMlkemMode, base.config.PqMlkemMode, pqMlkemModeValue(live.PqMlkemMode)},
-	} {
-		changedByPlan := !f.planned.Equal(f.prior) && f.planned.Equal(f.config)
-		if changedByPlan || f.prior.IsNull() || f.prior.IsUnknown() || f.live.Equal(f.prior) || f.live.Equal(f.planned) {
-			continue
-		}
-		names = append(names, f.name)
+// settingsChangedSincePlan names the settings that the plan shows unchanged
+// and that changed on the server after the plan was made (changedAfterPlan,
+// on the account as Read maps it from the prior state). Writing the planned
+// value would revert a change the plan never showed, such as a mode someone
+// raised to strict; keeping the server's would end the apply with a result
+// that contradicts the plan, after the other settings were written. A setting
+// the plan changes to its configured value is written as the plan shows,
+// whatever the server holds. A setting the prior state does not hold (a state
+// from before the attribute existed, a server that did not report it) has no
+// baseline and is not checked.
+func settingsChangedSincePlan(ctx context.Context, base settingsBaseline, live *api.Account) ([]string, error) {
+	var sch resource.SchemaResponse
+	(&AccountSettings{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	liveModel := base.prior
+	diags := accountAPIToTerraform(ctx, live, &liveModel)
+	prior := tfsdk.State{Schema: sch.Schema}
+	plan := tfsdk.Plan{Schema: sch.Schema}
+	config := tfsdk.Config{Schema: sch.Schema}
+	liveState := tfsdk.State{Schema: sch.Schema}
+	configPlan := tfsdk.Plan{Schema: sch.Schema}
+	diags.Append(prior.Set(ctx, base.prior)...)
+	diags.Append(plan.Set(ctx, base.planned)...)
+	diags.Append(configPlan.Set(ctx, base.config)...)
+	diags.Append(liveState.Set(ctx, liveModel)...)
+	config.Raw = configPlan.Raw
+	if diags.HasError() {
+		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}
-	return names
+	stale, diags := changedAfterPlan(ctx, prior, plan, config, liveState, changedAfterPlanOptions{skipNullPrior: true})
+	if diags.HasError() {
+		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
+	}
+	return staleNames(stale), nil
 }
 
 // updateAccountSettings applies the plan to the account's settings and returns
@@ -222,7 +230,11 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 		return nil, err
 	}
 	if base != nil {
-		if names := settingsChangedSincePlan(*base, current.account.Settings); len(names) > 0 {
+		names, err := settingsChangedSincePlan(ctx, *base, &current.account)
+		if err != nil {
+			return nil, err
+		}
+		if len(names) > 0 {
 			return nil, &settingsChangedError{names: names}
 		}
 	}

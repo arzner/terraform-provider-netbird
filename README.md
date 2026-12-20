@@ -150,18 +150,31 @@ existing configurations is released as a new minor version (0.x) or, from
 
 ### Changes made outside Terraform
 
-Manage an object either with Terraform or by hand, not both. When a setting
-that the plan shows unchanged changed after the plan was made, an in-place
-update stops before it writes anything and asks for a new plan, instead of
-reverting the change without having shown it (`netbird_peer`, `private` and
-`access_groups` of `netbird_reverse_proxy_service`, and `pq_mlkem_mode` of
-`netbird_account_settings`, so far; the rest follows in #74). A setting the plan changes gets the planned value,
-as the plan shows. This protects in-place updates only: a saved plan that
-destroys or adopts an object acts on it as it is then. The NetBird API has no
-conditional updates, so a change made while an apply is writing is not
-detected either, and an update the server refuses halfway (it moves a peer's
-address before it checks a new name, for example) is recorded as the server
-left it.
+Manage an object either with Terraform or by hand, not both. An in-place
+update reads the object before it writes, and when a setting that the plan
+keeps (shows unchanged, or plans from the state because the configuration
+leaves it out) changed on the server after the plan was made, it stops with
+"... changed after the plan" before it writes anything and asks for a new
+plan, instead of reverting the change without having shown it or ending with
+a result that contradicts the plan. A setting the plan changes gets the
+planned value, as the plan shows. This applies to the updates of
+`netbird_account_settings`, the `netbird_agent_network_*` resources,
+`netbird_dns_record`, `netbird_dns_settings`, `netbird_dns_zone`,
+`netbird_group`, `netbird_identity_provider`, `netbird_nameserver_group`,
+`netbird_network`, `netbird_network_resource`, `netbird_network_router`,
+`netbird_peer`, `netbird_policy`, `netbird_posture_check`, `netbird_route`,
+`netbird_scim`, `netbird_setup_key` and `netbird_user`, and to `private` and
+`access_groups` of `netbird_reverse_proxy_service`. `netbird_token`,
+`netbird_reverse_proxy_domain` and `netbird_user_invite` have nothing to
+overwrite: they are replaced, not updated (an invite's `expires_in` only
+regenerates it).
+
+This protects in-place updates only: a saved plan that destroys or adopts an
+object acts on it as it is then. The NetBird API has no conditional updates
+(no ETag or version), so a change made while an apply is writing, after the
+update's read, is not detected, and an update the server refuses halfway (it
+moves a peer's address before it checks a new name, for example) is recorded
+as the server left it.
 
 ### Verifying a release
 

@@ -405,10 +405,7 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	retarget := !prior.Id.Equal(data.Id)
 	if !retarget {
 		if changed := peerChangedSincePlan(prior, data, live); len(changed) > 0 {
-			resp.Diagnostics.AddError("Peer changed after the plan",
-				"The peer changed after this plan was made, outside Terraform or on the server as a result of another "+
-					"change in this apply, so applying the plan would overwrite that change or record values it did not plan:\n\n"+
-					strings.Join(changed, "\n")+"\n\nNothing was changed. Run plan again.")
+			resp.Diagnostics.AddError(changedAfterPlanSummary("peer"), changedAfterPlanText("peer", changed))
 			return
 		}
 	} else if kept := peerRetargetKeepsPrior(data, config, live); len(kept) > 0 {
@@ -490,23 +487,23 @@ func (r *Peer) ImportState(ctx context.Context, req resource.ImportStateRequest,
 // against a stale plan.
 func peerChangedSincePlan(prior, plan PeerModel, live *api.Peer) []string {
 	var changed []string
-	str := func(name string, prior, plan, live types.String) {
-		if plan.Equal(prior) && !live.Equal(prior) {
-			changed = append(changed, fmt.Sprintf("- %s: %s when planned, now %s", name, prior, live))
+	ctx := context.Background()
+	check := func(name string, prior, plan, live attr.Value, opts changedAfterPlanOptions) {
+		// The configured value is the planned one: the plan of a peer
+		// keeps no value through ignore_changes that differs from it.
+		if isStale(ctx, prior, plan, plan, live, opts) {
+			changed = append(changed, changedAfterPlanLine(staleAttribute{name: name, prior: prior, now: live, show: true}))
 		}
 	}
-	boolean := func(name string, prior, plan types.Bool, live bool) {
-		if plan.Equal(prior) && !prior.IsNull() && prior.ValueBool() != live {
-			changed = append(changed, fmt.Sprintf("- %s: %t when planned, now %t", name, prior.ValueBool(), live))
-		}
-	}
-	str("name", prior.Name, plan.Name, types.StringValue(live.Name))
-	str("ip", prior.Ip, plan.Ip, types.StringValue(live.Ip))
-	str("ipv6", prior.Ipv6, plan.Ipv6, types.StringPointerValue(live.Ipv6))
-	boolean("ssh_enabled", prior.SshEnabled, plan.SshEnabled, live.SshEnabled)
-	boolean("login_expiration_enabled", prior.LoginExpirationEnabled, plan.LoginExpirationEnabled, live.LoginExpirationEnabled)
-	boolean("inactivity_expiration_enabled", prior.InactivityExpirationEnabled, plan.InactivityExpirationEnabled, live.InactivityExpirationEnabled)
-	boolean("approval_required", prior.ApprovalRequired, plan.ApprovalRequired, live.ApprovalRequired)
+	// A boolean the prior state does not hold has no baseline.
+	boolean := changedAfterPlanOptions{skipNullPrior: true}
+	check("name", prior.Name, plan.Name, types.StringValue(live.Name), changedAfterPlanOptions{})
+	check("ip", prior.Ip, plan.Ip, types.StringValue(live.Ip), changedAfterPlanOptions{})
+	check("ipv6", prior.Ipv6, plan.Ipv6, types.StringPointerValue(live.Ipv6), changedAfterPlanOptions{})
+	check("ssh_enabled", prior.SshEnabled, plan.SshEnabled, types.BoolValue(live.SshEnabled), boolean)
+	check("login_expiration_enabled", prior.LoginExpirationEnabled, plan.LoginExpirationEnabled, types.BoolValue(live.LoginExpirationEnabled), boolean)
+	check("inactivity_expiration_enabled", prior.InactivityExpirationEnabled, plan.InactivityExpirationEnabled, types.BoolValue(live.InactivityExpirationEnabled), boolean)
+	check("approval_required", prior.ApprovalRequired, plan.ApprovalRequired, types.BoolValue(live.ApprovalRequired), boolean)
 	return changed
 }
 

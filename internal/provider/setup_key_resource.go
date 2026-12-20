@@ -383,6 +383,16 @@ func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp 
 		return
 	}
 
+	if guardFromRead(ctx, "setup key", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *SetupKeyModel) (diag.Diagnostics, error) {
+		key, err := r.client.SetupKeys.Get(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return setupKeyAPIToTerraform(ctx, key, live), nil
+	}) {
+		return
+	}
+
 	setupKey, err := r.client.SetupKeys.Update(ctx, data.Id.ValueString(), api.SetupKeyRequest{
 		AutoGroups: stringListDefault(ctx, data.AutoGroups, []string{}),
 		Revoked:    data.Revoked.ValueBool(),

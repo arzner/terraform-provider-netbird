@@ -1086,6 +1086,13 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 			addAPIError(&resp.Diagnostics, "Error reading Policy", getErr)
 			return
 		}
+		// The rules are checked by checkStoredRuleValues, which knows which
+		// of their values an update sends as the server has them.
+		liveModel := prior
+		resp.Diagnostics.Append(policyAPIToTerraform(ctx, live, &liveModel)...)
+		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "policy", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{skip: []string{"rule"}}) {
+			return
+		}
 		resp.Diagnostics.Append(checkStoredRuleValues(ctx, data, prior, live)...)
 		if resp.Diagnostics.HasError() {
 			return

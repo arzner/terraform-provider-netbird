@@ -372,6 +372,16 @@ func (r *AgentNetworkSettings) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if guardFromRead(ctx, "Agent Network settings", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkSettingsModel) (diag.Diagnostics, error) {
+		s, err := r.client.GetSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		agentNetworkSettingsAPIToTerraform(s, live)
+		return nil, nil
+	}) {
+		return
+	}
 	r.applySettings(ctx, &data, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return

@@ -218,6 +218,16 @@ func (r *DNSZone) Update(ctx context.Context, req resource.UpdateRequest, resp *
 		return
 	}
 
+	if guardFromRead(ctx, "DNS zone", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSZoneModel) (diag.Diagnostics, error) {
+		zone, err := r.client.DNSZones.GetZone(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		return dnsZoneAPIToTerraform(ctx, zone, live), nil
+	}) {
+		return
+	}
+
 	enabled := data.Enabled.ValueBool()
 	zoneReq := api.PutApiDnsZonesZoneIdJSONRequestBody{
 		Name:               data.Name.ValueString(),

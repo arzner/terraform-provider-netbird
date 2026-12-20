@@ -122,6 +122,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- An in-place update no longer overwrites a change made on the server after the plan, or ends
+  with "Provider produced inconsistent result after apply" after writing: it reads the object
+  first and stops, writing nothing, when a setting the plan keeps (shows unchanged, or plans from
+  the state because the configuration leaves it out) changed since the plan ("... changed after
+  the plan"; run plan again). A setting the plan changes is written as planned. This covers
+  `netbird_account_settings` (all settings, not only `pq_mlkem_mode`), the
+  `netbird_agent_network_*` resources, `netbird_dns_record`, `netbird_dns_settings`,
+  `netbird_dns_zone`, `netbird_group`, `netbird_identity_provider`, `netbird_nameserver_group`,
+  `netbird_network`, `netbird_network_router`, `netbird_policy` (its top-level settings; its rules
+  had a check of their own), `netbird_posture_check`, `netbird_route`, `netbird_scim` and
+  `netbird_setup_key`, next to the existing checks of `netbird_peer`, `netbird_user` and
+  `netbird_network_resource`; such an update makes one more read. The NetBird API has no
+  conditional updates, so a change made while an apply is writing is still not detected (#74).
 - A list, set or map attribute with a null element, such as `auto_groups = ["g1", null]` or
   `extra_values = { review = null }`, is refused while planning in every resource (account
   settings, Agent Network guardrail, policy and provider, DNS settings, group, nameserver group,

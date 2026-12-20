@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -173,6 +174,17 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		r.Create(ctx, resource.CreateRequest{Config: req.Config, Plan: req.Plan, ProviderMeta: req.ProviderMeta}, (*resource.CreateResponse)(resp))
+		return
+	}
+
+	if guardFromRead(ctx, "identity provider", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *IdentityProviderModel) (diag.Diagnostics, error) {
+		idp, err := r.client.IdentityProviders.Get(ctx, live.Id.ValueString())
+		if err != nil {
+			return nil, err
+		}
+		identityProviderAPIToTerraform(idp, live)
+		return nil, nil
+	}) {
 		return
 	}
 

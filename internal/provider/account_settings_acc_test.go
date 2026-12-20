@@ -749,6 +749,36 @@ data "netbird_account_settings" "test" {
 				ConfigPlanChecks: changedOutside("off"),
 				Check:            checkMode("permissive", expiration),
 			},
+			// Any other setting the plan keeps is guarded the same way: the
+			// configuration leaves auto_update_always out, and it changes on
+			// the server between plan and apply. The apply stops, and
+			// peer_login_expiration stays as it was.
+			{
+				Config: config("pq_mlkem_mode = \"permissive\"\n  " + withBefore),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull),
+					afterPlan(func() error {
+						current, err := testAccountSettings(env.AccountID)
+						if err != nil {
+							return err
+						}
+						flip := current.AutoUpdateAlways == nil || !*current.AutoUpdateAlways
+						if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{AutoUpdateAlways: &flip}); err != nil {
+							return err
+						}
+						after, err := testAccountSettings(env.AccountID)
+						if err != nil {
+							return err
+						}
+						if after.AutoUpdateAlways == nil || *after.AutoUpdateAlways != flip {
+							return fmt.Errorf("auto_update_always did not change on the server: %v", after.AutoUpdateAlways)
+						}
+						return nil
+					}),
+				}},
+				ExpectError: changedAfterPlan,
+			},
+			{Config: config("pq_mlkem_mode = \"permissive\"\n  " + withExpiration), ConfigPlanChecks: emptyPlan, Check: checkMode("permissive", expiration)},
 		},
 	})
 }
