@@ -3,6 +3,7 @@
 package provider
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -73,13 +74,13 @@ func Test_specCheck_shapes(t *testing.T) {
 			name:    "named members beside an array in a nested allOf",
 			fixture: property("{allOf: [{$ref: '#/components/schemas/Items'}, {properties: {hidden: {type: string}}}]}", "\n  Items:\n    items: {$ref: '#/components/schemas/Body'}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow named members beside an array's items",
+			want:    "Request.x: cannot follow a shape from more than one source",
 		},
 		{
 			name:    "named members beside an array, written directly",
 			fixture: property("{$ref: '#/components/schemas/Hidden', items: {$ref: '#/components/schemas/Body'}}", "\n  Hidden:\n    type: object\n    properties:\n      hidden: {type: string}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow named members beside an array's items",
+			want:    "Request.x: cannot follow a shape from more than one source",
 		},
 		// #149, item 2, and the projection of finding 2.
 		{
@@ -192,31 +193,31 @@ func Test_specCheck_shapes(t *testing.T) {
 			fixture: twice("{type: array, items: {$ref: '#/components/schemas/Body'}}",
 				"{type: object, additionalProperties: {$ref: '#/components/schemas/Body'}}", body),
 			attrs: attrs(map[string]rschema.Attribute{"x": rschema.MapNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{Attributes: named}}}),
-			want:  "Request.x: cannot follow a property declared as an array and again as a map",
+			want:  "Request.x: cannot follow a property declared twice with different shapes",
 		},
 		{
 			name:    "a property declared as an array and again as an open object",
 			fixture: twice("{type: array, items: {$ref: '#/components/schemas/Body'}}", "{type: object, additionalProperties: True}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow a property declared as an array and again as a map",
+			want:    "Request.x: cannot follow a property declared twice with different shapes",
 		},
 		{
 			name:    "a property declared as an open object and again as an array",
 			fixture: twice("{type: object, additionalProperties: True}", "{type: array, items: {$ref: '#/components/schemas/Body'}}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow a property declared as an array and again as a map",
+			want:    "Request.x: cannot follow a property declared twice with different shapes",
 		},
 		{
 			name:    "items and an open object in two allOf parts",
 			fixture: property("{allOf: [{items: {$ref: '#/components/schemas/Body'}}, {additionalProperties: True}]}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow members under any name (additionalProperties) beside named members or items",
+			want:    "Request.x: cannot follow a shape from more than one source",
 		},
 		{
 			name:    "an open object and items in two allOf parts",
 			fixture: property("{allOf: [{additionalProperties: True}, {items: {$ref: '#/components/schemas/Body'}}]}", body),
 			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
-			want:    "Request.x: cannot follow members under any name (additionalProperties) beside named members or items",
+			want:    "Request.x: cannot follow a shape from more than one source",
 		},
 		// Finding 4: a declaration that only annotates takes nothing away.
 		{
@@ -234,14 +235,14 @@ func Test_specCheck_shapes(t *testing.T) {
 		// #149, item 4, and finding 3: what the flattening path checks.
 		{
 			// Other.hidden is checked nowhere: only Child is flattened.
-			name:    "a flattened property that is also an array",
-			fixture: property("{type: array, $ref: '#/components/schemas/Child', items: {$ref: '#/components/schemas/Other'}}", "\n  Child:\n    type: object\n  Other:\n    type: object\n    properties:\n      hidden: {type: string}"),
-			flatten: map[string]string{"x": "Child"},
+			name:    "a flattened property that is an array",
+			fixture: property("{$ref: '#/components/schemas/Children'}", "\n  Children:\n    type: array\n    items: {$ref: '#/components/schemas/Other'}\n  Other:\n    type: object\n    properties:\n      hidden: {type: string}"),
+			flatten: map[string]string{"x": "Children"},
 			want:    "cannot follow Request.x: an array of (an object) on the flattening path",
 		},
 		{
-			name:    "a flattened empty object beside members under any name",
-			fixture: property("{$ref: '#/components/schemas/Child', additionalProperties: true}", "\n  Child:\n    type: object"),
+			name:    "a flattened object with members under any name",
+			fixture: property("{$ref: '#/components/schemas/Child'}", "\n  Child:\n    type: object\n    additionalProperties: true"),
 			flatten: map[string]string{"x": "Child"},
 			want:    "cannot follow Request.x: an object with members under any name on the flattening path",
 		},
@@ -258,6 +259,58 @@ func Test_specCheck_shapes(t *testing.T) {
 			fixture: property("{$ref: '#/components/schemas/Check'}", process),
 			attrs:   blocks(map[string]rschema.Block{"x": rschema.ListNestedBlock{NestedObject: rschema.NestedBlockObject{Attributes: map[string]rschema.Attribute{"path": str}}}}),
 			nested:  []string{"Check.processes"},
+		},
+		// Second review: a node's shape comes from one source.
+		{
+			name: "items declared twice, as values and as open objects",
+			fixture: twice("{type: array, items: {type: string}}",
+				"{type: array, items: {type: object, additionalProperties: true}}"),
+			// What the last declaration says: merged, the first one was lost.
+			attrs: attrs(map[string]rschema.Attribute{"x": rschema.ListAttribute{Optional: true, ElementType: types.MapType{ElemType: types.StringType}}}),
+			want:  "Request.x: cannot follow",
+		},
+		{
+			name: "named members declared again as an open object",
+			fixture: twice("{type: object, properties: {name: {type: string}}}",
+				"{type: object, additionalProperties: true}"),
+			attrs: attrs(map[string]rschema.Attribute{"x": rschema.SingleNestedAttribute{Optional: true, Attributes: named}}),
+			want:  "Request.x: cannot follow",
+		},
+		{
+			name:    "items beside a reference to a single value",
+			fixture: property("{$ref: '#/components/schemas/Text', items: {$ref: '#/components/schemas/Body'}}", text, body),
+			attrs:   blocks(map[string]rschema.Block{"x": listBlock}),
+			want:    "Request.x: cannot follow",
+		},
+		{
+			name:    "a request schema that names another beside members under any name",
+			fixture: "\nschemas:\n  Request:\n    $ref: '#/components/schemas/Body'\n    additionalProperties: true" + body,
+			attrs:   attrs(map[string]rschema.Attribute{"name": str}),
+			want:    "cannot follow",
+		},
+		{
+			name:    "values written as an empty schema against a map of maps",
+			fixture: property("{type: object, additionalProperties: {}}"),
+			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.MapAttribute{Optional: true, ElementType: types.MapType{ElemType: types.StringType}}}),
+		},
+		{
+			// {} allows any value, as true does: the two declarations are one.
+			name:    "values declared as true and again as an empty schema",
+			fixture: twice("{type: object, additionalProperties: true}", "{type: object, additionalProperties: {}}"),
+			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.MapAttribute{Optional: true, ElementType: types.StringType}}),
+		},
+		{
+			// Items that say nothing about their shape hold any value.
+			name:    "items written as an empty schema against a list of maps",
+			fixture: property("{type: array, items: {}}"),
+			attrs:   attrs(map[string]rschema.Attribute{"x": rschema.ListAttribute{Optional: true, ElementType: types.MapType{ElemType: types.StringType}}}),
+		},
+		{
+			name:    "an array spread over a list block from an array of its objects",
+			fixture: property("{type: array, items: {$ref: '#/components/schemas/Check'}}", process),
+			attrs:   blocks(map[string]rschema.Block{"x": rschema.ListNestedBlock{NestedObject: rschema.NestedBlockObject{Attributes: map[string]rschema.Attribute{"path": str}}}}),
+			nested:  []string{"Check.processes"},
+			want:    "Check.processes",
 		},
 		// Finding 6: the shape comes from the type, whatever schema struct holds it.
 		{
@@ -324,6 +377,70 @@ const process = `
       path: {type: string}
 `
 
+// Test_specCheck_refTransparent: a schema behind a reference gives the
+// same result as the schema written in place, as a property, as items and as
+// map values, against attributes of every shape (#149).
+func Test_specCheck_refTransparent(t *testing.T) {
+	str := rschema.StringAttribute{Optional: true}
+	named := map[string]rschema.Attribute{"name": str}
+	schemas := map[string]string{
+		"a value":                     "{type: string}",
+		"an object":                   "{type: object, properties: {name: {type: string}}}",
+		"an open object":              "{type: object, additionalProperties: true}",
+		"an empty open object":        "{type: object, additionalProperties: {}}",
+		"an array of values":          "{type: array, items: {type: string}}",
+		"an array of objects":         "{type: array, items: {type: object, properties: {name: {type: string}}}}",
+		"an array of open objects":    "{type: array, items: {type: object, additionalProperties: true}}",
+		"a map of values":             "{type: object, additionalProperties: {type: string}}",
+		"a map of objects":            "{type: object, additionalProperties: {type: object, properties: {name: {type: string}}}}",
+		"an object composed of parts": "{allOf: [{type: object, properties: {name: {type: string}}}, {description: composed}]}",
+	}
+	tfs := map[string]rschema.Attribute{
+		"a string":               str,
+		"a list of strings":      rschema.ListAttribute{Optional: true, ElementType: types.StringType},
+		"a map of strings":       rschema.MapAttribute{Optional: true, ElementType: types.StringType},
+		"a list of maps":         rschema.ListAttribute{Optional: true, ElementType: types.MapType{ElemType: types.StringType}},
+		"an object":              rschema.SingleNestedAttribute{Optional: true, Attributes: named},
+		"a list of objects":      rschema.ListNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{Attributes: named}},
+		"a map of objects":       rschema.MapNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{Attributes: named}},
+		"a list of lists":        rschema.ListAttribute{Optional: true, ElementType: types.ListType{ElemType: types.StringType}},
+		"a map of lists":         rschema.MapAttribute{Optional: true, ElementType: types.ListType{ElemType: types.StringType}},
+		"a list of maps of maps": rschema.ListAttribute{Optional: true, ElementType: types.MapType{ElemType: types.MapType{ElemType: types.StringType}}},
+	}
+	places := map[string]string{
+		"as the property": "%s",
+		"as items":        "{type: array, items: %s}",
+		"as map values":   "{type: object, additionalProperties: %s}",
+	}
+	// outcome is what a finding says, without the names that differ between
+	// the two spellings.
+	outcome := func(errs []string) string {
+		switch {
+		case len(errs) == 0:
+			return "none"
+		case strings.Contains(errs[0], "cannot follow"):
+			return "cannot follow"
+		case strings.Contains(errs[0], " in the spec but "):
+			return "shape: " + errs[0][strings.Index(errs[0], " is "):]
+		}
+		return "member finding"
+	}
+	for sn, schema := range schemas {
+		for pn, place := range places {
+			for tn, tf := range tfs {
+				inline := "\nschemas:\n  Request:\n    type: object\n    properties:\n      x: " + fmt.Sprintf(place, schema) + "\n"
+				byRef := "\nschemas:\n  Request:\n    type: object\n    properties:\n      x: " + fmt.Sprintf(place, "{$ref: '#/components/schemas/S'}") + "\n  S: " + schema + "\n"
+				a := schemaMembers(map[string]rschema.Attribute{"x": tf}, nil)
+				in := outcome(specFixtureCheck(t, inline, a))
+				ref := outcome(specFixtureCheck(t, byRef, a))
+				if in != ref {
+					t.Errorf("%s %s against %s: inline gives %q, by reference %q", sn, pn, tn, in, ref)
+				}
+			}
+		}
+	}
+}
+
 // Test_typeShape classifies Terraform types by what they hold, custom types
 // included.
 func Test_typeShape(t *testing.T) {
@@ -370,23 +487,26 @@ func Test_specHasMember(t *testing.T) {
 	}
 	plain := spec(`
 schemas:
-  Settings:
+  AccountSettings:
     $ref: '#/components/schemas/Base'
   Base:
     type: object
     properties:
       mode: {type: string}
 `)
-	if has, err := plain.specHasMember("Settings", "mode"); err != nil || !has {
+	if has, err := plain.specHasMember("AccountSettings", "mode"); err != nil || !has {
 		t.Errorf("an alias of a schema with the member: expected true, found %v, %v", has, err)
 	}
-	if has, err := plain.specHasMember("Settings", "other"); err != nil || has {
+	if has, err := plain.specHasMember("Base", "mode"); err != nil || !has {
+		t.Errorf("the schema the alias names: expected true, found %v, %v", has, err)
+	}
+	if has, err := plain.specHasMember("AccountSettings", "other"); err != nil || has {
 		t.Errorf("a member the schema lacks: expected false, found %v, %v", has, err)
 	}
 	// The member is declared beside the alias, under if/then.
 	conditional := spec(`
 schemas:
-  Settings:
+  AccountSettings:
     $ref: '#/components/schemas/Base'
     if: {properties: {kind: {const: pq}}}
     then:
@@ -397,7 +517,19 @@ schemas:
     properties:
       kind: {type: string}
 `)
-	if has, err := conditional.specHasMember("Settings", "pq_mlkem_mode"); err == nil || !strings.Contains(err.Error(), "cannot follow") {
+	if has, err := conditional.specHasMember("AccountSettings", "pq_mlkem_mode"); err == nil || !strings.Contains(err.Error(), "cannot follow") {
 		t.Errorf("a root alias with if/then: expected a refusal, found %v, %v", has, err)
+	}
+	// Any member may stand beside the alias, under additionalProperties.
+	open := spec(`
+schemas:
+  AccountSettings:
+    $ref: '#/components/schemas/Base'
+    additionalProperties: true
+  Base:
+    type: object
+`)
+	if has, err := open.specHasMember("AccountSettings", "pq_mlkem_mode"); err == nil || !strings.Contains(err.Error(), "cannot follow") {
+		t.Errorf("a root alias beside members under any name: expected a refusal, found %v, %v", has, err)
 	}
 }

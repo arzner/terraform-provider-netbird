@@ -267,6 +267,7 @@ const (
 	shapeOpen   // an object with members under any name
 	shapeArray  // a list or set in Terraform
 	shapeMap
+	shapeAny // a schema that says nothing about its shape: any value
 )
 
 // valueShape is the structure of a value, with the structure of the items
@@ -291,7 +292,18 @@ func (v valueShape) String() string {
 		}
 		return out
 	}
+	if v.kind == shapeAny {
+		return "any value"
+	}
 	return "anything"
+}
+
+// sameShape reports whether two shapes are one, through items and values.
+func sameShape(a, b valueShape) bool {
+	if a.kind != b.kind || (a.elem == nil) != (b.elem == nil) {
+		return false
+	}
+	return a.elem == nil || sameShape(*a.elem, *b.elem)
 }
 
 // typeShape is the shape of a Terraform type, read from the type alone, so
@@ -462,6 +474,9 @@ type specProperty struct {
 	// object is set when the property is an object, also one without
 	// declared members.
 	object bool
+	// shaped is set when the schema says anything about its shape (see
+	// shapeSource); a declaration that only annotates says nothing.
+	shaped bool
 	// openMap is set when the property is an object whose members are not
 	// named (additionalProperties: true), here or in a part or reference.
 	openMap bool
@@ -585,7 +600,12 @@ func (d *schemaDoc) UnmarshalYAML(n *yaml.Node) error {
 		if err := ap.Decode(&v); err != nil {
 			return err
 		}
-		d.AdditionalProperties = &v
+		if v.ownShape() == shapeUnknown && v.Ref == "" && len(v.AllOf)+len(v.OneOf)+len(v.AnyOf) == 0 && !v.unmodeled() {
+			// {} (or annotations alone) allows any value, as true does.
+			d.OpenMap = true
+		} else {
+			d.AdditionalProperties = &v
+		}
 	}
 	return nil
 }
@@ -623,7 +643,6 @@ var (
 	errAlternatives = cannotFollow("a choice between several oneOf or anyOf branches")
 	errKeywords     = cannotFollow("if, then, else, not, patternProperties, dependentSchemas or unevaluatedProperties")
 	errTwoItems     = cannotFollow("two item schemas for one property")
-	errMapNamed     = cannotFollow("a map with named members")
 )
 
 // undefinedRef is the failure of a reference to a component the spec lacks.
@@ -645,7 +664,11 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 	if d.unmodeled() {
 		return specProperty{}, errKeywords
 	}
-	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0, openMap: d.OpenMap}
+	shaped, err := s.shapeSource(d, depth)
+	if err != nil {
+		return specProperty{}, err
+	}
+	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0, openMap: d.OpenMap, shaped: shaped}
 	if d.AdditionalProperties != nil || d.OpenMap {
 		if len(d.Properties) > 0 || d.Items != nil {
 			// Named members or items beside the map's values: one Terraform
@@ -671,7 +694,11 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			// one level of items only.
 			return specProperty{}, cannotFollow("a collection of collections of objects")
 		}
-		out.items, out.inline, out.array = item.ref, item.inline, true
+		out.inline, out.array = item.inline, true
+		if !item.array {
+			// Items that are collections have no members of their own.
+			out.items = item.ref
+		}
 		out.itemSchema = d.Items
 		// Read-only items of items are read-only items too.
 		out.itemReadOnly = item.readOnly || item.itemReadOnly
@@ -686,11 +713,8 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			out.inline = &inline
 		}
 	}
-	// A map and named members in different parts (or a referenced map with
-	// members beside the reference): one attribute cannot model both. Whether a
-	// part has named members is read from its structure, never from resolving
-	// them: a member that does not resolve is still a member.
-	hasNamed := len(d.Properties) > 0
+	// A map, an array or members under any name beside named members (in
+	// another part, or beside a reference) is refused by shapeSource.
 	if d.Ref != "" {
 		inner, ok := s.schemas[refName(d.Ref)]
 		if !ok {
@@ -701,12 +725,6 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		resolved, err := s.property(inner, depth+1)
 		if err != nil {
 			return specProperty{}, fmt.Errorf("%s: %w", out.ref, err)
-		}
-		hasNamed = hasNamed || s.declares(inner, 0)
-		if d.AdditionalProperties != nil && hasNamed {
-			// The map's values are all the comparison would see of it: the
-			// component's named members would be compared with nothing.
-			return specProperty{}, cannotFollow("a map beside a reference to %s, which has named members", out.ref)
 		}
 		out.readOnly = out.readOnly || resolved.readOnly
 		out.object = out.object || resolved.object
@@ -723,19 +741,10 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			listed = listed || !resolved.isMap
 		}
 	}
-	hasMap := out.isMap
 	for _, part := range d.AllOf {
 		p, err := s.property(part, depth+1)
 		if err != nil {
 			return specProperty{}, err
-		}
-		if p.isMap {
-			hasMap = true
-		} else if !p.array && s.declares(part, 0) {
-			hasNamed = true
-		}
-		if hasMap && hasNamed {
-			return specProperty{}, errMapNamed
 		}
 		out.readOnly = out.readOnly || p.readOnly
 		out.object = out.object || p.object
@@ -758,29 +767,88 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			out.inline = p.inline
 		}
 	}
-	if hasMap && hasNamed {
-		return specProperty{}, errMapNamed
-	}
-	if out.openMap && (hasNamed || out.array && !out.isMap) {
-		// Members under any name beside named members (by reference, in
-		// another part) or beside an array's items: the walk would compare
-		// the named members or the items, and nothing of the rest.
-		return specProperty{}, cannotFollow("members under any name (additionalProperties) beside named members or items")
-	}
-	if out.array && hasNamed {
-		// Items in one place and named members in another (beside a reference,
-		// in another allOf part): unless a part requires an array, a value may
-		// be an object with those members, which the items' members stand in
-		// for; even if one does, which of the two the property is cannot be
-		// read without following type through every part.
-		return specProperty{}, cannotFollow("named members beside an array's items")
-	}
 	if d.Type == "array" && !listed {
 		// Nothing says what the array holds, so it would pass for one value,
 		// or for a map when only additionalProperties describes it.
 		return specProperty{}, cannotFollow("an array without items")
 	}
 	return out, nil
+}
+
+// ownConflict reports whether a node's own keywords give it two shapes: an
+// array (items or type array) and an object (members, values, or type
+// object). The other pairs are refused where they are read.
+func (d schemaDoc) ownConflict() bool {
+	array := d.Items != nil || d.Type == "array"
+	object := len(d.Properties) > 0 || d.AdditionalProperties != nil || d.OpenMap || d.Type == "object"
+	return array && object
+}
+
+// ownShape is what a schema node's own keywords say about its shape,
+// without its reference or its parts; shapeUnknown when they say nothing.
+func (d schemaDoc) ownShape() shapeKind {
+	switch {
+	case d.Items != nil || d.Type == "array":
+		return shapeArray
+	case d.AdditionalProperties != nil:
+		return shapeMap
+	case d.OpenMap:
+		return shapeOpen
+	case len(d.Properties) > 0 || d.Type == "object":
+		return shapeObject
+	case d.Type != "":
+		return shapeScalar
+	}
+	return shapeUnknown
+}
+
+// shapeSource refuses a node whose shape comes from more than one source of
+// different kinds: its own keywords, its reference, and each allOf part that
+// says anything about the shape. The merge would keep one of them. Sources
+// of one kind agree: objects are the union of their members, which the walk
+// compares; the items of two arrays are refused elsewhere (two item
+// schemas). It reports whether the node says anything about its shape.
+func (s openAPISpec) shapeSource(d schemaDoc, depth int) (bool, error) {
+	if d.ownConflict() {
+		return false, cannotFollow("a shape from more than one source (an array and an object, in one schema)")
+	}
+	var kinds []shapeKind
+	if k := d.ownShape(); k != shapeUnknown {
+		kinds = append(kinds, k)
+	}
+	part := func(p schemaDoc) error {
+		prop, err := s.property(p, depth+1)
+		if err != nil || !prop.shaped {
+			return err
+		}
+		shape, err := s.shapeOf(prop)
+		if err != nil {
+			return err
+		}
+		kinds = append(kinds, shape.kind)
+		return nil
+	}
+	if d.Ref != "" {
+		inner, ok := s.schemas[refName(d.Ref)]
+		if !ok {
+			return false, undefinedRef(d.Ref)
+		}
+		if err := part(inner); err != nil {
+			return false, fmt.Errorf("%s: %w", refName(d.Ref), err)
+		}
+	}
+	for _, p := range d.AllOf {
+		if err := part(p); err != nil {
+			return false, err
+		}
+	}
+	for _, k := range kinds[min(1, len(kinds)):] {
+		if k != kinds[0] {
+			return false, cannotFollow("a shape from more than one source (%s and %s, beside a reference or in allOf parts)",
+				valueShape{kind: kinds[0]}, valueShape{kind: k})
+		}
+	}
+	return len(kinds) > 0, nil
 }
 
 // declares reports whether a schema has named members, its own or through
@@ -966,31 +1034,21 @@ func (d schemaDoc) decoded() schemaDoc {
 // redeclared refuses two declarations of one property that merging would not
 // keep apart. Different item schemas (see sameSchema): the union of their
 // members would take the read-only flag of either for all of them, also when
-// one of the two has no members at all. A map or an array in one and named
-// members in the other: the members would be compared as item members, under
-// the items' read-only flag, or with nothing. Items without members on both
-// sides merge as before: there is nothing for the flag to hide.
+// one of the two has no members at all. Different shapes (an array, a map, an
+// object, ...): the merge would keep one. A declaration that only annotates
+// has no shape and merges with any.
 func (s openAPISpec) redeclared(prev, prop specProperty) error {
 	if a, b := prev.itemSchema, prop.itemSchema; a != nil && b != nil &&
 		(s.declares(*a, 0) || s.declares(*b, 0)) && !s.sameSchema(*a, *b) {
 		return cannotFollow("a property declared twice with different item schemas")
 	}
-	named := func(p specProperty) bool {
-		m := p.members()
-		return !p.array && m != nil && s.declares(*m, 0)
-	}
-	list := func(p specProperty) bool { return p.array && !p.isMap }
-	mapped := func(p specProperty) bool { return p.isMap || p.openMap }
-	if list(prev) && mapped(prop) || list(prop) && mapped(prev) {
-		// Merged, the two would read as one collection of either kind.
-		return cannotFollow("a property declared as an array and again as a map")
-	}
-	for _, pair := range [][2]specProperty{{prev, prop}, {prop, prev}} {
-		switch collection, other := pair[0], pair[1]; {
-		case collection.isMap && named(other):
-			return errMapNamed
-		case collection.array && named(other):
-			return cannotFollow("a property declared as an array and again with named members")
+	if prev.shaped && prop.shaped {
+		// Merged, the two would keep one shape. Two that are written alike
+		// have one; a declaration that only annotates has none.
+		a, errA := s.shapeOf(prev)
+		b, errB := s.shapeOf(prop)
+		if errA != nil || errB != nil || !sameShape(a, b) {
+			return cannotFollow("a property declared twice with different shapes (%s and %s)", a, b)
 		}
 	}
 	return nil
@@ -1198,6 +1256,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 				prop.object = prop.object || prev.object
 				// A declaration that only annotates takes nothing away.
 				prop.openMap = prop.openMap || prev.openMap
+				prop.shaped = prop.shaped || prev.shaped
 				if prev.owner != "" {
 					prop.owner = prev.owner
 				}
@@ -1428,7 +1487,7 @@ schemas:
 	}
 	for name, w := range want {
 		got := props[name]
-		got.owner, got.object, got.itemSchema = "", false, nil
+		got.owner, got.object, got.itemSchema, got.shaped, got.openMap = "", false, nil, false, false
 		if got != w {
 			t.Errorf("%s: expected %+v, found %+v", name, w, got)
 		}
@@ -1578,7 +1637,7 @@ func (w *specWalk) shapeMismatch(typeName, key string, spec valueShape, a attrIn
 // name is a map. The zero shape, of a fixture attribute written by hand, is
 // not compared.
 func shapesMatch(spec, tf valueShape) bool {
-	if spec.kind == shapeUnknown || tf.kind == shapeUnknown {
+	if spec.kind == shapeUnknown || tf.kind == shapeUnknown || spec.kind == shapeAny {
 		return true
 	}
 	kind := spec.kind
@@ -1631,6 +1690,9 @@ func (s openAPISpec) shapeOf(p specProperty) (valueShape, error) {
 	m := p.members()
 	named := m != nil && s.declares(*m, 0)
 	switch {
+	case !p.shaped:
+		// Nothing says what it is ({}, or annotations alone): any value.
+		return valueShape{kind: shapeAny}, nil
 	case p.array:
 		out := valueShape{kind: shapeArray}
 		if p.isMap {
@@ -1665,6 +1727,11 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 	w.t.Helper()
 	if a.children == nil {
 		w.checkScalar(typeName, key, prop, a)
+		return false
+	}
+	if w.spec.openOnly(prop) {
+		// Members under any name, inline or by reference: nothing to compare
+		// (checkNested compared the shape).
 		return false
 	}
 	parentKey, label := key, key
@@ -1732,6 +1799,12 @@ func (w *specWalk) checkNestedVia(typeName, key, via string, prop specProperty, 
 			// The provider spreads this array's item members over the parent.
 			if !p.array || p.isMap || !w.objectItems(p) {
 				w.t.Errorf("%s: %s is listed in specNestedFlattened but is not an array of objects", typeName, key)
+				continue
+			}
+			if prop.array {
+				// Each object of the parent array has its own items; one list
+				// cannot hold them per object.
+				w.t.Errorf("%s: cannot follow %s: listed in specNestedFlattened, but %s is an array of the objects that hold it", typeName, key, parentKey)
 				continue
 			}
 			if a.shape.kind != shapeUnknown && (a.shape.kind != shapeArray || a.shape.elem == nil || a.shape.elem.kind != shapeObject) {
@@ -2065,7 +2138,8 @@ schemas:
 	walk.checkNested("test", "Top.lists", specProperty{ref: "TwoLists"}, attrInfo{name: "lists", configurable: true, children: map[string]attrInfo{"path": leaf("path")}}, 1)
 	expect(rec.errs, "both map to \"path\"")
 
-	// The same through two levels of flattening.
+	// Two levels of flattening spread the array of each item of a spread
+	// array: one list cannot hold them per item, so it is refused (#149).
 	for _, k := range []string{"NestedGroups.a", "NestedGroups.b", "ProcGroup.members"} {
 		specNestedFlattened[k] = true
 		defer delete(specNestedFlattened, k)
@@ -2073,7 +2147,7 @@ schemas:
 	rec = &specRecorder{}
 	walk = &specWalk{t: rec, spec: spec, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}}
 	walk.checkNested("test", "Top.groups", specProperty{ref: "NestedGroups"}, attrInfo{name: "groups", configurable: true, children: map[string]attrInfo{"path": leaf("path")}}, 1)
-	expect(rec.errs, "both map to \"path\"")
+	expect(rec.errs, "cannot follow ProcGroup.members")
 
 	// Shapes the comparison cannot follow do not resolve, so the test fails
 	// instead of checking less than it seems to.
@@ -2362,7 +2436,7 @@ schemas:
         $ref: '#/components/schemas/Body'
         additionalProperties: {type: string}` + body,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "Body", "named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// Range.start is writable and modelled nowhere: the read-only items of
@@ -2529,7 +2603,7 @@ schemas:
             additionalProperties: {type: string}
           - $ref: '#/components/schemas/Named'` + named,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "a map with named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			name: "a composed map beside a reference whose members do not all resolve",
@@ -2544,7 +2618,7 @@ schemas:
           - type: object
             additionalProperties: {type: string}` + named,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "a map with named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// Body.name is writable and modelled nowhere: the read-only items of
@@ -2602,7 +2676,7 @@ schemas:
             type: object
             additionalProperties: {type: string}` + body,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "a map with named members"},
+			want:  []string{"Request.x", "a property declared twice with different shapes"},
 		},
 		{
 			name: "a property declared as a map and again as an object",
@@ -2619,7 +2693,7 @@ schemas:
         properties:
           x: {$ref: '#/components/schemas/Body'}` + body,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "a map with named members"},
+			want:  []string{"Request.x", "a property declared twice with different shapes"},
 		},
 		{
 			// Range.start is writable and modelled nowhere: the read-only items
@@ -2648,7 +2722,7 @@ schemas:
       start: {type: integer}
 `,
 			attrs: specFixtureAttrs(block("ranges", attrInfo{name: "id"})),
-			want:  []string{"Request.ranges", "an array and again with named members"},
+			want:  []string{"Request.ranges", "a property declared twice with different shapes"},
 		},
 		{
 			// Body.name is modelled nowhere: a list of strings holds no members.
@@ -2666,7 +2740,7 @@ schemas:
             type: array
             items: {type: string}` + body,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "an array and again with named members"},
+			want:  []string{"Request.x", "a property declared twice with different shapes"},
 		},
 		{
 			// A map's values are not an array's items.
@@ -2681,7 +2755,7 @@ schemas:
         additionalProperties: {type: string}
 `,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "without items"},
+			want:  []string{"Request.x", "a shape from more than one source"},
 		},
 		{
 			name: "an array with map values in place of items, behind a reference",
@@ -2696,7 +2770,7 @@ schemas:
     additionalProperties: {type: string}
 `,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "Typed", "without items"},
+			want:  []string{"Request.x", "a shape from more than one source"},
 		},
 		{
 			name: "an array that refers to a map",
@@ -2713,7 +2787,7 @@ schemas:
     additionalProperties: {type: string}
 `,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "without items"},
+			want:  []string{"Request.x", "a shape from more than one source"},
 		},
 		{
 			name: "an array composed with a map",
@@ -2729,7 +2803,7 @@ schemas:
             additionalProperties: {type: string}
 `,
 			attrs: specFixtureAttrs(leaf("x")),
-			want:  []string{"Request.x", "without items"},
+			want:  []string{"Request.x", "a shape from more than one source"},
 		},
 		{
 			// Body.name is writable in the first declaration and modelled nowhere:
@@ -3252,7 +3326,7 @@ schemas:
         properties:
           hidden: {type: string}`,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "Composed", "named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// Composed.hidden is a member of every labels object and modelled nowhere.
@@ -3271,7 +3345,7 @@ schemas:
         properties:
           hidden: {type: string}`,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "Composed", "named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// Composed.hidden is a member of every labels object and modelled nowhere.
@@ -3290,7 +3364,7 @@ schemas:
         properties:
           hidden: {type: string}`,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "Composed", "named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// hidden is a member of labels and modelled nowhere.
@@ -3323,7 +3397,7 @@ schemas:
         additionalProperties: {type: string}
         items: {$ref: '#/components/schemas/Body'}` + body,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "items beside its values"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// hidden is a member of labels and modelled nowhere.
@@ -3341,7 +3415,7 @@ schemas:
     type: object
     additionalProperties: {type: string}`,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  []string{"Request.labels", "a map with named members"},
+			want:  []string{"Request.labels", "a shape from more than one source"},
 		},
 		{
 			// The one branch joins the parts of the allOf and does not replace
@@ -3411,7 +3485,7 @@ schemas:
     type: object
     additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
 			attrs: specFixtureAttrs(block("x", leaf("name"))),
-			want:  []string{"nested schema Request.x ", "does not resolve"},
+			want:  []string{"Request.x", "a property declared twice with different shapes"},
 		},
 		{
 			name: "a dictionary of objects declared again as a boolean",
@@ -3429,7 +3503,7 @@ schemas:
     type: object
     additionalProperties: {$ref: '#/components/schemas/Body'}` + body,
 			attrs: specFixtureAttrs(block("x", leaf("name"))),
-			want:  []string{"nested schema Request.x ", "does not resolve"},
+			want:  []string{"Request.x", "a property declared twice with different shapes"},
 		},
 		{
 			// One reference more than the resolver follows.
@@ -3542,6 +3616,8 @@ func Test_specCheck_followsNeighbours(t *testing.T) {
 		want string
 	}{
 		{
+			// Map values beside a reference to an object: two sources of the
+			// shape, refused even when the object has no members (#149).
 			name: "a map beside a reference without named members",
 			fixture: `
 schemas:
@@ -3556,6 +3632,7 @@ schemas:
     description: any labels
 `,
 			attrs: specFixtureAttrs(leaf("labels")),
+			want:  "a shape from more than one source",
 		},
 		{
 			// The reference's named members could be compared, the members under
@@ -3570,7 +3647,7 @@ schemas:
         $ref: '#/components/schemas/Body'
         additionalProperties: true` + body,
 			attrs: specFixtureAttrs(leaf("labels")),
-			want:  "cannot follow members under any name (additionalProperties) beside named members or items",
+			want:  "a shape from more than one source",
 		},
 		{
 			name: "a property declared twice with the same item schema",
@@ -3734,7 +3811,7 @@ schemas:
     properties:
       hidden: {type: string}` + body,
 			attrs: specFixtureAttrs(block("x", leaf("name"))),
-			want:  "cannot follow named members beside an array's items",
+			want:  "a shape from more than one source",
 		},
 		{
 			name: "a property declared twice, the second time with items of an alias",
@@ -4346,44 +4423,44 @@ schemas:
 			name:    "an object declared twice with its list items spelled as a oneOf and an anyOf, then an allOf of two",
 			fixture: holderItems(oneAndAny, allOfTwice),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf of two, then a oneOf and an anyOf",
 			fixture: holderItems(allOfTwice, oneAndAny),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf and a oneOf, then an allOf of two",
 			fixture: holderItems(allAndOne, allOfTwice),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf of two, then an allOf and a oneOf",
 			fixture: holderItems(allOfTwice, allAndOne),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as a oneOf and an anyOf, then an allOf and a oneOf",
 			fixture: holderItems(oneAndAny, allAndOne),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			name:    "an object declared twice with its list items spelled as an allOf and a oneOf, then a oneOf and an anyOf",
 			fixture: holderItems(allAndOne, oneAndAny),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			// The same object with Named.hidden modelled: refused all the same.
 			name:    "an object declared twice with its list items spelled two ways, every member modelled",
 			fixture: holderItems(oneAndAny, allOfTwice),
 			attrs:   specFixtureAttrs(block("holder", block("x", leaf("name"), leaf("hidden")))),
-			want:    "cannot follow named members beside an array's items",
+			want:    "a shape from more than one source",
 		},
 		{
 			// The second declaration of holder requires x, which the decoded fields
@@ -4482,7 +4559,7 @@ schemas:
       hidden: {type: string}
 `,
 			attrs: specFixtureAttrs(block("x", leaf("hidden"))),
-			want:  "cannot follow named members beside an array's items",
+			want:  "a shape from more than one source",
 		},
 		{
 			name: "a property declared as a map, as a reference with items and with a description, a member not modelled",
@@ -4511,7 +4588,7 @@ schemas:
       hidden: {type: string}
 `,
 			attrs: specFixtureAttrs(block("x")),
-			want:  "cannot follow named members beside an array's items",
+			want:  "a shape from more than one source",
 		},
 		{
 			// The two declarations of holder differ in the spelling of an empty
