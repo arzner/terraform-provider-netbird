@@ -2,10 +2,14 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -262,6 +266,25 @@ func Test_emptyAsPrior(t *testing.T) {
 	} {
 		if got := emptyAsPrior(tc.prior, tc.v); !got.Equal(tc.want) {
 			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
+		}
+	}
+}
+
+// Test_errorSummary: a failed request is described without the server's
+// message, which can quote the credential.
+func Test_errorSummary(t *testing.T) {
+	secret := "nbp_SecretTokenValue"
+	for name, c := range map[string]struct {
+		err  error
+		want string
+	}{
+		"api error": {fmt.Errorf("get current user: %w", &netbird.APIError{StatusCode: 401, Message: "PAT " + secret + " not found"}), "NetBird answered HTTP 401"},
+		"timeout":   {fmt.Errorf("Get %q: %w", "https://nb/api?token="+secret, context.DeadlineExceeded), "the request timed out"},
+		"other":     {errors.New("dial tcp: " + secret), "the request failed"},
+	} {
+		got := errorSummary(c.err)
+		if got != c.want || strings.Contains(got, secret) {
+			t.Errorf("%s: expected %q, found %q", name, c.want, got)
 		}
 	}
 }

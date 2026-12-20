@@ -56,11 +56,22 @@ Read-Only:
 - `auto_groups` (List of String) Group IDs to auto-assign to peers registered by this user
 - `email` (String) User email
 - `id` (String) User ID
+- `idp_id` (String) ID of the identity provider (connector) encoded in the user's ID, as NetBird's embedded identity provider (Dex) encodes it; NetBird decodes it from any ID in that form, also with another identity provider. Null for a user whose ID encodes none, such as a service user.
 - `is_blocked` (Boolean) If set to true then user is blocked and can't use the system
 - `is_current` (Boolean) Set to true if the caller user is the same as the one returned
 - `is_service_user` (Boolean) If set to true then user is a service user
 - `issued` (String) User issue method
 - `last_login` (String) User last login
 - `name` (String) User name
+- `pending_approval` (Boolean) Whether the user waits for an administrator's approval before it is activated, as a user who joined through domain matching does while the account requires user approval. Null for a regular user whose profile an external identity provider does not return, as `is_blocked` is (#112): NetBird then does not report the flag.
+- `permissions` (Attributes) What the user may do. NetBird reports it only to a regular user about itself, so it is known only for the user the provider authenticates as (`is_current`), read with one more request. Null for every other user, and also with `is_current` true when that user is a service user (NetBird refuses it the request) or the request fails; a read does not fail for it. (see [below for nested schema](#nestedatt--users--permissions))
 - `role` (String) User's NetBird account role
 - `status` (String) User's status
+
+<a id="nestedatt--users--permissions"></a>
+### Nested Schema for `users.permissions`
+
+Read-Only:
+
+- `is_restricted` (Boolean) Whether the user's view of peers is restricted.
+- `modules` (Map of Map of Boolean) Map of module (such as `peers` or `users`) to a map of operation (`create`, `read`, `update`, `delete`) to whether the user may perform it.

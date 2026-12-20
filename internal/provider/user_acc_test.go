@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -48,6 +49,11 @@ func Test_User_Create(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "auto_groups.0", e2eGroupNotAllID()),
 					resource.TestCheckResourceAttr(rNameFull, "is_blocked", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "role", "user"),
+					// A service user has no identity provider, and NetBird
+					// reports permissions for the caller only.
+					resource.TestCheckNoResourceAttr(rNameFull, "idp_id"),
+					resource.TestCheckResourceAttr(rNameFull, "pending_approval", "false"),
+					resource.TestCheckNoResourceAttr(rNameFull, "permissions.is_restricted"),
 					func(s *terraform.State) error {
 						uID := s.RootModule().Resources[rNameFull].Primary.Attributes["id"]
 						users, err := testClient().Users.List(context.Background())
@@ -70,12 +76,14 @@ func Test_User_Create(t *testing.T) {
 							return fmt.Errorf("User %s has no is_service_user on management server", uID)
 						}
 						return matchPairs(map[string][]any{
-							"name":            {rName, user.Name},
-							"is_service_user": {true, *user.IsServiceUser},
-							"auto_groups.#":   {int(1), len(user.AutoGroups)},
-							"auto_groups.0":   {e2eGroupNotAllID(), user.AutoGroups[0]},
-							"is_blocked":      {false, user.IsBlocked},
-							"role":            {"user", user.Role},
+							"name":             {rName, user.Name},
+							"is_service_user":  {true, *user.IsServiceUser},
+							"auto_groups.#":    {int(1), len(user.AutoGroups)},
+							"auto_groups.0":    {e2eGroupNotAllID(), user.AutoGroups[0]},
+							"is_blocked":       {false, user.IsBlocked},
+							"role":             {"user", user.Role},
+							"idp_id":           {nil, user.IdpId},
+							"pending_approval": {false, user.PendingApproval},
 						})
 					},
 				),
@@ -475,6 +483,10 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "is_service_user", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "role", "user"),
 					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "0"),
+					// Known right after the create, though its answer
+					// leaves it out: the embedded identity provider's
+					// connector, as the listing reports it.
+					resource.TestCheckResourceAttr(rNameFull, "idp_id", "local"),
 					onServer,
 				),
 			},
@@ -1076,6 +1088,10 @@ func testCallerProfileChanges(t *testing.T, before string) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/users":
 			_, _ = io.WriteString(w, "["+user()+"]")
+		case r.Method == http.MethodGet && r.URL.Path == "/api/users/current":
+			// Only this endpoint reports permissions.
+			u := strings.TrimSuffix(user(), "}") + `,"permissions":{"is_restricted":false,"modules":{"peers":{"read":true,"delete":false}}}}`
+			_, _ = io.WriteString(w, u)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/users/u1":
 			var body api.UserRequest
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1140,6 +1156,9 @@ resource "netbird_user" "me" {
 					resource.TestCheckResourceAttr("netbird_user.me", "name", "Alice"),
 					resource.TestCheckResourceAttr("netbird_user.me", "email", "alice@example.com"),
 					resource.TestCheckResourceAttr("netbird_user.me", "auto_groups.0", "c"),
+					resource.TestCheckResourceAttr("netbird_user.me", "permissions.is_restricted", "false"),
+					resource.TestCheckResourceAttr("netbird_user.me", "permissions.modules.peers.read", "true"),
+					resource.TestCheckResourceAttr("netbird_user.me", "permissions.modules.peers.delete", "false"),
 				),
 			},
 			{
@@ -1255,6 +1274,103 @@ resource "netbird_user" "ci" {
 						return nil
 					},
 				),
+			},
+		},
+	})
+}
+
+// Test_User_ServiceUserReadsItself: NetBird refuses GET /users/current to
+// every service user, admins included, so a provider authenticated with a
+// service user's token reads itself without permissions, and the refusal
+// does not fail the read: the data sources, an import and a refresh.
+func Test_User_ServiceUserReadsItself(t *testing.T) {
+	env := testE2E(t)
+	testEnsureManagementRunning(t)
+	ctx := context.Background()
+	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	self, err := testClient().Users.Create(ctx, api.UserCreateRequest{
+		Name: &rName, IsServiceUser: true, Role: "admin", AutoGroups: []string{},
+	})
+	if err != nil {
+		t.Fatalf("create the service user: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := testClient().Users.Delete(context.Background(), self.Id); err != nil && !netbird.IsNotFound(err) {
+			t.Errorf("delete the service user: %v", err)
+		}
+	})
+	pat, err := testClient().Tokens.Create(ctx, self.Id, api.PersonalAccessTokenRequest{Name: rName, ExpiresIn: 1})
+	if err != nil {
+		t.Fatalf("create the service user's token: %v", err)
+	}
+	// The premise: the endpoint the permissions come from refuses this user.
+	if _, err := netbird.New(env.ManagementURL, pat.PlainToken).Users.Current(ctx); err == nil {
+		t.Fatal("NetBird answered GET /users/current for a service user; the case tests nothing")
+	}
+	// The provider authenticates as the service user through the
+	// environment: a token in the configuration would be written to disk
+	// and to trace logs. The harness set NB_PAT before; this overrides it
+	// for this test only.
+	t.Setenv("NB_PAT", pat.PlainToken)
+	userRes := fmt.Sprintf(`
+resource "netbird_user" "self" {
+  name            = %q
+  is_service_user = true
+  role            = "admin"
+}
+`, rName)
+	dataSources := fmt.Sprintf(`
+data "netbird_user" "self" {
+  id = %[1]q
+}
+
+data "netbird_users" "self" {
+  name = %[2]q
+}
+`, self.Id, rName)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: dataSources,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("data.netbird_user.self", "is_current", "true"),
+					resource.TestCheckNoResourceAttr("data.netbird_user.self", "permissions.is_restricted"),
+					resource.TestCheckResourceAttr("data.netbird_users.self", "users.#", "1"),
+					resource.TestCheckResourceAttr("data.netbird_users.self", "users.0.is_current", "true"),
+					resource.TestCheckNoResourceAttr("data.netbird_users.self", "users.0.permissions.is_restricted"),
+				),
+			},
+			{
+				Config:             userRes,
+				ResourceName:       "netbird_user.self",
+				ImportState:        true,
+				ImportStateId:      self.Id,
+				ImportStatePersist: true,
+			},
+			{
+				// A refresh reads the user again, and the plan is empty.
+				Config: userRes,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("netbird_user.self", plancheck.ResourceActionNoop),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("netbird_user.self", "id", self.Id),
+					resource.TestCheckResourceAttr("netbird_user.self", "is_current", "true"),
+					resource.TestCheckNoResourceAttr("netbird_user.self", "permissions.is_restricted"),
+				),
+			},
+			{
+				// NetBird refuses a user's deletion of itself: leave it to
+				// the cleanup.
+				Config: `
+removed {
+  from = netbird_user.self
+  lifecycle {
+    destroy = false
+  }
+}
+`,
 			},
 		},
 	})

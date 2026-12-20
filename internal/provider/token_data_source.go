@@ -33,6 +33,7 @@ type TokenDataSourceModel struct {
 	ExpirationDate types.String `tfsdk:"expiration_date"`
 	UserID         types.String `tfsdk:"user_id"`
 	CreatedAt      types.String `tfsdk:"created_at"`
+	CreatedBy      types.String `tfsdk:"created_by"`
 	LastUsed       types.String `tfsdk:"last_used"`
 }
 
@@ -67,6 +68,10 @@ func (d *TokenDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				MarkdownDescription: "Creation timestamp",
 				Computed:            true,
 			},
+			"created_by": schema.StringAttribute{
+				MarkdownDescription: "ID of the user who created the token, which differs from `user_id` when one user creates a token for another, such as for a service user",
+				Computed:            true,
+			},
 			"last_used": schema.StringAttribute{
 				MarkdownDescription: "Last usage time",
 				Computed:            true,
@@ -99,7 +104,9 @@ func tokenDataSourceAPIToTerraform(token *api.PersonalAccessToken, data *TokenDa
 	data.Id = types.StringValue(token.Id)
 	data.Name = types.StringValue(token.Name)
 	data.ExpirationDate = types.StringValue(token.ExpirationDate.Format(time.RFC3339))
-	data.UserID = types.StringValue(token.CreatedBy)
+	// The API does not report the owner, which is the user the token was
+	// listed for, so user_id stays as configured.
+	data.CreatedBy = types.StringValue(token.CreatedBy)
 	data.CreatedAt = types.StringValue(token.CreatedAt.Format(time.RFC3339))
 	if token.LastUsed == nil {
 		data.LastUsed = types.StringNull()

@@ -28,6 +28,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // dataSourceByID reads back the resource the same configuration just created,
@@ -85,7 +86,7 @@ func Test_Network_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "n" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	dsCase(t, testNetworkResource(rName, `Test`)+dataSourceByID("network", rName),
-		samePair("network", rName, "name", "description"))
+		samePair("network", rName, "name", "description", "routing_peers_count"))
 }
 
 func Test_NameserverGroup_DataSource(t *testing.T) {
@@ -136,8 +137,51 @@ func Test_User_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "u" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	cfg := testUserResource(rName, fmt.Sprintf("[%q]", e2eGroupNotAllID()), `false`, `user`)
-	dsCase(t, cfg+dataSourceByID("user", rName),
-		samePair("user", rName, "name", "role", "is_service_user", "is_blocked"))
+	dsCase(t, cfg+dataSourceByID("user", rName), resource.ComposeAggregateTestCheckFunc(
+		samePair("user", rName, "name", "role", "is_service_user", "is_blocked", "idp_id", "pending_approval"),
+		// A service user has no identity provider, and NetBird reports
+		// permissions for the caller only.
+		resource.TestCheckNoResourceAttr("data.netbird_user."+rName, "idp_id"),
+		resource.TestCheckResourceAttr("data.netbird_user."+rName, "pending_approval", "false"),
+		resource.TestCheckNoResourceAttr("data.netbird_user."+rName, "permissions.is_restricted"),
+	))
+}
+
+// Test_User_DataSource_Caller reads the user the provider authenticates as:
+// the owner the harness set up through the embedded identity provider, so it
+// has an idp_id, and the only user NetBird reports permissions for.
+func Test_User_DataSource_Caller(t *testing.T) {
+	env := testE2E(t)
+	ds := "data.netbird_user.me"
+	dsCase(t, fmt.Sprintf(`
+data "netbird_user" "me" {
+  id = %q
+}
+`, env.UserID), func(s *terraform.State) error {
+		users, err := testClient().Users.List(context.Background())
+		if err != nil {
+			return err
+		}
+		var listed *api.User
+		for _, u := range users {
+			if u.Id == env.UserID {
+				listed = &u
+			}
+		}
+		if listed == nil || listed.IdpId == nil {
+			return fmt.Errorf("the server lists no idp_id for the caller %s, the case tests nothing", env.UserID)
+		}
+		me, err := testClient().Users.Current(context.Background())
+		if err != nil {
+			return err
+		}
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(ds, "is_current", "true"),
+			resource.TestCheckResourceAttr(ds, "idp_id", *listed.IdpId),
+			resource.TestCheckResourceAttr(ds, "pending_approval", strconv.FormatBool(listed.PendingApproval)),
+			checkPermissions(ds, "permissions.", me.Permissions),
+		)(s)
+	})
 }
 
 func Test_IdentityProvider_DataSource(t *testing.T) {

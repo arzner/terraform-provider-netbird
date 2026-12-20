@@ -46,6 +46,7 @@ type TokenModel struct {
 	ExpirationDays types.Int32  `tfsdk:"expiration_days"`
 	UserID         types.String `tfsdk:"user_id"`
 	CreatedAt      types.String `tfsdk:"created_at"`
+	CreatedBy      types.String `tfsdk:"created_by"`
 	LastUsed       types.String `tfsdk:"last_used"`
 	Token          types.String `tfsdk:"token"`
 }
@@ -91,6 +92,11 @@ Personal Access Tokens can only be created for current user if the current user 
 			"created_at": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Creation timestamp",
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"created_by": schema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "ID of the user who created the token, which differs from `user_id` when one user creates a token for another, such as for a service user",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"last_used": schema.StringAttribute{
@@ -142,6 +148,7 @@ func tokenAPIToTerraform(token *api.PersonalAccessToken, data *TokenModel) {
 	data.Name = types.StringValue(token.Name)
 	data.ExpirationDate = types.StringValue(token.ExpirationDate.Format(time.RFC3339))
 	data.CreatedAt = types.StringValue(token.CreatedAt.Format(time.RFC3339))
+	data.CreatedBy = types.StringValue(token.CreatedBy)
 	// expiration_days is required, so it is already known everywhere except
 	// after an import, where nothing but the two timestamps is available to
 	// reconstruct it. Without this the imported token is missing an attribute

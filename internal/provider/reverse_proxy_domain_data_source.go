@@ -6,7 +6,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/types"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
@@ -20,15 +19,6 @@ func NewReverseProxyDomainDataSource() datasource.DataSource {
 // ReverseProxyDomainDataSource defines the data source implementation.
 type ReverseProxyDomainDataSource struct {
 	client *netbird.Client
-}
-
-// ReverseProxyDomainDataSourceModel describes the data source model.
-type ReverseProxyDomainDataSourceModel struct {
-	Id            types.String `tfsdk:"id"`
-	Domain        types.String `tfsdk:"domain"`
-	TargetCluster types.String `tfsdk:"target_cluster"`
-	Type          types.String `tfsdk:"type"`
-	Validated     types.Bool   `tfsdk:"validated"`
 }
 
 func (d *ReverseProxyDomainDataSource) Metadata(ctx context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -63,6 +53,10 @@ func (d *ReverseProxyDomainDataSource) Schema(ctx context.Context, req datasourc
 				Optional:            true,
 				Computed:            true,
 			},
+			"require_subdomain":     schema.BoolAttribute{MarkdownDescription: reverseProxyDomainRequireSubdomain, Computed: true},
+			"supports_crowdsec":     schema.BoolAttribute{MarkdownDescription: reverseProxyDomainSupportsCrowdsec, Computed: true},
+			"supports_custom_ports": schema.BoolAttribute{MarkdownDescription: reverseProxyDomainSupportsCustomPorts, Computed: true},
+			"supports_private":      schema.BoolAttribute{MarkdownDescription: reverseProxyDomainSupportsPrivate, Computed: true},
 		},
 	}
 }
@@ -85,7 +79,7 @@ func (d *ReverseProxyDomainDataSource) Configure(ctx context.Context, req dataso
 }
 
 func (d *ReverseProxyDomainDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
-	var data ReverseProxyDomainDataSourceModel
+	var data ReverseProxyDomainModel
 
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
@@ -103,7 +97,7 @@ func (d *ReverseProxyDomainDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	var match *ReverseProxyDomainDataSourceModel
+	var match *ReverseProxyDomainModel
 	for _, dom := range domains {
 		score := matchString(dom.Id, data.Id) +
 			matchString(dom.Domain, data.Domain) +
@@ -115,13 +109,8 @@ func (d *ReverseProxyDomainDataSource) Read(ctx context.Context, req datasource.
 				resp.Diagnostics.AddError("Multiple matches", "More than one reverse proxy domain matched the given filters. Please refine your query.")
 				return
 			}
-			m := ReverseProxyDomainDataSourceModel{
-				Id:            types.StringValue(dom.Id),
-				Domain:        types.StringValue(dom.Domain),
-				TargetCluster: types.StringPointerValue(dom.TargetCluster),
-				Type:          types.StringValue(string(dom.Type)),
-				Validated:     types.BoolValue(dom.Validated),
-			}
+			var m ReverseProxyDomainModel
+			reverseProxyDomainAPIToTerraform(&dom, &m)
 			match = &m
 		}
 	}
