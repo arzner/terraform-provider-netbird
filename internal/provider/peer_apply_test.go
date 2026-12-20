@@ -123,7 +123,7 @@ func Test_applyPeer_oneRequest(t *testing.T) {
 }
 
 func Test_peerChangedSincePlan(t *testing.T) {
-	prior := PeerModel{Name: types.StringValue("a"), Ipv6: types.StringValue("fd00::1"), SshEnabled: types.BoolValue(false),
+	prior := PeerModel{Name: types.StringValue("a"), Ip: types.StringValue("100.64.0.1"), Ipv6: types.StringValue("fd00::1"), SshEnabled: types.BoolValue(false),
 		LoginExpirationEnabled: types.BoolValue(true), InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: types.BoolValue(false)}
 	for name, tc := range map[string]struct {
 		prior func(*PeerModel)
@@ -158,7 +158,7 @@ func Test_peerChangedSincePlan(t *testing.T) {
 			if tc.plan != nil {
 				tc.plan(&plan)
 			}
-			live := &api.Peer{Name: "a", Ipv6: ptr("fd00::1"), LoginExpirationEnabled: true}
+			live := &api.Peer{Name: "a", Ip: "100.64.0.1", Ipv6: ptr("fd00::1"), LoginExpirationEnabled: true}
 			if tc.live != nil {
 				tc.live(live)
 			}
@@ -204,7 +204,7 @@ func Test_Peer_Update_savesPartialUpdate(t *testing.T) {
 	r.Schema(ctx, resource.SchemaRequest{}, &sch)
 	model := func(name, ipv6 string) PeerModel {
 		return PeerModel{
-			Id: types.StringValue("p"), Name: types.StringValue(name), Ipv6: types.StringValue(ipv6),
+			Id: types.StringValue("p"), Name: types.StringValue(name), Ip: types.StringValue(""), Ipv6: types.StringValue(ipv6),
 			SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
 			InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: types.BoolValue(false),
 			Groups: types.ListNull(types.StringType), ExtraDnsLabels: types.ListNull(types.StringType),
@@ -373,7 +373,7 @@ func testPeerUpdate(t *testing.T, prior, planned PeerModel, unconfigured bool, a
 
 func testPeerModel(id, name string, approval types.Bool) PeerModel {
 	return PeerModel{
-		Id: types.StringValue(id), Name: types.StringValue(name), Ipv6: types.StringNull(),
+		Id: types.StringValue(id), Name: types.StringValue(name), Ip: types.StringValue(""), Ipv6: types.StringNull(),
 		SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
 		InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: approval,
 		Groups: types.ListNull(types.StringType), ExtraDnsLabels: types.ListNull(types.StringType),
@@ -594,7 +594,7 @@ func Test_samePeerUseState(t *testing.T) {
 func Test_peerRetargetKeepsPrior(t *testing.T) {
 	live := &api.Peer{Id: "q", Name: "dest", Ipv6: ptr("fd00::2"), SshEnabled: true}
 	unknown := func(m *PeerModel) {
-		m.Name, m.Ipv6 = types.StringUnknown(), types.StringUnknown()
+		m.Name, m.Ip, m.Ipv6 = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
 		m.SshEnabled, m.LoginExpirationEnabled = types.BoolUnknown(), types.BoolUnknown()
 		m.InactivityExpirationEnabled, m.ApprovalRequired = types.BoolUnknown(), types.BoolUnknown()
 	}
@@ -768,5 +768,134 @@ func Test_Peer_Update_serverDecidedAfterWrite(t *testing.T) {
 	}
 	if saved.ApprovalRequired.ValueBool() || !saved.DisapprovalReason.IsNull() {
 		t.Errorf("expected the approved peer as reported in state, found %s, %s", saved.ApprovalRequired, saved.DisapprovalReason)
+	}
+}
+
+// Test_applyPeer_ipv4: a configured IPv4 address that differs from the live
+// one goes into the request, before NetBird applies anything else; the live
+// address, or none configured, sends no address.
+func Test_applyPeer_ipv4(t *testing.T) {
+	for name, tc := range map[string]struct {
+		configured types.String
+		wantIP     any
+		wantPuts   int
+	}{
+		"moved":         {configured: types.StringValue("100.64.0.9"), wantIP: "100.64.0.9", wantPuts: 1},
+		"same address":  {configured: types.StringValue("100.64.0.7")},
+		"left out":      {configured: types.StringNull()},
+		"not known yet": {configured: types.StringUnknown()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var puts []map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				puts = append(puts, body)
+				out, _ := json.Marshal(map[string]any{"id": "p", "name": "n", "ip": body["ip"]})
+				_, _ = w.Write(out)
+			}))
+			defer srv.Close()
+			r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			live := &api.Peer{Id: "p", Name: "n", Ip: "100.64.0.7", UserId: "u"}
+			plan := testPlannedUpdate(PeerModel{Name: types.StringValue("n"), Ip: tc.configured})
+			if tc.configured.IsNull() {
+				plan.Ip = types.StringValue("100.64.0.7")
+			}
+			config := PeerModel{Name: types.StringValue("n"), Ip: tc.configured}
+			if _, _, err := r.applyPeer(context.Background(), live, plan, config); err != nil {
+				t.Fatal(err)
+			}
+			if len(puts) != tc.wantPuts {
+				t.Fatalf("expected %d requests, found %v", tc.wantPuts, puts)
+			}
+			if tc.wantPuts == 1 && puts[0]["ip"] != tc.wantIP {
+				t.Errorf("expected ip %v in the request, found %v", tc.wantIP, puts[0])
+			}
+		})
+	}
+}
+
+// Test_peerIPv4Guards: the stale-plan check and the check for a new id cover
+// the IPv4 address like the other configurable attributes.
+func Test_peerIPv4Guards(t *testing.T) {
+	prior := PeerModel{Name: types.StringValue("a"), Ip: types.StringValue("100.64.0.7"), Ipv6: types.StringNull()}
+	live := &api.Peer{Name: "a", Ip: "100.64.0.8"}
+	if got := peerChangedSincePlan(prior, prior, live); len(got) != 1 || !strings.HasPrefix(got[0], "- ip:") {
+		t.Errorf("moved outside Terraform after the plan: expected ip, found %v", got)
+	}
+	// After a new id, ignore_changes keeps the previous peer's address.
+	plan := testPlannedUpdate(PeerModel{Name: types.StringUnknown(), Ip: types.StringValue("100.64.0.7"), Ipv6: types.StringUnknown(),
+		SshEnabled: types.BoolUnknown(), LoginExpirationEnabled: types.BoolUnknown(), InactivityExpirationEnabled: types.BoolUnknown(),
+		ApprovalRequired: types.BoolUnknown()})
+	config := PeerModel{Name: types.StringNull(), Ip: types.StringNull(), Ipv6: types.StringNull(), SshEnabled: types.BoolNull(),
+		LoginExpirationEnabled: types.BoolNull(), InactivityExpirationEnabled: types.BoolNull(), ApprovalRequired: types.BoolNull()}
+	if got := peerRetargetKeepsPrior(plan, config, live); len(got) != 1 || !strings.HasPrefix(got[0], "- ip:") {
+		t.Errorf("a new id with the previous peer's address: expected ip, found %v", got)
+	}
+}
+
+// Test_Peer_Update_ipv4OwnRequest: a plan that moves the IPv4 address and
+// renames the peer sends the move alone first, then the rename. When the
+// second request is refused, the state holds the peer as read back: moved,
+// with the old name.
+func Test_Peer_Update_ipv4OwnRequest(t *testing.T) {
+	ctx := context.Background()
+	ip, name := "100.64.0.7", "old"
+	var puts []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			puts = append(puts, body)
+			if v, ok := body["ip"].(string); ok {
+				ip = v
+			}
+			if body["name"] != name {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"message":"peer with the same name already exists","code":412}`)
+				return
+			}
+		}
+		_, _ = io.WriteString(w, `{"id":"p","name":"`+name+`","ip":"`+ip+`","user_id":"u"}`)
+	}))
+	defer srv.Close()
+	r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	prior := testPeerModel("p", "old", types.BoolValue(false))
+	prior.Ip = types.StringValue("100.64.0.7")
+	planned := testPlannedUpdate(testPeerModel("p", "new", types.BoolValue(false)))
+	planned.Ip = types.StringValue("100.64.0.9")
+	state := tfsdk.State{Schema: sch.Schema}
+	plan := tfsdk.Plan{Schema: sch.Schema}
+	config := tfsdk.Config{Schema: sch.Schema}
+	for _, d := range []diag.Diagnostics{state.Set(ctx, prior), plan.Set(ctx, planned)} {
+		if d.HasError() {
+			t.Fatal(d)
+		}
+	}
+	config.Raw = plan.Raw.Copy()
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, &resp)
+	if len(puts) != 2 {
+		t.Fatalf("expected two requests, found %v", puts)
+	}
+	if puts[0]["ip"] != "100.64.0.9" || puts[0]["name"] != "old" {
+		t.Errorf("the first request moves the address alone, found %v", puts[0])
+	}
+	if _, has := puts[1]["ip"]; has || puts[1]["name"] != "new" {
+		t.Errorf("the second request renames without the address, found %v", puts[1])
+	}
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected the refused rename as an error")
+	}
+	var saved PeerModel
+	if d := resp.State.Get(ctx, &saved); d.HasError() {
+		t.Fatal(d)
+	}
+	if saved.Ip.ValueString() != "100.64.0.9" || saved.Name.ValueString() != "old" {
+		t.Errorf("expected the peer as read back (100.64.0.9, old) in state, found %s, %s", saved.Ip, saved.Name)
 	}
 }
