@@ -1,0 +1,92 @@
+// Copyright (c) HashiCorp, Inc.
+// SPDX-License-Identifier: MPL-2.0
+
+package provider
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+)
+
+// adoptedDefault plans an attribute the configuration leaves out: on create
+// as the provider's default, on update as the state holds it, so what
+// NetBird has (set in the dashboard, or by an earlier configuration) is kept
+// rather than reset (#212). A schema Default would plan the default on every
+// update. The changed-after-plan guard compares the adopted value like any
+// planned one. An attribute the state holds as null (state from before the
+// attribute existed) is planned as the default.
+type adoptedDefault struct {
+	value attr.Value
+}
+
+func adoptBool(v bool) adoptedDefault     { return adoptedDefault{types.BoolValue(v)} }
+func adoptString(v string) adoptedDefault { return adoptedDefault{types.StringValue(v)} }
+func adoptInt32(v int32) adoptedDefault   { return adoptedDefault{types.Int32Value(v)} }
+func adoptInt64(v int64) adoptedDefault   { return adoptedDefault{types.Int64Value(v)} }
+
+// adoptEmptyStringList adopts a list of strings, empty on create.
+func adoptEmptyStringList() adoptedDefault {
+	return adoptedDefault{types.ListValueMust(types.StringType, []attr.Value{})}
+}
+
+func (m adoptedDefault) Description(context.Context) string {
+	return fmt.Sprintf("left out of the configuration, %s on create and the stored value on update", m.value)
+}
+
+func (m adoptedDefault) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+// planned returns the value to plan, or nil to leave the plan as it is.
+func (m adoptedDefault) planned(config, state attr.Value, plan tfsdk.Plan) attr.Value {
+	if !config.IsNull() || plan.Raw.IsNull() {
+		return nil // configured, or the resource is destroyed
+	}
+	if state == nil || state.IsNull() || state.IsUnknown() {
+		return m.value
+	}
+	return state
+}
+
+func (m adoptedDefault) PlanModifyBool(_ context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.Bool); ok {
+		resp.PlanValue = v
+	}
+}
+
+func (m adoptedDefault) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.String); ok {
+		resp.PlanValue = v
+	}
+}
+
+func (m adoptedDefault) PlanModifyInt32(_ context.Context, req planmodifier.Int32Request, resp *planmodifier.Int32Response) {
+	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.Int32); ok {
+		resp.PlanValue = v
+	}
+}
+
+func (m adoptedDefault) PlanModifyInt64(_ context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.Int64); ok {
+		resp.PlanValue = v
+	}
+}
+
+func (m adoptedDefault) PlanModifyList(_ context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.List); ok {
+		resp.PlanValue = v
+	}
+}
+
+func adoptFloat64(v float64) adoptedDefault { return adoptedDefault{types.Float64Value(v)} }
+
+func (m adoptedDefault) PlanModifyFloat64(_ context.Context, req planmodifier.Float64Request, resp *planmodifier.Float64Response) {
+	if v, ok := m.planned(req.ConfigValue, req.StateValue, req.Plan).(types.Float64); ok {
+		resp.PlanValue = v
+	}
+}

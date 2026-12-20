@@ -15,9 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32default"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -76,10 +74,10 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				Validators:          []validator.String{stringvalidator.LengthBetween(1, 40)},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "Description of the nameserver group",
+				MarkdownDescription: "Description of the nameserver group. Left out of the configuration, a new object gets `\"\"` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             stringdefault.StaticString(""),
+				PlanModifiers:       []planmodifier.String{adoptString("")},
 			},
 			"groups": schema.ListAttribute{
 				MarkdownDescription: "Distribution group IDs that defines group of peers that will use this nameserver group",
@@ -88,11 +86,11 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"domains": schema.ListAttribute{
-				MarkdownDescription: "Match domain list. It should be empty only if primary is true.",
+				MarkdownDescription: "Match domain list. It should be empty only if primary is true. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				PlanModifiers:       []planmodifier.List{adoptEmptyStringList()},
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(nameserverDomain{})},
 			},
 			"nameservers": schema.ListNestedAttribute{
@@ -121,10 +119,10 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeBetween(1, 3)},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Nameserver group status",
+				MarkdownDescription: "Nameserver group status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"primary": schema.BoolAttribute{
 				MarkdownDescription: "Defines if a nameserver group is primary that resolves all domains. It should be true only if domains list is empty.",
@@ -132,10 +130,10 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				Computed:            true,
 			},
 			"search_domains_enabled": schema.BoolAttribute{
-				MarkdownDescription: "Search domain status for match domains. It should be true only if domains list is not empty.",
+				MarkdownDescription: "Search domain status for match domains. It should be true only if domains list is not empty. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 		},
 	}

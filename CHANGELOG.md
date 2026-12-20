@@ -162,6 +162,25 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- **Behaviour change:** an Optional attribute left out of the configuration now keeps the value
+  NetBird holds on an update, instead of being reset to the provider's default (#212). A new object
+  still gets that default. Before, a `description` set in the dashboard was cleared by an
+  unrelated rename of the network, a router's `metric` went back to 9999 and a route disabled in
+  the dashboard was re-enabled. This applies to the `description` of networks, network
+  resources, routes and nameserver groups; `enabled` of network resources, routers, routes,
+  nameserver groups, DNS zones, policies, reverse proxy services and the agent network provider,
+  policy and budget rule; router and route `metric`, `masquerade` and `keep_route`; DNS record
+  `ttl`; DNS zone `enable_search_domain`; nameserver group `domains` and `search_domains_enabled`;
+  setup key `type` (an imported reusable key whose configuration leaves `type` out is no longer
+  planned for replacement); the agent network provider's `skip_tls_verification`, the policy's
+  `guardrail_ids`, the budget rule's `target_groups` and `target_users`, the guardrail's
+  `model_allowlist.enabled`, `prompt_capture.enabled` and `redact_pii`, and the fields of
+  `token_limit` and `budget_limit`; and the reverse proxy service's `pass_host_header` and
+  `rewrite_redirects`. A configuration that relied on leaving one of these out to reset it must
+  now set the value. A change made in NetBird between the plan and the apply still stops the
+  apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
+  targets) keep their default: they are matched by position and the API requires them.
+
 - `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target fails the plan
   ("Host not used"), and the state holds the address NetBird uses. NetBird replaces that host
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)

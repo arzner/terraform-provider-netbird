@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
@@ -77,18 +76,16 @@ func (r *DNSZone) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "DNS Zone status",
+				MarkdownDescription: "DNS Zone status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true), boolplanmodifier.UseStateForUnknown()},
 			},
 			"enable_search_domain": schema.BoolAttribute{
-				MarkdownDescription: "Enable this zone as a search domain",
+				MarkdownDescription: "Enable this zone as a search domain. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false), boolplanmodifier.UseStateForUnknown()},
 			},
 			"distribution_groups": schema.SetAttribute{
 				MarkdownDescription: "Group IDs that define groups of peers that will resolve this zone. Needed to create the zone, also when a new domain replaces it. Left out on an existing zone, the plan keeps the groups from the state; a change made on the server after the plan stops the apply before it writes anything (run plan again).",

@@ -8,13 +8,10 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -91,25 +88,25 @@ func (r *AgentNetworkBudgetRule) Schema(_ context.Context, _ resource.SchemaRequ
 				Validators:          []validator.String{nonBlankString{}},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the rule is enforced",
+				MarkdownDescription: "Whether the rule is enforced. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"target_groups": schema.ListAttribute{
-				MarkdownDescription: "NetBird group IDs the rule binds. NetBird does not check that they exist.",
+				MarkdownDescription: "NetBird group IDs the rule binds. NetBird does not check that they exist. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				PlanModifiers:       []planmodifier.List{adoptEmptyStringList()},
 				Validators:          targetIDs,
 			},
 			"target_users": schema.ListAttribute{
-				MarkdownDescription: "NetBird user IDs the rule binds directly. NetBird does not check that they exist.",
+				MarkdownDescription: "NetBird user IDs the rule binds directly. NetBird does not check that they exist. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				PlanModifiers:       []planmodifier.List{adoptEmptyStringList()},
 				Validators:          targetIDs,
 			},
 			"token_limit": agentNetworkTokenLimitAttribute("Token cap of the rule",

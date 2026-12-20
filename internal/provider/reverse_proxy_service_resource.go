@@ -301,22 +301,22 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Computed:            true,
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the service is enabled",
+				MarkdownDescription: "Whether the service is enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"pass_host_header": schema.BoolAttribute{
-				MarkdownDescription: "When true, the original client Host header is passed through to the backend",
+				MarkdownDescription: "When true, the original client Host header is passed through to the backend. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"rewrite_redirects": schema.BoolAttribute{
-				MarkdownDescription: "When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain",
+				MarkdownDescription: "When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"proxy_cluster": schema.StringAttribute{
 				MarkdownDescription: "The proxy cluster handling this service (derived from domain)",

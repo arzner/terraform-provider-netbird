@@ -8,9 +8,6 @@ import (
 	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/float64default"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/objectplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -34,28 +31,28 @@ func agentNetworkTokenLimitAttribute(description, groupCap string) schema.Single
 		PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
 		Attributes: map[string]schema.Attribute{
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the token limit is enforced",
+				MarkdownDescription: "Whether the token limit is enforced. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"group_cap": schema.Int64Attribute{
-				MarkdownDescription: groupCap,
+				MarkdownDescription: groupCap + ". Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int64default.StaticInt64(0),
+				PlanModifiers:       []planmodifier.Int64{adoptInt64(0)},
 			},
 			"user_cap": schema.Int64Attribute{
-				MarkdownDescription: "Tokens allowed per individual user per window (0 = uncapped)",
+				MarkdownDescription: "Tokens allowed per individual user per window (0 = uncapped). Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int64default.StaticInt64(0),
+				PlanModifiers:       []planmodifier.Int64{adoptInt64(0)},
 			},
 			"window_seconds": schema.Int64Attribute{
-				MarkdownDescription: "Reset frequency in seconds (minimum 60 when enabled)",
+				MarkdownDescription: "Reset frequency in seconds (minimum 60 when enabled). Left out of the configuration, a new object gets `2592000` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int64default.StaticInt64(2592000),
+				PlanModifiers:       []planmodifier.Int64{adoptInt64(2592000)},
 			},
 		},
 	}
@@ -74,28 +71,28 @@ func agentNetworkBudgetLimitAttribute(description, groupCap string) schema.Singl
 		PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
 		Attributes: map[string]schema.Attribute{
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the budget limit is enforced",
+				MarkdownDescription: "Whether the budget limit is enforced. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"group_cap_usd": schema.Float64Attribute{
-				MarkdownDescription: groupCap,
+				MarkdownDescription: groupCap + ". Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             float64default.StaticFloat64(0),
+				PlanModifiers:       []planmodifier.Float64{adoptFloat64(0)},
 			},
 			"user_cap_usd": schema.Float64Attribute{
-				MarkdownDescription: "USD allowed per user per window (0 = uncapped)",
+				MarkdownDescription: "USD allowed per user per window (0 = uncapped). Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             float64default.StaticFloat64(0),
+				PlanModifiers:       []planmodifier.Float64{adoptFloat64(0)},
 			},
 			"window_seconds": schema.Int64Attribute{
-				MarkdownDescription: "Reset frequency in seconds (minimum 60 when enabled)",
+				MarkdownDescription: "Reset frequency in seconds (minimum 60 when enabled). Left out of the configuration, a new object gets `2592000` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int64default.StaticInt64(2592000),
+				PlanModifiers:       []planmodifier.Int64{adoptInt64(2592000)},
 			},
 		},
 	}
