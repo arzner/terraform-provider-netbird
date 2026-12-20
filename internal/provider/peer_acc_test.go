@@ -727,9 +727,11 @@ func Test_Peer_Retarget(t *testing.T) {
 	})
 }
 
-// Test_Peer_IPv4 moves peer10 to an address outside the account range, which
-// NetBird refuses and which leaves the peer as it was (the rename planned with
-// it included), then to a free address in the range, imports it, and keeps the
+// Test_Peer_IPv4 adopts peer10 as it is, then, in place: refuses an address
+// outside the account range (the rename planned with it is not applied
+// either), moves the peer to a free address in the range, imports it, moves
+// it again together with an IPv6 address NetBird refuses (the IPv4 move is a
+// request of its own, so it applies and the state records it), and keeps the
 // address when the configuration leaves it out. The destroy deletes peer10.
 func Test_Peer_IPv4(t *testing.T) {
 	testE2E(t)
@@ -741,19 +743,18 @@ func Test_Peer_IPv4(t *testing.T) {
 		t.Fatalf("read the peer: %v", err)
 	}
 	moved := testUnusedPeerIPv4(t)
+	movedAgain := testUnusedPeerIPv4(t, moved)
 	outside := "192.0.2.10"
-	config := func(name, ip string) string {
-		if ip == "" {
-			return fmt.Sprintf(`resource "netbird_peer" %q {
-  id   = %q
-  name = %q
-}`, rName, peerID, name)
+	outsideV6 := testOutsideAccountIPv6(t)
+	config := func(name, ip, ipv6 string) string {
+		attrs := fmt.Sprintf("  id   = %q\n  name = %q\n", peerID, name)
+		if ip != "" {
+			attrs += fmt.Sprintf("  ip   = %q\n", ip)
 		}
-		return fmt.Sprintf(`resource "netbird_peer" %q {
-  id   = %q
-  name = %q
-  ip   = %q
-}`, rName, peerID, name, ip)
+		if ipv6 != "" {
+			attrs += fmt.Sprintf("  ipv6 = %q\n", ipv6)
+		}
+		return fmt.Sprintf("resource \"netbird_peer\" %q {\n%s}", rName, attrs)
 	}
 	onServer := func(name, ip string) error {
 		p, err := testClient().Peers.Get(context.Background(), peerID)
@@ -765,21 +766,37 @@ func Test_Peer_IPv4(t *testing.T) {
 		}
 		return nil
 	}
+	before := func(name, ip string) func() {
+		return func() {
+			if err := onServer(name, ip); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	inPlace := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{testExpectUpdateInPlace(address)}}
 	gone := peerID
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testCheckGone(testClient().Peers.Get, &gone),
 		Steps: []resource.TestStep{
-			{Config: config(peer.Name, "100.64.0.010"), ExpectError: regexp.MustCompile(`Invalid address`)},
-			{Config: config(peer.Name+"-x", outside), ExpectError: regexp.MustCompile(`(?i)not\s+within\s+the\s+account\s+network\s+range`)},
+			{Config: config(peer.Name, "100.64.0.010", ""), ExpectError: regexp.MustCompile(`Invalid address`)},
 			{
-				PreConfig: func() {
-					if err := onServer(peer.Name, peer.Ip); err != nil {
-						t.Fatal(err)
-					}
-				},
-				Config: config(peer.Name, moved),
+				Config: config(peer.Name, "", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "ip", peer.Ip),
+					func(*terraform.State) error { return onServer(peer.Name, peer.Ip) },
+				),
+			},
+			{
+				Config:           config(peer.Name+"-x", outside, ""),
+				ConfigPlanChecks: inPlace,
+				ExpectError:      regexp.MustCompile(`(?i)not\s+within\s+the\s+account\s+network\s+range`),
+			},
+			{
+				PreConfig:        before(peer.Name, peer.Ip),
+				Config:           config(peer.Name, moved, ""),
+				ConfigPlanChecks: inPlace,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(address, "ip", moved),
 					func(*terraform.State) error { return onServer(peer.Name, moved) },
@@ -788,13 +805,26 @@ func Test_Peer_IPv4(t *testing.T) {
 			// Moving the address makes the agent reconnect.
 			{ResourceName: address, ImportState: true, ImportStateVerify: true,
 				ImportStateVerifyIgnore: []string{"connected", "last_seen"}},
+			{
+				PreConfig:        before(peer.Name, moved),
+				Config:           config(peer.Name+"-y", movedAgain, outsideV6),
+				ConfigPlanChecks: inPlace,
+				ExpectError:      regexp.MustCompile(`(?i)not\s+within\s+the\s+account\s+IPv6\s+range`),
+			},
+			// The move applied and is in state: the configuration with it and
+			// the old name plans nothing.
+			{
+				PreConfig:        before(peer.Name, movedAgain),
+				Config:           config(peer.Name, movedAgain, ""),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
 			// Left out, the address is kept.
 			{
-				Config:           config(peer.Name, ""),
+				Config:           config(peer.Name, "", ""),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(address, "ip", moved),
-					func(*terraform.State) error { return onServer(peer.Name, moved) },
+					resource.TestCheckResourceAttr(address, "ip", movedAgain),
+					func(*terraform.State) error { return onServer(peer.Name, movedAgain) },
 				),
 			},
 		},
@@ -802,8 +832,9 @@ func Test_Peer_IPv4(t *testing.T) {
 }
 
 // testUnusedPeerIPv4 returns an address in the account's IPv4 range that no
-// peer uses, away from the reserved network, broadcast and DNS addresses.
-func testUnusedPeerIPv4(t *testing.T) string {
+// peer uses and that is not one of except, away from the reserved network,
+// broadcast and DNS addresses.
+func testUnusedPeerIPv4(t *testing.T, except ...string) string {
 	t.Helper()
 	accounts, err := testClient().Accounts.List(context.Background())
 	if err != nil || len(accounts) != 1 || accounts[0].Settings.NetworkRange == nil {
@@ -818,6 +849,9 @@ func testUnusedPeerIPv4(t *testing.T) string {
 		t.Fatalf("list peers: %v", err)
 	}
 	used := map[string]bool{}
+	for _, e := range except {
+		used[e] = true
+	}
 	for _, p := range peers {
 		used[p.Ip] = true
 	}

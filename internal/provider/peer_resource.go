@@ -96,11 +96,14 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
 			},
 			"ip": schema.StringAttribute{
-				MarkdownDescription: "Peer IPv4 overlay address, inside the account's `network_range`. Left out, the server-assigned address is kept; set, the peer is moved to this address, which NetBird refuses outside the range, for a reserved address or one another peer has. Anything that reaches the peer by its overlay address follows the change: its DNS records resolve to the new address, and the agents of other peers get it with their next network map; a firewall rule, a script or a configuration outside NetBird that names the old address does not. Canonical form only, the way the server returns it.",
+				MarkdownDescription: "Peer IPv4 overlay address, inside the account's `network_range`. Left out, the server-assigned address is kept; set, the peer is moved to this address, which NetBird refuses outside the range, for a reserved address or one another peer has. The move is sent on its own, before the other changes of the same apply. The peer's DNS records and the NetBird network maps of the other peers update to the new address; anything that uses the old address literally, such as a firewall rule, a script or a configuration outside NetBird, does not follow the change. Dotted IPv4 only (such as `100.64.0.10`), in canonical form as the server returns it; an IPv4-mapped IPv6 form such as `::ffff:100.64.0.10` is refused.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{samePeerUseState{}},
-				Validators:          []validator.String{canonicalAddress{}},
+				// Dotted IPv4 only, as the API documents ip: NetBird would
+				// store an IPv4-mapped IPv6 form as written, which no peer
+				// could use.
+				Validators: []validator.String{canonicalAddress{}},
 			},
 			"ipv6": schema.StringAttribute{
 				MarkdownDescription: "Peer IPv6 overlay address, inside the account's `network_range_v6`. Null when the server has not assigned the peer an IPv6 address (an assigned address does not mean the agent uses IPv6; it can disable it locally). Left out, the server-assigned address is kept; set, it is moved to this address. Canonical form only (lower case, shortest form), the way the server returns it.",
@@ -590,34 +593,34 @@ func peerRequest(live *api.Peer, plan, config PeerModel) (api.PeerRequest, bool)
 	return req, changed
 }
 
-// applyPeer applies the plan to a live peer in one request: the attributes the
-// configuration sets, a new IPv4 or IPv6 address if one is configured, and
-// every other field as the server has it. The server checks and moves the
-// IPv4 address first, then the IPv6 address, and stops on a refused address
-// before it touches anything after it (peers_handler.go), so a refused IPv4
-// address changes nothing; a later refusal comes after an address moved. Refusals the provider can
-// predict are reported before the request (peerRequestRefused).
+// applyPeer applies the plan to a live peer: the attributes the configuration
+// sets, a new IPv4 or IPv6 address if one is configured, and every other field
+// as the server has it. A new IPv4 address goes in a request of its own,
+// before the rest: the server applies the fields of one request in turn and
+// stops at a refusal (peers_handler.go), so in one request a refused IPv6
+// address or name would leave the IPv4 move applied and the rest not. The
+// IPv6 address and the other settings share the second request, where the
+// server moves the address first and stops on a refused one before the rest.
+// Refusals the provider can predict are reported before any request
+// (peerRequestRefused).
 //
 // A failed request may still have taken effect: the server commits a peer
 // update before it notifies the network map, and that notification can fail.
 // So after a failed request the peer is read back; observed is true when the
-// returned peer is a server response the caller can record. If the read-back
-// fails too, both errors are reported and the outcome is unconfirmed.
+// returned peer is a server response the caller can record, which after a
+// failed second request includes the IPv4 move. If the read-back fails too,
+// both errors are reported and the outcome is unconfirmed.
 // approval_required = true for an approved peer is refused before anything is
 // sent, and a peer whose approval_required is not the planned value, after the
-// request or without one, is an error (peerApprovalNotHeld).
+// requests or without one, is an error (peerApprovalNotHeld).
 func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerModel) (peer *api.Peer, observed bool, err error) {
 	if !config.ApprovalRequired.IsNull() && plan.ApprovalRequired.ValueBool() && !live.ApprovalRequired {
 		return nil, false, providerError(peerApprovalTrueRefused)
 	}
 	req, changed := peerRequest(live, plan, config)
-	if ip := peerIPv4Request(configuredOnly(plan.Ip, config.Ip), live.Ip); ip != nil {
-		req.Ip, changed = ip, true
-	}
-	if ipv6 := peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), live.Ipv6); ipv6 != nil {
-		req.Ipv6, changed = ipv6, true
-	}
-	if !changed {
+	move := peerIPv4Request(configuredOnly(plan.Ip, config.Ip), live.Ip)
+	ipv6 := peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), live.Ipv6)
+	if !changed && move == nil && ipv6 == nil {
 		// Nothing to write, but the plan may promise an approval value the
 		// peer does not have: left out, it keeps the state's value, which
 		// describes another peer after a new id.
@@ -629,13 +632,23 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 	if err := peerRequestRefused(live, req); err != nil {
 		return nil, false, err
 	}
-	updated, err := r.client.Peers.Update(ctx, live.Id, req)
-	if err != nil {
-		current, getErr := r.client.Peers.Get(ctx, live.Id)
-		if getErr == nil {
-			return current, true, err
+	current := live
+	if move != nil {
+		moveReq, _ := peerRequest(live, PeerModel{}, PeerModel{})
+		moveReq.Ip = move
+		if current, err = r.client.Peers.Update(ctx, live.Id, moveReq); err != nil {
+			return r.readBackAfter(ctx, live.Id, err)
 		}
-		return nil, false, providerError(apiErrorDetail(err) + "\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: " + apiErrorDetail(getErr))
+	}
+	req, changed = peerRequest(current, plan, config)
+	if ipv6 = peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), current.Ipv6); ipv6 != nil {
+		req.Ipv6, changed = ipv6, true
+	}
+	updated := current
+	if changed {
+		if updated, err = r.client.Peers.Update(ctx, live.Id, req); err != nil {
+			return r.readBackAfter(ctx, live.Id, err)
+		}
 	}
 	if !peerApprovalHeld(plan, updated) {
 		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true, r.redactor)
@@ -644,6 +657,17 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		return updated, true, providerError(peerServerDecidedDetail(held))
 	}
 	return updated, false, nil
+}
+
+// readBackAfter reads the peer after a failed request, which may have taken
+// effect in part: the peer as read back is observed, and the request's error
+// is returned with it.
+func (r *Peer) readBackAfter(ctx context.Context, id string, err error) (*api.Peer, bool, error) {
+	current, getErr := r.client.Peers.Get(ctx, id)
+	if getErr == nil {
+		return current, true, err
+	}
+	return nil, false, providerError(apiErrorDetail(err) + "\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: " + apiErrorDetail(getErr))
 }
 
 // peerApprovalHeld reports whether the peer has the planned approval_required,

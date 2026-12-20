@@ -19,9 +19,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_peer`: `ip` can be set to move the peer to another IPv4 overlay address in the account's
   `network_range`; left out, the server-assigned address is kept. NetBird refuses an address
   outside the range, a reserved one or one another peer has, before it changes anything else in
-  the same apply. The peer's DNS records and the other peers' agents follow the new address;
-  anything outside NetBird that names the old one does not. Checked at plan only for a canonical
-  IPv4 address; the range is the server's (#68).
+  the same apply; the move is sent on its own, before the other changes. The peer's DNS records
+  and NetBird network maps update to the new address; anything that uses the old address
+  literally does not follow the change. Checked at plan only for a canonical dotted IPv4 address
+  (an IPv4-mapped IPv6 form is refused); the range is the server's (#68).
 - `netbird_user_invite`: invite links for new local users of NetBird's embedded identity provider
   (`/api/users/invites`; it needs local authentication enabled, otherwise NetBird refuses invites
   with HTTP 412). `email`, `name`, `role` (any role but `owner`) and `auto_groups` replace the

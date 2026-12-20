@@ -834,3 +834,68 @@ func Test_peerIPv4Guards(t *testing.T) {
 		t.Errorf("a new id with the previous peer's address: expected ip, found %v", got)
 	}
 }
+
+// Test_Peer_Update_ipv4OwnRequest: a plan that moves the IPv4 address and
+// renames the peer sends the move alone first, then the rename. When the
+// second request is refused, the state holds the peer as read back: moved,
+// with the old name.
+func Test_Peer_Update_ipv4OwnRequest(t *testing.T) {
+	ctx := context.Background()
+	ip, name := "100.64.0.7", "old"
+	var puts []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			puts = append(puts, body)
+			if v, ok := body["ip"].(string); ok {
+				ip = v
+			}
+			if body["name"] != name {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"message":"peer with the same name already exists","code":412}`)
+				return
+			}
+		}
+		_, _ = io.WriteString(w, `{"id":"p","name":"`+name+`","ip":"`+ip+`","user_id":"u"}`)
+	}))
+	defer srv.Close()
+	r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	prior := testPeerModel("p", "old", types.BoolValue(false))
+	prior.Ip = types.StringValue("100.64.0.7")
+	planned := testPlannedUpdate(testPeerModel("p", "new", types.BoolValue(false)))
+	planned.Ip = types.StringValue("100.64.0.9")
+	state := tfsdk.State{Schema: sch.Schema}
+	plan := tfsdk.Plan{Schema: sch.Schema}
+	config := tfsdk.Config{Schema: sch.Schema}
+	for _, d := range []diag.Diagnostics{state.Set(ctx, prior), plan.Set(ctx, planned)} {
+		if d.HasError() {
+			t.Fatal(d)
+		}
+	}
+	config.Raw = plan.Raw.Copy()
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, &resp)
+	if len(puts) != 2 {
+		t.Fatalf("expected two requests, found %v", puts)
+	}
+	if puts[0]["ip"] != "100.64.0.9" || puts[0]["name"] != "old" {
+		t.Errorf("the first request moves the address alone, found %v", puts[0])
+	}
+	if _, has := puts[1]["ip"]; has || puts[1]["name"] != "new" {
+		t.Errorf("the second request renames without the address, found %v", puts[1])
+	}
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected the refused rename as an error")
+	}
+	var saved PeerModel
+	if d := resp.State.Get(ctx, &saved); d.HasError() {
+		t.Fatal(d)
+	}
+	if saved.Ip.ValueString() != "100.64.0.9" || saved.Name.ValueString() != "old" {
+		t.Errorf("expected the peer as read back (100.64.0.9, old) in state, found %s, %s", saved.Ip, saved.Name)
+	}
+}
