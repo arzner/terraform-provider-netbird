@@ -3,11 +3,15 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 var _ datasource.DataSource = &ReverseProxyServiceDataSource{}
@@ -39,6 +43,8 @@ type ReverseProxyServiceDataSourceModel struct {
 	Targets            types.List   `tfsdk:"targets"`
 	Auth               types.Object `tfsdk:"auth"`
 	AccessRestrictions types.Object `tfsdk:"access_restrictions"`
+	Meta               types.Object `tfsdk:"meta"`
+	Terminated         types.Bool   `tfsdk:"terminated"`
 }
 
 func (d *ReverseProxyServiceDataSource) Metadata(ctx context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -254,6 +260,29 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 					},
 				},
 			},
+			"meta": schema.SingleNestedAttribute{
+				MarkdownDescription: "What NetBird reports about the service.",
+				Computed:            true,
+				Attributes: map[string]schema.Attribute{
+					"created_at": schema.StringAttribute{
+						MarkdownDescription: "When the service was created (RFC 3339).",
+						Computed:            true,
+					},
+					"certificate_issued_at": schema.StringAttribute{
+						MarkdownDescription: "When the proxy's certificate for the domain was issued (RFC 3339); null until it is.",
+						Computed:            true,
+					},
+					"status": schema.StringAttribute{
+						MarkdownDescription: "The service's status as the proxy reports it: `pending`, `active`, `certificate_pending`, " +
+							"`certificate_failed`, `tunnel_not_created` or `error`.",
+						Computed: true,
+					},
+				},
+			},
+			"terminated": schema.BoolAttribute{
+				MarkdownDescription: "Whether NetBird terminated the service (for a breach of its terms of service).",
+				Computed:            true,
+			},
 			"access_restrictions": schema.SingleNestedAttribute{
 				MarkdownDescription: "Connection-level access restrictions based on IP or geography",
 				Computed:            true,
@@ -325,6 +354,7 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 	}
 
 	var match *ReverseProxyServiceModel
+	var matched api.Service
 	for _, svc := range services {
 		score := matchString(svc.Id, data.Id) +
 			matchString(svc.Name, data.Name) +
@@ -341,6 +371,7 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 				return
 			}
 			match = &m
+			matched = svc
 		}
 	}
 
@@ -365,7 +396,37 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 		Targets:            match.Targets,
 		Auth:               match.Auth,
 		AccessRestrictions: match.AccessRestrictions,
+		Terminated:         match.Terminated,
+	}
+	// The full meta, read now: status and certificate_issued_at change as
+	// the proxy reports, so the resource leaves them out.
+	meta, metaDiags := serviceMetaDataSourceAPIToTerraform(matched.Meta)
+	resp.Diagnostics.Append(metaDiags...)
+	result.Meta = meta
+	// The resource keeps the server's order; a data source has no prior
+	// order to keep, and an index into the list keeps its meaning sorted.
+	resp.Diagnostics.Append(keepSorted(ctx, map[*types.List]types.List{&result.AccessGroups: types.ListNull(types.StringType)})...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &result)...)
+}
+
+// serviceMetaDataSourceAPIToTerraform maps the service's whole meta;
+// certificate_issued_at is null until the certificate is issued.
+func serviceMetaDataSourceAPIToTerraform(meta api.ServiceMeta) (types.Object, diag.Diagnostics) {
+	issued := types.StringNull()
+	if meta.CertificateIssuedAt != nil {
+		issued = types.StringValue(meta.CertificateIssuedAt.UTC().Format(time.RFC3339Nano))
+	}
+	return types.ObjectValue(map[string]attr.Type{
+		"created_at":            types.StringType,
+		"certificate_issued_at": types.StringType,
+		"status":                types.StringType,
+	}, map[string]attr.Value{
+		"created_at":            types.StringValue(meta.CreatedAt.UTC().Format(time.RFC3339Nano)),
+		"certificate_issued_at": issued,
+		"status":                types.StringValue(string(meta.Status)),
+	})
 }

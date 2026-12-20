@@ -16,6 +16,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- `netbird_reverse_proxy_service`: `meta.created_at` and `terminated`, as NetBird reports them;
+  the data source also has `meta.status` and `meta.certificate_issued_at`. The resource leaves
+  those two out: NetBird answers a create with `pending`, and the proxy reports the actual status
+  and certificate right after, so the resource would hold values that are out of date after
+  every apply. `created_at` is read back after a create, so it has the precision NetBird stores
+  (microseconds on PostgreSQL), and a state from an earlier version plans both as known after
+  apply (#101).
 - `netbird_reverse_proxy_token`: create and revoke the account-scoped access tokens that
   self-hosted proxies register with. The API cannot change a token, so `name` and `expires_in`
   replace it and destroy revokes it; a token revoked elsewhere is planned anew. `token` is
@@ -122,6 +129,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- `netbird_reverse_proxy_service`: `access_groups` keeps the order NetBird returns, which is the
+  order it was sent in, so an import of a configuration whose groups do not sort plans nothing.
+  A state with the same groups in another order is kept as it is. The data source still returns
+  the list sorted (#76).
 - Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
   against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
   the provider is unchanged.

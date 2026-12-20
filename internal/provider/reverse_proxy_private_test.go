@@ -31,8 +31,10 @@ func Test_reverseProxyService_privateMapping(t *testing.T) {
 	}
 	var groups []string
 	data.AccessGroups.ElementsAs(ctx, &groups, false)
-	if !data.Private.ValueBool() || !reflect.DeepEqual(groups, []string{"g1", "g2"}) {
-		t.Errorf("read: expected private with g1, g2; found %v %v", data.Private, groups)
+	// The server's order: NetBird keeps the list as sent, so an import
+	// reads the configured order (#76).
+	if !data.Private.ValueBool() || !reflect.DeepEqual(groups, []string{"g2", "g1"}) {
+		t.Errorf("read: expected private with g2, g1; found %v %v", data.Private, groups)
 	}
 
 	var plain ReverseProxyServiceModel
@@ -50,8 +52,8 @@ func Test_reverseProxyService_privateMapping(t *testing.T) {
 	if d.HasError() {
 		t.Fatal(d)
 	}
-	if req.Private == nil || !*req.Private || req.AccessGroups == nil || !reflect.DeepEqual(*req.AccessGroups, []string{"g1", "g2"}) {
-		t.Errorf("request: expected private with g1, g2; found %v %v", req.Private, req.AccessGroups)
+	if req.Private == nil || !*req.Private || req.AccessGroups == nil || !reflect.DeepEqual(*req.AccessGroups, []string{"g2", "g1"}) {
+		t.Errorf("request: expected private with g2, g1; found %v %v", req.Private, req.AccessGroups)
 	}
 
 	data.Private = types.BoolNull()
