@@ -368,7 +368,7 @@ func Test_apiClient_mutationRedirectNotFollowed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refused := "http://" + l.Addr().String() + "/elsewhere"
+	refused := "http://" + l.Addr().String() + "/elsewhere?sig=SECRET-sig"
 	_ = l.Close()
 	for _, status := range []int{http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
@@ -376,13 +376,19 @@ func Test_apiClient_mutationRedirectNotFollowed(t *testing.T) {
 				srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
 					location := refused
 					if status != http.StatusSeeOther {
-						location = "/again" // the same server, which would count a second request
+						location = "/again?sig=SECRET-sig" // the same server, which would count a second request
 					}
 					http.Redirect(w, r, location, status)
 				})
-				_, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), method, srv.URL, `{}`)
+				// management_url may carry credentials; neither it nor the
+				// Location may reach the error.
+				withPassword := strings.Replace(srv.URL, "http://", "http://user:SECRET-pw@", 1)
+				_, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), method, withPassword, `{}`)
 				if err == nil || !strings.Contains(err.Error(), "does not follow") {
 					t.Fatalf("expected the redirect to be refused, found %v", err)
+				}
+				if strings.Contains(err.Error(), "SECRET") {
+					t.Errorf("the error quotes a URL: %v", err)
 				}
 				if n.Load() != 1 {
 					t.Errorf("expected one request, found %d", n.Load())
@@ -445,30 +451,32 @@ func Test_apiClient_mutationsCannotBeReplayed(t *testing.T) {
 	}
 }
 
-// h2cServer is an HTTP/2 server without TLS, written frame by frame: it
-// answers the first connection with a GOAWAY that covers the request and
-// closes it, as a restarting server does, and every later one with 200.
-func h2cServer(t *testing.T) (string, *atomic.Int32) {
+// h2cServer is an HTTP/2 server without TLS, written frame by frame. It
+// hands the first request to misbehave, which may answer with frames of its
+// own and reports whether to close the connection, and answers every other
+// request with 200. It counts the requests (HEADERS
+// frames) it receives on all connections.
+func h2cServer(t *testing.T, misbehave func(fr *http2.Framer, streamID uint32) (closeConn bool)) (string, *atomic.Int32) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	var conns atomic.Int32
+	var requests atomic.Int32
 	go func() {
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
-			go serveH2C(conn, conns.Add(1) == 1)
+			go serveH2C(conn, misbehave, &requests)
 		}
 	}()
-	return "http://" + l.Addr().String(), &conns
+	return "http://" + l.Addr().String(), &requests
 }
 
-func serveH2C(conn net.Conn, goAway bool) {
+func serveH2C(conn net.Conn, misbehave func(*http2.Framer, uint32) bool, requests *atomic.Int32) {
 	defer conn.Close()
 	if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
 		return
@@ -488,9 +496,11 @@ func serveH2C(conn net.Conn, goAway bool) {
 				_ = fr.WriteSettingsAck()
 			}
 		case *http2.HeadersFrame:
-			if goAway {
-				_ = fr.WriteGoAway(f.StreamID, http2.ErrCodeNo, nil)
-				return
+			if requests.Add(1) == 1 {
+				if misbehave(fr, f.StreamID) {
+					return
+				}
+				continue
 			}
 			var block bytes.Buffer
 			_ = hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
@@ -501,27 +511,128 @@ func serveH2C(conn net.Conn, goAway bool) {
 	}
 }
 
-// A GET survives a server that sends GOAWAY and closes the connection.
-func Test_apiClient_GETRetriedAfterGoAway(t *testing.T) {
-	addr, conns := h2cServer(t)
+func h2cClient(c *testing.T, maxRetries int) apiClient {
+	c.Helper()
 	transport := &http.Transport{Protocols: new(http.Protocols)}
 	transport.Protocols.SetUnencryptedHTTP2(true)
-	resp, err := send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 3), http.MethodGet, addr, "")
-	if err != nil {
-		t.Fatal(err)
+	return testAPIClient(&http.Client{Transport: transport}, healthyTimeout, maxRetries)
+}
+
+// The ways an HTTP/2 server says it is going away or did not take a stream.
+var h2Refusals = map[string]func(fr *http2.Framer, streamID uint32) bool{
+	// A restarting server: GOAWAY that covers the request, then close.
+	"graceful GOAWAY covering the stream": func(fr *http2.Framer, streamID uint32) bool {
+		_ = fr.WriteGoAway(streamID, http2.ErrCodeNo, nil)
+		return true
+	},
+	// A server refusing the connection's first stream with an error.
+	"GOAWAY(0, INTERNAL_ERROR) on the first stream": func(fr *http2.Framer, _ uint32) bool {
+		_ = fr.WriteGoAway(0, http2.ErrCodeInternal, nil)
+		return true
+	},
+	// GOAWAY that excludes the stream: the server says it did not process it.
+	"GOAWAY(0, NO_ERROR)": func(fr *http2.Framer, _ uint32) bool {
+		_ = fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+		return true
+	},
+	"RST_STREAM(REFUSED_STREAM)": func(fr *http2.Framer, streamID uint32) bool {
+		_ = fr.WriteRSTStream(streamID, http2.ErrCodeRefusedStream)
+		return false
+	},
+	// Go 1.26 replays a rewindable request after this one.
+	"RST_STREAM(PROTOCOL_ERROR)": func(fr *http2.Framer, streamID uint32) bool {
+		_ = fr.WriteRSTStream(streamID, http2.ErrCodeProtocol)
+		return false
+	},
+}
+
+// A GET survives every refusal, whether Go's transport replays it or the
+// provider retries it.
+func Test_apiClient_GETSurvivesHTTP2Refusals(t *testing.T) {
+	for name, misbehave := range h2Refusals {
+		t.Run(name, func(t *testing.T) {
+			addr, requests := h2cServer(t, misbehave)
+			resp, err := send(t, h2cClient(t, 4), http.MethodGet, addr, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK || requests.Load() != 2 {
+				t.Errorf("expected 200 on the second request, found %d after %d requests", resp.StatusCode, requests.Load())
+			}
+		})
 	}
-	if resp.StatusCode != http.StatusOK || conns.Load() != 2 {
-		t.Errorf("expected 200 on the second connection, found %d on connection %d", resp.StatusCode, conns.Load())
+}
+
+// The wire-level guarantee: whatever the server answers on the first
+// connection, POST, PUT and PATCH, with and without a body, reach it once.
+func Test_apiClient_mutationsReachHTTP2ServerOnce(t *testing.T) {
+	for name, misbehave := range h2Refusals {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch} {
+			for _, body := range []string{"", `{"name":"x"}`} {
+				t.Run(fmt.Sprintf("%s %s body %q", name, method, body), func(t *testing.T) {
+					addr, requests := h2cServer(t, misbehave)
+					if _, err := send(t, h2cClient(t, 4), method, addr, body); err == nil {
+						t.Error("expected the refusal to be reported")
+					}
+					if got := requests.Load(); got != 1 {
+						t.Errorf("expected the request on the wire once, found %d times", got)
+					}
+				})
+			}
+		}
 	}
 }
 
 func Test_transient_goAway(t *testing.T) {
-	addr, _ := h2cServer(t)
-	transport := &http.Transport{Protocols: new(http.Protocols)}
-	transport.Protocols.SetUnencryptedHTTP2(true)
-	_, err := send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 0), http.MethodGet, addr, "")
-	if err == nil || !transient(err) {
-		t.Fatalf("expected a transient GOAWAY error, found %v", err)
+	for _, name := range []string{"graceful GOAWAY covering the stream", "GOAWAY(0, INTERNAL_ERROR) on the first stream"} {
+		addr, _ := h2cServer(t, h2Refusals[name])
+		_, err := send(t, h2cClient(t, 0), http.MethodGet, addr, "")
+		if err == nil || !http2Refused(err) || !transient(err) {
+			t.Errorf("%s: expected a transient GOAWAY error, found %v", name, err)
+		}
+	}
+	if http2Refused(errors.New("server said GOAWAY")) {
+		t.Error("an error that only mentions GOAWAY is not the transport's")
+	}
+}
+
+// An HTTPS proxy whose certificate the client rejects fails at once, though
+// the error is a *net.OpError "proxyconnect" like a refused proxy.
+func Test_apiClient_untrustedProxyNotRetried(t *testing.T) {
+	var conns atomic.Int32
+	proxy := httptest.NewUnstartedServer(http.NotFoundHandler())
+	proxy.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	proxy.StartTLS()
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	_, err = send(t, testAPIClient(&http.Client{Transport: transport}, healthyTimeout, 3), http.MethodGet, "http://management.invalid/api/groups", "")
+	if !rejectedCertificate(err) {
+		t.Fatalf("expected the proxy's certificate to be rejected, found %v", err)
+	}
+	if conns.Load() != 1 {
+		t.Errorf("expected one connection to the proxy, found %d", conns.Load())
+	}
+}
+
+// A GET that is redirected in a loop stops after Go's usual ten redirects.
+func Test_apiClient_redirectLoopStops(t *testing.T) {
+	srv, n := countingServer(t, func(w http.ResponseWriter, r *http.Request, _ int32) {
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	})
+	_, err := send(t, testAPIClient(srv.Client(), healthyTimeout, 3), http.MethodGet, srv.URL, "")
+	if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("expected the redirect limit, found %v", err)
+	}
+	if n.Load() != 10 {
+		t.Errorf("expected 10 requests, found %d", n.Load())
 	}
 }
 

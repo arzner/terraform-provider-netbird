@@ -14,10 +14,12 @@ it is based on.
   of a Management API request, from connecting to reading the whole answer, and `max_retries`
   (or `NB_MAX_RETRIES`, default 4) retries failed requests with exponential backoff, or as long
   as `Retry-After` asks, up to a minute. A stalled server used to hold a plan or apply forever,
-  and a single throttled or dropped request failed the run. Only reads and deletes (GET and
-  DELETE) are retried, after an answer 429, 502, 503 or 504, a connection error or an attempt
-  that ran out of time. Creates and updates (POST, PUT and PATCH) are sent exactly once: they
-  are never retried, and their redirects are not followed (#66; upstream
+  and a single throttled or dropped request failed the run. Only reads and deletes (GET, HEAD
+  and DELETE) are retried, after an answer 429, 502, 503 or 504, a connection error or an
+  attempt that ran out of time. Creates and updates (POST, PUT and PATCH) are attempted once by
+  the client: they are never retried, Go's HTTP transport cannot resend them, and their
+  redirects are not followed. `max_retries = 0` turns the provider's retries off; Go's HTTP/2
+  transport may still resend a GET the server reports it did not process (#66; upstream
   [#161](https://github.com/netbirdio/terraform-provider-netbird/pull/161) by Kalle Kiviaho, whose
   attribute names this keeps).
 

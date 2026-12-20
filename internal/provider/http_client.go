@@ -5,13 +5,15 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
-	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,10 +90,13 @@ func (c apiClient) Do(req *http.Request) (*http.Response, error) {
 		if a.err != nil && ctx.Err() != nil {
 			return nil, a.err
 		}
-		// Go hands back a 307 or 308 of a request it cannot rewind instead of
-		// following it; CheckRedirect stops the others.
+		// A redirect of a mutation comes back as the answer: Go hands back a
+		// 307 or 308 of a request it cannot rewind, and CheckRedirect stops the
+		// others. The error names neither URL: management_url may carry a
+		// password and a Location a signed query.
 		if a.err == nil && !repeatable(req.Method) && a.resp.StatusCode >= 300 && a.resp.StatusCode < 400 {
-			return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: redirectedMutation(req.Method, a.resp.StatusCode)}
+			return nil, fmt.Errorf("the management API answered %s with a redirect (HTTP %d), which the provider "+
+				"does not follow for a request that creates or changes something", req.Method, a.resp.StatusCode)
 		}
 		wait, retry := c.retryWait(req, a, n)
 		if !retry || n > c.maxRetries {
@@ -162,11 +167,6 @@ func sendOnce(req *http.Request) *http.Request {
 	return r
 }
 
-func redirectedMutation(method string, status int) error {
-	return fmt.Errorf("the management API answered %s with a redirect (HTTP %d), which the provider "+
-		"does not follow for a request that creates or changes something", method, status)
-}
-
 type emptyBody struct{}
 
 func (emptyBody) Read([]byte) (int, error) { return 0, io.EOF }
@@ -179,10 +179,14 @@ func (c apiClient) httpClient() *http.Client {
 	inner := cl.CheckRedirect
 	cl.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if !repeatable(via[0].Method) {
-			return redirectedMutation(via[0].Method, req.Response.StatusCode)
+			return http.ErrUseLastResponse
 		}
 		if inner != nil {
 			return inner(req, via)
+		}
+		// http.Client's own policy when CheckRedirect is nil.
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
 		}
 		return nil
 	}
@@ -263,9 +267,13 @@ func retryAfter(header string, now time.Time) (time.Duration, bool) {
 }
 
 // transient reports whether err is a network failure that a later attempt
-// may not meet, also on the way to a proxy (a *net.OpError "proxyconnect"). A certificate the client rejects, a redirect it cannot follow
-// or a host name that does not resolve fails the same way every time.
+// may not meet, also on the way to a proxy (a *net.OpError "proxyconnect").
+// A certificate the client rejects, a redirect it cannot follow or a host
+// name that does not resolve fails the same way every time.
 func transient(err error) bool {
+	if rejectedCertificate(err) {
+		return false
+	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return !dnsErr.IsNotFound
@@ -277,10 +285,39 @@ func transient(err error) bool {
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNABORTED) ||
 		errors.Is(err, syscall.EPIPE) || errors.As(err, &opErr) ||
 		// Go's TLS handshake timeout is a net.Error of its own.
-		errors.As(err, &netErr) && netErr.Timeout() ||
-		// A server that restarts sends GOAWAY and closes the connection; the
-		// HTTP/2 error type is not exported.
-		strings.Contains(err.Error(), "http2: server sent GOAWAY and closed the connection")
+		errors.As(err, &netErr) && netErr.Timeout() || http2Refused(err)
+}
+
+func rejectedCertificate(err error) bool {
+	var verification *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var record tls.RecordHeaderError
+	return errors.As(err, &verification) || errors.As(err, &unknownAuthority) ||
+		errors.As(err, &hostname) || errors.As(err, &invalid) || errors.As(err, &record)
+}
+
+// http2Refused reports whether err is the HTTP/2 transport's report that
+// the server went away (GOAWAY, sent when it restarts or sheds load) or reset
+// the stream. net/http does not export these error types (http2GoAwayError
+// and http2StreamError in Go 1.26, GoAwayError and StreamError in its
+// internal http2 package in Go 1.27), so they are recognised by name; a
+// GOAWAY that refuses the first stream of a connection is a plain error.
+func http2Refused(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		t := reflect.TypeOf(e)
+		switch t.Name() {
+		case "GoAwayError", "http2GoAwayError", "StreamError", "http2StreamError":
+			if strings.HasPrefix(t.PkgPath(), "net/http") {
+				return true
+			}
+		}
+		if strings.HasPrefix(e.Error(), "http2: Transport received GOAWAY from server") {
+			return true
+		}
+	}
+	return false
 }
 
 // repeatable reports whether a request may be sent again after it may have

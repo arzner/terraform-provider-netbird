@@ -99,15 +99,17 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 				Validators: []validator.Int64{int64validator.Between(1, maxRequestTimeoutSeconds)},
 			},
 			"max_retries": schema.Int64Attribute{
-				MarkdownDescription: "How many times a failed Management API request that reads or deletes " +
-					"(GET, DELETE) is retried: after an answer 429, 502, 503 or 504, a connection error, or an " +
-					"attempt that exceeded `request_timeout`. A DELETE that finds the object gone on a retry " +
-					"counts as done. Requests that create or change something (POST, PUT and PATCH) are never " +
-					"retried and redirects of them are not followed: each is sent exactly once, and its " +
-					"failure is reported. The wait doubles from 1 up to 15 seconds, or follows a `Retry-After` " +
-					"header; an answer that asks to wait more than a minute is returned at once. Defaults to " +
-					"4; 0 turns retries off. Can be also set through the NB_MAX_RETRIES environment variable; " +
-					"the value in the provider block takes precedence.",
+				MarkdownDescription: "How many times the provider retries a failed Management API request " +
+					"that reads or deletes (GET, HEAD, DELETE): after an answer 429, 502, 503 or 504, a " +
+					"connection error, or an attempt that exceeded `request_timeout`. A DELETE that finds the " +
+					"object gone on a retry counts as done. Requests that create or change something (POST, PUT " +
+					"and PATCH) are attempted once by the client: they are never retried, Go's HTTP transport " +
+					"cannot resend them, and redirects of them are not followed; their failure is reported. The " +
+					"wait doubles from 1 up to 15 seconds, or follows a `Retry-After` header; an answer that " +
+					"asks to wait more than a minute is returned at once. Defaults to 4; 0 turns the " +
+					"provider's retries off (Go's HTTP/2 transport may still resend a GET the server reports it " +
+					"did not process). Can be also set through the NB_MAX_RETRIES environment variable; the " +
+					"value in the provider block takes precedence.",
 				Optional:   true,
 				Validators: []validator.Int64{int64validator.Between(0, maxMaxRetries)},
 			},
