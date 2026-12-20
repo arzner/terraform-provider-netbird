@@ -86,6 +86,7 @@ func Test_ReverseProxyService_replacePlansWithKeptActionOrMode(t *testing.T) {
 		// explain a warning.
 		mode, ignoredMode, writtenMode string
 		private                        bool // configured private, with a group
+		statePrivate                   bool // the current service is private
 		// state holds the current targets, written the configured ones, and
 		// ignored the configuration as the first plan sees it.
 		state, written, ignored []hostTarget
@@ -164,6 +165,18 @@ func Test_ReverseProxyService_replacePlansWithKeptActionOrMode(t *testing.T) {
 				protocol: "tcp"}},
 			want: map[string]int{"Host not usable @ targets[0].host": hostWarning},
 		},
+		// The same from a private service: the replacement leaves private
+		// out, so it is public and may be TCP, whatever the current service
+		// is.
+		"private http mode kept, public tcp subnet with a loopback direct upstream": {
+			mode: "http", writtenMode: "tcp", statePrivate: true,
+			state: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")}},
+			written: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("127.0.0.1"), direct: directOf(true),
+				protocol: "tcp"}},
+			ignored: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("127.0.0.1"), direct: directOf(true),
+				protocol: "tcp"}},
+			want: map[string]int{"Host not usable @ targets[0].host": hostWarning},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
@@ -179,6 +192,9 @@ func Test_ReverseProxyService_replacePlansWithKeptActionOrMode(t *testing.T) {
 				}
 			}
 			state := p.service(mode, true, tc.state...)
+			if tc.statePrivate {
+				state = p.private(state)
+			}
 			ignored, written := p.service(ignoredMode, false, tc.ignored...), p.service(writtenMode, false, tc.written...)
 			if tc.private {
 				ignored, written = p.private(ignored), p.private(written)
@@ -274,6 +290,18 @@ func Test_ReverseProxyService_actionProblemOfConfigurationStaysError(t *testing.
 			state:  []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")}},
 			config: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("fe80::1%eth0")}},
 			want:   map[string]int{"Host not usable @ targets[0].host": hostError},
+		},
+		// Private is HTTP, so every check of the mode applies to a new
+		// service whose mode is not known yet.
+		"new private service, mode unknown, proxy_protocol": {
+			mode: "http", configMode: "unknown", private: true,
+			config: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5"), proxyProtocol: directOf(true)}},
+			want:   map[string]int{"PROXY protocol needs TCP or TLS @ targets[0].options.proxy_protocol": hostError},
+		},
+		"new private service, mode unknown, tcp target protocol": {
+			mode: "http", configMode: "unknown", private: true,
+			config: []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5"), protocol: "tcp"}},
+			want:   map[string]int{"HTTP targets need http or https @ targets[0].protocol": hostError},
 		},
 		"new private service, mode unknown, subnet with a zoned host": {
 			mode: "http", configMode: "unknown", private: true,

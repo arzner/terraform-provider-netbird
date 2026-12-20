@@ -81,6 +81,7 @@ type hostTarget struct {
 	path           *string
 	action         string
 	protocol       string
+	proxyProtocol  *bool
 }
 
 func hostOf(s string) *string { return &s }
@@ -117,12 +118,17 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	if tg.unknownHost {
 		values["host"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	}
-	if tg.direct != nil {
+	if tg.direct != nil || tg.proxyProtocol != nil {
 		opts := map[string]tftypes.Value{}
 		for n, at := range p.optsType.AttributeTypes {
 			opts[n] = tftypes.NewValue(at, nil)
 		}
-		opts["direct_upstream"] = tftypes.NewValue(tftypes.Bool, *tg.direct)
+		if tg.direct != nil {
+			opts["direct_upstream"] = tftypes.NewValue(tftypes.Bool, *tg.direct)
+		}
+		if tg.proxyProtocol != nil {
+			opts["proxy_protocol"] = tftypes.NewValue(tftypes.Bool, *tg.proxyProtocol)
+		}
 		values["options"] = tftypes.NewValue(p.optsType, opts)
 	}
 	if stored {

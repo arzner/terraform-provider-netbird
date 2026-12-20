@@ -58,8 +58,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   has (an IPv6 zone in a subnet host, a loopback direct upstream of a subnet
   target) is a warning on the first plan, as it already was for a stored L4 mode. A host problem
   stays an error only when every mode refuses it whatever the kept target values are. A private
-  service is HTTP only, so with `private = true` the targets are checked as HTTP, also when the
-  mode is not known at plan time (#148).
+  service is HTTP only, so with `private = true` configured every check of the mode treats the
+  service as HTTP, also when the mode is not known at plan time (#148).
 - `netbird_reverse_proxy_service`: in both cases, an in-place update with such a problem gets the
   warning instead of the plan error, and its apply stops before sending the update, now also for
   every access action problem of the request, which the server would refuse quoting the path.

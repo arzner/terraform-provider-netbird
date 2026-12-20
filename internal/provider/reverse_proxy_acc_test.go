@@ -3227,7 +3227,7 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
-// Test_ReverseProxyService_ReplacePrivateKeepsHostCheck: a private service is
+// Test_ReverseProxyService_ReplacePrivateKeepsModeChecks: a private service is
 // HTTP only, so a replacement that makes the service private cannot take an
 // L4 mode, whatever ignore_changes = [mode] keeps or the configuration leaves
 // unknown. A public HTTP peer service is replaced through
@@ -3235,8 +3235,10 @@ resource "netbird_reverse_proxy_service" %[1]q {
 // host HTTP refuses, and a mode taken from terraform_data that is not known
 // at plan time. The plan must fail: were the host problem a warning because
 // an L4 mode takes the host, the replacement would delete the current
-// service first and its create would then fail. The current service stays.
-func Test_ReverseProxyService_ReplacePrivateKeepsHostCheck(t *testing.T) {
+// service first and its create would then fail. The same for a valid host
+// with proxy_protocol = true, which NetBird refuses on an HTTP service. The
+// current service stays.
+func Test_ReverseProxyService_ReplacePrivateKeepsModeChecks(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
 	domain := rName + "." + cluster.Address
@@ -3261,6 +3263,17 @@ func Test_ReverseProxyService_ReplacePrivateKeepsHostCheck(t *testing.T) {
     host        = "fe80::1%%eth0"
     port        = 8080
     protocol    = "http"
+  }]`, groupID, e2eResourceSubnetID())
+	proxyProtocol := fmt.Sprintf(`private       = true
+  access_groups = [%q]
+
+  targets = [{
+    target_id   = %q
+    target_type = "subnet"
+    host        = "192.168.10.5"
+    port        = 8080
+    protocol    = "http"
+    options     = { proxy_protocol = true }
   }]`, groupID, e2eResourceSubnetID())
 	config := func(trigger, body string) string {
 		return fmt.Sprintf(`
@@ -3299,6 +3312,10 @@ resource "netbird_reverse_proxy_service" %[1]q {
 			{
 				Config:      config("b", private),
 				ExpectError: regexp.MustCompile(`Host not usable`),
+			},
+			{
+				Config:      config("c", proxyProtocol),
+				ExpectError: regexp.MustCompile(`PROXY protocol needs TCP or TLS`),
 			},
 			{
 				// Nothing was applied: the current service is still there,
