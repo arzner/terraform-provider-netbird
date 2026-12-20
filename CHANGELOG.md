@@ -38,6 +38,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   of such an account sends no `extra` unless the configuration sets one of the extra settings, so
   it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
   configuration is known after apply while it is null.
+- `netbird_peer`: `approval_required = true` on a self-hosted Community server no longer ends the
+  apply with "Provider produced inconsistent result after apply". The Community server accepts the
+  field but treats every peer as approved and reports `false`, so the apply now fails with an error
+  that says so, and the state keeps the server's `false` together with the other changes that did
+  apply. Where peer approval is enforced, as on NetBird Cloud, `true` revokes a peer's approval as
+  before; the API does not say which server it is, so this shows at apply, not at plan. The
+  attribute's description in the resource and both data sources now says what it reports (#75).
 
 ## [0.2.0] - 2026-12-19
 

@@ -132,20 +132,44 @@ func Test_Peer_Update(t *testing.T) {
 	testE2E(t)
 	rName := "p" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	rNameFull := "netbird_peer." + rName
+	peerID := testPeerID(t, "peer4")
+	// The harness runs the self-hosted Community server, which treats every
+	// peer as approved: approval_required = true is accepted and read back as
+	// false. The apply fails with an explanation instead of an inconsistent
+	// result, and the state keeps what the server reports.
+	notHeld := regexp.MustCompile(`approval_required\s+=\s+true\s+did\s+not\s+take\s+effect`)
+	approvalOnServer := func(name string) error {
+		p, err := testClient().Peers.Get(context.Background(), peerID)
+		if err != nil {
+			return err
+		}
+		if p.ApprovalRequired || p.Name != name {
+			return fmt.Errorf("on the server: expected %q approved, found %q with approval_required %t", name, p.Name, p.ApprovalRequired)
+		}
+		return nil
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
+			// Adopting with true fails and saves nothing; the rename in the
+			// same request applies.
+			{Config: testPeerApprovalResource(rName, peerID, "meow", "true"), ExpectError: notHeld},
 			{
+				PreConfig: func() {
+					if err := approvalOnServer("meow"); err != nil {
+						t.Fatal(err)
+					}
+				},
 				ResourceName: rName,
-				Config:       testPeerResource(rName, testPeerID(t, "peer4"), "meow"),
+				Config:       testPeerResource(rName, peerID, "meow"),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 				),
 			},
 			{
 				ResourceName: rName,
-				Config:       testPeerResource(rName, testPeerID(t, "peer4"), rName),
+				Config:       testPeerResource(rName, peerID, rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
@@ -162,8 +186,40 @@ func Test_Peer_Update(t *testing.T) {
 					},
 				),
 			},
+			// On the managed peer the state records the server's false: once
+			// the configuration asks for false, nothing is left to change.
+			{Config: testPeerApprovalResource(rName, peerID, rName+"a", "true"), ExpectError: notHeld},
+			{
+				PreConfig: func() {
+					if err := approvalOnServer(rName + "a"); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: testPeerApprovalResource(rName, peerID, rName+"a", "false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectEmptyPlan(),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "approval_required", "false"),
+					func(*terraform.State) error { return approvalOnServer(rName + "a") },
+				),
+			},
+			{
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"last_seen"},
+			},
 		},
 	})
+}
+
+func testPeerApprovalResource(rName, id, name, approval string) string {
+	return fmt.Sprintf(`resource "netbird_peer" %q {
+  id                = %q
+  name              = %q
+  approval_required = %s
+}`, rName, id, name, approval)
 }
 
 // Test_Peer_Delete asserts that destroying a netbird_peer deregisters the device.

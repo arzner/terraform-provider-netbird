@@ -36,7 +36,7 @@ resource "netbird_peer" "example" {
 
 ### Optional
 
-- `approval_required` (Boolean) Indicates whether peer needs approval
+- `approval_required` (Boolean) (Cloud only) Whether the peer waits for an administrator's approval before it gets network access. Set to `false` to approve a pending peer, or to `true` to revoke the approval where NetBird enforces peer approval, as on NetBird Cloud. The self-hosted Community server treats every peer as approved: it always reports `false`, and an apply that sets `true` fails without changing the attribute (other attributes in the same apply still change).
 - `inactivity_expiration_enabled` (Boolean) Enable inactivity expiration for peer
 - `ipv6` (String) Peer IPv6 overlay address, inside the account's `network_range_v6`. Null when the server has not assigned the peer an IPv6 address (an assigned address does not mean the agent uses IPv6; it can disable it locally). Left out, the server-assigned address is kept; set, it is moved to this address. Canonical form only (lower case, shortest form), the way the server returns it.
 - `login_expiration_enabled` (Boolean) Indicates whether login expiration is enabled for peer

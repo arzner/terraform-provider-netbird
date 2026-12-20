@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -154,7 +155,7 @@ func (r *Peer) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"approval_required": schema.BoolAttribute{
-				MarkdownDescription: "Indicates whether peer needs approval",
+				MarkdownDescription: "(Cloud only) Whether the peer waits for an administrator's approval before it gets network access. Set to `false` to approve a pending peer, or to `true` to revoke the approval where NetBird enforces peer approval, as on NetBird Cloud. The self-hosted Community server treats every peer as approved: it always reports `false`, and an apply that sets `true` fails without changing the attribute (other attributes in the same apply still change).",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -536,6 +537,8 @@ func peerRequest(live *api.Peer, plan, config PeerModel) (api.PeerRequest, bool)
 // So after a failed request the peer is read back; observed is true when the
 // returned peer is a server response the caller can record. If the read-back
 // fails too, both errors are reported and the outcome is unconfirmed.
+// An approval change the server accepts but does not report back is an error
+// with the peer as returned (peerApprovalNotHeld).
 func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerModel) (peer *api.Peer, observed bool, err error) {
 	req, changed := peerRequest(live, plan, config)
 	if ipv6 := peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), live.Ipv6); ipv6 != nil {
@@ -555,7 +558,30 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		}
 		return nil, false, fmt.Errorf("%w\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: %v", err, getErr)
 	}
+	if req.ApprovalRequired != nil && *req.ApprovalRequired != live.ApprovalRequired && updated.ApprovalRequired != *req.ApprovalRequired {
+		return updated, true, peerApprovalNotHeld(*req.ApprovalRequired, updated)
+	}
 	return updated, false, nil
+}
+
+// peerApprovalNotHeld explains an approval change the server accepted but
+// does not report back. The server reports approval_required from its peer
+// validator, not from the stored request: the self-hosted Community validator
+// treats every peer as approved and ignores the field (integrated_validator,
+// NetBird 0.84 and 0.85), so true never takes effect there, and the API does
+// not say which server it is, so this shows only after the request.
+func peerApprovalNotHeld(requested bool, peer *api.Peer) error {
+	if requested {
+		return errors.New("approval_required = true did not take effect: the server reports the peer as approved. " +
+			"Revoking a peer's approval works only where NetBird enforces peer approval, as on NetBird Cloud; " +
+			"the self-hosted Community server accepts the field but treats every peer as approved. " +
+			"Remove approval_required from the configuration or set it to false")
+	}
+	reason := ""
+	if peer.DisapprovalReason != nil && *peer.DisapprovalReason != "" {
+		reason = ": " + *peer.DisapprovalReason
+	}
+	return fmt.Errorf("approval_required = false did not take effect: the server still reports the peer as requiring approval%s", reason)
 }
 
 // peerRequestRefused reports an update the server is known to refuse, before

@@ -128,7 +128,7 @@ func (d *PeersDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 				Computed:            true,
 			},
 			"approval_required": schema.BoolAttribute{
-				MarkdownDescription: "Indicates whether peer needs approval",
+				MarkdownDescription: "(Cloud only) Whether the peer waits for an administrator's approval before it gets network access. The self-hosted Community server treats every peer as approved and always reports `false`.",
 				Optional:            true,
 				Computed:            true,
 			},

@@ -230,3 +230,114 @@ func Test_Peer_Update_savesPartialUpdate(t *testing.T) {
 		t.Errorf("expected the peer as read back (fd00::9, old) in state, found %s, %s", saved.Ipv6, saved.Name)
 	}
 }
+
+// Test_applyPeer_approvalNotTakenEffect stubs a server that accepts
+// approval_required and reports its own value back, as the self-hosted
+// Community server does (it treats every peer as approved): an approval change
+// the server does not hold is an error with the peer as read back, not a
+// result that differs from the plan.
+func Test_applyPeer_approvalNotTakenEffect(t *testing.T) {
+	for name, tc := range map[string]struct {
+		live, want, reported bool
+		reason               string
+		wantErr              string
+	}{
+		"revoke ignored":   {want: true, reported: false, wantErr: "approval_required = true did not take effect"},
+		"approve withheld": {live: true, want: false, reported: true, reason: "pending", wantErr: "approval_required = false did not take effect"},
+		"revoke held":      {want: true, reported: true},
+		"approve held":     {live: true, want: false, reported: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var puts []map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				puts = append(puts, body)
+				out := map[string]any{"id": "p", "name": body["name"], "ssh_enabled": body["ssh_enabled"], "approval_required": tc.reported}
+				if tc.reason != "" {
+					out["disapproval_reason"] = tc.reason
+				}
+				b, _ := json.Marshal(out)
+				_, _ = w.Write(b)
+			}))
+			defer srv.Close()
+			r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			live := &api.Peer{Id: "p", Name: "old", ApprovalRequired: tc.live, UserId: "u"}
+			plan := PeerModel{Name: types.StringValue("new"), SshEnabled: types.BoolValue(true), ApprovalRequired: types.BoolValue(tc.want)}
+			peer, observed, err := r.applyPeer(context.Background(), live, plan, plan)
+			if len(puts) != 1 || puts[0]["approval_required"] != tc.want {
+				t.Fatalf("expected one request with approval_required %v, found %v", tc.want, puts)
+			}
+			if tc.wantErr == "" {
+				if err != nil || observed {
+					t.Fatalf("expected success, found observed %v, %v", observed, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, found %v", tc.wantErr, err)
+			}
+			if tc.reason != "" && !strings.Contains(err.Error(), tc.reason) {
+				t.Errorf("expected the disapproval reason in the error, found %v", err)
+			}
+			if !observed || peer == nil || peer.Name != "new" || peer.ApprovalRequired != tc.reported {
+				t.Errorf("expected the peer as the server reported it, found observed %v, %+v", observed, peer)
+			}
+		})
+	}
+}
+
+// Test_Peer_Update_approvalNotTakenEffect drives Update against a stub
+// Community server: approval_required = true is accepted and read back as
+// false. The apply fails instead of ending in an inconsistent result, and the
+// state holds what the server reported, including the rename that did apply.
+func Test_Peer_Update_approvalNotTakenEffect(t *testing.T) {
+	ctx := context.Background()
+	name := "old"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPut {
+			var body api.PeerRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			name = body.Name
+		}
+		_, _ = io.WriteString(w, `{"id":"p","name":"`+name+`","user_id":"u","approval_required":false}`)
+	}))
+	defer srv.Close()
+	r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	model := func(name string, approval bool) PeerModel {
+		return PeerModel{
+			Id: types.StringValue("p"), Name: types.StringValue(name), Ipv6: types.StringNull(),
+			SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
+			InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: types.BoolValue(approval),
+			Groups: types.ListNull(types.StringType), ExtraDnsLabels: types.ListNull(types.StringType),
+		}
+	}
+	state := tfsdk.State{Schema: sch.Schema}
+	plan := tfsdk.Plan{Schema: sch.Schema}
+	config := tfsdk.Config{Schema: sch.Schema}
+	for _, d := range []diag.Diagnostics{
+		state.Set(ctx, model("old", false)),
+		plan.Set(ctx, model("new", true)),
+	} {
+		if d.HasError() {
+			t.Fatal(d)
+		}
+	}
+	config.Raw = plan.Raw.Copy()
+	resp := resource.UpdateResponse{State: state}
+	r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, &resp)
+	if !resp.Diagnostics.HasError() || !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "Community") {
+		t.Fatalf("expected an error that names the Community server, found %v", resp.Diagnostics)
+	}
+	var saved PeerModel
+	if d := resp.State.Get(ctx, &saved); d.HasError() {
+		t.Fatal(d)
+	}
+	if saved.ApprovalRequired.ValueBool() || saved.Name.ValueString() != "new" {
+		t.Errorf("expected the peer as the server reported it (new, approval false), found %s, %s", saved.Name, saved.ApprovalRequired)
+	}
+}
