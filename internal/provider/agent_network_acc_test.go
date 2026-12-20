@@ -1257,3 +1257,71 @@ func Test_AgentNetworkProvider_OmittedModelsKeptOnUpdate(t *testing.T) {
 		},
 	})
 }
+
+// NetBird stores an empty extra_values map as absent, and drops values that
+// are empty after trimming. A configured {} reads back as {}, on create and
+// on update, and a value NetBird would drop or trim is refused at plan time.
+func Test_AgentNetworkProvider_EmptyExtraValues(t *testing.T) {
+	testE2E(t)
+	rName := "anpempty" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_agent_network_provider." + rName
+	var id string
+
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetProvider, &id),
+		Steps: []resource.TestStep{
+			{
+				Config:      testAgentNetworkProviderResource(rName, rName, `{ "x-portkey-config" = " " }`, "false"),
+				ExpectError: regexp.MustCompile(`(?s)extra_values.*(empty|whitespace)`),
+			},
+			{
+				Config:      testAgentNetworkProviderResource(rName, rName, `{ "x-portkey-config" = " pc-acc" }`, "false"),
+				ExpectError: regexp.MustCompile(`(?s)extra_values.*(empty|whitespace)`),
+			},
+			{
+				Config: testAgentNetworkProviderResource(rName, rName, "{}", "false"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					resource.TestCheckResourceAttr(address, "extra_values.%", "0"),
+				),
+			},
+			{
+				Config: testAgentNetworkProviderResource(rName, rName, `{ "x-portkey-config" = "pc-acc" }`, "false"),
+				Check:  resource.TestCheckResourceAttr(address, "extra_values.x-portkey-config", "pc-acc"),
+			},
+			{
+				Config: testAgentNetworkProviderResource(rName, rName, "{}", "false"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "extra_values.%", "0"),
+					func(*terraform.State) error {
+						p, err := testGetProvider(id)
+						if err != nil {
+							return err
+						}
+						if p.ExtraValues != nil && len(*p.ExtraValues) != 0 {
+							return fmt.Errorf("expected no extra values on the server, found %v", *p.ExtraValues)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// With no prior value, the absent map reads as null, not {}.
+				Config:       testAgentNetworkProviderResource(rName, rName, "{}", "false"),
+				ResourceName: address,
+				ImportState:  true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected 1 imported instance, found %d", len(states))
+					}
+					if n, ok := states[0].Attributes["extra_values.%"]; ok {
+						return fmt.Errorf("expected extra_values null after import, found a map with %s entries", n)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}

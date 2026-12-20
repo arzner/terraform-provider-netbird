@@ -172,6 +172,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_agent_network_provider`: `extra_values = {}` no longer ends the apply with "Provider
+  produced inconsistent result after apply" (#206). NetBird stores an empty map as no map; the
+  provider now keeps a planned or stored `{}` as `{}`, as it already does for a rule's
+  `authorized_groups` and a target's `custom_headers`, and an import reads null. A value NetBird
+  would trim or drop (empty, or with leading or trailing whitespace) is refused at plan time
+  instead of being read back changed.
 - IDs that are not in Unicode normal form C (NFC) are refused instead of reaching the state
   altered. Terraform keeps every string in NFC, so a user ID from an identity provider or an
   integration group ID in another form became another ID, which could refer to no object or to
