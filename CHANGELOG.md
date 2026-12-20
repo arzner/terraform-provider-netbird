@@ -134,8 +134,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after
-  creating it. If that update fails, the key is read back and kept in the state as NetBird holds
-  it, the apply fails with an error saying the key may still be usable, and the next apply
+  creating it, built from a fresh read of the key so that a group assigned in between stays. If
+  that update fails, the key is read back: revoked, the apply succeeds; not revoked, the state
+  records the usable key, the apply fails, and the next apply replaces it; and if the read fails
+  too, both errors are reported, the state records the key as not revoked, and the next apply
   replaces it (#192).
 - An ID that is empty or blank is no longer sent in a request path. Interpolated into a path such
   as `/api/networks//resources`, it let NetBird's router redirect the request to another endpoint,

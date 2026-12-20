@@ -351,36 +351,49 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// revokeCreated revokes a key just created, keeping its auto groups, and
-// maps the answer into data, keeping the key value the create returned. If
-// the update fails, the key is read back: it exists unrevoked (or revoked,
-// if the update took effect without an answer), data records what NetBird
-// holds, and the error leaves the key tainted, so the next apply replaces
-// it with a revoked one.
+// revokeCreated revokes a key just created and maps the result into data,
+// keeping the key value the create returned. The update is built from a read
+// of the key right before it, changing only revoked, so that a group
+// assigned since the create stays. If the update fails, a read-back decides:
+// revoked means the answer was lost and all is well; unrevoked, or a read
+// that fails, is an error that leaves the key tainted, so the next apply
+// replaces it, and data records the key as last seen.
 func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyModel) diag.Diagnostics {
 	var diags diag.Diagnostics
 	key := data.Key
-	revoked, err := r.client.SetupKeys.Update(ctx, id, api.SetupKeyRequest{
-		AutoGroups: stringListDefault(ctx, data.AutoGroups, []string{}),
-		Revoked:    true,
-	})
+	defer func() { data.Key = key }()
+	const summary = "Setup key created but not revoked"
+	const why = "NetBird ignores revoked when it creates a key, so the provider revokes it with an update right after. "
+	const usable = " The key is not revoked and can be used to register peers until it is; the state records it, " +
+		"and the next apply replaces it."
+	current, err := r.client.SetupKeys.Get(ctx, id)
 	if err != nil {
-		detail := "NetBird does not revoke a key when it creates it, so the provider revokes it with an update, " +
-			"which failed: " + apiErrorDetail(err) + " The key was created and may still be usable; the state " +
-			"records it as NetBird holds it, and the next apply replaces it."
-		if current, getErr := r.client.SetupKeys.Get(ctx, id); getErr == nil {
-			diags.Append(setupKeyAPIToTerraform(ctx, current, data)...)
-			data.Key = key
-		} else {
-			// Not known either way; the create's answer stands, unrevoked.
-			data.Revoked = types.BoolValue(false)
-			detail += " Reading the key back failed too: " + apiErrorDetail(getErr)
-		}
-		diags.AddError("Setup key created but not revoked", detail)
+		diags.AddError(summary, why+"Reading the key for that failed: "+apiErrorDetail(err)+usable)
 		return diags
 	}
-	diags.Append(setupKeyAPIToTerraform(ctx, revoked, data)...)
-	data.Key = key
+	diags.Append(setupKeyAPIToTerraform(ctx, current, data)...)
+	groups := current.AutoGroups
+	if groups == nil {
+		groups = []string{}
+	}
+	revoked, err := r.client.SetupKeys.Update(ctx, id, api.SetupKeyRequest{AutoGroups: groups, Revoked: true})
+	if err == nil {
+		diags.Append(setupKeyAPIToTerraform(ctx, revoked, data)...)
+		return diags
+	}
+	back, getErr := r.client.SetupKeys.Get(ctx, id)
+	switch {
+	case getErr != nil:
+		diags.AddError(summary, why+"The update failed: "+apiErrorDetail(err)+" Reading the key back failed too: "+
+			apiErrorDetail(getErr)+" It is not known whether the key is revoked; the state records it as not, "+
+			"and the next apply replaces it.")
+	case back.Revoked:
+		// The update took effect; only its answer was lost.
+		diags.Append(setupKeyAPIToTerraform(ctx, back, data)...)
+	default:
+		diags.Append(setupKeyAPIToTerraform(ctx, back, data)...)
+		diags.AddError(summary, why+"The update failed: "+apiErrorDetail(err)+usable)
+	}
 	return diags
 }
 
