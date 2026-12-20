@@ -92,8 +92,11 @@ terraform {
 Moving from `netbirdio/netbird` needs no change to resources or state beyond
 the address: `terraform state replace-provider netbirdio/netbird arzner/netbird`.
 Check usage in [docs](./docs/index.md).
-To look up several objects at once, use the [`netbird_groups`](./docs/data-sources/groups.md)
-and [`netbird_users`](./docs/data-sources/users.md) data sources.
+To look up several objects at once, use the [`netbird_groups`](./docs/data-sources/groups.md),
+[`netbird_users`](./docs/data-sources/users.md), [`netbird_policies`](./docs/data-sources/policies.md),
+[`netbird_networks`](./docs/data-sources/networks.md),
+[`netbird_network_resources`](./docs/data-sources/network_resources.md) and
+[`netbird_routes`](./docs/data-sources/routes.md) data sources.
 
 ### Where to get it
 
