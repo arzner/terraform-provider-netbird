@@ -27,9 +27,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   NetBird requires it). An imported
   cluster target of an L4 service is no longer held to the rules of a peer target. A `host` left
   out of a cluster or subnet target keeps the stored one when the target at that index has the
-  same `target_type` and `target_id`, so an imported service plans no change and a rename does
-  not drop the host; on any other target it is planned empty and never carried over. The type
-  exists in every supported NetBird version (#144).
+  same `target_type` and `target_id` and that pair occurs once among the current and once among
+  the configured targets, so an imported service plans no change and a rename or a port change
+  does not drop the host. Where several targets share the pair, a position does not tell them
+  apart, and leaving the host out of one fails the plan ("Host needed") instead of moving a
+  backend to another path. Any other target plans `""`, as NetBird stores, and never takes
+  another target's host; with a `target_id` or `target_type` not known yet the host is known
+  after apply. The type exists in every supported NetBird version (#144).
 - Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID
@@ -191,8 +195,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)
   in every mode and also with `direct_upstream`, so a configured one was never used, but the
   state showed it as if it were. The request leaves it out. `subnet` targets keep their `host`.
-  With `target_type` not known at plan time, a host no type takes (`""`, or one a subnet target
-  refuses in every mode the service may have) fails the plan too. A host that `ignore_changes`
+  With `target_type` not known at plan time, a host no type takes fails the plan too: one a
+  subnet target refuses in every mode the service may have, and `""` unless a cluster target
+  could take it (an L4 service with `direct_upstream = true`). A host that `ignore_changes`
   keeps while the target changes gets a plan warning, and an in-place update looks up the address
   NetBird will use for the new target and stops before sending the update when it differs, or
   when the lookup fails (#51).

@@ -152,38 +152,136 @@ func Test_reverseProxyService_updateClusterTarget(t *testing.T) {
 
 // Test_reverseProxyService_omittedHostAdopted: a configuration that leaves
 // the host of a subnet or cluster target out plans the host the same target
-// has (same target_type and target_id at that position), so an update does
-// not send an empty one; another target in that place gets none, and a peer
-// target's host stays the address NetBird looks up (unknown).
+// has, so an update does not send an empty one. The same target is the one
+// at that position with the same target_type and target_id, where that pair
+// occurs once among the current targets and once in the configuration:
+// several targets of one cluster or subnet share it, and taking a host by
+// position would move a backend to another path. With the pair repeated the
+// plan refuses the omission. Any other target plans "", as NetBird answers
+// for no host; explicit "" is kept; a target_id or target_type not known yet
+// plans the host unknown where it could still be adopted. A peer target's
+// host stays the address NetBird looks up (unknown).
 func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
+	cluster := func(path, host string, port int) hostTarget {
+		tg := hostTarget{id: "eu.proxy.example", targetType: "cluster", direct: directOf(true), path: hostOf(path), port: port}
+		if host != "" {
+			tg.host = hostOf(host)
+		}
+		return tg
+	}
+	tcpCluster := func(id, host string) hostTarget {
+		tg := hostTarget{id: id, targetType: "cluster", direct: directOf(true), protocol: "tcp"}
+		if host != "" {
+			tg.host = hostOf(host)
+		}
+		return tg
+	}
+	subnet := func(path, host string) hostTarget {
+		tg := hostTarget{id: "res1", targetType: "subnet", path: hostOf(path)}
+		if host != "" {
+			tg.host = hostOf(host)
+		}
+		return tg
+	}
+	type want struct {
+		host    *string // nil: not known
+		refused bool    // "Host needed" at this index
+	}
+	known := func(h string) want { return want{host: hostOf(h)} }
+	unknown := want{}
 	for name, tc := range map[string]struct {
 		mode           string
-		stored, config hostTarget
-		want           *string // nil: not known
-		null           bool
+		create         bool
+		stored, config []hostTarget
+		want           map[int]want
 	}{
 		"tcp cluster, same target": {mode: "tcp",
-			stored: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.8"), direct: directOf(true), protocol: "tcp"},
-			config: hostTarget{id: "eu.proxy.example", targetType: "cluster", direct: directOf(true), protocol: "tcp"},
-			want:   hostOf("10.0.0.8")},
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8")},
+			config: []hostTarget{tcpCluster("eu.proxy.example", "")},
+			want:   map[int]want{0: known("10.0.0.8")}},
 		"tcp cluster, another cluster": {mode: "tcp",
-			stored: hostTarget{id: "eu.proxy.example", targetType: "cluster", host: hostOf("10.0.0.8"), direct: directOf(true), protocol: "tcp"},
-			config: hostTarget{id: "us.proxy.example", targetType: "cluster", direct: directOf(true), protocol: "tcp"},
-			null:   true},
-		"subnet, same target": {mode: "http",
-			stored: hostTarget{id: "res1", targetType: "subnet", host: hostOf("192.168.10.5")},
-			config: hostTarget{id: "res1", targetType: "subnet"},
-			want:   hostOf("192.168.10.5")},
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8")},
+			config: []hostTarget{tcpCluster("us.proxy.example", "")},
+			want:   map[int]want{0: known("")}},
+		"tcp cluster, explicit empty host": {mode: "tcp",
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8")},
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("eu.proxy.example", ""); tg.host = hostOf(""); return tg }()},
+			want:   map[int]want{0: known("")}},
+		"tcp cluster, created without a host": {mode: "tcp", create: true,
+			config: []hostTarget{tcpCluster("eu.proxy.example", "")},
+			want:   map[int]want{0: known("")}},
+		"udp cluster, created without a host": {mode: "udp", create: true,
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("eu.proxy.example", ""); tg.protocol = "udp"; return tg }()},
+			want:   map[int]want{0: known("")}},
+		// The type changes, the ID stays: another target.
+		"subnet to cluster, same ID": {mode: "tcp",
+			stored: []hostTarget{{id: "eu.proxy.example", targetType: "subnet", host: hostOf("10.0.0.8"), protocol: "tcp"}},
+			config: []hostTarget{tcpCluster("eu.proxy.example", "")},
+			want:   map[int]want{0: known("")}},
+		// Each target its own host, not the first one's.
+		"two clusters, the second keeps its own host": {mode: "tcp",
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8"), tcpCluster("us.proxy.example", "10.0.0.9")},
+			config: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8"), tcpCluster("us.proxy.example", "")},
+			want:   map[int]want{1: known("10.0.0.9")}},
+		"single target, port changed": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 8080)},
+			config: []hostTarget{cluster("/a", "", 8081)},
+			want:   map[int]want{0: known("192.168.10.5")}},
+		// Round 2: several targets of one cluster share type and ID, so a
+		// position says nothing.
+		"one cluster on two paths, reordered": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0), cluster("/b", "192.168.10.6", 0)},
+			config: []hostTarget{cluster("/b", "", 0), cluster("/a", "", 0)},
+			want:   map[int]want{0: {refused: true}, 1: {refused: true}}},
+		"one cluster on two paths, the first removed": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0), cluster("/b", "192.168.10.6", 0)},
+			config: []hostTarget{cluster("/b", "", 0)},
+			want:   map[int]want{0: {refused: true}}},
+		"one cluster, a target inserted in front": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0)},
+			config: []hostTarget{cluster("/c", "192.168.10.7", 0), cluster("/a", "", 0)},
+			want:   map[int]want{1: {refused: true}}},
+		"one subnet on two paths, reordered": {mode: "http",
+			stored: []hostTarget{subnet("/a", "192.168.10.5"), subnet("/b", "192.168.10.6")},
+			config: []hostTarget{subnet("/b", ""), subnet("/a", "")},
+			want:   map[int]want{0: {refused: true}, 1: {refused: true}}},
+		"one cluster on two paths, hosts set": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0), cluster("/b", "192.168.10.6", 0)},
+			config: []hostTarget{cluster("/b", "192.168.10.6", 0), cluster("/a", "192.168.10.5", 0)},
+			want:   map[int]want{0: known("192.168.10.6"), 1: known("192.168.10.5")}},
+		// Not known yet: adopted or not once known, so unknown for now.
+		"tcp cluster, target_id not known": {mode: "tcp",
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8")},
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("", ""); tg.unknownID = true; return tg }()},
+			want:   map[int]want{0: unknown}},
+		"tcp cluster, target_type not known": {mode: "tcp",
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8")},
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("eu.proxy.example", ""); tg.unknownType = true; return tg }()},
+			want:   map[int]want{0: unknown}},
+		"tcp cluster, target_id not known, a peer before": {mode: "tcp",
+			stored: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5"), protocol: "tcp"}},
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("", ""); tg.unknownID = true; return tg }()},
+			want:   map[int]want{0: known("")}},
 		"peer": {mode: "http",
-			stored: hostTarget{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")},
-			config: hostTarget{id: "peer1", targetType: "peer"}},
+			stored: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")}},
+			config: []hostTarget{{id: "peer1", targetType: "peer"}},
+			want:   map[int]want{0: unknown}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
-			state := p.service(tc.mode, true, tc.stored)
-			config := p.set(p.service(tc.mode, false, tc.config), "name", tftypes.NewValue(tftypes.String, "renamed"))
+			state := tftypes.NewValue(p.typ, nil)
+			if !tc.create {
+				state = p.service(tc.mode, true, tc.stored...)
+			}
+			config := p.set(p.service(tc.mode, false, tc.config...), "name", tftypes.NewValue(tftypes.String, "renamed"))
+			if tc.mode == "tcp" || tc.mode == "udp" {
+				config = p.set(config, "listen_port", tftypes.NewValue(tftypes.Number, 15470))
+				if !tc.create {
+					state = p.set(state, "listen_port", tftypes.NewValue(tftypes.Number, 15470))
+				}
+			}
 			dynamic := func(v tftypes.Value) *tfprotov6.DynamicValue {
 				d, err := tfprotov6.NewDynamicValue(p.typ, v)
 				if err != nil {
@@ -198,28 +296,52 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			refused := map[int]bool{}
+			for _, d := range resp.Diagnostics {
+				if d.Severity != tfprotov6.DiagnosticSeverityError {
+					continue
+				}
+				if d.Summary != "Host needed" || d.Attribute == nil {
+					t.Errorf("unexpected error: %s: %s", d.Summary, d.Detail)
+					continue
+				}
+				if strings.Contains(d.Detail, "192.168") {
+					t.Errorf("the hosts must not be repeated: %s", d.Detail)
+				}
+				if steps := d.Attribute.Steps(); len(steps) > 1 {
+					if i, ok := steps[1].(tftypes.ElementKeyInt); ok {
+						refused[int(i)] = true
+					}
+				}
+			}
+			for i, w := range tc.want {
+				if w.refused != refused[i] {
+					t.Errorf("targets[%d]: expected refused %v, found %v", i, w.refused, resp.Diagnostics)
+				}
+			}
+			if len(refused) > 0 {
+				return
+			}
 			planned, err := resp.PlannedState.Unmarshal(p.typ)
 			if err != nil {
 				t.Fatal(err)
 			}
-			v, _, err := tftypes.WalkAttributePath(planned, tftypes.NewAttributePath().WithAttributeName("targets").WithElementKeyInt(0).WithAttributeName("host"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			host, _ := v.(tftypes.Value)
-			var got string
-			switch {
-			case tc.want != nil:
-				if !host.IsKnown() || host.IsNull() || host.As(&got) != nil || got != *tc.want {
-					t.Errorf("expected host %q planned, found %v", *tc.want, host)
+			for i, w := range tc.want {
+				v, _, err := tftypes.WalkAttributePath(planned, tftypes.NewAttributePath().WithAttributeName("targets").WithElementKeyInt(i).WithAttributeName("host"))
+				if err != nil {
+					t.Fatal(err)
 				}
-			case tc.null:
-				if !host.IsKnown() || !host.IsNull() {
-					t.Errorf("expected no host planned, found %v", host)
-				}
-			default:
-				if host.IsKnown() {
-					t.Errorf("expected the host planned unknown, found %v", host)
+				host, _ := v.(tftypes.Value)
+				var got string
+				switch {
+				case w.host != nil:
+					if !host.IsKnown() || host.IsNull() || host.As(&got) != nil || got != *w.host {
+						t.Errorf("targets[%d]: expected host %q planned, found %v", i, *w.host, host)
+					}
+				default:
+					if host.IsKnown() {
+						t.Errorf("targets[%d]: expected the host planned unknown, found %v", i, host)
+					}
 				}
 			}
 		})

@@ -36,6 +36,7 @@ import (
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // NewReverseProxyService creates a new reverse proxy service resource.
@@ -368,7 +369,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet", "cluster")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target with the same `target_type` and `target_id` at the same index, the host stays as stored; on any other target it is planned empty. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
+							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target with the same `target_type` and `target_id` at the same index, the host stays as stored, provided no other current or configured target shares that `target_type` and `target_id`; where several do, leaving it out fails the plan, as their positions do not tell them apart. On any other target a left-out host is planned `\"\"`. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -3660,13 +3661,23 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 }
 
 // adoptOmittedHosts plans the host of each target whose type keeps a
-// configured host (subnet, cluster) and whose configuration leaves it out:
-// the host of the current target at that position when it is the same
-// target (target_type and target_id), so an update does not send an empty
-// one, which NetBird stores; none otherwise, as a host never moves to
-// another target. A peer, host or domain target's host is the address
-// NetBird looks up (#51) and stays as planned. It returns the configured
-// targets with those hosts in, and the hosts by index.
+// configured host (subnet, cluster) and whose configuration leaves it out.
+//   - The current target's host when it is the same target: the one at that
+//     position with the same target_type and target_id, a pair that occurs
+//     once among the current targets and once in the configuration. An
+//     update then does not send an empty host, which NetBird would store.
+//   - With the pair repeated on either side, an update refuses the omission:
+//     several targets of one cluster or subnet share it, and taking a host
+//     by position would move a backend to another path.
+//   - "" for any other target, as NetBird answers for no host: a host never
+//     moves to another target.
+//   - Unknown while a target_type or target_id not known yet may still make
+//     it the same target; the final plan decides.
+//
+// A peer, host or domain target's host is the address NetBird looks up (#51)
+// and stays as planned; an explicit host, "" included, is the configuration's.
+// It returns the configured targets with those hosts in, and the hosts by
+// index.
 func adoptOmittedHosts(ctx context.Context, configured, stored types.List, create bool) (types.List, map[int]types.String, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	hosts := map[int]types.String{}
@@ -3680,7 +3691,35 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 			return configured, hosts, diags
 		}
 	}
+	// A target by type and ID, as NetBird compares IDs: by their bytes, the
+	// configuration's in NFC as Terraform passes them (sameText).
+	keyOf := func(targetType, targetID types.String) (string, bool) {
+		if targetType.IsNull() || targetType.IsUnknown() || targetID.IsNull() || targetID.IsUnknown() {
+			return "", false
+		}
+		return targetType.ValueString() + "\x00" + norm.NFC.String(targetID.ValueString()), true
+	}
+	priorCount, configCount := map[string]int{}, map[string]int{}
+	for _, c := range current {
+		if k, ok := keyOf(c.TargetType, c.TargetId); ok {
+			priorCount[k]++
+		}
+	}
 	elements := slices.Clone(configured.Elements())
+	notKnownYet := false // a configured target whose pair may still repeat another's
+	for _, e := range elements {
+		attrs := map[string]attr.Value{}
+		if o, ok := e.(types.Object); ok && !o.IsNull() && !o.IsUnknown() {
+			attrs = o.Attributes()
+		}
+		targetType, _ := attrs["target_type"].(types.String)
+		targetID, _ := attrs["target_id"].(types.String)
+		if k, ok := keyOf(targetType, targetID); ok {
+			configCount[k]++
+		} else {
+			notKnownYet = true
+		}
+	}
 	for i, e := range elements {
 		o, ok := e.(types.Object)
 		if !ok || o.IsNull() || o.IsUnknown() {
@@ -3690,13 +3729,36 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 		targetType, _ := attrs["target_type"].(types.String)
 		targetID, _ := attrs["target_id"].(types.String)
 		host, _ := attrs["host"].(types.String)
-		if !host.IsNull() || targetType.IsUnknown() || targetType.IsNull() || serverResolvesHost(targetType.ValueString()) {
+		if !host.IsNull() || targetType.IsNull() || !targetType.IsUnknown() && serverResolvesHost(targetType.ValueString()) {
 			continue
 		}
-		planned := types.StringNull()
-		if i < len(current) && !targetID.IsUnknown() && current[i].TargetType.Equal(targetType) &&
-			sameText(current[i].TargetId.ValueString(), targetID.ValueString()) {
-			planned = current[i].Host
+		var prior *ReverseProxyServiceTargetModel
+		if i < len(current) && !serverResolvesHost(current[i].TargetType.ValueString()) {
+			prior = &current[i]
+		}
+		planned := types.StringValue("")
+		key, known := keyOf(targetType, targetID)
+		switch {
+		case targetType.IsUnknown():
+			// Any type: a looked-up host is not known yet either.
+			planned = types.StringUnknown()
+		case !known:
+			if prior != nil && prior.TargetType.Equal(targetType) {
+				planned = types.StringUnknown()
+			}
+		case !create && (priorCount[key] > 1 || configCount[key] > 1):
+			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host needed",
+				"Several targets share this target's target_type and target_id, so its position does not tell which current "+
+					"target it is, and its host cannot be kept from the current service. Set host on each target that shares "+
+					"them.")
+			continue
+		case prior != nil && prior.TargetType.Equal(targetType) && sameText(prior.TargetId.ValueString(), targetID.ValueString()):
+			switch {
+			case notKnownYet:
+				planned = types.StringUnknown()
+			case !prior.Host.IsNull() && !prior.Host.IsUnknown():
+				planned = prior.Host
+			}
 		}
 		hosts[i] = planned
 		attrs["host"] = planned
@@ -3745,9 +3807,9 @@ func planHosts(ctx context.Context, hosts map[int]types.String, resp *resource.M
 
 // unknownKeptHosts refuses, before a write, a target whose host NetBird keeps
 // (subnet, cluster) while the plan holds it unknown: the request would leave
-// it out and NetBird would store none. The plan decides every such host
-// (adoptOmittedHosts), so this only catches a target_type known only at
-// apply.
+// it out and NetBird would store none. The final plan decides every such
+// host once target_type and target_id are known (adoptOmittedHosts), so this
+// only catches one still not known then.
 func unknownKeptHosts(targets types.List) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if targets.IsNull() || targets.IsUnknown() {

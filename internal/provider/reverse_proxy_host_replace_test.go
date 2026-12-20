@@ -77,6 +77,7 @@ type hostTarget struct {
 	direct         *bool
 	port           int
 	unknownType    bool
+	unknownID      bool
 	unknownHost    bool
 	path           *string
 	action         string
@@ -110,6 +111,9 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	values["target_type"] = tftypes.NewValue(tftypes.String, tg.targetType)
 	if tg.unknownType {
 		values["target_type"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	}
+	if tg.unknownID {
+		values["target_id"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	}
 	values["port"] = tftypes.NewValue(tftypes.Number, port)
 	values["protocol"] = tftypes.NewValue(tftypes.String, "http")
