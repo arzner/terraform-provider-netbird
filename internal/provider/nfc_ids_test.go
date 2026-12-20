@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -62,13 +63,20 @@ func Test_nonNFCIDs(t *testing.T) {
 		}
 		return tftypes.NewValue(typ, v)
 	}
+	for path, decl := range map[string]idDeclaration{
+		"test_type.id": idValues, "test_type.auto_groups": idValues, "test_type.distribution_groups": idValues,
+		"test_type.authorized_groups": idKeys, "test_type.users.id": idValues, "test_type.rule.sources": idValues,
+	} {
+		idAttributes[path] = decl
+		defer delete(idAttributes, path)
+	}
 	for name, tc := range map[string]struct {
 		edit func(map[string]tftypes.Value)
 		want []string
 	}{
-		"all in NFC, names aside": {},
-		"the object's ID":         {edit: func(v map[string]tftypes.Value) { v["id"] = tftypes.NewValue(str, decomposed) }, want: []string{"id"}},
-		"an ID in a list":         {edit: func(v map[string]tftypes.Value) { v["auto_groups"] = list("g1", decomposed) }, want: []string{"auto_groups[1]"}},
+		"all in NFC, names and the values of a map aside": {},
+		"the object's ID": {edit: func(v map[string]tftypes.Value) { v["id"] = tftypes.NewValue(str, decomposed) }, want: []string{"id"}},
+		"an ID in a list": {edit: func(v map[string]tftypes.Value) { v["auto_groups"] = list("g1", decomposed) }, want: []string{"auto_groups[1]"}},
 		"an ID in a set": {edit: func(v map[string]tftypes.Value) {
 			v["distribution_groups"] = tftypes.NewValue(tftypes.Set{ElementType: str}, []tftypes.Value{tftypes.NewValue(str, decomposed)})
 		}, want: []string{"distribution_groups"}},
@@ -88,7 +96,7 @@ func Test_nonNFCIDs(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var got []string
-			for _, p := range nonNFCIDs(build(tc.edit)) {
+			for _, p := range nonNFCIDs("test_type", build(tc.edit)) {
 				text := attributePathText(p)
 				got = append(got, text)
 				if strings.Contains(p.String(), "Jose") || strings.Contains(text, "Jose") {
@@ -99,19 +107,6 @@ func Test_nonNFCIDs(t *testing.T) {
 				t.Errorf("expected %v, found %v", tc.want, got)
 			}
 		})
-	}
-}
-
-func Test_idAttribute(t *testing.T) {
-	for name, want := range map[string]bool{
-		"id": true, "ids": true, "user_id": true, "guardrail_ids": true, "created_by": true,
-		"groups": true, "auto_groups": true, "peer_groups": true, "sources": true, "destinations": true,
-		"peers": true, "target_users": true, "policies": true, "resources": true, "routers": true,
-		"name": false, "email": false, "description": false, "domain": false, "users": false, "rule": false,
-	} {
-		if idAttribute(name) != want {
-			t.Errorf("%s: expected %t", name, want)
-		}
 	}
 }
 
@@ -160,10 +155,7 @@ func configuredServer(t *testing.T, url string) (tfprotov6.ProviderServer, *tfpr
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("NB_PAT", "")
-	t.Setenv("NB_BEARER_TOKEN", "")
-	t.Setenv("NB_MANAGEMENT_URL", "")
-	t.Setenv("NB_ACCOUNT_ID", "")
+	clearConnectionEnv(t, nil)
 	config := protocolValue(t, schema.Provider.ValueType(), map[string]tftypes.Value{
 		"management_url": tftypes.NewValue(tftypes.String, url),
 		"token":          tftypes.NewValue(tftypes.String, "t"),
@@ -251,10 +243,13 @@ func Test_UserDataSource_refusesDecomposedID(t *testing.T) {
 	}
 }
 
-// Test_Group_nonNFCIDEscape: a group whose answer holds a peer ID not in NFC
-// is refused on read, so a refresh stops; deleting it without a refresh
-// (terraform destroy -refresh=false) still works, since a deleted object has
-// no state to check.
+// Test_Group_nonNFCIDEscape: a group whose own ID is ASCII but whose answer
+// holds a peer ID not in NFC is refused on read, so a refresh stops.
+// Deleting it without a refresh (terraform destroy -refresh=false) still
+// works: the delete sends the group's own ID, which Terraform kept exactly,
+// and a deleted object has no state to check. With an own ID that is not
+// ASCII the state may hold another spelling, which only terraform state rm
+// leaves safe (see the provider documentation).
 func Test_Group_nonNFCIDEscape(t *testing.T) {
 	var deleted bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -311,4 +306,233 @@ func Test_Group_nonNFCIDEscape(t *testing.T) {
 	if !deleted {
 		t.Error("expected the group deleted")
 	}
+}
+
+// fakeServer is a provider server with one resource, data source and
+// ephemeral resource of the type test_type, whose results are set per test.
+type fakeServer struct {
+	tfprotov6.ProviderServer
+	schemaFails int // GetProviderSchema fails this many times first
+	result      *tfprotov6.DynamicValue
+}
+
+func fakeSchema() *tfprotov6.Schema {
+	return &tfprotov6.Schema{Block: &tfprotov6.SchemaBlock{Attributes: []*tfprotov6.SchemaAttribute{
+		{Name: "id", Type: tftypes.String, Computed: true},
+		{Name: "name", Type: tftypes.String, Optional: true},
+	}}}
+}
+
+func (f *fakeServer) GetProviderSchema(context.Context, *tfprotov6.GetProviderSchemaRequest) (*tfprotov6.GetProviderSchemaResponse, error) {
+	if f.schemaFails > 0 {
+		f.schemaFails--
+		return &tfprotov6.GetProviderSchemaResponse{Diagnostics: []*tfprotov6.Diagnostic{{Severity: tfprotov6.DiagnosticSeverityError, Summary: "no schema"}}}, nil
+	}
+	return &tfprotov6.GetProviderSchemaResponse{
+		ResourceSchemas:          map[string]*tfprotov6.Schema{"test_type": fakeSchema()},
+		DataSourceSchemas:        map[string]*tfprotov6.Schema{"test_type": fakeSchema()},
+		EphemeralResourceSchemas: map[string]*tfprotov6.Schema{"test_type": fakeSchema()},
+	}, nil
+}
+
+func (f *fakeServer) ApplyResourceChange(context.Context, *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
+	return &tfprotov6.ApplyResourceChangeResponse{NewState: f.result}, nil
+}
+
+func (f *fakeServer) ReadResource(context.Context, *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
+	return &tfprotov6.ReadResourceResponse{NewState: f.result}, nil
+}
+
+func (f *fakeServer) ImportResourceState(context.Context, *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
+	return &tfprotov6.ImportResourceStateResponse{ImportedResources: []*tfprotov6.ImportedResource{{TypeName: "test_type", State: f.result}}}, nil
+}
+
+func (f *fakeServer) ReadDataSource(context.Context, *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
+	return &tfprotov6.ReadDataSourceResponse{State: f.result}, nil
+}
+
+func (f *fakeServer) OpenEphemeralResource(context.Context, *tfprotov6.OpenEphemeralResourceRequest) (*tfprotov6.OpenEphemeralResourceResponse, error) {
+	return &tfprotov6.OpenEphemeralResourceResponse{Result: f.result}, nil
+}
+
+// Test_nfcIDServer_refusedResults: a result refused never reaches Terraform.
+// A create leaves no state and says the object is in NetBird; an update
+// leaves the prior state; a read keeps the current state; an import, a data
+// source read and an ephemeral resource return nothing.
+func Test_nfcIDServer_refusedResults(t *testing.T) {
+	idAttributes["test_type.id"] = idValues
+	defer delete(idAttributes, "test_type.id")
+	ctx := context.Background()
+	typ := fakeSchema().ValueType()
+	state := func(id string) *tfprotov6.DynamicValue {
+		return protocolValue(t, typ, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, id)})
+	}
+	null, err := tfprotov6.NewDynamicValue(typ, tftypes.NewValue(typ, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := func(t *testing.T, diags []*tfprotov6.Diagnostic, created bool) {
+		t.Helper()
+		if len(diags) != 1 || diags[0].Summary != "ID not in Unicode normal form C" {
+			t.Fatalf("expected one refusal, found %+v", diags)
+		}
+		if strings.Contains(diags[0].Detail, "created in NetBird") != created {
+			t.Errorf("the note that the object was created in NetBird: expected %t, found %q", created, diags[0].Detail)
+		}
+	}
+	idOf := func(t *testing.T, v *tfprotov6.DynamicValue) string {
+		t.Helper()
+		if v == nil {
+			return "<none>"
+		}
+		val, err := v.Unmarshal(typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if val.IsNull() {
+			return "<null>"
+		}
+		var m map[string]tftypes.Value
+		_ = val.As(&m)
+		var id string
+		_ = m["id"].As(&id)
+		return id
+	}
+	server := &nfcIDServer{ProviderServer: &fakeServer{result: state(decomposed)}}
+
+	create, _ := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type", PriorState: &null, PlannedState: state("x")})
+	refused(t, create.Diagnostics, true)
+	if got := idOf(t, create.NewState); got != "<null>" {
+		t.Errorf("create: expected a null state, found %q", got)
+	}
+	update, _ := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "test_type", PriorState: state("prior"), PlannedState: state("prior")})
+	refused(t, update.Diagnostics, false)
+	if got := idOf(t, update.NewState); got != "prior" {
+		t.Errorf("update: expected the prior state, found %q", got)
+	}
+	read, _ := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "test_type", CurrentState: state("current")})
+	refused(t, read.Diagnostics, false)
+	if got := idOf(t, read.NewState); got != "current" {
+		t.Errorf("read: expected the current state, found %q", got)
+	}
+	imported, _ := server.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "test_type"})
+	refused(t, imported.Diagnostics, false)
+	if len(imported.ImportedResources) != 0 {
+		t.Errorf("import: expected nothing imported, found %d", len(imported.ImportedResources))
+	}
+	data, _ := server.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{TypeName: "test_type"})
+	refused(t, data.Diagnostics, false)
+	if data.State != nil {
+		t.Error("data source: expected no state")
+	}
+	ephemeral, _ := server.OpenEphemeralResource(ctx, &tfprotov6.OpenEphemeralResourceRequest{TypeName: "test_type"})
+	refused(t, ephemeral.Diagnostics, false)
+	if ephemeral.Result != nil {
+		t.Error("ephemeral resource: expected no result")
+	}
+}
+
+// Test_nfcIDServer_unchecked: a result the server cannot check is refused,
+// and a failed schema read is not kept: the next result is checked.
+func Test_nfcIDServer_unchecked(t *testing.T) {
+	ctx := context.Background()
+	typ := fakeSchema().ValueType()
+	fake := &fakeServer{schemaFails: 1, result: protocolValue(t, typ, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, "a")})}
+	server := &nfcIDServer{ProviderServer: fake}
+	first, _ := server.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{TypeName: "test_type"})
+	if len(first.Diagnostics) != 1 || first.Diagnostics[0].Summary != "Result not checked" || first.State != nil {
+		t.Fatalf("schema read failed: expected the result refused, found %+v", first.Diagnostics)
+	}
+	second, _ := server.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{TypeName: "test_type"})
+	if len(second.Diagnostics) != 0 || second.State == nil {
+		t.Fatalf("schema read succeeded: expected the result passed, found %+v", second.Diagnostics)
+	}
+	unknown, _ := server.ReadDataSource(ctx, &tfprotov6.ReadDataSourceRequest{TypeName: "other_type"})
+	if len(unknown.Diagnostics) != 1 || unknown.Diagnostics[0].Summary != "Result not checked" || unknown.State != nil {
+		t.Fatalf("a type the schema lacks: expected the result refused, found %+v", unknown.Diagnostics)
+	}
+}
+
+// specIDLike is the name pattern of attributes that may hold IDs: every one
+// of them, in every schema, is declared in idAttributes or exempted in
+// idExempt with what it holds.
+var specIDLike = regexp.MustCompile(`^(id|ids|peer|peers|groups|sources|destinations|policies|resources|routers|created_by|models)$|_id$|_ids$|_groups$|_users$|_checks$`)
+
+// Test_idAttributes_declared walks every resource, data source and ephemeral
+// resource schema: an attribute named like an ID is declared or exempted, a
+// declaration names an attribute that exists and fits it (keys on a map,
+// values on a string or a collection of strings), and no path is both.
+func Test_idAttributes_declared(t *testing.T) {
+	server := NewProtocol6Server(New("test"))()
+	resp, err := server.GetProviderSchema(context.Background(), &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]tftypes.Type{}
+	var walk func(prefix string, attrs []*tfprotov6.SchemaAttribute, blocks []*tfprotov6.SchemaNestedBlock)
+	walk = func(prefix string, attrs []*tfprotov6.SchemaAttribute, blocks []*tfprotov6.SchemaNestedBlock) {
+		for _, a := range attrs {
+			if a.NestedType != nil {
+				walk(prefix+"."+a.Name, a.NestedType.Attributes, nil)
+				continue
+			}
+			found[prefix+"."+a.Name] = a.Type
+		}
+		for _, b := range blocks {
+			walk(prefix+"."+b.TypeName, b.Block.Attributes, b.Block.BlockTypes)
+		}
+	}
+	for _, schemas := range []map[string]*tfprotov6.Schema{resp.ResourceSchemas, resp.DataSourceSchemas, resp.EphemeralResourceSchemas} {
+		for name, sch := range schemas {
+			walk(name, sch.Block.Attributes, sch.Block.BlockTypes)
+		}
+	}
+	strings := func(typ tftypes.Type) bool {
+		switch v := typ.(type) {
+		case tftypes.List:
+			return v.ElementType.Is(tftypes.String)
+		case tftypes.Set:
+			return v.ElementType.Is(tftypes.String)
+		}
+		return typ.Is(tftypes.String)
+	}
+	for path, typ := range found {
+		name := path[lastDot(path)+1:]
+		_, declared := idAttributes[path]
+		_, exempt := idExempt[path]
+		if specIDLike.MatchString(name) && !typ.Is(tftypes.Bool) && !typ.Is(tftypes.Number) && !declared && !exempt {
+			t.Errorf("%s is named like an ID: declare it in idAttributes, or exempt it in idExempt with what it holds", path)
+		}
+	}
+	for path, decl := range idAttributes {
+		typ, ok := found[path]
+		switch {
+		case !ok:
+			t.Errorf("idAttributes declares %s, which no schema has", path)
+		case decl == idKeys && !typ.Is(tftypes.Map{}):
+			t.Errorf("idAttributes declares the keys of %s, which is no map", path)
+		case decl == idValues && !strings(typ):
+			t.Errorf("idAttributes declares the values of %s, which is no string or collection of strings", path)
+		}
+		if _, exempt := idExempt[path]; exempt {
+			t.Errorf("%s is both declared and exempted", path)
+		}
+	}
+	for path, reason := range idExempt {
+		if _, ok := found[path]; !ok {
+			t.Errorf("idExempt lists %s, which no schema has", path)
+		}
+		if reason == "" {
+			t.Errorf("idExempt lists %s without what it holds", path)
+		}
+	}
+}
+
+func lastDot(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '.' {
+			return i
+		}
+	}
+	return -1
 }

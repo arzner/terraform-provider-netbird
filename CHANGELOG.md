@@ -162,11 +162,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   altered. Terraform keeps every string in NFC, so a user ID from an identity provider or an
   integration group ID in another form became another ID, which could refer to no object or to
   another one. Every state a resource or data source returns is checked once, at the provider's
-  server: an ID attribute (`id`, `user_id`, `auto_groups`, `groups`, `sources`, ...) holding a
-  string that is not NFC fails with "ID not in Unicode normal form C", naming the attribute but not
-  the ID. Objects a list read skips are not checked. `terraform state rm` and
-  `terraform destroy -refresh=false` still remove such an object; the provider documentation
-  describes the limitation (#117).
+  server: an ID attribute (`id`, `user_id`, `auto_groups`, `groups`, `sources`, `peer`, the keys
+  of `authorized_groups`, ...) holding a string that is not NFC fails with "ID not in Unicode
+  normal form C", naming the attribute but not the ID; nothing of the refused result is kept (a refused create leaves the object in NetBird
+  and out of the state, a refused update or refresh leaves the state as it was). The attributes
+  that hold IDs are declared per schema path. Objects a list read skips are not checked. The
+  provider documentation describes the limitation and how to stop managing such an object
+  (`terraform state rm` and a cleanup in NetBird) (#117).
 - An in-place update no longer overwrites a change made on the server after the plan, or ends
   with "Provider produced inconsistent result after apply" after writing: it reads the object
   first and stops, writing nothing, when a value the server holds is neither the one the plan was
