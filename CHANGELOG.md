@@ -92,8 +92,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   elements, as after an import; a state that does, sorted by an earlier version included, is kept
   as it is. The data sources still return these lists sorted. One exception is NetBird's: a change
   of a network router's `peer_groups` order alone is not stored by NetBird, which compares the
-  groups ignoring their order and skips the write; the state holds the new order, and an import
-  afterwards shows the server's (#76).
+  groups ignoring their order and skips the write; the state holds the new order, an import
+  afterwards shows the server's, and the apply reads the router back and warns when this happened
+  (#76).
 - `netbird_policy`: an ID in a rule's `sources` or `destinations`, or in `source_posture_checks`,
   that names no group or posture check fails the apply with an error on that attribute that names
   it, instead of "Provider produced inconsistent result after apply". The server stores the policy

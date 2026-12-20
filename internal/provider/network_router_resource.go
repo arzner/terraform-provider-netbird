@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
@@ -100,7 +101,8 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 			"peer_groups": schema.ListAttribute{
 				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer. " +
 					"NetBird keeps the groups in the order they are given, but does not store a change of their order alone: " +
-					"the state then holds the new order while NetBird keeps the old one, which an import reads.",
+					"the state then holds the new order while NetBird keeps the old one, which an import reads. The apply " +
+					"warns when that happens.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators:  []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
@@ -234,7 +236,15 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 		PeerGroups: stringListDefaultPointer(ctx, data.PeerGroups, nil),
 	}
 
-	networkRouter, err := r.client.Networks.Routers(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkRouterReq)
+	var state NetworkRouterModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	reordered := sameElements(state.PeerGroups, data.PeerGroups) && !state.PeerGroups.Equal(data.PeerGroups)
+
+	routers := r.client.Networks.Routers(data.NetworkId.ValueString())
+	networkRouter, err := routers.Update(ctx, data.Id.ValueString(), networkRouterReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating NetworkRouter", err)
 		return
@@ -244,9 +254,38 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if reordered {
+		resp.Diagnostics.Append(peerGroupOrderNotStored(ctx, routers, data)...)
+	}
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// peerGroupOrderNotStored warns when NetBird did not store a new order of
+// the peer groups. It compares them ignoring their order and skips a write
+// that changes nothing else, answering with the request (NetworkRouter.Equal,
+// UpdateNetworkRouter; v0.85.2 and v0.84.1), so only a read shows it. The
+// state keeps the planned order, which the plan promised; the warning says
+// why an import reads another. A failed read adds nothing: the update
+// itself succeeded.
+func peerGroupOrderNotStored(ctx context.Context, routers *netbird.NetworkRoutersAPI, data NetworkRouterModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	stored, err := routers.Get(ctx, data.Id.ValueString())
+	if err != nil || stored.PeerGroups == nil {
+		return diags
+	}
+	var planned []string
+	diags.Append(data.PeerGroups.ElementsAs(ctx, &planned, false)...)
+	if diags.HasError() || slices.Equal(planned, *stored.PeerGroups) {
+		return diags
+	}
+	diags.AddAttributeWarning(path.Root("peer_groups"), "Order of peer_groups not stored",
+		"NetBird does not store a change of the order of a router's peer groups alone, so it keeps the "+
+			"previous order. The state holds the configured order and plans nothing; an import reads "+
+			"NetBird's order. To store the new order, change another attribute of the router with it, or "+
+			"replace the router.")
+	return diags
 }
 
 func (r *NetworkRouter) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
