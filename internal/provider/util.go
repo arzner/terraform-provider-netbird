@@ -15,6 +15,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
@@ -63,6 +64,22 @@ func int32Default(a types.Int32, b int32) int32 {
 		return b
 	}
 	return a.ValueInt32()
+}
+
+// stringListPointer is the request value of a string list: nil while it is null or
+// unknown. A list that does not convert, with a null element, is an error rather than
+// a request without its elements.
+func stringListPointer(ctx context.Context, a types.List, at path.Path) (*[]string, diag.Diagnostics) {
+	if a.IsUnknown() || a.IsNull() {
+		return nil, nil
+	}
+	var ret []string
+	if d := a.ElementsAs(ctx, &ret, false); d.HasError() {
+		var diags diag.Diagnostics
+		diags.AddAttributeError(at, "Invalid list", "The list has an element that is null or not known, which the request cannot carry.")
+		return nil, diags
+	}
+	return &ret, nil
 }
 
 func stringListDefaultPointer(ctx context.Context, a types.List, b *[]string) *[]string {
@@ -208,6 +225,33 @@ func sortedList(ctx context.Context, prior, current types.List) (types.List, dia
 	elems := slices.Clone(current.Elements())
 	slices.SortStableFunc(elems, compareAttrValues)
 	return types.ListValue(current.ElementType(ctx), elems)
+}
+
+// sortedSubsetList is sortedStringList for a list the server may store with some of the
+// planned or stored elements left out: when every element it reports is one of prior's, the
+// list keeps prior's order without the others, so a configuration that drops them plans no
+// change of order.
+func sortedSubsetList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
+	if values == nil || prior.IsNull() || prior.IsUnknown() {
+		return sortedStringList(ctx, prior, values)
+	}
+	left := map[string]int{}
+	for _, v := range values {
+		left[v]++
+	}
+	kept := make([]attr.Value, 0, len(values))
+	for _, e := range prior.Elements() {
+		s, ok := e.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() || left[s.ValueString()] == 0 {
+			continue
+		}
+		left[s.ValueString()]--
+		kept = append(kept, s)
+	}
+	if len(kept) != len(values) {
+		return sortedStringList(ctx, prior, values)
+	}
+	return types.ListValue(types.StringType, kept)
 }
 
 func sameElements(a, b types.List) bool {
