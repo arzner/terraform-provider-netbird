@@ -48,11 +48,9 @@ type SetupKeyEphemeralModel struct {
 	Expires             types.String `tfsdk:"expires"`
 }
 
-// setupKeyPrivate is what Close needs of the key Open created. The auto
-// groups go with the revocation, which replaces them.
+// setupKeyPrivate is what Close needs of the key Open created.
 type setupKeyPrivate struct {
-	ID         string   `json:"id"`
-	AutoGroups []string `json:"auto_groups"`
+	ID string `json:"id"`
 }
 
 const ephemeralPrivateKey = "created"
@@ -61,6 +59,8 @@ const ephemeralPrivateKey = "created"
 // resources share.
 const ephemeralLifecycle = "Terraform opens an ephemeral resource in every run that uses it, `plan` included, and closes it " +
 	"when the run is done: each `plan` and each `apply` creates a new %[1]s, and %[2]s when the run ends. " +
+	"While an argument is not known yet, for example the ID of an object the same run creates, Terraform defers opening it " +
+	"until the apply, so a `plan` creates no %[1]s then. " +
 	"Its values are never stored in the plan or the state. Use it where the %[1]s is needed only during the run, " +
 	"such as a provider configuration, a write-only attribute or a provisioner of a resource that finishes in the same run. " +
 	"For a %[1]s that has to outlive the run, for example %[3]s, use the `%[4]s` resource. " +
@@ -200,13 +200,22 @@ func (r *SetupKeyEphemeral) create(ctx context.Context, data *SetupKeyEphemeralM
 	key, err := r.client.SetupKeys.Create(ctx, createReq)
 	if err != nil {
 		addAPIError(diags, "Error creating Setup Key", err)
+		switch {
+		case createRefused(err):
+		case key != nil && key.Id != "":
+			// The key was created, but its answer could not be read.
+			r.revokeAndDelete(ctx, setupKeyPrivate{ID: key.Id}, diags)
+		default:
+			mayExistWarning(diags, "Setup Key", "setup key", createReq.Name, "setup keys", "expires_in")
+		}
 		return setupKeyPrivate{}, false
 	}
 	if key.Id == "" {
 		diags.AddError("Error creating Setup Key", "NetBird answered without the key's ID, so the provider cannot delete it at the end of the run.")
+		mayExistWarning(diags, "Setup Key", "setup key", createReq.Name, "setup keys", "expires_in")
 		return setupKeyPrivate{}, false
 	}
-	private := setupKeyPrivate{ID: key.Id, AutoGroups: createReq.AutoGroups}
+	private := setupKeyPrivate{ID: key.Id}
 	if key.Key == "" {
 		diags.AddError("Error creating Setup Key", "NetBird answered without the plaintext key.")
 		r.revokeAndDelete(ctx, private, diags)
@@ -235,11 +244,22 @@ func (r *SetupKeyEphemeral) Close(ctx context.Context, req ephemeral.CloseReques
 }
 
 // revokeAndDelete revokes the key, so it is no longer valid even if the
-// delete fails, then deletes it. A key already gone counts as done. A failure
-// is a warning with the key's ID: the run's work is done, and the key still
-// expires on its own.
+// delete fails, then deletes it. The revocation replaces the key's groups, so
+// it sends the ones the key has now: a group deleted since the key was
+// created would make NetBird refuse it. A failed read or revocation still
+// tries the delete, which also makes the key unusable. A key already gone
+// counts as done. A failure is a warning with fixed text, the HTTP status and
+// the key's ID, never the server's words, which could repeat the key: the
+// run's work is done, and the key still expires on its own.
 func (r *SetupKeyEphemeral) revokeAndDelete(ctx context.Context, private setupKeyPrivate, diags *diag.Diagnostics) {
-	_, revokeErr := r.client.SetupKeys.Update(ctx, private.ID, api.SetupKeyRequest{AutoGroups: private.AutoGroups, Revoked: true})
+	current, revokeErr := r.client.SetupKeys.Get(ctx, private.ID)
+	if revokeErr == nil {
+		groups := current.AutoGroups
+		if groups == nil {
+			groups = []string{}
+		}
+		_, revokeErr = r.client.SetupKeys.Update(ctx, private.ID, api.SetupKeyRequest{AutoGroups: groups, Revoked: true})
+	}
 	if netbird.IsNotFound(revokeErr) {
 		return
 	}
@@ -249,11 +269,11 @@ func (r *SetupKeyEphemeral) revokeAndDelete(ctx context.Context, private setupKe
 	}
 	if revokeErr == nil {
 		diags.AddWarning("Setup Key revoked but not deleted",
-			fmt.Sprintf("The setup key %s created for this run is revoked, so no peer can register with it, but deleting it failed; delete it yourself. %s",
-				private.ID, apiErrorDetail(err)))
+			fmt.Sprintf("The setup key %s created for this run is revoked, so no peer can register with it, but deleting it failed (%s). Delete it yourself.",
+				private.ID, errorOutcome(err)))
 		return
 	}
 	diags.AddWarning("Setup Key not revoked or deleted",
 		fmt.Sprintf("The setup key %s created for this run is still valid until it expires: revoking it failed (%s), and deleting it failed (%s). Delete it yourself.",
-			private.ID, apiErrorDetail(revokeErr), apiErrorDetail(err)))
+			private.ID, errorOutcome(revokeErr), errorOutcome(err)))
 }

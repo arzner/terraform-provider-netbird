@@ -142,11 +142,20 @@ func (r *TokenEphemeral) create(ctx context.Context, data *TokenEphemeralModel, 
 	})
 	if err != nil {
 		addAPIError(diags, "Error creating Token", err)
+		switch {
+		case createRefused(err):
+		case token != nil && token.PersonalAccessToken.Id != "":
+			// The token was created, but its answer could not be read.
+			r.delete(ctx, tokenPrivate{UserID: data.UserID.ValueString(), ID: token.PersonalAccessToken.Id}, diags)
+		default:
+			mayExistWarning(diags, "Token", "token", data.Name.ValueString(), "the user's tokens", "expiration_days")
+		}
 		return tokenPrivate{}, false
 	}
 	private := tokenPrivate{UserID: data.UserID.ValueString(), ID: token.PersonalAccessToken.Id}
 	if private.ID == "" {
 		diags.AddError("Error creating Token", "NetBird answered without the token's ID, so the provider cannot delete it at the end of the run.")
+		mayExistWarning(diags, "Token", "token", data.Name.ValueString(), "the user's tokens", "expiration_days")
 		return tokenPrivate{}, false
 	}
 	if token.PlainToken == "" {
@@ -177,12 +186,13 @@ func (r *TokenEphemeral) Close(ctx context.Context, req ephemeral.CloseRequest, 
 }
 
 // delete deletes the token; one already gone counts as done. A failure is a
-// warning with the token's ID: the run's work is done, and the token still
-// expires on its own.
+// warning with fixed text, the HTTP status and the token's ID, never the
+// server's words, which could repeat the token: the run's work is done, and
+// the token still expires on its own.
 func (r *TokenEphemeral) delete(ctx context.Context, private tokenPrivate, diags *diag.Diagnostics) {
 	if err := deleteError(r.client.Tokens.Delete(ctx, private.UserID, private.ID)); err != nil {
 		diags.AddWarning("Token not deleted",
-			fmt.Sprintf("The token %s of user %s created for this run is still valid until it expires: deleting it failed. Delete it yourself. %s",
-				private.ID, private.UserID, apiErrorDetail(err)))
+			fmt.Sprintf("The token %s created for this run is still valid until it expires: deleting it failed (%s). Delete it yourself.",
+				private.ID, errorOutcome(err)))
 	}
 }
