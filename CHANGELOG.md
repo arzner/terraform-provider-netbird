@@ -8,6 +8,12 @@ it is based on.
 
 ## [Unreleased]
 
+Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,
+[#244](https://github.com/netbirdio/terraform-provider-netbird/pull/244) and
+[#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) were already in the fork
+(#2, #5), and [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) is ported
+below without its NetBird bump, since the fork is on v0.85 (#124).
+
 ### Changed
 
 - Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
@@ -33,8 +39,8 @@ it is based on.
   the current target at the same index has, and the new service's create plan refuses what
   still applies (#147).
 - `netbird_reverse_proxy_service`: the same for a stored `http` mode that `ignore_changes = [mode]`
-  keeps while the configuration replaces the service with an L4 one: a host or access action
-  problem only HTTP has (an IPv6 zone in a subnet host, a loopback direct upstream of a subnet
+  keeps while the configuration replaces the service with an L4 one: a host problem only HTTP
+  has (an IPv6 zone in a subnet host, a loopback direct upstream of a subnet
   target) is a warning on the first plan, as it already was for a stored L4 mode. A host problem
   stays an error only when every mode refuses it whatever the kept target values are. A private
   service is HTTP only, so with `private = true` the targets are checked as HTTP, also when the
@@ -44,6 +50,13 @@ it is based on.
   every access action problem of the request, which the server would refuse quoting the path.
   With `mode` left out, a stored HTTP mode is the new service's too and its problems stay errors
   (#147, #148).
+- `netbird_account_settings` resource and data source: reading an account when the Management API
+  response omits `extra` no longer panics. The extra settings read as off and
+  `user_email_mapping_enabled` as null (#124; upstream
+  [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) by Brad Ison). An update
+  of such an account sends no `extra` unless the configuration sets one of the extra settings, so
+  it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
+  configuration is known after apply while it is null.
 
 ## [0.2.0] - 2026-12-19
 

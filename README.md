@@ -28,11 +28,11 @@ NetBird as code.
 How to contribute, the review and release process, roles and labels are in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- Upstream changes are ported through pull requests (how upstream history is
-  merged is open in
-  [#124](https://github.com/arzner/terraform-provider-netbird/issues/124));
-  history on `main` is never rewritten.
-- A ported upstream pull request keeps its author and links the original.
+- Upstream changes are ported through pull requests, commit by commit with
+  signed cherry-picks; upstream history is not merged into `main`
+  ([#124](https://github.com/arzner/terraform-provider-netbird/issues/124)),
+  and history on `main` is never rewritten.
+- A ported upstream pull request credits its author and links the original.
 - Issues and pull requests here track what the fork changes; upstream issues are
   linked from them.
 - Releases are tagged `vX.Y.Z` on `main` by the owner after the changelog section

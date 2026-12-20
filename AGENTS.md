@@ -249,8 +249,10 @@ Follow NetBird's Go conventions:
   approach; the reviewer reads the diff for the rest. No file-by-file walkthrough,
   no trailing summary, no restating the diff in prose.
 - **No `Co-Authored-By` or tool-attribution trailers** in commits or PR
-  descriptions. The one exception is the `Co-authored-by` trailer GitHub adds
-  on a squash merge to credit a human author of the branch's commits. The
+  descriptions. The one exception is a `Co-authored-by` trailer that credits
+  a human: the one GitHub adds on a squash merge for an author of the branch's
+  commits, and the one a reworked upstream port carries for the upstream
+  author ([CONTRIBUTING.md](CONTRIBUTING.md#upstream)). The
   person opening the PR is its author and is accountable for every line,
   whatever tooling produced the diff.
 - **One PR, one purpose**, and keep it small — split refactors out of fixes and

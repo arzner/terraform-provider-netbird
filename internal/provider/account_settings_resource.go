@@ -43,7 +43,7 @@ func NewAccountSettings() resource.Resource {
 // userEmailMappingDescription is shared with the data source. Self-hosted
 // management keeps the setting with a cloud integration it does not have, so it
 // reads false there whatever was sent, and servers before v0.84 leave it out.
-const userEmailMappingDescription = "(Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84 does not report it at all."
+const userEmailMappingDescription = "(Cloud only) Enables resolving user IDs to email addresses in streamed activity and network traffic events. A self-hosted management server does not store it and reports `false`; one older than v0.84, or an account without extra settings, does not report it at all."
 
 // pqMlkemModes are the modes NetBird v0.85 knows (PQMLKEMMode.IsValid in
 // management/server/types/settings.go). Test_pqMlkemModes checks the list
@@ -197,7 +197,9 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				MarkdownDescription: userEmailMappingDescription,
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				// Null while the account has no extra settings; NetBird reports
+				// false once an update creates them, so a null stays unknown.
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"auto_update_version": schema.StringAttribute{
 				MarkdownDescription: "Set Clients auto-update version. \"latest\", \"disabled\", or a specific version (e.g \"0.64.5\")",
@@ -343,8 +345,14 @@ func (r *AccountSettings) Configure(ctx context.Context, req resource.ConfigureR
 	r.client = client
 }
 
+// accountAPIToTerraform copies an API account's settings into the Terraform
+// model. A response without extra settings reads as all of them off.
 func accountAPIToTerraform(ctx context.Context, account *api.Account, data *AccountSettingsModel) diag.Diagnostics {
 	var ret diag.Diagnostics
+	var extra api.AccountExtraSettings
+	if account.Settings.Extra != nil {
+		extra = *account.Settings.Extra
+	}
 	data.Id = types.StringValue(account.Id)
 	data.JwtAllowGroups, ret = sortedStringListPointer(ctx, data.JwtAllowGroups, account.Settings.JwtAllowGroups)
 	data.JwtGroupsClaimName = types.StringPointerValue(account.Settings.JwtGroupsClaimName)
@@ -356,10 +364,10 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	data.GroupsPropagationEnabled = types.BoolPointerValue(account.Settings.GroupsPropagationEnabled)
 	data.JwtGroupsEnabled = types.BoolPointerValue(account.Settings.JwtGroupsEnabled)
 	data.RoutingPeerDnsResolutionEnabled = types.BoolPointerValue(account.Settings.RoutingPeerDnsResolutionEnabled)
-	data.PeerApprovalEnabled = types.BoolValue(account.Settings.Extra.PeerApprovalEnabled)
-	data.NetworkTrafficLogsEnabled = types.BoolValue(account.Settings.Extra.NetworkTrafficLogsEnabled)
-	data.NetworkTrafficPacketCounterEnabled = types.BoolValue(account.Settings.Extra.NetworkTrafficPacketCounterEnabled)
-	data.UserEmailMappingEnabled = types.BoolPointerValue(account.Settings.Extra.UserEmailMappingEnabled)
+	data.PeerApprovalEnabled = types.BoolValue(extra.PeerApprovalEnabled)
+	data.NetworkTrafficLogsEnabled = types.BoolValue(extra.NetworkTrafficLogsEnabled)
+	data.NetworkTrafficPacketCounterEnabled = types.BoolValue(extra.NetworkTrafficPacketCounterEnabled)
+	data.UserEmailMappingEnabled = types.BoolPointerValue(extra.UserEmailMappingEnabled)
 	data.AutoUpdateVersion = types.StringPointerValue(account.Settings.AutoUpdateVersion)
 	data.DnsDomain = types.StringPointerValue(account.Settings.DnsDomain)
 	data.NetworkRange = types.StringPointerValue(account.Settings.NetworkRange)
@@ -377,8 +385,8 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	features, df := dashboardFeaturesValue(account.Settings.DashboardFeatures)
 	ret.Append(df...)
 	data.DashboardFeatures = features
-	data.UserApprovalRequired = types.BoolValue(account.Settings.Extra.UserApprovalRequired)
-	logsGroups, d := sortedStringList(ctx, data.NetworkTrafficLogsGroups, account.Settings.Extra.NetworkTrafficLogsGroups)
+	data.UserApprovalRequired = types.BoolValue(extra.UserApprovalRequired)
+	logsGroups, d := sortedStringList(ctx, data.NetworkTrafficLogsGroups, extra.NetworkTrafficLogsGroups)
 	ret.Append(d...)
 	data.NetworkTrafficLogsGroups = logsGroups
 	data.PeerExposeEnabled = types.BoolValue(account.Settings.PeerExposeEnabled)
@@ -399,17 +407,7 @@ func accountTerraformToAPI(ctx context.Context, account *api.Account, data Accou
 	settings.EmbeddedIdpEnabled = nil
 	settings.LocalAuthDisabled = nil
 
-	var extra api.AccountExtraSettings
-	if account.Settings.Extra != nil {
-		extra = *account.Settings.Extra
-	}
-	extra.NetworkTrafficLogsEnabled = boolDefault(data.NetworkTrafficLogsEnabled, extra.NetworkTrafficLogsEnabled)
-	extra.NetworkTrafficPacketCounterEnabled = boolDefault(data.NetworkTrafficPacketCounterEnabled, extra.NetworkTrafficPacketCounterEnabled)
-	extra.PeerApprovalEnabled = boolDefault(data.PeerApprovalEnabled, extra.PeerApprovalEnabled)
-	extra.UserApprovalRequired = boolDefault(data.UserApprovalRequired, extra.UserApprovalRequired)
-	extra.NetworkTrafficLogsGroups = stringListDefault(ctx, data.NetworkTrafficLogsGroups, extra.NetworkTrafficLogsGroups)
-	extra.UserEmailMappingEnabled = boolDefaultPointer(data.UserEmailMappingEnabled, extra.UserEmailMappingEnabled)
-	settings.Extra = &extra
+	settings.Extra = extraSettingsRequest(ctx, account.Settings.Extra, data)
 
 	settings.GroupsPropagationEnabled = boolDefaultPointer(data.GroupsPropagationEnabled, account.Settings.GroupsPropagationEnabled)
 	settings.JwtAllowGroups = stringListDefaultPointer(ctx, data.JwtAllowGroups, account.Settings.JwtAllowGroups)
@@ -438,6 +436,39 @@ func accountTerraformToAPI(ctx context.Context, account *api.Account, data Accou
 	settings.PeerExposeGroups = stringListDefault(ctx, data.PeerExposeGroups, account.Settings.PeerExposeGroups)
 
 	return api.AccountRequest{Settings: settings}
+}
+
+// extraSettingsRequest builds the extra settings of the update request. An
+// account without extra settings gets none unless the plan sets one of them:
+// NetBird (v0.85.0, UpdateAccountSettings) keeps the stored extra settings
+// when a request leaves the object out, but treats an object it carries as an
+// update of all of them, the integration-owned ones included.
+func extraSettingsRequest(ctx context.Context, current *api.AccountExtraSettings, data AccountSettingsModel) *api.AccountExtraSettings {
+	if current == nil && !anySet(data.NetworkTrafficLogsEnabled, data.NetworkTrafficPacketCounterEnabled,
+		data.PeerApprovalEnabled, data.UserApprovalRequired, data.NetworkTrafficLogsGroups, data.UserEmailMappingEnabled) {
+		return nil
+	}
+	var extra api.AccountExtraSettings
+	if current != nil {
+		extra = *current
+	}
+	extra.NetworkTrafficLogsEnabled = boolDefault(data.NetworkTrafficLogsEnabled, extra.NetworkTrafficLogsEnabled)
+	extra.NetworkTrafficPacketCounterEnabled = boolDefault(data.NetworkTrafficPacketCounterEnabled, extra.NetworkTrafficPacketCounterEnabled)
+	extra.PeerApprovalEnabled = boolDefault(data.PeerApprovalEnabled, extra.PeerApprovalEnabled)
+	extra.UserApprovalRequired = boolDefault(data.UserApprovalRequired, extra.UserApprovalRequired)
+	extra.NetworkTrafficLogsGroups = stringListDefault(ctx, data.NetworkTrafficLogsGroups, extra.NetworkTrafficLogsGroups)
+	extra.UserEmailMappingEnabled = boolDefaultPointer(data.UserEmailMappingEnabled, extra.UserEmailMappingEnabled)
+	return &extra
+}
+
+// anySet reports whether one of the values is known and not null.
+func anySet(values ...attr.Value) bool {
+	for _, v := range values {
+		if !v.IsNull() && !v.IsUnknown() {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
