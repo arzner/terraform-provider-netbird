@@ -96,12 +96,12 @@ func (r *Group) Configure(ctx context.Context, req resource.ConfigureRequest, re
 		return
 	}
 
-	client, ok := req.ProviderData.(*netbird.Client)
+	client, ok := providerClient(req.ProviderData)
 
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected Resource Configure Type",
-			fmt.Sprintf("Expected *netbird.Client, got: %T. Please report this issue to the provider developers.", req.ProviderData),
+			fmt.Sprintf("Expected *providerData, got: %T. Please report this issue to the provider developers.", req.ProviderData),
 		)
 
 		return
@@ -158,7 +158,7 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 
 	if !allResourceTypesKnown(ids, resourceTypes) {
 		if err := r.addNetworkResourceTypes(ctx, ids, resourceTypes); err != nil {
-			ret.AddError("Error listing network resources", err.Error())
+			addAPIError(&ret, "Error listing network resources", err)
 			return nil, ret
 		}
 	}
@@ -180,12 +180,12 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 func (r *Group) addNetworkResourceTypes(ctx context.Context, ids []string, resourceTypes map[string]api.ResourceType) error {
 	networks, err := r.client.Networks.List(ctx)
 	if err != nil {
-		return fmt.Errorf("list networks: %w", err)
+		return withPrefix("list networks", err)
 	}
 	for _, network := range networks {
 		networkResources, err := r.client.Networks.Resources(network.Id).List(ctx)
 		if err != nil {
-			return fmt.Errorf("list resources of network %s: %w", network.Id, err)
+			return withPrefix("list network resources", err)
 		}
 		for _, res := range networkResources {
 			resourceTypes[res.Id] = api.ResourceType(res.Type)
@@ -230,7 +230,7 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	group, err := r.client.Groups.Create(ctx, groupReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating group", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating group", err)
 		return
 	}
 
@@ -260,7 +260,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting Group", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting Group", err)
 		}
 		return
 	}
@@ -294,7 +294,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	// every network on the common update that leaves them unchanged.
 	currentGroup, err := r.client.Groups.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting Group", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting Group", err)
 		return
 	}
 
@@ -312,7 +312,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 
 	group, err := r.client.Groups.Update(ctx, data.Id.ValueString(), groupReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Group", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Group", err)
 		return
 	}
 
@@ -337,7 +337,7 @@ func (r *Group) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 
 	err := r.client.Groups.Delete(ctx, data.Id.ValueString())
 	if err = groupDeleteError(ctx, r.client, data.Id.ValueString(), err); err != nil {
-		resp.Diagnostics.AddError("Error deleting Group", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Group", err)
 	}
 }
 

@@ -14,7 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 func valPtr[T any](s T) *T {
@@ -80,7 +79,7 @@ func TestProviderUserAgent(t *testing.T) {
 		t.Fatalf("Failed to configure provider: %v", resp.Diagnostics.Errors())
 	}
 
-	client, ok := resp.ResourceData.(*netbird.Client)
+	client, ok := providerClient(resp.ResourceData)
 	if !ok {
 		t.Fatal("Failed to get client from provider response")
 	}

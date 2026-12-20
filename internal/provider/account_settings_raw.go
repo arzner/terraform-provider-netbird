@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -51,7 +50,7 @@ func listAccountsRaw(ctx context.Context, client *netbird.Client) ([]rawAccount,
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(body, &items); err != nil {
-		return nil, fmt.Errorf("decoding the accounts list: %w", err)
+		return nil, withPrefix("decoding the accounts list", err)
 	}
 	ret := make([]rawAccount, 0, len(items))
 	for _, item := range items {
@@ -60,10 +59,10 @@ func listAccountsRaw(ctx context.Context, client *netbird.Client) ([]rawAccount,
 			Settings map[string]json.RawMessage `json:"settings"`
 		}
 		if err := json.Unmarshal(item, &a.account); err != nil {
-			return nil, fmt.Errorf("decoding an account: %w", err)
+			return nil, withPrefix("decoding an account", err)
 		}
 		if err := json.Unmarshal(item, &raw); err != nil {
-			return nil, fmt.Errorf("decoding an account's settings: %w", err)
+			return nil, withPrefix("decoding an account's settings", err)
 		}
 		a.settings = raw.Settings
 		ret = append(ret, a)
@@ -76,7 +75,7 @@ func listAccountsRaw(ctx context.Context, client *netbird.Client) ([]rawAccount,
 func selectAccount(accounts []rawAccount, id string) (*rawAccount, error) {
 	if id == "" {
 		if len(accounts) == 0 {
-			return nil, fmt.Errorf("the management server lists no account for this token")
+			return nil, providerError("the management server lists no account for this token")
 		}
 		return &accounts[0], nil
 	}
@@ -85,7 +84,7 @@ func selectAccount(accounts []rawAccount, id string) (*rawAccount, error) {
 			return &accounts[i], nil
 		}
 	}
-	return nil, fmt.Errorf("account %s is not among the %d accounts the management server lists", id, len(accounts))
+	return nil, providerErrorf("account %s is not among the %d accounts the management server lists", id, len(accounts))
 }
 
 // mergeSettings lays the typed request over the current raw settings. Keys the
@@ -123,11 +122,11 @@ func mergeInto(base, overlay map[string]json.RawMessage) error {
 		top, isObj := asObject(v)
 		if ok && isObj {
 			if err := mergeInto(cur, top); err != nil {
-				return fmt.Errorf("%s: %w", k, err)
+				return withPrefix("merging a nested setting", err)
 			}
 			merged, err := json.Marshal(cur)
 			if err != nil {
-				return fmt.Errorf("%s: %w", k, err)
+				return withPrefix("merging a nested setting", err)
 			}
 			v = merged
 		}
@@ -249,7 +248,7 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 	}
 	var updated api.Account
 	if err := json.Unmarshal(respBody, &updated); err != nil {
-		return nil, fmt.Errorf("decoding the updated account: %w", err)
+		return nil, withPrefix("decoding the updated account", err)
 	}
 	return &updated, nil
 }
@@ -266,7 +265,7 @@ func checkSettingsKnown(current map[string]json.RawMessage, data AccountSettings
 	if _, reported := current["pq_mlkem_mode"]; reported {
 		return nil
 	}
-	return fmt.Errorf("pq_mlkem_mode needs NetBird 0.85 or newer: the management server does not report the setting and would ignore it, so no setting was written")
+	return providerErrorf("pq_mlkem_mode needs NetBird 0.85 or newer: the management server does not report the setting and would ignore it, so no setting was written")
 }
 
 // dropUnsetPqMlkemMode leaves pq_mlkem_mode out of the request when the plan
@@ -283,7 +282,7 @@ func dropUnsetPqMlkemMode(settings map[string]json.RawMessage, data AccountSetti
 
 func readBody(resp *http.Response) ([]byte, error) {
 	if resp.Body == nil {
-		return nil, fmt.Errorf("empty response, HTTP status %d", resp.StatusCode)
+		return nil, providerErrorf("empty response, HTTP status %d", resp.StatusCode)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAccountsResponse+1))
@@ -291,7 +290,7 @@ func readBody(resp *http.Response) ([]byte, error) {
 		return nil, err
 	}
 	if len(body) > maxAccountsResponse {
-		return nil, fmt.Errorf("response larger than %d bytes", maxAccountsResponse)
+		return nil, providerErrorf("response larger than %d bytes", maxAccountsResponse)
 	}
 	return body, nil
 }

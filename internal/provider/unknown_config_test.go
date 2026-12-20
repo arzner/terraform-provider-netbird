@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
-	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 // With a provider value that is known only at apply, neither the fallback
@@ -72,9 +71,9 @@ func TestConfigure_unknownConfigSendsNothing(t *testing.T) {
 			if resp.Diagnostics.HasError() {
 				t.Fatalf("Configure failed: %s", diagText(resp.Diagnostics))
 			}
-			client, ok := resp.DataSourceData.(*netbird.Client)
+			client, ok := providerClient(resp.DataSourceData)
 			if !ok || resp.ResourceData != resp.DataSourceData {
-				t.Fatalf("got provider data %T/%T, want one *netbird.Client", resp.ResourceData, resp.DataSourceData)
+				t.Fatalf("got provider data %T/%T, want one *providerData", resp.ResourceData, resp.DataSourceData)
 			}
 			if _, err := client.Groups.List(context.Background()); !errors.Is(err, errProviderConfigUnknown) {
 				t.Errorf("listing groups during planning: got error %v, want errProviderConfigUnknown", err)
