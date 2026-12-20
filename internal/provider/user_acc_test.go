@@ -482,6 +482,10 @@ func Test_User_RegularUserDefaultKind(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "is_service_user", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "role", "user"),
 					resource.TestCheckResourceAttr(rNameFull, "auto_groups.#", "0"),
+					// Known right after the create, though its answer
+					// leaves it out: the embedded identity provider's
+					// connector, as the listing reports it.
+					resource.TestCheckResourceAttr(rNameFull, "idp_id", "local"),
 					onServer,
 				),
 			},

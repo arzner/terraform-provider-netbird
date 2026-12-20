@@ -309,6 +309,17 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		resp.Diagnostics.AddError("Error creating user", err.Error())
 		return
 	}
+	// The answer to the create leaves idp_id out, which the listing derives
+	// from the ID of a regular user of the embedded identity provider.
+	if user.IdpId == nil && (user.IsServiceUser == nil || !*user.IsServiceUser) {
+		listed, err := findUser(ctx, r.client, user.Id)
+		if err != nil {
+			resp.Diagnostics.AddWarning("User identity provider not read",
+				"The user was created, but reading it back for its idp_id failed, so idp_id is null until the next refresh: "+err.Error())
+		} else {
+			user.IdpId = listed.IdpId
+		}
+	}
 
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 
