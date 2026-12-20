@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -239,6 +240,7 @@ func Test_Peer_Update_savesPartialUpdate(t *testing.T) {
 func Test_applyPeer_approvalNotTakenEffect(t *testing.T) {
 	for name, tc := range map[string]struct {
 		live, want, reported bool
+		unconfigured         bool
 		reason               string
 		wantErr              string
 	}{
@@ -246,6 +248,11 @@ func Test_applyPeer_approvalNotTakenEffect(t *testing.T) {
 		"approve withheld": {live: true, want: false, reported: true, reason: "pending", wantErr: "approval_required = false did not take effect"},
 		"revoke held":      {want: true, reported: true},
 		"approve held":     {live: true, want: false, reported: false},
+		// The server evaluates approval again for the response, so a value
+		// the request does not change can still come back different.
+		"unchanged false comes back true": {want: false, reported: true, reason: "edr", wantErr: "approval_required = false did not take effect"},
+		"unconfigured comes back true":    {want: false, reported: true, unconfigured: true, wantErr: "evaluated the peer's approval again"},
+		"unconfigured held":               {want: false, reported: false, unconfigured: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var puts []map[string]any
@@ -265,7 +272,11 @@ func Test_applyPeer_approvalNotTakenEffect(t *testing.T) {
 			r := &Peer{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
 			live := &api.Peer{Id: "p", Name: "old", ApprovalRequired: tc.live, UserId: "u"}
 			plan := PeerModel{Name: types.StringValue("new"), SshEnabled: types.BoolValue(true), ApprovalRequired: types.BoolValue(tc.want)}
-			peer, observed, err := r.applyPeer(context.Background(), live, plan, plan)
+			config := plan
+			if tc.unconfigured {
+				config.ApprovalRequired = types.BoolNull()
+			}
+			peer, observed, err := r.applyPeer(context.Background(), live, plan, config)
 			if len(puts) != 1 || puts[0]["approval_required"] != tc.want {
 				t.Fatalf("expected one request with approval_required %v, found %v", tc.want, puts)
 			}
@@ -339,5 +350,61 @@ func Test_Peer_Update_approvalNotTakenEffect(t *testing.T) {
 	}
 	if saved.ApprovalRequired.ValueBool() || saved.Name.ValueString() != "new" {
 		t.Errorf("expected the peer as the server reported it (new, approval false), found %s, %s", saved.Name, saved.ApprovalRequired)
+	}
+}
+
+// Test_Peer_ModifyPlan_approvalTrue checks the plan-time refusal: true on a
+// managed peer the state reports as approved can never take effect, while a
+// pending peer, a new id (adopting another peer) and a first adoption plan.
+func Test_Peer_ModifyPlan_approvalTrue(t *testing.T) {
+	ctx := context.Background()
+	r := &Peer{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	model := func(id string, approval types.Bool) PeerModel {
+		return PeerModel{
+			Id: types.StringValue(id), Name: types.StringValue("n"), Ipv6: types.StringNull(),
+			SshEnabled: types.BoolValue(false), LoginExpirationEnabled: types.BoolValue(false),
+			InactivityExpirationEnabled: types.BoolValue(false), ApprovalRequired: approval,
+			Groups: types.ListNull(types.StringType), ExtraDnsLabels: types.ListNull(types.StringType),
+		}
+	}
+	for name, tc := range map[string]struct {
+		state   *PeerModel
+		config  PeerModel
+		wantErr bool
+	}{
+		"true on an approved peer":  {state: ptr(model("p", types.BoolValue(false))), config: model("p", types.BoolValue(true)), wantErr: true},
+		"true on a pending peer":    {state: ptr(model("p", types.BoolValue(true))), config: model("p", types.BoolValue(true))},
+		"false on an approved peer": {state: ptr(model("p", types.BoolValue(false))), config: model("p", types.BoolValue(false))},
+		"left out":                  {state: ptr(model("p", types.BoolValue(false))), config: model("p", types.BoolNull())},
+		"unknown":                   {state: ptr(model("p", types.BoolValue(false))), config: model("p", types.BoolUnknown())},
+		"adopting another peer":     {state: ptr(model("p", types.BoolValue(false))), config: model("q", types.BoolValue(true))},
+		"first adoption":            {config: model("p", types.BoolValue(true))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := tfsdk.State{Schema: sch.Schema}
+			plan := tfsdk.Plan{Schema: sch.Schema}
+			config := tfsdk.Config{Schema: sch.Schema}
+			if d := plan.Set(ctx, tc.config); d.HasError() {
+				t.Fatal(d)
+			}
+			config.Raw = plan.Raw.Copy()
+			if tc.state != nil {
+				if d := state.Set(ctx, *tc.state); d.HasError() {
+					t.Fatal(d)
+				}
+			} else {
+				state.Raw = tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)
+			}
+			resp := resource.ModifyPlanResponse{Plan: plan}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: config, Plan: plan, State: state}, &resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Fatalf("expected error %v, found %v", tc.wantErr, resp.Diagnostics)
+			}
+			if tc.wantErr && !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "does not revoke") {
+				t.Errorf("expected the reason in the error, found %v", resp.Diagnostics)
+			}
+		})
 	}
 }

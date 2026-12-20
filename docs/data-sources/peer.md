@@ -40,7 +40,7 @@ data "netbird_peer" "example" {
 
 ### Read-Only
 
-- `approval_required` (Boolean) (Cloud only) Whether the peer waits for an administrator's approval before it gets network access. The self-hosted Community server treats every peer as approved and always reports `false`.
+- `approval_required` (Boolean) Whether the peer waits for an administrator's approval before it gets network access, as the server reports it. Peer approval is available on NetBird Cloud and licensed self-hosted Enterprise; the self-hosted Community server treats every peer as approved and always reports `false`.
 - `city_name` (String) Peer city name
 - `connected` (Boolean) Peer Connection Status
 - `connection_ip` (String) Peer Public IP

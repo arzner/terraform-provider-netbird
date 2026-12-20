@@ -134,10 +134,13 @@ func Test_Peer_Update(t *testing.T) {
 	rNameFull := "netbird_peer." + rName
 	peerID := testPeerID(t, "peer4")
 	// The harness runs the self-hosted Community server, which treats every
-	// peer as approved: approval_required = true is accepted and read back as
-	// false. The apply fails with an explanation instead of an inconsistent
-	// result, and the state keeps what the server reports.
+	// peer as approved, and no NetBird server revokes an approval through
+	// approval_required = true. Adopting a peer with true is accepted by the
+	// server and read back as false, so the apply fails with an explanation
+	// instead of an inconsistent result; on a managed approved peer the plan
+	// refuses it before anything is sent.
 	notHeld := regexp.MustCompile(`approval_required\s+=\s+true\s+did\s+not\s+take\s+effect`)
+	refused := regexp.MustCompile(`Peer approval cannot be revoked`)
 	approvalOnServer := func(name string) error {
 		p, err := testClient().Peers.Get(context.Background(), peerID)
 		if err != nil {
@@ -148,28 +151,36 @@ func Test_Peer_Update(t *testing.T) {
 		}
 		return nil
 	}
+	onServerBefore := func(name string) func() {
+		return func() {
+			if err := approvalOnServer(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// Destroying the resource deletes the peer.
+		CheckDestroy: testCheckGone(testClient().Peers.Get, &peerID),
 		Steps: []resource.TestStep{
 			// Adopting with true fails and saves nothing; the rename in the
-			// same request applies.
+			// same request has applied on the server.
 			{Config: testPeerApprovalResource(rName, peerID, "meow", "true"), ExpectError: notHeld},
 			{
-				PreConfig: func() {
-					if err := approvalOnServer("meow"); err != nil {
-						t.Fatal(err)
-					}
-				},
-				ResourceName: rName,
-				Config:       testPeerResource(rName, peerID, "meow"),
+				PreConfig: onServerBefore("meow"),
+				Config:    testPeerResource(rName, peerID, "meow"),
+				// Nothing was saved, so this adopts the peer again.
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionCreate),
+				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
+					resource.TestCheckResourceAttr(rNameFull, "approval_required", "false"),
 				),
 			},
 			{
-				ResourceName: rName,
-				Config:       testPeerResource(rName, peerID, rName),
+				Config: testPeerResource(rName, peerID, rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
@@ -186,21 +197,21 @@ func Test_Peer_Update(t *testing.T) {
 					},
 				),
 			},
-			// On the managed peer the state records the server's false: once
-			// the configuration asks for false, nothing is left to change.
-			{Config: testPeerApprovalResource(rName, peerID, rName+"a", "true"), ExpectError: notHeld},
+			// On the managed approved peer the plan refuses true, so the
+			// rename planned with it is not sent either.
+			{Config: testPeerApprovalResource(rName, peerID, rName+"a", "true"), ExpectError: refused},
 			{
-				PreConfig: func() {
-					if err := approvalOnServer(rName + "a"); err != nil {
-						t.Fatal(err)
-					}
+				PreConfig: onServerBefore(rName),
+				Config:    testPeerApprovalResource(rName, peerID, rName+"a", "false"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{testExpectUpdateInPlace(rNameFull)},
+					// Planned without a refresh: the state itself holds what
+					// the server reported.
+					PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
 				},
-				Config: testPeerApprovalResource(rName, peerID, rName+"a", "false"),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectEmptyPlan(),
-				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "approval_required", "false"),
+					resource.TestCheckResourceAttr(rNameFull, "name", rName+"a"),
 					func(*terraform.State) error { return approvalOnServer(rName + "a") },
 				),
 			},

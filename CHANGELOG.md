@@ -53,13 +53,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   of such an account sends no `extra` unless the configuration sets one of the extra settings, so
   it does not write the integration-owned ones, and `user_email_mapping_enabled` left out of the
   configuration is known after apply while it is null.
-- `netbird_peer`: `approval_required = true` on a self-hosted Community server no longer ends the
-  apply with "Provider produced inconsistent result after apply". The Community server accepts the
-  field but treats every peer as approved and reports `false`, so the apply now fails with an error
-  that says so, and the state keeps the server's `false` together with the other changes that did
-  apply. Where peer approval is enforced, as on NetBird Cloud, `true` revokes a peer's approval as
-  before; the API does not say which server it is, so this shows at apply, not at plan. The
-  attribute's description in the resource and both data sources now says what it reports (#75).
+- `netbird_peer`: `approval_required` no longer ends an apply with "Provider produced inconsistent
+  result after apply" when the server reports another value than planned. NetBird does not revoke
+  a peer's approval through `approval_required = true` (and the self-hosted Community server treats
+  every peer as approved), so a plan that sets `true` on a managed peer the server reports as
+  approved now fails, and adopting such a peer with `true` fails at apply; other attributes of that
+  adoption may already have changed on the server while Terraform saves nothing. On an update, a
+  response that differs from the plan (the server evaluates approval again for it) fails the
+  apply, and the state keeps what the server reported.
+  The attribute's description in the resource and the `netbird_peer` data source says what it
+  reports and that peer approval is available on NetBird Cloud and licensed self-hosted Enterprise;
+  in `netbird_peers` it is described as the selector it is (#75).
 
 ## [0.2.0] - 2026-12-19
 
