@@ -95,7 +95,7 @@ func Test_Peer_Create(t *testing.T) {
 				ImportStateVerifyIgnore: []string{"last_seen"},
 			},
 			// Import by identity (#209).
-			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 			{
 				// An update keeps them as the server reports them: created_at
 				// and ephemeral are planned from the state, what the agent

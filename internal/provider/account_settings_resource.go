@@ -509,7 +509,6 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -541,7 +540,6 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -591,7 +589,6 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AccountSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -626,7 +623,6 @@ func (r *AccountSettings) ImportState(ctx context.Context, req resource.ImportSt
 		return
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), accounts[0].Id)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 // pqMlkemModeValue maps the account's ML-KEM mode; a server before v0.85
@@ -691,9 +687,4 @@ func (r *AccountSettings) ValidateConfig(ctx context.Context, req resource.Valid
 		resp.Diagnostics.AddAttributeError(path.Root("agent_network_only"), "Agent Network menu required",
 			"agent_network_only = true cannot be combined with dashboard_features.agent_network = false.")
 	}
-}
-
-// IdentitySchema names the object by its ID (#209).
-func (r *AccountSettings) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = idIdentity("the account")
 }

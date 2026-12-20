@@ -199,7 +199,8 @@ func Test_AgentNetworkProvider_Create(t *testing.T) {
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"api_key"},
 			},
-			// Import by identity (#209).
+			// Import by identity (#209): api_key is never read back, so the import plans to set it, as the import by ID
+			// leaves it out of the comparison.
 			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 		},
 	})

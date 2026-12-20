@@ -176,7 +176,6 @@ func (r *ReverseProxyDomain) Create(ctx context.Context, req resource.CreateRequ
 
 	reverseProxyDomainAPIToTerraform(domain, &data)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *ReverseProxyDomain) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -199,7 +198,6 @@ func (r *ReverseProxyDomain) Read(ctx context.Context, req resource.ReadRequest,
 
 	reverseProxyDomainAPIToTerraform(domain, &data)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *ReverseProxyDomain) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -224,9 +222,4 @@ func (r *ReverseProxyDomain) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *ReverseProxyDomain) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importPassthrough(ctx, req, resp)
-}
-
-// IdentitySchema names the object by its ID (#209).
-func (r *ReverseProxyDomain) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = idIdentity("the reverse proxy domain")
 }

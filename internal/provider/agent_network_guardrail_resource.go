@@ -211,7 +211,6 @@ func (r *AgentNetworkGuardrail) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AgentNetworkGuardrail) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -234,7 +233,6 @@ func (r *AgentNetworkGuardrail) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AgentNetworkGuardrail) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -267,7 +265,6 @@ func (r *AgentNetworkGuardrail) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *AgentNetworkGuardrail) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -285,9 +282,4 @@ func (r *AgentNetworkGuardrail) Delete(ctx context.Context, req resource.DeleteR
 
 func (r *AgentNetworkGuardrail) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importPassthrough(ctx, req, resp)
-}
-
-// IdentitySchema names the object by its ID (#209).
-func (r *AgentNetworkGuardrail) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = idIdentity("the Agent Network guardrail")
 }

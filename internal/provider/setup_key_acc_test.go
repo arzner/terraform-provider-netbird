@@ -79,7 +79,8 @@ func Test_SetupKey_Create(t *testing.T) {
 				// cannot be recovered from it.
 				ImportStateVerifyIgnore: []string{"key", "expiry_seconds"},
 			},
-			// Import by identity (#209).
+			// Import by identity (#209): expiry_seconds is never read back: an imported key adopts it with one no-op update, as the import by ID
+			// leaves it out of the comparison.
 			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 		},
 	})

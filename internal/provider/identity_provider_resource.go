@@ -175,7 +175,6 @@ func (r *IdentityProvider) Create(ctx context.Context, req resource.CreateReques
 	identityProviderAPIToTerraform(idp, &data)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *IdentityProvider) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -199,7 +198,6 @@ func (r *IdentityProvider) Read(ctx context.Context, req resource.ReadRequest, r
 	identityProviderAPIToTerraform(idp, &data)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -251,7 +249,6 @@ func (r *IdentityProvider) Update(ctx context.Context, req resource.UpdateReques
 	identityProviderAPIToTerraform(idp, &data)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *IdentityProvider) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -276,8 +273,3 @@ func (r *IdentityProvider) ImportState(ctx context.Context, req resource.ImportS
 // (IdentityProviderType.IsValid, v0.84.1 and v0.83.2). Test_identityProviderTypes checks
 // them against the server source at the pinned version.
 var identityProviderTypes = []string{"adfs", "authentik", "entra", "google", "keycloak", "microsoft", "oidc", "okta", "pocketid", "zitadel"}
-
-// IdentitySchema names the object by its ID (#209).
-func (r *IdentityProvider) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = idIdentity("the identity provider")
-}

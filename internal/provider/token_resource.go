@@ -198,7 +198,6 @@ func (r *Token) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Token) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -231,7 +230,6 @@ func (r *Token) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Token) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -273,9 +271,4 @@ func (r *Token) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 
 func (r *Token) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importComposite(ctx, req, resp, "user_id", "userID/tokenID")
-}
-
-// IdentitySchema names the object by its ID, within its parent's (#209).
-func (r *Token) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = identitySchema(identityPart{"user_id", "the user who owns the token"}, identityPart{"id", "the personal access token"})
 }

@@ -199,7 +199,6 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 			// Keep the created integration in state so it is not orphaned.
 			data.AuthToken = authToken
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 			detail := apiErrorDetail(err)
 			if differs {
 				// The create's answer already differed; name it too.
@@ -222,7 +221,6 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 	data.AuthToken = authToken
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 	// The new integration as last returned, with or without the update.
 	if changed := scimChangedSince(planned, data); len(changed) > 0 {
 		resp.Diagnostics.AddError("SCIM integration differs from the plan",
@@ -287,7 +285,6 @@ func (r *Scim) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 	data.AuthToken = authToken
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -354,7 +351,6 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// contradicts fails the apply, naming the attribute, and the state takes
 	// the answer, so nothing depending on the integration uses a stale value.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 	if changed := scimChangedSince(planned, data); len(changed) > 0 {
 		resp.Diagnostics.AddError("SCIM integration differs from the plan",
 			fmt.Sprintf("The update returned other values than planned for %s. The state holds the returned values; check them in NetBird and apply again.", strings.Join(changed, ", ")))
@@ -383,9 +379,4 @@ func (r *Scim) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 
 func (r *Scim) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importPassthrough(ctx, req, resp)
-}
-
-// IdentitySchema names the object by its ID (#209).
-func (r *Scim) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = idIdentity("the SCIM integration")
 }

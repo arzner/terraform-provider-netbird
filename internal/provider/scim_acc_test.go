@@ -70,7 +70,7 @@ func Test_Scim_Create(t *testing.T) {
 				ImportStateVerifyIgnore: []string{"auth_token"},
 			},
 			// Import by identity (#209).
-			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 		},
 	})
 }

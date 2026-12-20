@@ -179,7 +179,6 @@ func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, 
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -211,7 +210,6 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -271,7 +269,6 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 // peerGroupOrderNotStored warns when NetBird did not store a new order of
@@ -325,9 +322,4 @@ func (r *NetworkRouter) Delete(ctx context.Context, req resource.DeleteRequest, 
 
 func (r *NetworkRouter) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importComposite(ctx, req, resp, "network_id", "networkID/networkRouterID")
-}
-
-// IdentitySchema names the object by its ID, within its parent's (#209).
-func (r *NetworkRouter) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = identitySchema(identityPart{"network_id", "the network that holds the router"}, identityPart{"id", "the network router"})
 }

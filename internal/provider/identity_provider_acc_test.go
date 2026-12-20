@@ -59,7 +59,8 @@ func Test_IdentityProvider_Create(t *testing.T) {
 				ImportStateVerify:       true,
 				ImportStateVerifyIgnore: []string{"client_secret"},
 			},
-			// Import by identity (#209).
+			// Import by identity (#209): client_secret is never read back, so the import plans to set it, as the import by ID
+			// leaves it out of the comparison.
 			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity, ExpectNonEmptyPlan: true},
 		},
 	})

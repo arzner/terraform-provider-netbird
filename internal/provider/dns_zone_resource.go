@@ -170,7 +170,6 @@ func (r *DNSZone) Create(ctx context.Context, req resource.CreateRequest, resp *
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *DNSZone) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -202,7 +201,6 @@ func (r *DNSZone) Read(ctx context.Context, req resource.ReadRequest, resp *reso
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *DNSZone) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -252,7 +250,6 @@ func (r *DNSZone) Update(ctx context.Context, req resource.UpdateRequest, resp *
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *DNSZone) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -329,9 +326,4 @@ func (r *DNSZone) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest
 	// Whether the groups exist is left to the server: a lookup at plan time
 	// would need the groups endpoint and the final provider address, and
 	// cannot see every plan Terraform makes for a replacement.
-}
-
-// IdentitySchema names the object by its ID (#209).
-func (r *DNSZone) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = idIdentity("the DNS zone")
 }

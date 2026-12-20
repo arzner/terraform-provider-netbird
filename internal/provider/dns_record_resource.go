@@ -161,7 +161,6 @@ func (r *DNSRecord) Create(ctx context.Context, req resource.CreateRequest, resp
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *DNSRecord) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -189,7 +188,6 @@ func (r *DNSRecord) Read(ctx context.Context, req resource.ReadRequest, resp *re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *DNSRecord) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -235,7 +233,6 @@ func (r *DNSRecord) Update(ctx context.Context, req resource.UpdateRequest, resp
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(syncIdentity(ctx, resp.State, resp.Identity)...)
 }
 
 func (r *DNSRecord) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -257,9 +254,4 @@ func (r *DNSRecord) Delete(ctx context.Context, req resource.DeleteRequest, resp
 func (r *DNSRecord) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	// zone_id/record_id; zone_id:record_id is deprecated (#209).
 	importComposite(ctx, req, resp, "zone_id", "zone_id/record_id", ":")
-}
-
-// IdentitySchema names the object by its ID, within its parent's (#209).
-func (r *DNSRecord) IdentitySchema(_ context.Context, _ resource.IdentitySchemaRequest, resp *resource.IdentitySchemaResponse) {
-	resp.IdentitySchema = identitySchema(identityPart{"zone_id", "the DNS zone that holds the record"}, identityPart{"id", "the DNS record"})
 }

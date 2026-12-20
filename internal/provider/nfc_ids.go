@@ -77,18 +77,6 @@ func (s *nfcIDServer) typeOf(ctx context.Context, kind, typeName string) (tftype
 		for name, sch := range resp.EphemeralResourceSchemas {
 			schemas["ephemeral resource "+name] = sch.ValueType()
 		}
-		identities, err := s.GetResourceIdentitySchemas(ctx, &tfprotov6.GetResourceIdentitySchemasRequest{})
-		if err != nil || identities == nil {
-			return nil, errNoSchema
-		}
-		for _, d := range identities.Diagnostics {
-			if d.Severity == tfprotov6.DiagnosticSeverityError {
-				return nil, errNoSchema
-			}
-		}
-		for name, sch := range identities.IdentitySchemas {
-			schemas["resource identity "+name] = sch.ValueType()
-		}
 		s.schemas = schemas
 	}
 	typ, ok := s.schemas[kind+" "+typeName]
@@ -117,27 +105,10 @@ func (s *nfcIDServer) check(ctx context.Context, kind, typeName string, result *
 		return nil
 	}
 	var out []*tfprotov6.Diagnostic
-	for _, path := range nonNFCIDs(registryName(kind, typeName), value) {
+	for _, path := range nonNFCIDs(typeName, value) {
 		out = append(out, nonNFCDiagnostic(kind, typeName, path, created))
 	}
 	return out
-}
-
-// registryName is the name a result's paths start with in idAttributes: the
-// type name, and for a resource identity the type name with "#identity".
-func registryName(kind, typeName string) string {
-	if kind == "resource identity" {
-		return typeName + "#identity"
-	}
-	return typeName
-}
-
-// identityData is the value of an identity, if any.
-func identityData(identity *tfprotov6.ResourceIdentityData) *tfprotov6.DynamicValue {
-	if identity == nil {
-		return nil
-	}
-	return identity.IdentityData
 }
 
 // isNull reports whether a state is absent or null, as the prior state of a
@@ -151,31 +122,42 @@ func isNull(state *tfprotov6.DynamicValue, typ tftypes.Type) bool {
 }
 
 func (s *nfcIDServer) ReadResource(ctx context.Context, req *tfprotov6.ReadResourceRequest) (*tfprotov6.ReadResourceResponse, error) {
-	resp, err := s.ProviderServer.ReadResource(ctx, req)
+	inner := *req
+	inner.CurrentIdentity = nil // the framework knows no identities
+	resp, err := s.ProviderServer.ReadResource(ctx, &inner)
 	if err == nil && resp != nil {
-		diags := s.check(ctx, "resource", req.TypeName, resp.NewState, false)
-		diags = append(diags, s.check(ctx, "resource identity", req.TypeName, identityData(resp.NewIdentity), false)...)
-		if len(diags) > 0 {
+		if diags := s.check(ctx, "resource", req.TypeName, resp.NewState, false); len(diags) > 0 {
 			// Nothing new reaches the state: it keeps what it held.
-			resp.NewState, resp.NewIdentity = req.CurrentState, req.CurrentIdentity
+			resp.NewState = req.CurrentState
 			resp.Diagnostics = append(resp.Diagnostics, diags...)
+		}
+		// The identity of what the state holds; for an object the read
+		// dropped, the one it had, or that of the state read (#209).
+		resp.NewIdentity = s.identityOf(ctx, req.TypeName, resp.NewState)
+		if resp.NewIdentity == nil {
+			resp.NewIdentity = req.CurrentIdentity
+		}
+		if resp.NewIdentity == nil {
+			resp.NewIdentity = s.identityOf(ctx, req.TypeName, req.CurrentState)
 		}
 	}
 	return resp, err
 }
 
 func (s *nfcIDServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.ApplyResourceChangeRequest) (*tfprotov6.ApplyResourceChangeResponse, error) {
-	resp, err := s.ProviderServer.ApplyResourceChange(ctx, req)
+	inner := *req
+	inner.PlannedIdentity = nil // the framework knows no identities
+	resp, err := s.ProviderServer.ApplyResourceChange(ctx, &inner)
 	if err != nil || resp == nil {
 		return resp, err
 	}
+	// The identity of what the state holds, once the state is settled.
+	defer func() { resp.NewIdentity = s.identityOf(ctx, req.TypeName, resp.NewState) }()
 	typ, _ := s.typeOf(ctx, "resource", req.TypeName)
 	// Without a type, a prior state that is there cannot be read; only one
 	// that is absent is known to be a create.
 	created := req.PriorState == nil || typ != nil && isNull(req.PriorState, typ)
-	diags := s.check(ctx, "resource", req.TypeName, resp.NewState, created)
-	diags = append(diags, s.check(ctx, "resource identity", req.TypeName, identityData(resp.NewIdentity), created)...)
-	if len(diags) > 0 {
+	if diags := s.check(ctx, "resource", req.TypeName, resp.NewState, created); len(diags) > 0 {
 		// Terraform keeps the state of a failed apply: a created object would
 		// be kept under its altered ID, tainted, and its replacement would
 		// delete whatever that ID names. So a create leaves no state (the
@@ -184,28 +166,24 @@ func (s *nfcIDServer) ApplyResourceChange(ctx context.Context, req *tfprotov6.Ap
 		// The request's prior state is null for a create, or absent: it is
 		// handed back as it came, never encoded anew (the type may be unknown).
 		resp.NewState = req.PriorState
-		// The identity goes with the state: none for a create, the planned
-		// one (the prior identity) for an update.
-		resp.NewIdentity = nil
-		if !created {
-			resp.NewIdentity = req.PlannedIdentity
-		}
 		resp.Diagnostics = append(resp.Diagnostics, diags...)
 	}
 	return resp, err
 }
 
 func (s *nfcIDServer) ImportResourceState(ctx context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
-	resp, err := s.ProviderServer.ImportResourceState(ctx, req)
+	resp, err := s.importResourceState(ctx, req)
 	if err == nil && resp != nil {
 		var diags []*tfprotov6.Diagnostic
 		for _, imported := range resp.ImportedResources {
 			diags = append(diags, s.check(ctx, "resource", imported.TypeName, imported.State, false)...)
-			diags = append(diags, s.check(ctx, "resource identity", imported.TypeName, identityData(imported.Identity), false)...)
 		}
 		if len(diags) > 0 {
 			resp.ImportedResources = nil
 			resp.Diagnostics = append(resp.Diagnostics, diags...)
+		}
+		for _, imported := range resp.ImportedResources {
+			imported.Identity = s.identityOf(ctx, imported.TypeName, imported.State)
 		}
 	}
 	return resp, err
@@ -394,35 +372,6 @@ func attributePathText(path *tftypes.AttributePath) string {
 // sources and ephemeral resources alike: idValues for a string, or each
 // element of a list or set; idKeys for the keys of a map.
 var idAttributes = map[string]idDeclaration{
-	// Every attribute of a resource identity is an ID (#209).
-	"netbird_account_settings#identity.id":                               idValues,
-	"netbird_agent_network_budget_rule#identity.id":                      idValues,
-	"netbird_agent_network_guardrail#identity.id":                        idValues,
-	"netbird_agent_network_policy#identity.id":                           idValues,
-	"netbird_agent_network_provider#identity.id":                         idValues,
-	"netbird_dns_zone#identity.id":                                       idValues,
-	"netbird_group#identity.id":                                          idValues,
-	"netbird_identity_provider#identity.id":                              idValues,
-	"netbird_nameserver_group#identity.id":                               idValues,
-	"netbird_network#identity.id":                                        idValues,
-	"netbird_peer#identity.id":                                           idValues,
-	"netbird_policy#identity.id":                                         idValues,
-	"netbird_posture_check#identity.id":                                  idValues,
-	"netbird_reverse_proxy_domain#identity.id":                           idValues,
-	"netbird_reverse_proxy_token#identity.id":                            idValues,
-	"netbird_route#identity.id":                                          idValues,
-	"netbird_scim#identity.id":                                           idValues,
-	"netbird_setup_key#identity.id":                                      idValues,
-	"netbird_user_invite#identity.id":                                    idValues,
-	"netbird_user#identity.id":                                           idValues,
-	"netbird_dns_record#identity.id":                                     idValues,
-	"netbird_dns_record#identity.zone_id":                                idValues,
-	"netbird_network_resource#identity.id":                               idValues,
-	"netbird_network_resource#identity.network_id":                       idValues,
-	"netbird_network_router#identity.id":                                 idValues,
-	"netbird_network_router#identity.network_id":                         idValues,
-	"netbird_token#identity.id":                                          idValues,
-	"netbird_token#identity.user_id":                                     idValues,
 	"netbird_users.users.idp_id":                                         idValues,
 	"netbird_user.idp_id":                                                idValues,
 	"netbird_scim.connector_id":                                          idValues,
