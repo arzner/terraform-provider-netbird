@@ -388,16 +388,17 @@ func Test_accountTerraformToAPI_keepsUnmodeledSettings(t *testing.T) {
 	account := &api.Account{
 		Id: "a",
 		Settings: api.AccountSettings{
-			AgentNetworkOnly:   &enabled,
-			AutoUpdateAlways:   &enabled,
-			DashboardFeatures:  &api.AccountDashboardFeatures{AgentNetwork: &enabled},
-			EmbeddedIdpEnabled: &enabled,
-			LocalAuthDisabled:  &enabled,
-			Ipv6EnabledGroups:  &groups,
-			LocalMfaEnabled:    &enabled,
-			MetricsPushEnabled: &enabled,
-			NetworkRangeV6:     &v6Range,
-			Extra:              &api.AccountExtraSettings{},
+			AgentNetworkOnly:              &enabled,
+			AutoUpdateAlways:              &enabled,
+			DashboardFeatures:             &api.AccountDashboardFeatures{AgentNetwork: &enabled},
+			EmbeddedIdpEnabled:            &enabled,
+			LocalAuthDisabled:             &enabled,
+			Ipv6EnabledGroups:             &groups,
+			LocalMfaEnabled:               &enabled,
+			MetricsPushEnabled:            &enabled,
+			NetworkRangeV6:                &v6Range,
+			PeerHostnameCollisionRejected: &enabled,
+			Extra:                         &api.AccountExtraSettings{UserEmailMappingEnabled: &enabled},
 		},
 	}
 	data := AccountSettingsModel{
@@ -420,6 +421,8 @@ func Test_accountTerraformToAPI_keepsUnmodeledSettings(t *testing.T) {
 		"local_mfa_enabled":                out.LocalMfaEnabled,
 		"metrics_push_enabled":             out.MetricsPushEnabled,
 		"dashboard_features.agent_network": dashboardAgentNetwork(out.DashboardFeatures),
+		"peer_hostname_collision_rejected": out.PeerHostnameCollisionRejected,
+		"extra.user_email_mapping_enabled": out.Extra.UserEmailMappingEnabled,
 	} {
 		if v == nil || !*v {
 			t.Errorf("%s: expected the account's true to be kept, found %v", name, v)
@@ -445,6 +448,75 @@ func Test_accountTerraformToAPI_withoutExtra(t *testing.T) {
 
 	if out.Extra == nil || !out.Extra.PeerApprovalEnabled {
 		t.Fatalf("extra: expected peer_approval_enabled true, found %#v", out.Extra)
+	}
+}
+
+// Test_accountAPIToTerraform_withoutExtra reads an account whose response
+// leaves out the extra settings into a model that holds stored values. The
+// extra booleans read as off, user_email_mapping_enabled and
+// network_traffic_logs_groups as null; nothing stored survives.
+func Test_accountAPIToTerraform_withoutExtra(t *testing.T) {
+	ctx := context.Background()
+	account := &api.Account{Id: "a"}
+	groups, d := types.ListValueFrom(ctx, types.StringType, []string{"g1"})
+	if d.HasError() {
+		t.Fatalf("groups: %v", d)
+	}
+	data := AccountSettingsModel{
+		PeerApprovalEnabled:                types.BoolValue(true),
+		NetworkTrafficLogsEnabled:          types.BoolValue(true),
+		NetworkTrafficPacketCounterEnabled: types.BoolValue(true),
+		UserApprovalRequired:               types.BoolValue(true),
+		UserEmailMappingEnabled:            types.BoolValue(true),
+		NetworkTrafficLogsGroups:           groups,
+	}
+
+	if d := accountAPIToTerraform(ctx, account, &data); d.HasError() {
+		t.Fatalf("Expected no error diagnostics, found %d errors", d.ErrorsCount())
+	}
+
+	for name, v := range map[string]types.Bool{
+		"peer_approval_enabled":                  data.PeerApprovalEnabled,
+		"network_traffic_logs_enabled":           data.NetworkTrafficLogsEnabled,
+		"network_traffic_packet_counter_enabled": data.NetworkTrafficPacketCounterEnabled,
+		"user_approval_required":                 data.UserApprovalRequired,
+	} {
+		if !v.Equal(types.BoolValue(false)) {
+			t.Errorf("%s: expected false for an account without extra settings, found %s", name, v)
+		}
+	}
+	if !data.UserEmailMappingEnabled.IsNull() {
+		t.Errorf("user_email_mapping_enabled: expected null for an account without extra settings, found %s", data.UserEmailMappingEnabled)
+	}
+	if !data.NetworkTrafficLogsGroups.IsNull() {
+		t.Errorf("network_traffic_logs_groups: expected null for an account without extra settings, found %s", data.NetworkTrafficLogsGroups)
+	}
+}
+
+// Test_accountTerraformToAPI_withoutExtraUnset leaves the extra settings out
+// of the request for an account that has none while the plan sets none of
+// them: NetBird treats an extra object in a request as an update of all
+// extra settings, the integration-owned ones included.
+func Test_accountTerraformToAPI_withoutExtraUnset(t *testing.T) {
+	account := &api.Account{Id: "a"}
+	data := AccountSettingsModel{
+		Id:                                 types.StringValue("a"),
+		PeerLoginExpiration:                types.Int32Value(3600),
+		PeerApprovalEnabled:                types.BoolNull(),
+		NetworkTrafficLogsEnabled:          types.BoolUnknown(),
+		NetworkTrafficPacketCounterEnabled: types.BoolNull(),
+		UserApprovalRequired:               types.BoolNull(),
+		UserEmailMappingEnabled:            types.BoolNull(),
+		NetworkTrafficLogsGroups:           types.ListNull(types.StringType),
+	}
+
+	out := accountTerraformToAPI(context.Background(), account, data).Settings
+
+	if out.Extra != nil {
+		t.Fatalf("extra: expected none in the request, found %#v", out.Extra)
+	}
+	if out.PeerLoginExpiration != 3600 {
+		t.Errorf("peer_login_expiration: expected 3600, found %d", out.PeerLoginExpiration)
 	}
 }
 
