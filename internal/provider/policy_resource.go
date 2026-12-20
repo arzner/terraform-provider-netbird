@@ -708,13 +708,15 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				ruleModel.Destinations = types.ListValueMust(types.StringType, []attr.Value{})
 			}
 		}
-		if r.Ports != nil {
+		// The server stores an empty ports or port_ranges list as none and
+		// leaves it out (policies_handler.go, v0.85.2).
+		if r.Ports != nil && len(*r.Ports) > 0 {
 			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
 			ret.Append(diag...)
 		} else {
-			ruleModel.Ports = types.ListNull(types.StringType)
+			ruleModel.Ports = emptyListAsPrior(objectListAttr(prior, "ports"), types.StringType)
 		}
-		if r.PortRanges != nil {
+		if r.PortRanges != nil && len(*r.PortRanges) > 0 {
 			var portRanges []PolicyRulePortRangeModel
 			for _, v := range *r.PortRanges {
 				portRanges = append(portRanges, PolicyRulePortRangeModel{
@@ -727,7 +729,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			ruleModel.PortRanges, diag = sortedList(ctx, objectListAttr(prior, "port_ranges"), ruleModel.PortRanges)
 			ret.Append(diag...)
 		} else {
-			ruleModel.PortRanges = types.ListNull(PolicyRulePortRangeModel{}.TFType())
+			ruleModel.PortRanges = emptyListAsPrior(objectListAttr(prior, "port_ranges"), PolicyRulePortRangeModel{}.TFType())
 		}
 		if r.SourceResource != nil {
 			ruleModel.SourceResource, diag = types.ObjectValueFrom(ctx, PolicyRuleResourceModel{}.TFType().AttrTypes, PolicyRuleResourceModel{
