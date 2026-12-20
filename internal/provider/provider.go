@@ -232,7 +232,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	}
 	httpClient, err := newAPIClient(time.Duration(requestTimeout)*time.Second, int(maxRetries), conn)
 	if err != nil {
-		resp.Diagnostics.AddError("Invalid TLS settings", err.Error())
+		resp.Diagnostics.AddError("Invalid TLS settings", err.Error()) // not an API error: the provider's own TLS setup
 		return
 	}
 	client := netbird.NewWithOptions(

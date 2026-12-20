@@ -178,7 +178,7 @@ func (d *PostureCheckDataSource) Read(ctx context.Context, req datasource.ReadRe
 
 	postureChecks, err := d.client.PostureChecks.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing PostureChecks", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing PostureChecks", err)
 		return
 	}
 

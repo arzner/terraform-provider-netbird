@@ -103,7 +103,7 @@ func (d *IdentityProviderDataSource) Read(ctx context.Context, req datasource.Re
 
 	idps, err := d.client.IdentityProviders.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Identity Providers", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Identity Providers", err)
 		return
 	}
 

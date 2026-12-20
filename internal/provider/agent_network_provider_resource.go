@@ -311,7 +311,7 @@ func (r *AgentNetworkProvider) Create(ctx context.Context, req resource.CreateRe
 	}
 	p, err := r.client.CreateProvider(ctx, apiReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating Agent Network Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating Agent Network Provider", err)
 		return
 	}
 	r.warnIfAccountUnbootstrapped(ctx, &resp.Diagnostics)
@@ -360,7 +360,7 @@ func (r *AgentNetworkProvider) Read(ctx context.Context, req resource.ReadReques
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error reading Agent Network Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading Agent Network Provider", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data)...)
@@ -383,7 +383,7 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 	}
 	p, err := r.client.UpdateProvider(ctx, data.Id.ValueString(), apiReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Agent Network Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Agent Network Provider", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkProviderAPIToTerraform(ctx, p, &data)...)
@@ -400,7 +400,7 @@ func (r *AgentNetworkProvider) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 	if err := r.client.DeleteProvider(ctx, data.Id.ValueString()); err != nil && !netbird.IsNotFound(err) {
-		resp.Diagnostics.AddError("Error deleting Agent Network Provider", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Agent Network Provider", err)
 	}
 }
 

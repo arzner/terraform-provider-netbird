@@ -101,7 +101,7 @@ func (d *DNSZoneDataSource) Read(ctx context.Context, req datasource.ReadRequest
 	var zone *api.Zone
 	zones, err := d.client.DNSZones.ListZones(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing DNS Zones", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing DNS Zones", err)
 		return
 	}
 

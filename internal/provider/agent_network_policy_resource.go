@@ -404,7 +404,7 @@ func (r *AgentNetworkPolicy) Create(ctx context.Context, req resource.CreateRequ
 	}
 	p, err := r.client.CreatePolicy(ctx, apiReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating Agent Network Policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating Agent Network Policy", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, p, &data)...)
@@ -426,7 +426,7 @@ func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest,
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error reading Agent Network Policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading Agent Network Policy", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, p, &data)...)
@@ -449,7 +449,7 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	p, err := r.client.UpdatePolicy(ctx, data.Id.ValueString(), apiReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Agent Network Policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Agent Network Policy", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, p, &data)...)
@@ -468,7 +468,7 @@ func (r *AgentNetworkPolicy) Delete(ctx context.Context, req resource.DeleteRequ
 	// A policy already removed out-of-band is not an error: the desired end
 	// state (gone) is satisfied, so let the destroy succeed.
 	if err := r.client.DeletePolicy(ctx, data.Id.ValueString()); err != nil && !netbird.IsNotFound(err) {
-		resp.Diagnostics.AddError("Error deleting Agent Network Policy", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Agent Network Policy", err)
 	}
 }
 

@@ -131,7 +131,7 @@ func (d *NameserverGroupDataSource) Read(ctx context.Context, req datasource.Rea
 
 	nsGroups, err := d.client.DNS.ListNameserverGroups(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing NameserverGroups", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing NameserverGroups", err)
 		return
 	}
 

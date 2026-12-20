@@ -105,7 +105,7 @@ func (d *AgentNetworkGuardrailDataSource) Read(ctx context.Context, req datasour
 				resp.Diagnostics.AddError("No Match", "No Agent Network Guardrail matched the given filters")
 				return
 			}
-			resp.Diagnostics.AddError("Error reading Agent Network Guardrail", err.Error())
+			addAPIError(&resp.Diagnostics, "Error reading Agent Network Guardrail", err)
 			return
 		}
 		if matchString(found.Name, data.Name) < 0 {
@@ -122,7 +122,7 @@ func (d *AgentNetworkGuardrailDataSource) Read(ctx context.Context, req datasour
 
 	guardrails, err := d.client.ListGuardrails(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Agent Network Guardrails", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Agent Network Guardrails", err)
 		return
 	}
 

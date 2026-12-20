@@ -128,7 +128,7 @@ func (d *UserDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 
 	users, err := d.client.Users.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing users", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing users", err)
 		return
 	}
 

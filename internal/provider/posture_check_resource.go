@@ -605,7 +605,7 @@ func (r *PostureCheck) Create(ctx context.Context, req resource.CreateRequest, r
 
 	postureCheck, err := r.client.PostureChecks.Create(ctx, postureCheckReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating postureCheck", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating postureCheck", err)
 		return
 	}
 
@@ -635,7 +635,7 @@ func (r *PostureCheck) Read(ctx context.Context, req resource.ReadRequest, resp 
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting PostureCheck", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting PostureCheck", err)
 		}
 		return
 	}
@@ -673,7 +673,7 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 
 	postureCheck, err := r.client.PostureChecks.Update(ctx, data.Id.ValueString(), postureCheckReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating PostureCheck", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating PostureCheck", err)
 		return
 	}
 
@@ -698,7 +698,7 @@ func (r *PostureCheck) Delete(ctx context.Context, req resource.DeleteRequest, r
 
 	err := r.client.PostureChecks.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting PostureCheck", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting PostureCheck", err)
 	}
 }
 

@@ -90,7 +90,7 @@ func (d *ReverseProxyClustersDataSource) Read(ctx context.Context, req datasourc
 
 	clusters, err := d.client.ReverseProxyClusters.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing reverse proxy clusters", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing reverse proxy clusters", err)
 		return
 	}
 

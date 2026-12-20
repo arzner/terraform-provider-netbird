@@ -297,7 +297,7 @@ func (d *PeersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	var peers []api.Peer
 	peers, err = d.client.Peers.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Peers", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Peers", err)
 		return
 	}
 

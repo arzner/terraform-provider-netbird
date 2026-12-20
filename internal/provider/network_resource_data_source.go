@@ -107,7 +107,7 @@ func (d *NetworkResourceDataSource) Read(ctx context.Context, req datasource.Rea
 
 	networks, err := d.client.Networks.Resources(data.NetworkId.ValueString()).List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Network Resources", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Network Resources", err)
 		return
 	}
 

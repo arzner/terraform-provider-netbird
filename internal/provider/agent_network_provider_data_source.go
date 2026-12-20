@@ -152,7 +152,7 @@ func (d *AgentNetworkProviderDataSource) Read(ctx context.Context, req datasourc
 				resp.Diagnostics.AddError("No Match", "No Agent Network Provider matched the given filters")
 				return
 			}
-			resp.Diagnostics.AddError("Error reading Agent Network Provider", err.Error())
+			addAPIError(&resp.Diagnostics, "Error reading Agent Network Provider", err)
 			return
 		}
 		if matchString(found.Name, data.Name) < 0 {
@@ -169,7 +169,7 @@ func (d *AgentNetworkProviderDataSource) Read(ctx context.Context, req datasourc
 
 	providers, err := d.client.ListProviders(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Agent Network Providers", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Agent Network Providers", err)
 		return
 	}
 

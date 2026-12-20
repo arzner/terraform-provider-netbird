@@ -161,7 +161,7 @@ func (r *ReverseProxyDomain) Create(ctx context.Context, req resource.CreateRequ
 
 	domain, err := r.client.ReverseProxyDomains.Create(ctx, domainReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating reverse proxy domain", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating reverse proxy domain", err)
 		return
 	}
 
@@ -189,7 +189,7 @@ func (r *ReverseProxyDomain) Read(ctx context.Context, req resource.ReadRequest,
 
 	domain, err := findReverseProxyDomain(ctx, r.client, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing reverse proxy domains", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing reverse proxy domains", err)
 		return
 	}
 	if domain == nil {
@@ -217,7 +217,7 @@ func (r *ReverseProxyDomain) Delete(ctx context.Context, req resource.DeleteRequ
 		if netbird.IsNotFound(err) {
 			return
 		}
-		resp.Diagnostics.AddError("Error deleting reverse proxy domain", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting reverse proxy domain", err)
 	}
 }
 

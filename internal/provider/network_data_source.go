@@ -109,7 +109,7 @@ func (d *NetworkDataSource) Read(ctx context.Context, req datasource.ReadRequest
 
 	networks, err := d.client.Networks.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Networks", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Networks", err)
 		return
 	}
 

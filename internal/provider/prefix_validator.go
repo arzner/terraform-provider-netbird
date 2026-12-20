@@ -39,7 +39,7 @@ func (v canonicalPrefix) ValidateString(_ context.Context, req validator.StringR
 	value := req.ConfigValue.ValueString()
 	prefix, err := netip.ParsePrefix(value)
 	if err != nil {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid network range", fmt.Sprintf("%q is not a CIDR prefix: %v", value, err))
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid network range", fmt.Sprintf("%q is not a CIDR prefix: %v", value, err)) // not an API error: parsing a configured prefix
 		return
 	}
 	if prefix.Addr().Is6() != v.ipv6 || prefix.Addr().Is4In6() {

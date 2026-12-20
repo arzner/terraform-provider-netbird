@@ -125,7 +125,7 @@ func (d *AgentNetworkPolicyDataSource) Read(ctx context.Context, req datasource.
 				resp.Diagnostics.AddError("No Match", "No Agent Network Policy matched the given filters")
 				return
 			}
-			resp.Diagnostics.AddError("Error reading Agent Network Policy", err.Error())
+			addAPIError(&resp.Diagnostics, "Error reading Agent Network Policy", err)
 			return
 		}
 		if matchString(found.Name, data.Name) < 0 {
@@ -142,7 +142,7 @@ func (d *AgentNetworkPolicyDataSource) Read(ctx context.Context, req datasource.
 
 	policies, err := d.client.ListPolicies(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Agent Network Policies", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Agent Network Policies", err)
 		return
 	}
 

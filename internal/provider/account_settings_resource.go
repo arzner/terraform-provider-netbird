@@ -489,7 +489,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 
 	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config), nil)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating AccountSettings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating AccountSettings", err)
 		return
 	}
 
@@ -515,7 +515,7 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	accounts, err := r.client.Accounts.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting AccountSettings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting AccountSettings", err)
 		return
 	}
 	account := stateAccount(accounts, data.Id.ValueString())
@@ -571,7 +571,7 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating AccountSettings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating AccountSettings", err)
 		return
 	}
 
@@ -600,7 +600,7 @@ func (r *AccountSettings) ImportState(ctx context.Context, req resource.ImportSt
 	}
 	accounts, err := r.client.Accounts.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing accounts", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing accounts", err)
 		return
 	}
 	if len(accounts) != 1 {

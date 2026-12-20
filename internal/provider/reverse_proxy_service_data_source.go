@@ -320,7 +320,7 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 
 	services, err := d.client.ReverseProxyServices.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing reverse proxy services", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing reverse proxy services", err)
 		return
 	}
 

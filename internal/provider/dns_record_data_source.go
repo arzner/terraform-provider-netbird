@@ -99,7 +99,7 @@ func (d *DNSRecordDataSource) Read(ctx context.Context, req datasource.ReadReque
 	var record *api.DNSRecord
 	records, err := d.client.DNSZones.ListRecords(ctx, data.ZoneId.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing DNS Records", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing DNS Records", err)
 		return
 	}
 

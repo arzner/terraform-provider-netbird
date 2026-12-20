@@ -142,7 +142,7 @@ func (d *RouteDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 
 	routes, err := d.client.Routes.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Routes", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Routes", err)
 		return
 	}
 

@@ -248,7 +248,7 @@ func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	route, err := r.client.Routes.Create(ctx, routeReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating route", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating route", err)
 		return
 	}
 
@@ -278,7 +278,7 @@ func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting Route", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting Route", err)
 		}
 		return
 	}
@@ -326,7 +326,7 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 
 	route, err := r.client.Routes.Update(ctx, data.Id.ValueString(), routeReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Route", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Route", err)
 		return
 	}
 
@@ -351,7 +351,7 @@ func (r *Route) Delete(ctx context.Context, req resource.DeleteRequest, resp *re
 
 	err := r.client.Routes.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting Route", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Route", err)
 	}
 }
 

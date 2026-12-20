@@ -207,7 +207,7 @@ func (d *AccountSettingsDataSource) Read(ctx context.Context, req datasource.Rea
 
 	accounts, err := d.client.Accounts.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting AccountSettings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting AccountSettings", err)
 		return
 	}
 	if len(accounts) == 0 {

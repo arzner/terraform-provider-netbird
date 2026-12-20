@@ -152,7 +152,7 @@ func (r *Network) Create(ctx context.Context, req resource.CreateRequest, resp *
 
 	network, err := r.client.Networks.Create(ctx, networkReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating network", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating network", err)
 		return
 	}
 
@@ -182,7 +182,7 @@ func (r *Network) Read(ctx context.Context, req resource.ReadRequest, resp *reso
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting Network", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting Network", err)
 		}
 		return
 	}
@@ -219,7 +219,7 @@ func (r *Network) Update(ctx context.Context, req resource.UpdateRequest, resp *
 
 	network, err := r.client.Networks.Update(ctx, data.Id.ValueString(), networkReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Network", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Network", err)
 		return
 	}
 
@@ -244,7 +244,7 @@ func (r *Network) Delete(ctx context.Context, req resource.DeleteRequest, resp *
 
 	err := r.client.Networks.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting Network", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Network", err)
 	}
 }
 

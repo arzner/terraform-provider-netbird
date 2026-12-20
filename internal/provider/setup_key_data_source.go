@@ -178,7 +178,7 @@ func (d *SetupKeyDataSource) Read(ctx context.Context, req datasource.ReadReques
 
 	setupKeys, err := d.client.SetupKeys.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing SetupKeys", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing SetupKeys", err)
 		return
 	}
 

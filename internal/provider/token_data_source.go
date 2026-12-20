@@ -132,7 +132,7 @@ func (d *TokenDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 
 	tokens, err := d.client.Tokens.List(ctx, data.UserID.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Tokens", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Tokens", err)
 		return
 	}
 

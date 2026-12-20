@@ -75,7 +75,7 @@ func (d *DNSSettingsDataSource) Read(ctx context.Context, req datasource.ReadReq
 	dnsSettings, err := d.client.DNS.GetSettings(ctx)
 
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting DNSSettings", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting DNSSettings", err)
 		return
 	}
 

@@ -93,7 +93,7 @@ func (d *ReverseProxyDomainDataSource) Read(ctx context.Context, req datasource.
 
 	domains, err := d.client.ReverseProxyDomains.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing reverse proxy domains", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing reverse proxy domains", err)
 		return
 	}
 

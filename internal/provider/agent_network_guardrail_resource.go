@@ -201,7 +201,7 @@ func (r *AgentNetworkGuardrail) Create(ctx context.Context, req resource.CreateR
 	}
 	g, err := r.client.CreateGuardrail(ctx, apiReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating Agent Network Guardrail", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating Agent Network Guardrail", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraform(ctx, g, &data)...)
@@ -223,7 +223,7 @@ func (r *AgentNetworkGuardrail) Read(ctx context.Context, req resource.ReadReque
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error reading Agent Network Guardrail", err.Error())
+		addAPIError(&resp.Diagnostics, "Error reading Agent Network Guardrail", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraform(ctx, g, &data)...)
@@ -246,7 +246,7 @@ func (r *AgentNetworkGuardrail) Update(ctx context.Context, req resource.UpdateR
 	}
 	g, err := r.client.UpdateGuardrail(ctx, data.Id.ValueString(), apiReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating Agent Network Guardrail", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating Agent Network Guardrail", err)
 		return
 	}
 	resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraform(ctx, g, &data)...)
@@ -265,7 +265,7 @@ func (r *AgentNetworkGuardrail) Delete(ctx context.Context, req resource.DeleteR
 	// A guardrail already removed out-of-band is not an error: the desired end
 	// state (gone) is satisfied, so let the destroy succeed.
 	if err := r.client.DeleteGuardrail(ctx, data.Id.ValueString()); err != nil && !netbird.IsNotFound(err) {
-		resp.Diagnostics.AddError("Error deleting Agent Network Guardrail", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Agent Network Guardrail", err)
 	}
 }
 

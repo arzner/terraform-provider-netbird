@@ -5,7 +5,6 @@ package provider
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -284,7 +283,7 @@ func (r *Peer) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	peer, err := r.client.Peers.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting Peer", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting Peer", err)
 		return
 	}
 
@@ -298,7 +297,7 @@ func (r *Peer) Create(ctx context.Context, req resource.CreateRequest, resp *res
 	if err != nil {
 		// Not saved: a resource that failed to create is tainted, and replacing
 		// it would deregister the device. The next apply adopts it again.
-		detail := err.Error()
+		detail := apiErrorDetail(err)
 		if observed {
 			detail += "\n\nThe update may have partly taken effect on the peer; the next apply compares it again."
 		}
@@ -333,7 +332,7 @@ func (r *Peer) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting Peer", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting Peer", err)
 		}
 		return
 	}
@@ -375,7 +374,7 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	live, err := r.client.Peers.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting Peer", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting Peer", err)
 		return
 	}
 	// A new id adopts another peer: the prior state describes a different
@@ -401,10 +400,10 @@ func (r *Peer) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 			if !mapped.HasError() {
 				resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 			}
-			resp.Diagnostics.AddError("Error updating Peer", err.Error()+"\n\nThe peer as the server last reported it is saved to state.")
+			resp.Diagnostics.AddError("Error updating Peer", apiErrorDetail(err)+"\n\nThe peer as the server last reported it is saved to state.")
 			return
 		}
-		detail := err.Error()
+		detail := apiErrorDetail(err)
 		if observed && retarget {
 			detail += fmt.Sprintf("\n\nAdopting peer %s failed and may have partly taken effect on it; the state still manages peer %s.",
 				data.Id.ValueString(), prior.Id.ValueString())
@@ -441,7 +440,7 @@ func (r *Peer) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 	}
 
 	if err := deleteError(r.client.Peers.Delete(ctx, data.Id.ValueString())); err != nil {
-		resp.Diagnostics.AddError("Error deleting Peer", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting Peer", err)
 	}
 }
 
@@ -542,7 +541,7 @@ func peerRequest(live *api.Peer, plan, config PeerModel) (api.PeerRequest, bool)
 // request or without one, is an error (peerApprovalNotHeld).
 func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerModel) (peer *api.Peer, observed bool, err error) {
 	if !config.ApprovalRequired.IsNull() && plan.ApprovalRequired.ValueBool() && !live.ApprovalRequired {
-		return nil, false, errors.New(peerApprovalTrueRefused)
+		return nil, false, providerError(peerApprovalTrueRefused)
 	}
 	req, changed := peerRequest(live, plan, config)
 	if ipv6 := peerIPv6Request(configuredOnly(plan.Ipv6, config.Ipv6), live.Ipv6); ipv6 != nil {
@@ -566,7 +565,7 @@ func (r *Peer) applyPeer(ctx context.Context, live *api.Peer, plan, config PeerM
 		if getErr == nil {
 			return current, true, err
 		}
-		return nil, false, fmt.Errorf("%w\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: %v", err, getErr)
+		return nil, false, providerError(apiErrorDetail(err) + "\n\nReading the peer back failed too, so whether the update took effect is unconfirmed: " + apiErrorDetail(getErr))
 	}
 	if !peerApprovalHeld(plan, updated) {
 		return updated, true, peerApprovalNotHeld(plan.ApprovalRequired.ValueBool(), !config.ApprovalRequired.IsNull(), updated, true)
@@ -593,19 +592,19 @@ func peerApprovalNotHeld(planned, configured bool, peer *api.Peer, written bool)
 	}
 	switch {
 	case !configured && written:
-		return fmt.Errorf("the server reports approval_required = %t after the update, where the plan kept %t: "+
+		return providerErrorf("the server reports approval_required = %t after the update, where the plan kept %t: "+
 			"it evaluated the peer's approval again%s", peer.ApprovalRequired, planned, reason)
 	case !configured:
-		return fmt.Errorf("the server reports approval_required = %t for this peer, where the plan kept %t "+
+		return providerErrorf("the server reports approval_required = %t for this peer, where the plan kept %t "+
 			"(left out of the configuration, it keeps the value in the state)%s. Nothing was changed. "+
 			"Set approval_required = %t to match this peer, or adopt the peer from scratch (remove the "+
 			"resource from the state, then apply)", peer.ApprovalRequired, planned, reason, peer.ApprovalRequired)
 	case planned:
-		return errors.New("approval_required = true did not take effect: the server reports the peer as approved. " +
+		return providerError("approval_required = true did not take effect: the server reports the peer as approved. " +
 			"NetBird does not revoke a peer's approval through this setting. Remove approval_required from the " +
 			"configuration or set it to false")
 	default:
-		return fmt.Errorf("approval_required = false did not take effect: the server still reports the peer as requiring approval%s", reason)
+		return providerErrorf("approval_required = false did not take effect: the server still reports the peer as requiring approval%s", reason)
 	}
 }
 
@@ -636,5 +635,5 @@ func peerRequestRefused(live *api.Peer, req api.PeerRequest) error {
 	if len(names) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%s can only be changed on peers added with SSO login; this peer was added with a setup key. Nothing was changed", strings.Join(names, " and "))
+	return providerErrorf("%s can only be changed on peers added with SSO login; this peer was added with a setup key. Nothing was changed", strings.Join(names, " and "))
 }

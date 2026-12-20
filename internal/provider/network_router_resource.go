@@ -164,7 +164,7 @@ func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, 
 
 	networkRouter, err := r.client.Networks.Routers(data.NetworkId.ValueString()).Create(ctx, networkRouterReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating networkRouter", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating networkRouter", err)
 		return
 	}
 
@@ -194,7 +194,7 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting NetworkRouter", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting NetworkRouter", err)
 		}
 		return
 	}
@@ -234,7 +234,7 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 
 	networkRouter, err := r.client.Networks.Routers(data.NetworkId.ValueString()).Update(ctx, data.Id.ValueString(), networkRouterReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating NetworkRouter", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating NetworkRouter", err)
 		return
 	}
 
@@ -259,7 +259,7 @@ func (r *NetworkRouter) Delete(ctx context.Context, req resource.DeleteRequest, 
 
 	err := r.client.Networks.Routers(data.NetworkId.ValueString()).Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting NetworkRouter", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting NetworkRouter", err)
 	}
 }
 

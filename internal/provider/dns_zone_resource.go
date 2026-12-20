@@ -158,7 +158,7 @@ func (r *DNSZone) Create(ctx context.Context, req resource.CreateRequest, resp *
 
 	zone, err := r.client.DNSZones.CreateZone(ctx, zoneReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating DNS zone", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating DNS zone", err)
 		return
 	}
 
@@ -188,7 +188,7 @@ func (r *DNSZone) Read(ctx context.Context, req resource.ReadRequest, resp *reso
 			resp.State.RemoveResource(ctx)
 			return
 		} else {
-			resp.Diagnostics.AddError("Error getting DNS Zone", err.Error())
+			addAPIError(&resp.Diagnostics, "Error getting DNS Zone", err)
 		}
 		return
 	}
@@ -229,7 +229,7 @@ func (r *DNSZone) Update(ctx context.Context, req resource.UpdateRequest, resp *
 
 	zone, err := r.client.DNSZones.UpdateZone(ctx, data.Id.ValueString(), zoneReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating DNS Zone", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating DNS Zone", err)
 		return
 	}
 
@@ -254,7 +254,7 @@ func (r *DNSZone) Delete(ctx context.Context, req resource.DeleteRequest, resp *
 
 	err := r.client.DNSZones.DeleteZone(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting DNS Zone", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting DNS Zone", err)
 	}
 }
 

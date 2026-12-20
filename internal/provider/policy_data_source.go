@@ -188,7 +188,7 @@ func (d *PolicyDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 
 	policies, err := d.client.Policies.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Policies", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Policies", err)
 		return
 	}
 

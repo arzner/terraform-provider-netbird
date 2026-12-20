@@ -121,7 +121,7 @@ func (d *ScimDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 
 	scims, err := d.client.SCIM.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing SCIM integrations", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing SCIM integrations", err)
 		return
 	}
 

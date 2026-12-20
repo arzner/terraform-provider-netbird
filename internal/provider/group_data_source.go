@@ -99,7 +99,7 @@ func (d *GroupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 
 	groups, err := d.client.Groups.List(ctx)
 	if err != nil {
-		resp.Diagnostics.AddError("Error listing Groups", err.Error())
+		addAPIError(&resp.Diagnostics, "Error listing Groups", err)
 		return
 	}
 

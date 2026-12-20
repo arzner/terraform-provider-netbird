@@ -100,7 +100,7 @@ func (d *NetworkRouterDataSource) Read(ctx context.Context, req datasource.ReadR
 	networkRouter, err := d.client.Networks.Routers(data.NetworkId.ValueString()).Get(ctx, data.Id.ValueString())
 
 	if err != nil {
-		resp.Diagnostics.AddError("Error getting NetworkRouter", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting NetworkRouter", err)
 		return
 	}
 

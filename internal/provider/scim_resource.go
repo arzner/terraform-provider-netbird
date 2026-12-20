@@ -170,7 +170,7 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 	planned := data
 	scim, err := r.client.SCIM.Create(ctx, scimReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error creating SCIM integration", err.Error())
+		addAPIError(&resp.Diagnostics, "Error creating SCIM integration", err)
 		return
 	}
 
@@ -200,7 +200,7 @@ func (r *Scim) Create(ctx context.Context, req resource.CreateRequest, resp *res
 			// Keep the created integration in state so it is not orphaned.
 			data.AuthToken = authToken
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			detail := err.Error()
+			detail := apiErrorDetail(err)
 			if differs {
 				// The create's answer already differed; name it too.
 				detail += fmt.Sprintf(" The new integration also has other values than planned for %s.", strings.Join(created, ", "))
@@ -271,7 +271,7 @@ func (r *Scim) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 			resp.State.RemoveResource(ctx)
 			return
 		}
-		resp.Diagnostics.AddError("Error getting SCIM integration", err.Error())
+		addAPIError(&resp.Diagnostics, "Error getting SCIM integration", err)
 		return
 	}
 
@@ -325,7 +325,7 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	planned := data
 	scim, err := r.client.SCIM.Update(ctx, data.Id.ValueString(), scimReq)
 	if err != nil {
-		resp.Diagnostics.AddError("Error updating SCIM integration", err.Error())
+		addAPIError(&resp.Diagnostics, "Error updating SCIM integration", err)
 		return
 	}
 
@@ -361,7 +361,7 @@ func (r *Scim) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 
 	err := r.client.SCIM.Delete(ctx, data.Id.ValueString())
 	if err = deleteError(err); err != nil {
-		resp.Diagnostics.AddError("Error deleting SCIM integration", err.Error())
+		addAPIError(&resp.Diagnostics, "Error deleting SCIM integration", err)
 	}
 }
 
