@@ -8,6 +8,18 @@ it is based on.
 
 ## [Unreleased]
 
+### Added
+
+- Provider: `request_timeout` (or `NB_REQUEST_TIMEOUT`, default 30 seconds) bounds each attempt
+  of a Management API request, from connecting to reading the whole answer, and `max_retries`
+  (or `NB_MAX_RETRIES`, default 4) retries an answer 429, 502, 503 or 504, a connection error or
+  an attempt that ran out of time, with exponential backoff or as long as `Retry-After` asks, up
+  to a minute. A stalled server used to hold a plan or apply forever, and a single throttled or
+  dropped request failed the run. POST and PATCH requests are retried only when the server
+  provably did not act on them: after a 429, or when the request was never sent (#66; upstream
+  [#161](https://github.com/netbirdio/terraform-provider-netbird/pull/161) by Kalle Kiviaho, whose
+  attribute names this keeps).
+
 ## [0.2.0] - 2026-12-19
 
 Based on upstream `4aa1f36` (v0.0.11 plus [#263](https://github.com/netbirdio/terraform-provider-netbird/pull/263)),

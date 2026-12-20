@@ -6,9 +6,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/function"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -34,10 +38,12 @@ type NetBirdProvider struct {
 
 // NetBirdProviderModel describes the provider data model.
 type NetBirdProviderModel struct {
-	ManagementURL types.String `tfsdk:"management_url"`
-	Token         types.String `tfsdk:"token"`
-	TenantAccount types.String `tfsdk:"tenant_account"`
-	AccountID     types.String `tfsdk:"account_id"`
+	ManagementURL  types.String `tfsdk:"management_url"`
+	Token          types.String `tfsdk:"token"`
+	TenantAccount  types.String `tfsdk:"tenant_account"`
+	AccountID      types.String `tfsdk:"account_id"`
+	RequestTimeout types.Int64  `tfsdk:"request_timeout"`
+	MaxRetries     types.Int64  `tfsdk:"max_retries"`
 }
 
 func (p *NetBirdProvider) Metadata(ctx context.Context, req provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -84,6 +90,26 @@ func (p *NetBirdProvider) Schema(ctx context.Context, req provider.SchemaRequest
 					stringvalidator.LengthAtLeast(1),
 				},
 			},
+			"request_timeout": schema.Int64Attribute{
+				MarkdownDescription: "Seconds each attempt of a Management API request may take, from " +
+					"connecting to reading the whole response; an attempt that runs out of time fails or is " +
+					"retried like a connection error. Defaults to 30. Can be also set through the " +
+					"NB_REQUEST_TIMEOUT environment variable; the value in the provider block takes precedence.",
+				Optional:   true,
+				Validators: []validator.Int64{int64validator.Between(1, maxRequestTimeoutSeconds)},
+			},
+			"max_retries": schema.Int64Attribute{
+				MarkdownDescription: "How many times a Management API request that failed for a passing " +
+					"reason is retried: an answer 429, 502, 503 or 504, a connection error, or an attempt that " +
+					"exceeded `request_timeout`. The wait doubles from 1 up to 15 seconds, or follows a " +
+					"`Retry-After` header; an answer that asks to wait more than a minute is returned at once. " +
+					"POST and PATCH requests, which are not safe to repeat, are retried only when the server " +
+					"provably did not act on them: after a 429, or when the request was never sent. Defaults " +
+					"to 4; 0 turns retries off. Can be also set through the NB_MAX_RETRIES environment " +
+					"variable; the value in the provider block takes precedence.",
+				Optional:   true,
+				Validators: []validator.Int64{int64validator.Between(0, maxMaxRetries)},
+			},
 		},
 	}
 }
@@ -111,6 +137,8 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 			resp.Diagnostics.AddError("Missing required argument", `The argument "token" is required, but was not set.`)
 		}
 	}
+	requestTimeout := intSetting(data.RequestTimeout, "NB_REQUEST_TIMEOUT", int64(defaultRequestTimeout/time.Second), 1, maxRequestTimeoutSeconds, &resp.Diagnostics)
+	maxRetries := intSetting(data.MaxRetries, "NB_MAX_RETRIES", defaultMaxRetries, 0, maxMaxRetries, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -129,7 +157,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	client := netbird.NewWithOptions(
 		netbird.WithManagementURL(managementURL),
 		netbird.WithPAT(token),
-		netbird.WithHttpClient(newBoundedClient()),
+		netbird.WithHttpClient(newAPIClient(time.Duration(requestTimeout)*time.Second, int(maxRetries))),
 		netbird.WithUserAgent(fmt.Sprintf("terraform-provider-netbird/%s Terraform/%s", p.version, req.TerraformVersion)))
 	if !data.TenantAccount.IsNull() {
 		client = client.Impersonate(data.TenantAccount.ValueString())
@@ -142,6 +170,33 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	}
 	resp.DataSourceData = client
 	resp.ResourceData = client
+}
+
+// The upper bounds only refuse values that are surely mistakes: a day per
+// attempt, or retries whose backoff alone takes hours.
+const (
+	maxRequestTimeoutSeconds = 24 * 60 * 60
+	maxMaxRetries            = 100
+)
+
+// intSetting resolves a whole-number provider setting: the provider block,
+// then the environment variable, then the default. An unknown value counts
+// as unset; it changes how requests are sent, not where or as whom.
+func intSetting(configured types.Int64, envVar string, def, minimum, maximum int64, diags *diag.Diagnostics) int64 {
+	if !configured.IsNull() && !configured.IsUnknown() {
+		return configured.ValueInt64()
+	}
+	v, ok := os.LookupEnv(envVar)
+	if !ok || v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < minimum || n > maximum {
+		diags.AddError("Invalid environment variable",
+			fmt.Sprintf("%s must be a whole number from %d to %d, got %q.", envVar, minimum, maximum, v))
+		return def
+	}
+	return n
 }
 
 // expectedAccountID is the account the configuration names, or empty when the

@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/provider"
@@ -55,10 +58,12 @@ func TestProviderUserAgent(t *testing.T) {
 	}
 	req.Config = tfsdk.Config{
 		Raw: tftypes.NewValue(configValue, map[string]tftypes.Value{
-			"management_url": tftypes.NewValue(tftypes.String, nil),
-			"token":          tftypes.NewValue(tftypes.String, nil),
-			"tenant_account": tftypes.NewValue(tftypes.String, nil),
-			"account_id":     tftypes.NewValue(tftypes.String, nil),
+			"management_url":  tftypes.NewValue(tftypes.String, nil),
+			"token":           tftypes.NewValue(tftypes.String, nil),
+			"tenant_account":  tftypes.NewValue(tftypes.String, nil),
+			"account_id":      tftypes.NewValue(tftypes.String, nil),
+			"request_timeout": tftypes.NewValue(tftypes.Number, nil),
+			"max_retries":     tftypes.NewValue(tftypes.Number, nil),
 		}),
 		Schema: schemaResp.Schema,
 	}
@@ -82,5 +87,86 @@ func TestProviderUserAgent(t *testing.T) {
 
 	if capturedUserAgent != expectedUserAgent {
 		t.Errorf("User-Agent mismatch:\nExpected: %s\nGot:      %s", expectedUserAgent, capturedUserAgent)
+	}
+}
+
+// TestConfigure_requestSettings checks where request_timeout and max_retries
+// come from, through the startup check's request.
+func TestConfigure_requestSettings(t *testing.T) {
+	tests := map[string]struct {
+		values    map[string]tftypes.Value
+		env       map[string]string
+		stall     bool
+		wantErr   string // empty: Configure succeeds
+		wantCalls int
+	}{
+		"default retries": {wantCalls: 2},
+		"retries off through the environment": {
+			env: map[string]string{"NB_MAX_RETRIES": "0"}, wantErr: "503", wantCalls: 1,
+		},
+		"provider block wins over the environment": {
+			values: map[string]tftypes.Value{"max_retries": num(1)},
+			env:    map[string]string{"NB_MAX_RETRIES": "0"}, wantCalls: 2,
+		},
+		"invalid max_retries in the environment": {
+			env: map[string]string{"NB_MAX_RETRIES": "-1"}, wantErr: `NB_MAX_RETRIES must be a whole number from 0 to 100, got "-1"`,
+		},
+		"invalid request_timeout in the environment": {
+			env: map[string]string{"NB_REQUEST_TIMEOUT": "30s"}, wantErr: `NB_REQUEST_TIMEOUT must be a whole number from 1 to 86400, got "30s"`,
+		},
+		"zero request_timeout in the environment": {
+			env: map[string]string{"NB_REQUEST_TIMEOUT": "0"}, wantErr: "NB_REQUEST_TIMEOUT must be a whole number",
+		},
+		"request_timeout from the environment": {
+			env: map[string]string{"NB_REQUEST_TIMEOUT": "1", "NB_MAX_RETRIES": "0"}, stall: true,
+			wantErr: "the request timed out", wantCalls: 1,
+		},
+		"unknown max_retries counts as unset": {
+			values: map[string]tftypes.Value{"max_retries": tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)},
+			env:    map[string]string{"NB_MAX_RETRIES": "0"}, wantErr: "503", wantCalls: 1,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				if tt.stall {
+					<-r.Context().Done()
+					return
+				}
+				if n == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"message":"unavailable","code":503}`))
+					return
+				}
+				_, _ = w.Write([]byte(`[{"id":"acc-1"}]`))
+			}))
+			t.Cleanup(srv.Close)
+			for _, name := range []string{"NB_ACCOUNT_ID", "NB_MAX_RETRIES", "NB_REQUEST_TIMEOUT"} {
+				t.Setenv(name, "")
+				if err := os.Unsetenv(name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			values := map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")}
+			for k, v := range tt.values {
+				values[k] = v
+			}
+			resp := configureProvider(t, values)
+			got := diagText(resp.Diagnostics)
+			if tt.wantErr == "" && resp.Diagnostics.HasError() {
+				t.Fatalf("Configure failed: %s", got)
+			}
+			if !strings.Contains(got, tt.wantErr) {
+				t.Fatalf("Configure diagnostics %q do not contain %q", got, tt.wantErr)
+			}
+			if n := calls.Load(); n != int32(tt.wantCalls) {
+				t.Errorf("expected %d requests, found %d", tt.wantCalls, n)
+			}
+		})
 	}
 }

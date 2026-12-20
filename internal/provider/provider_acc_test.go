@@ -213,3 +213,53 @@ data "netbird_groups" "all" {
 		},
 	})
 }
+
+// request_timeout and max_retries are refused out of range before any
+// request, and a provider block that sets them works against the deployment.
+func Test_Provider_RequestSettings(t *testing.T) {
+	testE2E(t)
+	rName := "tf_" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_group." + rName
+	group := fmt.Sprintf(`
+resource "netbird_group" %[1]q {
+  name = %[1]q
+}
+`, rName)
+	var groupID string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &groupID),
+		Steps: []resource.TestStep{
+			{
+				Config:      `provider "netbird" { request_timeout = 0 }` + group,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)request_timeout.*value must be between 1 and 86400`),
+			},
+			{
+				Config:      `provider "netbird" { max_retries = -1 }` + group,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)max_retries.*value must be between 0 and 100`),
+			},
+			{
+				Config: `provider "netbird" {
+  request_timeout = 10
+  max_retries     = 0
+}` + group,
+				Check: resource.ComposeTestCheckFunc(
+					testRecordID(address, &groupID),
+					func(*terraform.State) error {
+						g, err := testClient().Groups.Get(context.Background(), groupID)
+						if err != nil {
+							return err
+						}
+						if g.Name != rName {
+							return fmt.Errorf("the server holds the group as %q, want %q", g.Name, rName)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
