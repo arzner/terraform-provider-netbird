@@ -1307,6 +1307,21 @@ func Test_AgentNetworkProvider_EmptyExtraValues(t *testing.T) {
 					},
 				),
 			},
+			{
+				// With no prior value, the absent map reads as null, not {}.
+				Config:       testAgentNetworkProviderResource(rName, rName, "{}", "false"),
+				ResourceName: address,
+				ImportState:  true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 {
+						return fmt.Errorf("expected 1 imported instance, found %d", len(states))
+					}
+					if n, ok := states[0].Attributes["extra_values.%"]; ok {
+						return fmt.Errorf("expected extra_values null after import, found a map with %s entries", n)
+					}
+					return nil
+				},
+			},
 		},
 	})
 }
