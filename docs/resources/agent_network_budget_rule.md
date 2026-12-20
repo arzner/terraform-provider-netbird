@@ -3,12 +3,12 @@
 page_title: "netbird_agent_network_budget_rule Resource - netbird"
 subcategory: ""
 description: |-
-  Manage an account-level Agent Network budget rule: token and spend caps bound to groups and users that apply across all Agent Network policies, the lowest cap winning. With no target groups and no target users, the rule applies to every caller. See NetBird Docs https://docs.netbird.io/api/resources/agent-network for more information.
+  Manage an account-level Agent Network budget rule: token and spend caps bound to groups and users that apply across all Agent Network policies, the lowest cap winning. With no target groups and no target users, the rule applies to every caller. A per-user cap (user_cap, user_cap_usd) applies to every caller the rule applies to; a group cap (group_cap, group_cap_usd) only counts against a target group the caller is in, so a rule without target groups enforces its per-user caps alone. See NetBird Docs https://docs.netbird.io/api/resources/agent-network for more information.
 ---
 
 # netbird_agent_network_budget_rule (Resource)
 
-Manage an account-level Agent Network budget rule: token and spend caps bound to groups and users that apply across all Agent Network policies, the lowest cap winning. With no target groups and no target users, the rule applies to every caller. See [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.
+Manage an account-level Agent Network budget rule: token and spend caps bound to groups and users that apply across all Agent Network policies, the lowest cap winning. With no target groups and no target users, the rule applies to every caller. A per-user cap (`user_cap`, `user_cap_usd`) applies to every caller the rule applies to; a group cap (`group_cap`, `group_cap_usd`) only counts against a target group the caller is in, so a rule without target groups enforces its per-user caps alone. See [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.
 
 ## Example Usage
 
@@ -17,7 +17,9 @@ resource "netbird_agent_network_budget_rule" "contractors" {
   name    = "Contractors"
   enabled = true
 
-  # Empty target_groups and target_users bind the rule to every caller.
+  # Empty target_groups and target_users bind the rule to every caller. A group
+  # cap (group_cap, group_cap_usd) only counts against a target group the
+  # caller is in, so without target groups only the per-user caps apply.
   target_groups = [netbird_group.contractors.id]
 
   token_limit = {
@@ -43,11 +45,11 @@ resource "netbird_agent_network_budget_rule" "contractors" {
 
 ### Optional
 
-- `budget_limit` (Attributes) USD spend cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap it has; set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--budget_limit))
+- `budget_limit` (Attributes) USD spend cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with: the apply writes that cap back, so a change made in NetBird between the plan and the apply is overwritten. Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--budget_limit))
 - `enabled` (Boolean) Whether the rule is enforced
 - `target_groups` (List of String) NetBird group IDs the rule binds. NetBird does not check that they exist.
 - `target_users` (List of String) NetBird user IDs the rule binds directly. NetBird does not check that they exist.
-- `token_limit` (Attributes) Token cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap it has; set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--token_limit))
+- `token_limit` (Attributes) Token cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with: the apply writes that cap back, so a change made in NetBird between the plan and the apply is overwritten. Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--token_limit))
 
 ### Read-Only
 

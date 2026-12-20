@@ -5,10 +5,9 @@ package provider
 import (
 	"context"
 	"fmt"
-	"regexp"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
-	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -48,20 +47,38 @@ type AgentNetworkBudgetRuleModel struct {
 	BudgetLimit  types.Object `tfsdk:"budget_limit"`
 }
 
-// nonBlankText matches a value with a character other than white space; the
-// server trims the name and the target IDs before it checks them.
-var nonBlankText = regexp.MustCompile(`\S`)
+// nonBlankString refuses a value that is empty or only white space, as
+// NetBird's strings.TrimSpace sees it (unicode.IsSpace, so U+00A0 counts).
+type nonBlankString struct{}
+
+func (nonBlankString) Description(context.Context) string         { return "must not be blank" }
+func (nonBlankString) MarkdownDescription(context.Context) string { return "must not be blank" }
+
+func (nonBlankString) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if strings.TrimSpace(req.ConfigValue.ValueString()) == "" {
+		resp.Diagnostics.AddAttributeError(req.Path, "Blank value",
+			fmt.Sprintf("%s must not be blank or only white space.", req.Path))
+	}
+}
 
 func (r *AgentNetworkBudgetRule) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_agent_network_budget_rule"
 }
 
 func (r *AgentNetworkBudgetRule) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
-	targetIDs := []validator.List{listvalidator.ValueStringsAre(stringvalidator.RegexMatches(nonBlankText, "must not be blank"))}
+	// A null element would turn the list into a null in the request, which
+	// NetBird reads as no targets: a rule for everyone.
+	targetIDs := []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(nonBlankString{})}
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manage an account-level Agent Network budget rule: token and spend caps bound to groups " +
 			"and users that apply across all Agent Network policies, the lowest cap winning. With no target groups " +
-			"and no target users, the rule applies to every caller. See [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.",
+			"and no target users, the rule applies to every caller. A per-user cap (`user_cap`, `user_cap_usd`) " +
+			"applies to every caller the rule applies to; a group cap (`group_cap`, `group_cap_usd`) only counts " +
+			"against a target group the caller is in, so a rule without target groups enforces its per-user caps " +
+			"alone. See [NetBird Docs](https://docs.netbird.io/api/resources/agent-network) for more information.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Budget rule ID",
@@ -71,7 +88,7 @@ func (r *AgentNetworkBudgetRule) Schema(_ context.Context, _ resource.SchemaRequ
 			"name": schema.StringAttribute{
 				MarkdownDescription: "Display name of the budget rule",
 				Required:            true,
-				Validators:          []validator.String{stringvalidator.RegexMatches(nonBlankText, "must not be blank")},
+				Validators:          []validator.String{nonBlankString{}},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the rule is enforced",
@@ -156,17 +173,26 @@ func nonNilStrings(s []string) []string {
 
 // agentNetworkBudgetRuleRequest builds the request. An update replaces the
 // whole rule, an enabled flag or target list left out included (the server
-// starts from an empty rule), so every field is sent.
-func agentNetworkBudgetRuleRequest(ctx context.Context, data *AgentNetworkBudgetRuleModel) api.AgentNetworkBudgetRuleRequest {
-	groups := stringListDefault(ctx, data.TargetGroups, []string{})
-	users := stringListDefault(ctx, data.TargetUsers, []string{})
-	return api.AgentNetworkBudgetRuleRequest{
+// starts from an empty one), so every field is sent, an empty list as [].
+func agentNetworkBudgetRuleRequest(ctx context.Context, data *AgentNetworkBudgetRuleModel) (api.AgentNetworkBudgetRuleRequest, diag.Diagnostics) {
+	var ret diag.Diagnostics
+	targets := func(l types.List, at string) *[]string {
+		p, d := stringListPointer(ctx, l, path.Root(at))
+		ret.Append(d...)
+		if p == nil || *p == nil {
+			empty := []string{}
+			return &empty
+		}
+		return p
+	}
+	req := api.AgentNetworkBudgetRuleRequest{
 		Name:         data.Name.ValueString(),
 		Enabled:      data.Enabled.ValueBoolPointer(),
-		TargetGroups: &groups,
-		TargetUsers:  &users,
+		TargetGroups: targets(data.TargetGroups, "target_groups"),
+		TargetUsers:  targets(data.TargetUsers, "target_users"),
 		Limits:       agentNetworkLimitsFromTerraform(data.TokenLimit, data.BudgetLimit),
 	}
+	return req, ret
 }
 
 func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -175,7 +201,11 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	apiReq := agentNetworkBudgetRuleRequest(ctx, &data)
+	apiReq, d := agentNetworkBudgetRuleRequest(ctx, &data)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	rule, err := r.client.CreateBudgetRule(ctx, apiReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating Agent Network Budget Rule", err)
@@ -216,7 +246,11 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	apiReq := agentNetworkBudgetRuleRequest(ctx, &data)
+	apiReq, d := agentNetworkBudgetRuleRequest(ctx, &data)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	rule, err := r.client.UpdateBudgetRule(ctx, data.Id.ValueString(), apiReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Agent Network Budget Rule", err)

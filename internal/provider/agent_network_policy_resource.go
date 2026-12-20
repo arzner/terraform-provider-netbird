@@ -158,10 +158,11 @@ func (r *AgentNetworkPolicy) Configure(_ context.Context, req resource.Configure
 	r.client = client.AgentNetwork
 }
 
-// zeroCap reports whether a cap resolves to zero. A null or unknown cap picks up
-// the schema's 0 default, so it counts as zero for validation purposes.
+// zeroCap reports whether a cap resolves to zero. A null cap picks up the
+// schema's 0 default, so it counts as zero. An unknown cap is not known to
+// be zero; validateLimit skips the positive-cap check while one is unknown.
 func zeroCap[T int64 | float64](null, unknown bool, v T) bool {
-	return null || unknown || v == 0
+	return null || !unknown && v == 0
 }
 
 // validateLimit mirrors the server's validatePolicyLimits for one limit block.
@@ -201,7 +202,8 @@ func validateLimit(limit types.Object, name string, capNames [2]string, diags *d
 		checkNonNegativeFloat64(u, name, capNames[1], diags)
 	}
 
-	if groupZero && userZero {
+	// A cap known only at apply may be positive: the check waits for it.
+	if groupZero && userZero && !anyUnknown(attrs[capNames[0]], attrs[capNames[1]]) {
 		diags.AddAttributeError(
 			path.Root(name),
 			"Invalid "+name,
@@ -209,6 +211,16 @@ func validateLimit(limit types.Object, name string, capNames [2]string, diags *d
 				name, capNames[0], capNames[1]),
 		)
 	}
+}
+
+// anyUnknown reports whether any of the values is not known yet.
+func anyUnknown(values ...attr.Value) bool {
+	for _, v := range values {
+		if v != nil && v.IsUnknown() {
+			return true
+		}
+	}
+	return false
 }
 
 func checkNonNegativeInt64(v types.Int64, block, attrName string, diags *diag.Diagnostics) {

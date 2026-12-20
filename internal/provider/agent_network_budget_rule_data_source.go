@@ -98,7 +98,7 @@ func (d *AgentNetworkBudgetRuleDataSource) Read(ctx context.Context, req datasou
 			addAPIError(&resp.Diagnostics, "Error reading Agent Network Budget Rule", err)
 			return
 		}
-		if matchString(rule.Name, data.Name) < 0 {
+		if matchName(rule.Name, data.Name) < 0 {
 			resp.Diagnostics.AddError("No Match", "No Agent Network Budget Rule matched the given filters")
 			return
 		}
@@ -110,7 +110,7 @@ func (d *AgentNetworkBudgetRuleDataSource) Read(ctx context.Context, req datasou
 			return
 		}
 		for i := range rules {
-			if matchString(rules[i].Name, data.Name) <= 0 {
+			if matchName(rules[i].Name, data.Name) <= 0 {
 				continue
 			}
 			if found != nil {

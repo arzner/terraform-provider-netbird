@@ -117,6 +117,9 @@ data "netbird_agent_network_budget_rule" "by_name" {
 					}),
 				),
 			},
+			// Imported right after the create, with the target groups in an
+			// order that does not sort.
+			{ResourceName: address, ImportState: true, ImportStateVerify: true},
 			{
 				// The update replaces the whole rule: the targets left out are
 				// sent empty, so the rule applies to every caller.
@@ -142,7 +145,15 @@ data "netbird_agent_network_budget_rule" "by_name" {
 			},
 			{ResourceName: address, ImportState: true, ImportStateVerify: true},
 			{
+				// budget_limit is left out again: the rule keeps the cap from
+				// the state, which the apply writes back.
 				Config: created,
+				Check: server(func(r *api.AgentNetworkBudgetRule) error {
+					if !r.Limits.BudgetLimit.Enabled || r.Limits.BudgetLimit.GroupCapUsd != 12.5 || !r.Limits.TokenLimit.Enabled {
+						return fmt.Errorf("the server holds limits %+v, want the budget cap kept and the token cap back", r.Limits)
+					}
+					return nil
+				}),
 			},
 			{
 				// The data source returns the target groups sorted.

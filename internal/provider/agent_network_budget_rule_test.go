@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -66,7 +68,10 @@ func Test_agentNetworkBudgetRuleRequest(t *testing.T) {
 		TokenLimit:   token,
 		BudgetLimit:  budget,
 	}
-	req := agentNetworkBudgetRuleRequest(ctx, &data)
+	req, d := agentNetworkBudgetRuleRequest(ctx, &data)
+	if d.HasError() {
+		t.Fatal(d)
+	}
 	b, _ := json.Marshal(req)
 	body := string(b)
 	for _, want := range []string{`"enabled":false`, `"target_groups":["g1"]`, `"target_users":`, `"group_cap":5`} {
@@ -120,5 +125,79 @@ func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 				t.Errorf("expected %q, found %q", tc.wantErr, got)
 			}
 		})
+	}
+}
+
+// A null element cannot be sent: the list would turn into a null, which
+// NetBird reads as no targets, a rule for every caller. The request is
+// refused with an error on the attribute instead.
+func Test_agentNetworkBudgetRuleRequest_nullTarget(t *testing.T) {
+	ctx := context.Background()
+	data := AgentNetworkBudgetRuleModel{
+		Name:         types.StringValue("r"),
+		Enabled:      types.BoolValue(true),
+		TargetGroups: types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1"), types.StringNull()}),
+		TargetUsers:  types.ListValueMust(types.StringType, []attr.Value{}),
+	}
+	_, d := agentNetworkBudgetRuleRequest(ctx, &data)
+	if !d.HasError() {
+		t.Fatal("expected an error for a null target")
+	}
+	// And the schema refuses it while planning.
+	var sch resource.SchemaResponse
+	(&AgentNetworkBudgetRule{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	targets, ok := sch.Schema.Attributes["target_groups"].(interface{ ListValidators() []validator.List })
+	if !ok || len(targets.ListValidators()) == 0 {
+		t.Error("expected validators on target_groups")
+	}
+}
+
+// A cap known only at apply may be positive, so the "at least one cap"
+// check waits for it, for token and USD caps alike; a null cap is the 0
+// default and still counts.
+func Test_validateLimit_unknownCap(t *testing.T) {
+	ctx := context.Background()
+	token := func(groupCap, userCap types.Int64) types.Object {
+		o, _ := types.ObjectValueFrom(ctx, AgentNetworkTokenLimitModel{}.TFType().AttrTypes, AgentNetworkTokenLimitModel{
+			Enabled: types.BoolValue(true), GroupCap: groupCap, UserCap: userCap, WindowSeconds: types.Int64Value(3600),
+		})
+		return o
+	}
+	budget := func(groupCap, userCap types.Float64) types.Object {
+		o, _ := types.ObjectValueFrom(ctx, AgentNetworkBudgetLimitModel{}.TFType().AttrTypes, AgentNetworkBudgetLimitModel{
+			Enabled: types.BoolValue(true), GroupCapUsd: groupCap, UserCapUsd: userCap, WindowSeconds: types.Int64Value(3600),
+		})
+		return o
+	}
+	nullBudget := types.ObjectNull(AgentNetworkBudgetLimitModel{}.TFType().AttrTypes)
+	nullToken := types.ObjectNull(AgentNetworkTokenLimitModel{}.TFType().AttrTypes)
+	for name, tc := range map[string]struct {
+		token, budget types.Object
+		wantErr       bool
+	}{
+		"token: unknown user cap":   {token(types.Int64Null(), types.Int64Unknown()), nullBudget, false},
+		"token: both null":          {token(types.Int64Null(), types.Int64Null()), nullBudget, true},
+		"token: zero and unknown":   {token(types.Int64Value(0), types.Int64Unknown()), nullBudget, false},
+		"budget: unknown group cap": {nullToken, budget(types.Float64Unknown(), types.Float64Null()), false},
+		"budget: both zero":         {nullToken, budget(types.Float64Value(0), types.Float64Value(0)), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var diags diag.Diagnostics
+			validateAgentNetworkLimits(tc.token, tc.budget, &diags)
+			if diags.HasError() != tc.wantErr {
+				t.Errorf("expected an error %v, found %v", tc.wantErr, diags)
+			}
+		})
+	}
+}
+
+// NetBird trims with strings.TrimSpace, so a no-break space is blank too.
+func Test_nonBlankString(t *testing.T) {
+	for value, wantErr := range map[string]bool{"": true, " \t": true, "\u00a0": true, "g1": false, " g1 ": false} {
+		var resp validator.StringResponse
+		nonBlankString{}.ValidateString(context.Background(), validator.StringRequest{ConfigValue: types.StringValue(value)}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
 	}
 }
