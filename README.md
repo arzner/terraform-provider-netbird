@@ -182,6 +182,31 @@ next plan and apply set it. This applies to the updates of
 `netbird_user_invite` have nothing to overwrite: they are replaced, not
 updated (an invite's `expires_in` only regenerates it).
 
+What an optional attribute the configuration leaves out does depends on the
+attribute, and its documentation says which of three it is:
+
+- **Kept as the server has it** (optional and computed): the plan shows the
+  value from the last refresh as unchanged, so plans stay
+  quiet, and an update does not revert it (it sends nothing for it, or the
+  value it has just read). If that value changes on the server between the
+  plan and the apply, the apply stops with "... changed after the plan"
+  before it writes anything, rather than ending with "Provider produced
+  inconsistent result after apply"; the next plan shows the new value. Many
+  of these have a value a new object gets, such as `enabled = true` or a
+  router's `metric = 9999`; an existing object keeps what it has.
+- **Set to its default** (fields of policy rules, nameservers and reverse
+  proxy targets, which are matched by position): the plan shows the default,
+  and the apply writes it, also over a value set outside Terraform.
+- **Cleared** (optional only): the plan shows it empty, and the apply sends
+  it empty, so a value set outside Terraform is removed (a route's
+  `access_control_groups`, say).
+
+A few left-out attributes are the server's to decide and plan as known
+after apply on an update (for example the settings of `netbird_scim`, a
+network resource's `groups`, a policy rule's `ports`), and so do values the
+server changes on its own, such as a setup key's `used_times` and
+`last_used`; they are not compared.
+
 This protects in-place updates only: a saved plan that destroys or adopts an
 object acts on it as it is then. The NetBird API has no conditional updates
 (no ETag or version), so a change made while an apply is writing, after the

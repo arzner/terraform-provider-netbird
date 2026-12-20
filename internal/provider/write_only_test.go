@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -297,7 +298,9 @@ func Test_AgentNetworkProvider_writeOnlySecret(t *testing.T) {
 						Enabled: types.BoolValue(true), SkipTlsVerification: types.BoolValue(false),
 						IdentityHeaderUserId: types.StringValue(""), IdentityHeaderGroups: types.StringValue(""),
 						MetadataDisabled: types.BoolValue(false), ExtraValues: types.MapNull(types.StringType),
-						Models: types.ListNull(AgentNetworkProviderModelItem{}.TFType()),
+						// As a read maps the server's empty list: [] (#208
+						// compares whether a list is there at all).
+						Models: types.ListValueMust(AgentNetworkProviderModelItem{}.TFType(), []attr.Value{}),
 					},
 					ApiKeyWo: types.StringNull(), ApiKeyWoVersion: intValue(version),
 				}
