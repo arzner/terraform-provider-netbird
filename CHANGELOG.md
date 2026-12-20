@@ -65,6 +65,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: a rule with the same group twice in `sources` is refused at plan time. The
+  server stores the list as sent but reports each source group once, so the apply failed with an
+  inconsistent result. A group listed twice in `destinations` is reported as stored and stays
+  accepted (#163).
 - `netbird_policy`: a rule with `ports = []` or `port_ranges = []` no longer fails the apply
   with an inconsistent result. The server stores an empty list as no ports and leaves it out of
   the response; an empty value now keeps the planned or stored spelling (`[]` or none), as empty
