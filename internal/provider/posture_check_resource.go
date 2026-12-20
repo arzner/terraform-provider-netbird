@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"github.com/netbirdio/netbird/shared/management/certposture"
 	"regexp"
-	"strings"
 
 	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -632,7 +631,7 @@ func (r *PostureCheck) Read(ctx context.Context, req resource.ReadRequest, resp 
 
 	postureCheck, err := r.client.PostureChecks.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
 		} else {

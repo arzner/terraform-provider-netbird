@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -187,7 +186,7 @@ func TestConfigure_startupCheck(t *testing.T) {
 		{
 			name: "403 from something in front of the server", status: 403, body: `{"error":"access denied by gateway"}`,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
-			wantErr: "Cannot check the NetBird token: The Management API at http://127.0.0.1", wantCalls: 1,
+			wantErr: "answered HTTP 403 Forbidden, in a form that is not NetBird's", wantCalls: 1,
 		},
 		{
 			name: "403 with a message of its own from something in front of the server", status: 403,
@@ -205,6 +204,25 @@ func TestConfigure_startupCheck(t *testing.T) {
 			name: "403 with an empty body", status: 403, body: `null`,
 			values:  map[string]tftypes.Value{"management_url": serverURL, "token": str("t")},
 			wantErr: "answered HTTP 403", wantCalls: 1,
+		},
+		{
+			// The denial is told on NetBird's message as sent; a header
+			// value it contains makes only the printed message a fixed text.
+			name: "role may not read the account, with a header value in the message", status: 403,
+			body: `{"message":"permission denied","code":403}`,
+			values: map[string]tftypes.Value{
+				"management_url": serverURL, "token": str("t"), "headers": headerMap(map[string]string{"X-Tag": "permission"}),
+			},
+			wantCalls: 1, wantClient: true,
+		},
+		{
+			name: "role may not read the account, with account_id and a header value in the message", status: 403,
+			body: `{"message":"permission denied","code":403}`,
+			values: map[string]tftypes.Value{
+				"management_url": serverURL, "token": str("t"), "account_id": str("acc-1"),
+				"headers": headerMap(map[string]string{"X-Tag": "permission"}),
+			},
+			wantErr: "accepted the token but denied reading its account", wantCalls: 1,
 		},
 		{
 			name: "role may not read the account", status: 403, body: `{"message":"permission denied","code":403}`,
@@ -243,12 +261,7 @@ func TestConfigure_startupCheck(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := newAccountsServer(t, tt.status, tt.body)
-			for _, name := range []string{"NB_ACCOUNT_ID", "NB_ACCOUNT", "NB_PAT", "NB_MANAGEMENT_URL"} {
-				t.Setenv(name, "") // restores the variable after the test
-				if err := os.Unsetenv(name); err != nil {
-					t.Fatal(err)
-				}
-			}
+			clearConnectionEnv(t, nil)
 			for k, v := range tt.env {
 				if v == "SERVER" {
 					v = srv.URL
@@ -296,7 +309,7 @@ func TestConfigure_startupCheck(t *testing.T) {
 // stub stands in for a server that honours it.
 func TestConfigure_startupCheckImpersonates(t *testing.T) {
 	srv := newAccountsServer(t, 200, `[{"id":"tenant-1"}]`)
-	t.Setenv("NB_ACCOUNT_ID", "")
+	clearConnectionEnv(t, nil)
 	resp := configureProvider(t, map[string]tftypes.Value{
 		"management_url": str(srv.URL), "token": str("t"),
 		"tenant_account": str("tenant-1"), "account_id": str("tenant-1"),
@@ -315,14 +328,14 @@ func TestConfigure_startupCheckUnreachable(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	host := strings.TrimPrefix(srv.URL, "http://")
 	srv.Close()
-	t.Setenv("NB_ACCOUNT_ID", "")
+	clearConnectionEnv(t, nil)
 	resp := configureProvider(t, map[string]tftypes.Value{
 		"management_url": str("http://user:SECRET-PW@" + host + "/SECRET-PATH"), "token": str("t"),
 		"max_retries": num(0), // a refused connection is retried, which only slows the test down
 	})
 	got := diagText(resp.Diagnostics)
 	if !strings.Contains(got, "Cannot check the NetBird token: Asking the Management API at http://"+host+
-		" for the token's account failed: the request did not reach the server") {
+		" for the token's account failed: the connection to the management API was refused") {
 		t.Fatalf("Configure diagnostics %q do not report the unreachable endpoint", got)
 	}
 	if strings.Contains(got, "SECRET") {
@@ -357,7 +370,7 @@ func TestConfigure_startupCheckQuotesNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(tt.handler)
 			t.Cleanup(srv.Close)
-			t.Setenv("NB_ACCOUNT_ID", "")
+			clearConnectionEnv(t, nil)
 			resp := configureProvider(t, map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")})
 			got := diagText(resp.Diagnostics)
 			if !strings.Contains(got, tt.want) {
@@ -380,7 +393,7 @@ func TestConfigure_startupCheckTimesOut(t *testing.T) {
 	previous := startupCheckTimeout
 	startupCheckTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { startupCheckTimeout = previous })
-	t.Setenv("NB_ACCOUNT_ID", "")
+	clearConnectionEnv(t, nil)
 	resp := configureProvider(t, map[string]tftypes.Value{"management_url": str(srv.URL), "token": str("t")})
 	if got := diagText(resp.Diagnostics); !strings.Contains(got, "failed: the request timed out") {
 		t.Fatalf("Configure diagnostics %q do not report the timeout", got)
