@@ -60,7 +60,9 @@ func (r *Token) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 		Description: "Create and Manage Personal Access Tokens",
 		MarkdownDescription: `Create and Manage Personal Access Tokens, see [NetBird Docs](https://docs.netbird.io/how-to/access-netbird-public-api#creating-an-access-token) for more information.
 
-Personal Access Tokens can only be created for current user if the current user is a Service User.`,
+Personal Access Tokens can only be created for current user if the current user is a Service User.
+
+The plaintext ` + "`token`" + ` is stored in the state. For a token needed only during one run, such as one for a second provider configuration, the ` + "`netbird_token`" + ` ephemeral resource keeps it out of the plan and the state and deletes it when the run ends.`,
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{

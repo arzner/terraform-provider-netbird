@@ -16,6 +16,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- Ephemeral resources `netbird_setup_key` and `netbird_token` (Terraform 1.10+, OpenTofu
+  1.11+) create a setup key or a personal access token for one run, without storing it in the
+  plan or the state: Open creates it, and Close revokes and deletes the setup key or deletes the
+  token. Each plan and each apply creates one, so use them for a secret needed only during the
+  run, such as a provisioner that registers a machine or a second provider configuration; the
+  resources of the same names stay for keys and tokens that have to outlive the run. A key or
+  token already gone counts as closed, a failed close warns with its ID, and the setup key is
+  reusable with `usage_limit` uses (default 1) (#67).
 - Data sources `netbird_setup_keys`, `netbird_posture_checks`, `netbird_nameserver_groups` and
   `netbird_dns_zones`, in the shape of `netbird_policies` and the others (#188): the items have
   the attributes of the singular data source and are sorted by ID, an empty result is not an
