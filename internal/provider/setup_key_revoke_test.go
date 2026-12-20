@@ -28,7 +28,7 @@ type setupKeyStub struct {
 	groups  []string
 	revoked bool
 	gets    int
-	puts    []map[string]any
+	puts    []setupKeyUpdate
 	setupKeyFaults
 }
 
@@ -38,6 +38,12 @@ type setupKeyFaults struct {
 	failGet          int    // the GET with this number (from 1) fails
 	failPut          bool   // the update is refused, unapplied
 	losePut          bool   // the update is applied, its answer lost
+}
+
+// setupKeyUpdate is the body of an update; AutoGroups is nil for null.
+type setupKeyUpdate struct {
+	AutoGroups []string `json:"auto_groups"`
+	Revoked    bool     `json:"revoked"`
 }
 
 // setupKeyStubSecret is the key value only the create returns.
@@ -65,12 +71,9 @@ func (s *setupKeyStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/api/setup-keys":
-		var body map[string]any
+		var body setupKeyUpdate
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		s.created, s.groups = true, []string{}
-		for _, g := range body["auto_groups"].([]any) {
-			s.groups = append(s.groups, g.(string)) //nolint:forcetypeassert // test stub
-		}
+		s.created, s.groups = true, append([]string{}, body.AutoGroups...)
 		answer(s.key(setupKeyStubSecret))
 		if s.groupAfterCreate != "" {
 			s.groups = append(s.groups, s.groupAfterCreate)
@@ -83,18 +86,14 @@ func (s *setupKeyStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(s.key("masked"))
 	case r.Method == http.MethodPut && r.URL.Path == "/api/setup-keys/k" && s.created:
-		var body map[string]any
+		var body setupKeyUpdate
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		s.puts = append(s.puts, body)
 		if s.failPut {
 			fail(http.StatusUnprocessableEntity, "put-refused")
 			return
 		}
-		s.groups = []string{}
-		for _, g := range body["auto_groups"].([]any) {
-			s.groups = append(s.groups, g.(string)) //nolint:forcetypeassert // test stub
-		}
-		s.revoked = body["revoked"] == true
+		s.groups, s.revoked = append([]string{}, body.AutoGroups...), body.Revoked
 		if s.losePut {
 			fail(http.StatusBadGateway, "put-answer-lost")
 			return
@@ -184,11 +183,8 @@ func Test_setupKeyCreate_revoked(t *testing.T) {
 				t.Fatalf("expected %d updates, found %d: %v", tc.wantPuts, len(stub.puts), stub.puts)
 			}
 			if tc.wantPuts == 1 {
-				var sent []string
-				for _, g := range stub.puts[0]["auto_groups"].([]any) {
-					sent = append(sent, g.(string)) //nolint:forcetypeassert // test stub
-				}
-				if stub.puts[0]["revoked"] != true || len(sent) != len(tc.wantGroups) || len(sent) > 0 && !reflect.DeepEqual(sent, tc.wantGroups) {
+				sent := stub.puts[0].AutoGroups
+				if !stub.puts[0].Revoked || sent == nil || !reflect.DeepEqual(sent, tc.wantGroups) {
 					t.Errorf("expected an update revoking the key with auto groups %v, found %v", tc.wantGroups, stub.puts[0])
 				}
 			}
