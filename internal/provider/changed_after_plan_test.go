@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -722,5 +723,28 @@ func Test_changedAfterPlan_needsTypeName(t *testing.T) {
 	s := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
 	if _, diags := changedAfterPlan(ctx, "", s, tfsdk.Plan(s), tfsdk.Config(s), s, changedAfterPlanOptions{}); !diags.HasError() {
 		t.Error("expected an error for a guard without a resource type")
+	}
+}
+
+// Test_changedAfterPlan_routingByBytes: a value NetBird routes by its bytes
+// (byteExactAttributes) keeps them in the form the guard compares, like an
+// ID; display text is compared in NFC.
+func Test_changedAfterPlan_routingByBytes(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		p    path.Path
+		kept bool
+	}{
+		"domain":       {p: path.Root("domain"), kept: true},
+		"target path":  {p: path.Root("targets").AtListIndex(0).AtName("path"), kept: true},
+		"target host":  {p: path.Root("targets").AtListIndex(0).AtName("host"), kept: true},
+		"service name": {p: path.Root("name")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, _ := canonical(ctx, "netbird_reverse_proxy_service", tc.p, types.StringValue("cafe\u0301"), nil)
+			if want := map[bool]string{true: "cafe\u0301", false: "caf\u00e9"}[tc.kept]; !got.Equal(types.StringValue(want)) {
+				t.Errorf("expected %q, found %v", want, got)
+			}
+		})
 	}
 }

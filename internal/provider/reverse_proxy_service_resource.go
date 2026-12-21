@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net"
@@ -31,6 +32,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
@@ -1716,6 +1718,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		data.Meta = meta
 	}
 
+	resp.Diagnostics.Append(saveRoutingBytes(ctx, resp.Private, data, false)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -1743,6 +1746,7 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
+	resp.Diagnostics.Append(saveRoutingBytes(ctx, resp.Private, data, true)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -1869,9 +1873,12 @@ func normalizeTargetOptions(o types.Object) types.Object {
 }
 
 // maxSharedEndpoint bounds the targets sharing one endpoint that pairTargets
-// matches by trying every order; a larger group is refused, as no match can
-// be proven.
-const maxSharedEndpoint = 6
+// matches by searching every assignment; a larger group is refused, as no
+// match can be proven. maxPairSteps bounds the search as a whole.
+const (
+	maxSharedEndpoint = 6
+	maxPairSteps      = 200000
+)
 
 // pairTargets decides which live target belongs to which prior and planned
 // one; the guard then compares every leaf of each pair.
@@ -1879,16 +1886,21 @@ const maxSharedEndpoint = 6
 //     path), as the resource pairs its targets with the server's; the target
 //     ID in NFC, so that a live one in another Unicode form pairs, and its
 //     bytes then differ at the leaf. A unique endpoint pairs directly.
-//   - Targets that share an endpoint pair prior with planned in their order,
-//     and the live members with those pairs in an order where every leaf of
-//     every pair passes the guard's rule and the target that serves the path
-//     stays the prior or the planned one, tried exhaustively up to
-//     maxSharedEndpoint members.
+//   - Targets that share an endpoint are matched by one search: each prior
+//     member goes to a planned member or is removed, pairing as many as the
+//     shorter side has with the fewest values changed, and each live member
+//     goes to one of those, accepted only when every live member holds its prior
+//     or planned values leaf by leaf, every removed member is still there
+//     with its prior values or already gone, and the serving check below
+//     holds; tried exhaustively up to maxSharedEndpoint members.
 //   - A target the plan removes is compared with its prior value while it is
-//     still there: the removal would discard a change made on it. One already
-//     gone is the plan's own result. Its action is the path's when the first
-//     planned target on the path leaves its own out, as NetBird then hands
-//     it over (preserveTargetAccessActions).
+//     still on the server: the removal would discard a change made on it.
+//     One already gone is the plan's own result.
+//   - A target's action, kept or removed, may only change when the plan
+//     leaves it to NetBird: NetBird hands a path's old action to the first
+//     planned target on the path, and only when that one leaves its own out
+//     (preserveTargetAccessActions). Any other target with its action left
+//     out must hold its prior action.
 //   - For each path, the target that serves it (the last enabled one,
 //     swapsServing) must be the prior or the planned one: an order on one
 //     path matters, also among targets that share an endpoint.
@@ -1933,156 +1945,337 @@ func pairTargets(_ context.Context, before, planned, now attr.Value, fits func(b
 		}
 		return pairs, nil
 	}
-	type slot struct {
-		id              string
-		before, planned attr.Value
-		bi, pi          int
-		removed         bool
-	}
-	type group struct {
-		slots []slot
-		ns    []int
-	}
-	var all []group
-	priorSlot, plannedSlot, liveSlot := map[int]string{}, map[int]string{}, map[int]string{}
-	for _, k := range unionKeys(gb, gp, gn) {
-		bs, ps, ns := gb[k], gp[k], gn[k]
-		var slots []slot
-		for j := range max(len(bs), len(ps), len(ns)) {
-			s := slot{id: fmt.Sprintf("%s#%d", k, j), bi: -1, pi: -1}
-			if j < len(bs) {
-				s.before, s.bi = b[bs[j]], bs[j]
-				priorSlot[s.bi] = s.id
-			}
-			if j < len(ps) {
-				s.planned, s.pi = pl[ps[j]], ps[j]
-				plannedSlot[s.pi] = s.id
-			} else if s.before != nil {
-				s.planned, s.removed = removedTarget(s.before, pl), true
-			}
-			slots = append(slots, s) // past both: live only, added outside
-		}
-		all = append(all, group{slots: slots, ns: ns})
-	}
-	// The target that serves each path, by its slot.
-	serving := func(es []attr.Value, slots map[int]string) (map[string]string, bool) {
-		out := map[string]string{}
-		for i, e := range es {
-			enabled, _ := member(e, "enabled").(types.Bool)
-			p, _ := member(e, "path").(types.String)
-			if enabled.IsUnknown() || p.IsUnknown() {
-				return nil, false
-			}
-			if enabled.ValueBool() {
-				out[routePath(p)] = slots[i]
-			}
-		}
-		return out, true
-	}
-	sb, _ := serving(b, priorSlot)
-	sp, okSP := serving(pl, plannedSlot)
-	// The live target that serves each path, by its index.
-	lastLive := map[string]int{}
-	for i, e := range n {
-		enabled, _ := member(e, "enabled").(types.Bool)
-		p, _ := member(e, "path").(types.String)
-		if enabled.ValueBool() && !p.IsUnknown() {
-			lastLive[routePath(p)] = i
+	// compared is what a prior member is compared with when it goes to the
+	// planned member pi (-1: removed) and the live one is live (nil: none).
+	compared := func(bi, pi int, live attr.Value) attr.Value {
+		switch {
+		case pi >= 0 && bi >= 0:
+			return keptTarget(b[bi], pl, pi)
+		case pi >= 0:
+			return pl[pi]
+		case bi < 0 || live == nil:
+			return nil // added outside, or removed and already gone
+		default:
+			return removedTarget(b[bi], pl)
 		}
 	}
-	liveServing := map[int]string{}
-	for loc, i := range lastLive {
-		liveServing[i] = loc
-	}
-	// plannedFor is what a slot is compared with: a removed target already
-	// gone from the server is the plan's own result.
-	plannedFor := func(s slot, live attr.Value) attr.Value {
-		if s.removed && live == nil {
-			return nil
-		}
-		return s.planned
-	}
+	// An assignment of one endpoint's members: prior[j] is the planned
+	// member of the j-th prior member (-1: removed), live maps each slot
+	// (prior members, then new planned ones) to a live member (-1: none).
+	type slot struct{ bi, pi, ni int }
 	var stale []string
-	var pairs []elementPair
-	for _, g := range all {
-		live := func(j int) attr.Value {
-			if j < len(g.ns) {
-				return n[g.ns[j]]
+	steps := 0
+	// assignments calls try with each assignment of a group whose every
+	// slot fits, until try returns true; it reports false when the search
+	// ran out of steps.
+	//   - Prior members pair with planned ones as the plan means them: as
+	//     many as the shorter side has, with the fewest values changed
+	//     (changedLeaves), every such pairing tried. A plan that drops one
+	//     of two members drops the one it does not keep unchanged, rather
+	//     than rewriting it into the other.
+	//   - Each live member then goes to one of the resulting slots, or a
+	//     slot has none.
+	assignments := func(bs, ps, ns []int, try func([]slot) bool) bool {
+		pairsWanted := min(len(bs), len(ps))
+		var pairings [][]int // per prior member, its planned member, -1 removed
+		best := -1
+		usedP := make([]bool, len(ps))
+		cur := make([]int, len(bs))
+		var pick func(j, paired, cost int)
+		pick = func(j, paired, cost int) {
+			if best >= 0 && cost > best {
+				return
 			}
-			return nil
-		}
-		order := make([]int, len(g.slots)) // order[slot] is the live member's place in ns
-		for j := range order {
-			order[j] = j
-		}
-		if len(g.slots) > 1 {
-			if len(g.slots) > maxSharedEndpoint {
-				stale = append(stale, "targets (targets that share an endpoint)")
-				continue
+			if j == len(bs) {
+				if paired < pairsWanted {
+					return
+				}
+				if best < 0 || cost < best {
+					best, pairings = cost, nil
+				}
+				pairings = append(pairings, slices.Clone(cur))
+				return
 			}
-			found := false
-			permute(order, func(o []int) bool {
-				for j, s := range g.slots {
-					if !fits(s.before, plannedFor(s, live(o[j])), live(o[j])) {
-						return false
-					}
-					// The live member that serves its path keeps the prior
-					// or the planned serving target there.
-					if o[j] < len(g.ns) && okSP {
-						if loc, ok := liveServing[g.ns[o[j]]]; ok && s.id != sb[loc] && s.id != sp[loc] {
-							return false
+			for m := -1; m < len(ps); m++ {
+				if m >= 0 && usedP[m] || m < 0 && len(bs)-j-1 < pairsWanted-paired {
+					continue
+				}
+				cur[j] = -1
+				if m < 0 {
+					pick(j+1, paired, cost)
+					continue
+				}
+				cur[j], usedP[m] = ps[m], true
+				pick(j+1, paired+1, cost+changedLeaves(b[bs[j]], pl[ps[m]]))
+				usedP[m] = false
+			}
+		}
+		pick(0, 0, 0)
+		usedN := make([]bool, len(ns))
+		for _, pairing := range pairings {
+			var base []slot
+			taken := map[int]bool{}
+			for j, pi := range pairing {
+				base = append(base, slot{bi: bs[j], pi: pi, ni: -1})
+				taken[pi] = true
+			}
+			for _, pi := range ps {
+				if !taken[pi] {
+					base = append(base, slot{bi: -1, pi: pi, ni: -1}) // new
+				}
+			}
+			var rec func(k int) bool
+			rec = func(k int) bool {
+				if k == len(base) {
+					for q := range ns {
+						if !usedN[q] {
+							return false // a live member nothing explains
 						}
 					}
+					return try(slices.Clone(base))
 				}
-				copy(order, o)
-				found = true
+				for q := -1; q < len(ns); q++ {
+					if steps > maxPairSteps {
+						return false
+					}
+					if q >= 0 && usedN[q] {
+						continue
+					}
+					s := base[k]
+					var live, prior attr.Value
+					if q >= 0 {
+						s.ni, live = ns[q], n[ns[q]]
+					}
+					if s.bi >= 0 {
+						prior = b[s.bi]
+					}
+					steps++
+					if !fits(prior, compared(s.bi, s.pi, live), live) {
+						continue
+					}
+					base[k] = s
+					if q >= 0 {
+						usedN[q] = true
+					}
+					if rec(k + 1) {
+						return true
+					}
+					if q >= 0 {
+						usedN[q] = false
+					}
+					base[k].ni = -1
+				}
+				return false
+			}
+			if rec(0) {
 				return true
-			})
-			if !found {
-				stale = append(stale, "targets (targets that share an endpoint)")
-				continue
 			}
 		}
-		for j, s := range g.slots {
-			index := -1
-			if s.bi >= 0 {
-				index = s.bi
+		return steps <= maxPairSteps
+	}
+	// The serving check over the slots of every endpoint: a slot is named by
+	// its prior member, else its planned one, else its live one.
+	servingHolds := func(all []slot) bool {
+		priorID, plannedID, liveID := map[int]string{}, map[int]string{}, map[int]string{}
+		for _, s := range all {
+			id := fmt.Sprintf("n%d", s.ni)
+			if s.pi >= 0 {
+				id = fmt.Sprintf("p%d", s.pi)
 			}
-			if o := order[j]; o < len(g.ns) {
-				liveSlot[g.ns[o]], index = s.id, g.ns[o]
+			if s.bi >= 0 {
+				id = fmt.Sprintf("b%d", s.bi)
+				priorID[s.bi] = id
 			}
 			if s.pi >= 0 {
-				index = s.pi
+				plannedID[s.pi] = id
 			}
-			pairs = append(pairs, elementPair{index: index, before: s.before, planned: plannedFor(s, live(order[j])), now: live(order[j])})
+			if s.ni >= 0 {
+				liveID[s.ni] = id
+			}
 		}
-	}
-	sn, _ := serving(n, liveSlot)
-	if okSP {
+		serving := func(es []attr.Value, ids map[int]string) (map[string]string, bool) {
+			out := map[string]string{}
+			for i, e := range es {
+				enabled, _ := member(e, "enabled").(types.Bool)
+				p, _ := member(e, "path").(types.String)
+				if enabled.IsUnknown() || p.IsUnknown() {
+					return nil, false
+				}
+				if enabled.ValueBool() {
+					out[routePath(p)] = ids[i]
+				}
+			}
+			return out, true
+		}
+		sb, _ := serving(b, priorID)
+		sn, _ := serving(n, liveID)
+		sp, ok := serving(pl, plannedID)
+		if !ok {
+			return true // the server decides which target serves
+		}
 		for _, loc := range unionKeys(sb, sp, sn) {
 			if sn[loc] != sb[loc] && sn[loc] != sp[loc] {
-				stale = append(stale, "targets (which target serves a path)")
-				break
+				return false
 			}
 		}
+		return true
 	}
+	// Unique endpoints pair directly; shared ones are searched, together,
+	// so that the serving check sees every endpoint's assignment.
+	var fixed []slot
+	type group struct{ bs, ps, ns []int }
+	var shared []group
+	for _, k := range unionKeys(gb, gp, gn) {
+		bs, ps, ns := gb[k], gp[k], gn[k]
+		if len(bs) <= 1 && len(ps) <= 1 && len(ns) <= 1 {
+			s := slot{bi: -1, pi: -1, ni: -1}
+			if len(bs) == 1 {
+				s.bi = bs[0]
+			}
+			if len(ps) == 1 {
+				s.pi = ps[0]
+			}
+			if len(ns) == 1 {
+				s.ni = ns[0]
+			}
+			fixed = append(fixed, s)
+			continue
+		}
+		if max(len(bs), len(ps), len(ns)) > maxSharedEndpoint {
+			stale = append(stale, "targets (targets that share an endpoint)")
+			continue
+		}
+		shared = append(shared, group{bs, ps, ns})
+	}
+	var chosen, fitting []slot
+	found, fitsAll, complete := false, false, true
+	var search func(g int, acc []slot) bool
+	search = func(g int, acc []slot) bool {
+		if g == len(shared) {
+			all := append(slices.Clone(fixed), acc...)
+			if !fitsAll {
+				fitsAll, fitting = true, all
+			}
+			if servingHolds(all) {
+				found, chosen = true, all
+				return true
+			}
+			return false
+		}
+		ok := assignments(shared[g].bs, shared[g].ps, shared[g].ns, func(s []slot) bool {
+			return search(g+1, append(slices.Clone(acc), s...))
+		})
+		complete = complete && ok
+		return found
+	}
+	search(0, nil)
+	switch {
+	case found:
+	case !fitsAll || !complete:
+		stale = append(stale, "targets (targets that share an endpoint)")
+		chosen = fixed
+	default:
+		stale = append(stale, "targets (which target serves a path)")
+		chosen = fitting
+	}
+	var pairs []elementPair
+	for _, s := range chosen {
+		var prior, live attr.Value
+		index := -1
+		if s.bi >= 0 {
+			prior, index = b[s.bi], s.bi
+		}
+		if s.ni >= 0 {
+			live, index = n[s.ni], s.ni
+		}
+		if s.pi >= 0 {
+			index = s.pi
+		}
+		pairs = append(pairs, elementPair{index: index, before: prior, planned: compared(s.bi, s.pi, live), now: live})
+	}
+	slices.SortStableFunc(pairs, func(x, y elementPair) int { return x.index - y.index })
 	slices.Sort(stale)
 	return pairs, slices.Compact(stale)
 }
 
+// changedLeaves counts the leaves a planned target changes on a prior one,
+// both normalized: what the plan means to change, a leaf not known yet
+// changing nothing. Maps count key by key.
+func changedLeaves(prior, planned attr.Value) int {
+	if planned == nil || planned.IsUnknown() {
+		return 0
+	}
+	switch pv := planned.(type) {
+	case types.Object:
+		count := 0
+		for name, v := range pv.Attributes() {
+			count += changedLeaves(member(prior, name), v)
+		}
+		return count
+	case types.Map:
+		pm, _ := prior.(types.Map)
+		count := 0
+		for _, k := range unionKeys(pm.Elements(), pv.Elements()) {
+			count += changedLeaves(pm.Elements()[k], pv.Elements()[k])
+		}
+		return count
+	}
+	if prior == nil || !prior.Equal(planned) {
+		return 1
+	}
+	return 0
+}
+
+// receivesPathAction reports whether the planned target at pi is the one
+// NetBird hands its path's current action to (preserveTargetAccessActions):
+// the first planned target on the path, and only when it leaves its own
+// action out. A planned target before it whose path is not known yet may be
+// that first one, so it is not then.
+func receivesPathAction(planned []attr.Value, pi int) bool {
+	a, _ := member(planned[pi], "access_action").(types.String)
+	p, _ := member(planned[pi], "path").(types.String)
+	if !a.IsUnknown() || p.IsUnknown() {
+		return false
+	}
+	for _, e := range planned[:pi] {
+		pp, _ := member(e, "path").(types.String)
+		if pp.IsUnknown() || targetLocation(pp) == targetLocation(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// keptTarget is the planned target at pi, compared with the prior one: an
+// action the plan leaves out is the prior one unless this target receives
+// its path's action (receivesPathAction).
+func keptTarget(prior attr.Value, planned []attr.Value, pi int) attr.Value {
+	o, ok := planned[pi].(types.Object)
+	if !ok || o.IsNull() || o.IsUnknown() {
+		return planned[pi]
+	}
+	a, _ := member(planned[pi], "access_action").(types.String)
+	if !a.IsUnknown() || receivesPathAction(planned, pi) {
+		return planned[pi]
+	}
+	attrs := o.Attributes()
+	attrs["access_action"] = member(prior, "access_action")
+	if attrs["access_action"] == nil {
+		attrs["access_action"] = types.StringNull()
+	}
+	return types.ObjectValueMust(o.AttributeTypes(context.Background()), attrs)
+}
+
 // removedTarget is what a target the plan removes is compared with: its
 // prior value, with its action not known when the first planned target on
-// its path leaves its own action out, as NetBird then hands the path's
-// action to that one (preserveTargetAccessActions). A planned target before
-// it whose path is not known yet may be that first one, so nothing is
-// exempted then.
+// its path receives the path's action (receivesPathAction).
 func removedTarget(prior attr.Value, planned []attr.Value) attr.Value {
 	o, ok := prior.(types.Object)
 	if !ok || o.IsNull() {
 		return nil
 	}
 	p, _ := member(prior, "path").(types.String)
-	for _, e := range planned {
+	for i, e := range planned {
 		pp, _ := member(e, "path").(types.String)
 		if pp.IsUnknown() {
 			return prior
@@ -2090,7 +2283,7 @@ func removedTarget(prior attr.Value, planned []attr.Value) attr.Value {
 		if targetLocation(pp) != targetLocation(p) {
 			continue
 		}
-		if a, _ := member(e, "access_action").(types.String); a.IsUnknown() {
+		if receivesPathAction(planned, i) {
 			attrs := o.Attributes()
 			attrs["access_action"] = types.StringUnknown()
 			return types.ObjectValueMust(o.AttributeTypes(context.Background()), attrs)
@@ -2106,25 +2299,6 @@ func at(es []attr.Value, i int) attr.Value {
 		return es[i]
 	}
 	return nil
-}
-
-// permute calls try with every order of a, until try returns true.
-func permute(a []int, try func([]int) bool) bool {
-	var rec func(k int) bool
-	rec = func(k int) bool {
-		if k == len(a) {
-			return try(a)
-		}
-		for i := k; i < len(a); i++ {
-			a[k], a[i] = a[i], a[k]
-			if rec(k + 1) {
-				return true
-			}
-			a[k], a[i] = a[i], a[k]
-		}
-		return false
-	}
-	return rec(0)
 }
 
 // unionKeys are the keys of the maps, sorted.
@@ -2188,9 +2362,16 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	// Every other setting, against the same read the request is built from,
 	// mapped as a refresh maps it.
-	liveModel := prior
+	// The routing values the plan was made from by their bytes, which the
+	// state cannot hold (routingBytes).
+	rawPrior, d := withRoutingBytes(ctx, prior, req.Private)
+	resp.Diagnostics.Append(d...)
+	guardReq := req
+	guardReq.State = tfsdk.State{Schema: req.State.Schema, Raw: req.State.Raw.Copy()}
+	resp.Diagnostics.Append(guardReq.State.Set(ctx, &rawPrior)...)
+	liveModel := rawPrior
 	resp.Diagnostics.Append(readServiceOnto(ctx, live, &liveModel)...)
-	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_reverse_proxy_service", "reverse proxy service", req, &liveModel, &resp.Diagnostics, serviceChangedAfterPlan) {
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_reverse_proxy_service", "reverse proxy service", guardReq, &liveModel, &resp.Diagnostics, serviceChangedAfterPlan) {
 		return
 	}
 	if serviceReq.Mode == nil && live.Mode != nil && *live.Mode != "" {
@@ -2328,6 +2509,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		data.Mode = planMode
 	}
 
+	resp.Diagnostics.Append(saveRoutingBytes(ctx, resp.Private, data, false)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -3996,4 +4178,143 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 		}
 	}
 	return slices.DeleteFunc(out, func(s string) bool { return s == "" })
+}
+
+// routingBytesKey is the private state key for the routing values NetBird
+// last returned, by their bytes, when one of them is not in NFC
+// (routingBytes).
+const routingBytesKey = "routing_bytes"
+
+// routingBytes are the domain and each target's path and host (by the
+// state's target order) as NetBird returned them. NetBird and its proxy use
+// them by their bytes (byteExactAttributes), while Terraform keeps every
+// string of a state in NFC: a state cannot show that the server holds one in
+// another form. The resource keeps them in its private state, only while one
+// is not in NFC, so that the changed-after-plan guard compares the server's
+// bytes with those the plan was made from, not with their NFC form.
+type routingBytes struct {
+	Domain string    `json:"domain"`
+	Paths  []*string `json:"paths"`
+	Hosts  []*string `json:"hosts"`
+}
+
+type privateGetter interface {
+	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
+}
+
+type privateSetter interface {
+	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
+}
+
+// routingBytesOf returns the routing values of data, which holds them as
+// NetBird returned them, and whether one of them is not in NFC; it adds a
+// warning for each such value when warn is set.
+func routingBytesOf(ctx context.Context, data ReverseProxyServiceModel, warn bool) (routingBytes, bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := routingBytes{Domain: data.Domain.ValueString()}
+	notNFC := false
+	check := func(p path.Path, s string) {
+		if norm.NFC.String(s) == s {
+			return
+		}
+		notNFC = true
+		if warn {
+			diags.AddAttributeWarning(p, "Value not in Unicode normal form C",
+				"NetBird holds this value in another Unicode form than NFC (normal form C), and it routes by the "+
+					"value's bytes. Terraform keeps every string in NFC, so the state shows it in NFC, and the next "+
+					"update of this service writes it in NFC, which routes other requests. Set it in NFC in NetBird, "+
+					"or let the next update do so.")
+		}
+	}
+	check(path.Root("domain"), out.Domain)
+	var targets []ReverseProxyServiceTargetModel
+	if !data.Targets.IsNull() && !data.Targets.IsUnknown() {
+		diags.Append(data.Targets.ElementsAs(ctx, &targets, false)...)
+	}
+	for i, t := range targets {
+		var p, h *string
+		if !t.Path.IsNull() && !t.Path.IsUnknown() {
+			v := t.Path.ValueString()
+			p = &v
+			check(path.Root("targets").AtListIndex(i).AtName("path"), v)
+		}
+		if !t.Host.IsNull() && !t.Host.IsUnknown() {
+			v := t.Host.ValueString()
+			h = &v
+			check(path.Root("targets").AtListIndex(i).AtName("host"), v)
+		}
+		out.Paths, out.Hosts = append(out.Paths, p), append(out.Hosts, h)
+	}
+	return out, notNFC, diags
+}
+
+// saveRoutingBytes keeps the routing values of data in the private state
+// while one is not in NFC, and removes them otherwise.
+func saveRoutingBytes(ctx context.Context, private privateSetter, data ReverseProxyServiceModel, warn bool) diag.Diagnostics {
+	if isNilPrivate(private) {
+		return nil
+	}
+	values, notNFC, diags := routingBytesOf(ctx, data, warn)
+	var raw []byte
+	if notNFC {
+		var err error
+		if raw, err = json.Marshal(values); err != nil {
+			diags.AddError("Provider error", providerError("cannot keep the routing values in the private state").Error()) // not an API error: a marshalling failure of the provider's own struct
+			return diags
+		}
+	}
+	diags.Append(private.SetKey(ctx, routingBytesKey, raw)...)
+	return diags
+}
+
+// withRoutingBytes is prior with the routing values the private state keeps
+// put back in their bytes, where they read in NFC as the state does: the
+// values the plan was made from.
+func withRoutingBytes(ctx context.Context, prior ReverseProxyServiceModel, private privateGetter) (ReverseProxyServiceModel, diag.Diagnostics) {
+	if isNilPrivate(private) {
+		return prior, nil
+	}
+	raw, diags := private.GetKey(ctx, routingBytesKey)
+	if diags.HasError() || len(raw) == 0 {
+		return prior, diags
+	}
+	var values routingBytes
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return prior, diags // an unreadable key: the state's values
+	}
+	same := func(s types.String, b *string) bool {
+		return b != nil && !s.IsNull() && !s.IsUnknown() && norm.NFC.String(*b) == s.ValueString()
+	}
+	if b := values.Domain; same(prior.Domain, &b) {
+		prior.Domain = types.StringValue(b)
+	}
+	var targets []ReverseProxyServiceTargetModel
+	if prior.Targets.IsNull() || prior.Targets.IsUnknown() {
+		return prior, diags
+	}
+	diags.Append(prior.Targets.ElementsAs(ctx, &targets, false)...)
+	if diags.HasError() {
+		return prior, diags
+	}
+	for i := range targets {
+		if i < len(values.Paths) && same(targets[i].Path, values.Paths[i]) {
+			targets[i].Path = types.StringValue(*values.Paths[i])
+		}
+		if i < len(values.Hosts) && same(targets[i].Host, values.Hosts[i]) {
+			targets[i].Host = types.StringValue(*values.Hosts[i])
+		}
+	}
+	list, d := types.ListValueFrom(ctx, prior.Targets.ElementType(ctx), targets)
+	diags.Append(d...)
+	if !diags.HasError() {
+		prior.Targets = list
+	}
+	return prior, diags
+}
+
+// isNilPrivate reports whether a request or response carries no private
+// state, as when a test calls the resource directly.
+func isNilPrivate(private any) bool {
+	v := reflect.ValueOf(private)
+	return !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil()
 }

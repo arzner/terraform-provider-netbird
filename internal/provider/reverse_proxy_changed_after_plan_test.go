@@ -11,9 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/client/rest"
 )
@@ -342,6 +344,67 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"}, liveTarget{id: "peer1", path: "/dup", timeout: "3m0s"},
 				liveTarget{id: "peer1", path: "/dup", timeout: "1m0s"}),
 		},
+		// Round 5. Prior and planned members of a group are not paired by
+		// position: the plan keeps the enabled 2m target and drops the
+		// disabled 1m one, whose timeout then changed on the server.
+		"a group, the dropped member changed": {
+			stored: []hostTarget{disabled(withTimeout(at("peer1", "/dup"), "1m")), withTimeout(at("peer1", "/dup"), "2m")},
+			plan:   planOf(withTimeout(at("peer1", "/dup"), "2m")),
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "2m0s", disabled: true},
+				liveTarget{id: "peer1", path: "/dup", timeout: "2m0s"}),
+			refused: "Reverse proxy service changed after the plan",
+		},
+		// The same plan raises the survivor to 3m; the server removed only
+		// the dropped member, and the survivor still has its 2m.
+		"a group, the dropped member already gone": {
+			stored: []hostTarget{disabled(withTimeout(at("peer1", "/dup"), "1m")), withTimeout(at("peer1", "/dup"), "2m")},
+			plan:   planOf(withTimeout(at("peer1", "/dup"), "3m")),
+			live:   liveTargetsJSON(liveTarget{id: "peer1", path: "/dup", timeout: "2m0s"}),
+		},
+		// Rule F for a kept target: A keeps /p with its action left out,
+		// and B, inserted first on /p with its own, takes the path's
+		// action, so A's own action must still be its prior one.
+		"a kept target's action, a target inserted first on its path sets its own": {
+			stored: []hostTarget{at("peer1", "/p")},
+			plan: []hostTarget{
+				{id: "peer2", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit", disabled: true},
+				{id: "peer1", targetType: "peer", path: hostOf("/p"), unknownHost: true, unknownAction: true},
+			},
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/p", action: "block"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[1].access_action",
+		},
+		// A first on /p with its action left out takes the path's action,
+		// whatever it is now.
+		"a kept target's action, it stays first on its path": {
+			stored: []hostTarget{at("peer1", "/p")},
+			plan: []hostTarget{
+				{id: "peer1", targetType: "peer", path: hostOf("/p"), unknownHost: true, unknownAction: true},
+				{id: "peer2", targetType: "peer", path: hostOf("/p"), unknownHost: true, action: "inherit", disabled: true},
+			},
+			live: liveTargetsJSON(liveTarget{id: "peer1", path: "/p", action: "block"}),
+		},
+		// The proxy matches paths by their bytes (target_resolver.go,
+		// strings.HasPrefix): one in another Unicode form routes other
+		// requests.
+		"a path in another Unicode form": {
+			stored:  []hostTarget{at("peer1", "/caf\u00e9")},
+			live:    liveTargetsJSON(liveTarget{id: "peer1", path: "/cafe\u0301"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[0].path",
+		},
+		// The plan made after that change shows the path set back; the
+		// server still holds the path the plan was made from.
+		"a path in another Unicode form, planned back": {
+			stored: []hostTarget{at("peer1", "/cafe\u0301")},
+			plan:   planOf(at("peer1", "/caf\u00e9")),
+			live:   liveTargetsJSON(liveTarget{id: "peer1", path: "/cafe\u0301"}),
+		},
+		// The host a subnet target is dialled at, by its bytes too.
+		"a subnet host in another Unicode form": {
+			stored:  []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("caf\u00e9.lan"), path: hostOf("/a"), action: "inherit"}},
+			plan:    []hostTarget{{id: "res1", targetType: "subnet", host: hostOf("caf\u00e9.lan"), path: hostOf("/a"), action: "inherit"}},
+			live:    liveTargetsJSON(liveTarget{id: "res1", targetType: "subnet", host: "cafe\u0301.lan", path: "/a"}),
+			refused: "Reverse proxy service changed after the plan", stalePath: "targets[0].host",
+		},
 		// Each header on its own.
 		"custom headers by key": {
 			stored: []hostTarget{withHeaders(at("peer1", "/a"), map[string]string{"X-A": "a1", "X-B": "b1"})},
@@ -479,5 +542,68 @@ func Test_reverseProxyService_guardComparesTargetsAsNetBirdDoes(t *testing.T) {
 				t.Errorf("expected %s named, found %s", tc.stalePath, resp.Diagnostics.Errors()[0].Detail())
 			}
 		})
+	}
+}
+
+// fakePrivate is a private state for the routing-bytes helpers.
+type fakePrivate map[string][]byte
+
+func (f fakePrivate) GetKey(_ context.Context, key string) ([]byte, diag.Diagnostics) {
+	return f[key], nil
+}
+
+func (f fakePrivate) SetKey(_ context.Context, key string, value []byte) diag.Diagnostics {
+	if len(value) == 0 {
+		delete(f, key)
+	} else {
+		f[key] = value
+	}
+	return nil
+}
+
+// Test_reverseProxyService_routingBytes: Terraform keeps state strings in
+// NFC, so the routing values NetBird returned in another form are kept in
+// the private state and put back, by their bytes, as what the plan was made
+// from; a value since changed in the state is left as it is, and a service
+// whose values are all in NFC keeps nothing.
+func Test_reverseProxyService_routingBytes(t *testing.T) {
+	ctx := context.Background()
+	model := func(domain, targetPath string) ReverseProxyServiceModel {
+		tg := ReverseProxyServiceTargetModel{
+			TargetId: types.StringValue("peer1"), TargetType: types.StringValue("peer"), Path: types.StringValue(targetPath),
+			Host: types.StringNull(), Port: types.Int64Value(8080), Protocol: types.StringValue("http"),
+			Enabled: types.BoolValue(true), AccessAction: types.StringValue("inherit"),
+			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
+		}
+		list, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), []ReverseProxyServiceTargetModel{tg})
+		if d.HasError() {
+			t.Fatal(d)
+		}
+		return ReverseProxyServiceModel{Domain: types.StringValue(domain), Targets: list}
+	}
+	pathOf := func(m ReverseProxyServiceModel) string {
+		var targets []ReverseProxyServiceTargetModel
+		m.Targets.ElementsAs(ctx, &targets, false)
+		return targets[0].Path.ValueString()
+	}
+	private := fakePrivate{}
+	if d := saveRoutingBytes(ctx, private, model("svc.example", "/caf\u00e9"), false); d.HasError() || len(private) != 0 {
+		t.Fatalf("expected nothing kept for values in NFC, found %v and %v", private, d)
+	}
+	d := saveRoutingBytes(ctx, private, model("svc.example", "/cafe\u0301"), true)
+	if d.WarningsCount() != 1 || len(private) != 1 {
+		t.Fatalf("expected the path kept with one warning, found %v and %v", private, d)
+	}
+	// The state Terraform hands back holds the path in NFC.
+	got, d := withRoutingBytes(ctx, model("svc.example", "/caf\u00e9"), private)
+	if d.HasError() || pathOf(got) != "/cafe\u0301" {
+		t.Errorf("expected the path put back by its bytes, found %q and %v", pathOf(got), d)
+	}
+	got, _ = withRoutingBytes(ctx, model("svc.example", "/other"), private)
+	if pathOf(got) != "/other" {
+		t.Errorf("expected a path changed since to stay, found %q", pathOf(got))
+	}
+	if d := saveRoutingBytes(ctx, private, model("svc.example", "/caf\u00e9"), false); d.HasError() || len(private) != 0 {
+		t.Errorf("expected the key removed once every value is in NFC, found %v", private)
 	}
 }

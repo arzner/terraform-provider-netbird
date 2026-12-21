@@ -4136,6 +4136,86 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_PathChangedAfterPlanByBytes: the proxy matches
+// request paths by their bytes, so a target path changed on the server to
+// another Unicode form (/café composed → decomposed) between plan and apply
+// routes other requests, and a rename must not overwrite it (#204, round 5).
+// The next plan, after a refresh, shows the path change and applies it, and
+// the plan after that is empty: the plan holds the path as NetBird does.
+func Test_ReverseProxyService_PathChangedAfterPlanByBytes(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	const composed, decomposed = "/caf\u00e9", "/cafe\u0301"
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[2]q
+  domain = "%[1]s.%[3]s"
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = "peer"
+    path        = %[5]q
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {}
+}`, rName, name, cluster.Address, peerID, composed)
+	}
+	onServer := func(name, targetPath string) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if svc.Name != name || len(svc.Targets) != 1 || svc.Targets[0].Path == nil || *svc.Targets[0].Path != targetPath {
+			return fmt.Errorf("expected name %s and path %q on the server, found %s and %+v", name, targetPath, svc.Name, svc.Targets)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{Config: config(rName), Check: testRecordID(rNameFull, &createdID)},
+			{
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					serviceChangedOutside{id: &createdID, change: func(req *api.ServiceRequest) {
+						p := decomposed
+						(*req.Targets)[0].Path = &p
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Reverse proxy service changed after the plan.*targets\[0\]\.path`),
+			},
+			{
+				// Nothing was written; the refreshed plan shows the path
+				// going back to the configured spelling, with the rename.
+				PreConfig: func() {
+					if err := onServer(rName, decomposed); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("targets").AtSliceIndex(0).AtMapKey("path"), knownvalue.StringExact(composed)),
+				}},
+				Check: func(*terraform.State) error { return onServer(rName+"-renamed", composed) },
+			},
+			{
+				Config:           config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace

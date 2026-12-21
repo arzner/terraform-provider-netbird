@@ -346,7 +346,7 @@ func canonical(ctx context.Context, typeName string, p path.Path, v attr.Value, 
 	declared := idDeclarationAt(typeName, p)
 	switch tv := v.(type) {
 	case types.String:
-		if declared == idValues {
+		if declared == idValues || byteExactAttributes[schemaKey(typeName, p)] {
 			return tv, ambiguous
 		}
 		return types.StringValue(norm.NFC.String(tv.ValueString())), ambiguous
@@ -657,11 +657,33 @@ type elementPair struct {
 // resource type typeName: by its attribute names, without list indices or
 // map keys.
 func idDeclarationAt(typeName string, p path.Path) idDeclaration {
+	return idAttributes[schemaKey(typeName, p)]
+}
+
+// schemaKey names the attribute at p for the resource type typeName as
+// idAttributes and byteExactAttributes do: by its attribute names, without
+// list indices or map keys.
+func schemaKey(typeName string, p path.Path) string {
 	parts := []string{typeName}
 	for _, step := range p.Steps() {
 		if name, ok := step.(path.PathStepAttributeName); ok {
 			parts = append(parts, string(name))
 		}
 	}
-	return idAttributes[strings.Join(parts, ".")]
+	return strings.Join(parts, ".")
+}
+
+// byteExactAttributes are strings besides IDs that NetBird uses by their
+// bytes, so one in another Unicode form behaves differently, and the guard
+// compares them as it does IDs; other text compares in NFC. The plan holds
+// them as Read maps them, byte for byte, so a refresh shows such a change.
+//   - A reverse proxy service's domain: the proxy finds the service by the
+//     request's host in a map (servicemapping.go, v0.85.2).
+//   - A target's path: the proxy matches request paths by prefix, byte by
+//     byte (target_resolver.go findTargetInMapping, v0.85.2).
+//   - A target's host: the address the proxy dials.
+var byteExactAttributes = map[string]bool{
+	"netbird_reverse_proxy_service.domain":       true,
+	"netbird_reverse_proxy_service.targets.path": true,
+	"netbird_reverse_proxy_service.targets.host": true,
 }

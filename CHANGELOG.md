@@ -296,15 +296,21 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   when a setting changed on the server after the plan, checked against the read the update is
   built from. Every value of a target is compared on its own, each option and each custom
   header too. Targets are matched by their endpoint (target, type, protocol, port and path);
-  targets that share one are matched member by member in an order where every value fits and
-  the target serving the path stays; a target the plan removes must still hold its values while
-  it is there, and one already gone is the plan's own result (its access action passes to the
-  first planned target on its path when that one leaves its own out, as NetBird does); and for
-  each path the target that serves it (the
+  targets that share one are matched by one search: prior and planned members pair with the
+  fewest values changed, and every live member must hold its prior or planned values with the
+  target serving the path unchanged. A target the plan removes must still hold its values while
+  it is there, and one already gone is the plan's own result. An access action the plan leaves
+  out may change only on the target NetBird hands the path's action to (the first planned
+  target on the path, when it leaves its own out); on any other target, kept or removed, it must
+  be the prior one. And for each path the target that serves it (the
   last enabled one) must be the prior or the planned one, so a reversed order on one path counts
   and one across paths does not. More than six targets on one endpoint stop the update, as no
   match is proven. Durations compare by length (`2m` and `2m0s`), an option left out as NetBird's
-  default, and the `mode` an older version stored as `""` as HTTP. The host of a `peer`, `host` or
+  default, and the `mode` an older version stored as `""` as HTTP. The `domain` and each target's
+  `path` and `host` compare by their bytes, as NetBird routes by them: Terraform keeps state
+  strings in Unicode normal form C, so the provider keeps the bytes NetBird returned in its
+  private state while one is in another form, and a refresh warns about it ("Value not in
+  Unicode normal form C"); the next update writes the configured form. The host of a `peer`, `host` or
   `domain` target, which NetBird looks up, `meta` and the auth secrets NetBird does not return
   are left out (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
