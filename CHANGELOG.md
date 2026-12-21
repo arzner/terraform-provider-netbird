@@ -231,11 +231,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 - `netbird_reverse_proxy_service`: an update sends a stored header auth `value` only when it is new
   or changed in the configuration; otherwise NetBird keeps the value it has, so an update no
-  longer reverts a value rotated outside Terraform. Only a header auth the state has enabled is
-  kept this way: one that is new or enabled again sends its own value (a `value_wo` needs a set,
-  changed `value_wo_version`), since the server may hold another value set after the plan. A
+  longer reverts a value rotated outside Terraform. Only a header auth, password or PIN method the
+  state has enabled is kept this way: one that is new or enabled again sends its own secret (a
+  write-only one needs a set, changed `*_wo_version`, any set one where the state has none; else
+  the apply stops before writing), since the server may hold another one set after the plan. A
   disabled header auth, password or PIN method carries no secret, which NetBird would store in
-  plaintext. Before writing, the apply refuses an update when header
+  plaintext. A refresh no longer carries the state's secret or version over to a method or header
+  auth that the state has disabled and that was enabled outside Terraform, so the next plan
+  sends the configured one. A header auth not known until apply no longer fails validation with a
+  value conversion error. Before writing, the apply refuses an update when header
   auth names repeat on the server, or when a header auth was added, removed, renamed or switched
   on the server after the plan, also while the update changes another one. `header_auths = []`
   stays `[]` once NetBird holds none, instead of failing the apply with an inconsistent result

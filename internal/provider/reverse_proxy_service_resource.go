@@ -294,8 +294,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"the planned list is the configuration's or the state's unchanged; ignored as a whole, the list keeps what NetBird has and takes " +
 			"nothing from the configuration. An update stops when a header auth it does not change was added, removed, renamed (also in letter " +
 			"case only), enabled or disabled on the server after the plan, also while it changes another one, and when header auth names repeat " +
-			"on the server. Only a header auth the state has enabled is kept: its stored `value` is sent only when changed in the " +
-			"configuration, and otherwise the update keeps the value NetBird has, also one rotated outside Terraform. A disabled header auth, " +
+			"on the server. Only a password or PIN method or a header auth the state has enabled is kept with its secret on the server (for a header " +
+			"auth, its stored `value` is sent only when changed in the " +
+			"configuration, and otherwise the update keeps the value NetBird has, also one rotated outside Terraform). A disabled header auth, " +
 			"password or PIN method carries no secret (NetBird would store it in plaintext). The update also stops when a stored secret would " +
 			"stay in the state (with the list ignored as a whole, the configuration's header auth of the same name sets `value_wo`). A password " +
 			"or PIN method or a header auth that is new or was disabled is enabled only with its own secret, since NetBird holds none or one " +
@@ -304,7 +305,9 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated names, those header " +
 			"auths get no value or version from the state, and the next apply has to set them. The checks that depend on the state run before an " +
 			"update is sent rather than at plan, since a `-replace` first plans an update that it never applies. " +
-			"An import sets no secret and no version.",
+			"A refresh does not carry the state's secret or version over to a method or header auth that the state has disabled (or does not " +
+			"have) and that was enabled outside Terraform: NetBird holds a secret Terraform did not send, so they read as unset, and the next " +
+			"plan sends the configured one. An import sets no secret and no version.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -1042,6 +1045,12 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			if pw, ok := priorPwAttrs["password"]; ok {
 				curPwAttrs["password"] = pw
 				curPwAttrs["password_wo_version"] = priorPwAttrs["password_wo_version"]
+				if enabledOutside(priorPwAttrs, curPwAttrs) {
+					// Disabled in the state, enabled on the server: the
+					// state's password is not the one NetBird holds.
+					curPwAttrs["password"] = types.StringNull()
+					curPwAttrs["password_wo_version"] = types.Int64Null()
+				}
 				obj, d := types.ObjectValue(ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, curPwAttrs)
 				ret.Append(d...)
 				currentAttrs["password_auth"] = obj
@@ -1058,6 +1067,12 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			if pin, ok := priorPinAttrs["pin"]; ok {
 				curPinAttrs["pin"] = pin
 				curPinAttrs["pin_wo_version"] = priorPinAttrs["pin_wo_version"]
+				if enabledOutside(priorPinAttrs, curPinAttrs) {
+					// Disabled in the state, enabled on the server: the
+					// state's pin is not the one NetBird holds.
+					curPinAttrs["pin"] = types.StringNull()
+					curPinAttrs["pin_wo_version"] = types.Int64Null()
+				}
 				obj, d := types.ObjectValue(ReverseProxyPinAuthModel{}.TFType().AttrTypes, curPinAttrs)
 				ret.Append(d...)
 				currentAttrs["pin_auth"] = obj
@@ -1109,6 +1124,13 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 				if !ok || ambiguous[name] {
 					continue
 				}
+				if !p.Enabled.Equal(types.BoolValue(true)) && curModels[i].Enabled.Equal(types.BoolValue(true)) {
+					// Disabled in the state, enabled on the server: the
+					// state's value or version is not what NetBird holds.
+					curModels[i].Value = types.StringNull()
+					curModels[i].ValueWoVersion = types.Int64Null()
+					continue
+				}
 				curModels[i].Value = p.Value
 				curModels[i].ValueWoVersion = p.ValueWoVersion
 			}
@@ -1121,6 +1143,15 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 	result, d := types.ObjectValue(ReverseProxyServiceAuthModel{}.TFType().AttrTypes, currentAttrs)
 	ret.Append(d...)
 	return result, ret
+}
+
+// enabledOutside reports whether a method disabled in the state (prior) is
+// enabled as read (current): enabled outside Terraform, with a secret the
+// state does not hold.
+func enabledOutside(prior, current map[string]attr.Value) bool {
+	was, _ := prior["enabled"].(types.Bool)
+	now, _ := current["enabled"].(types.Bool)
+	return !was.Equal(types.BoolValue(true)) && now.Equal(types.BoolValue(true))
 }
 
 // preserveTargetPlanValues is the read of targets against the stored ones.

@@ -4,7 +4,6 @@ package provider
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -2013,18 +2012,9 @@ resource "netbird_reverse_proxy_service" %q {
 // password (block pin_auth or password_auth) from a copy of the management
 // store; the API does not return it.
 func testStoredServiceSecret(t *testing.T, env *e2eStack, id, block string) (string, error) {
-	path, err := env.srv.SnapshotStoreDB(t.TempDir())
+	raw, err := testStoredServiceAuthJSON(t, env, id)
 	if err != nil {
 		return "", err
-	}
-	db, err := sql.Open("sqlite3", path)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = db.Close() }()
-	var raw string
-	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
-		return "", fmt.Errorf("read the stored auth of %s: %w", id, err)
 	}
 	// Decode only the requested method: header_auths is stored as an array.
 	var auth map[string]json.RawMessage

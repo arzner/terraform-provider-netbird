@@ -727,6 +727,39 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Old"}, {Enabled: true, Header: "x-key"}}}},
 			wantError: "Header auth names repeat",
 		},
+		"password enabled again, same version, enabled on the server": {
+			// Enabled on the server after the plan, maybe with another
+			// password: only a method the state has enabled is kept.
+			config:    auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned:   auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:     auth{password: &woSecret{enabled: false, version: v(1)}},
+			wantError: "New secret required",
+		},
+		"new password without a version, on the server": {
+			config:    auth{password: &woSecret{enabled: true, wo: s("new-password")}},
+			planned:   auth{password: &woSecret{enabled: true}},
+			prior:     auth{},
+			wantError: "New secret required",
+		},
+		"new password without a version": {
+			config:    auth{password: &woSecret{enabled: true, wo: s("new-password")}},
+			planned:   auth{password: &woSecret{enabled: true}},
+			prior:     auth{},
+			live:      &api.Service{Auth: api.ServiceAuthConfig{}},
+			wantError: "New secret required",
+		},
+		"new password with a version, on the server": {
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned: auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:   auth{},
+			want:    sentSecrets{password: "new-password"},
+		},
+		"password enabled again with a stored one, on the server": {
+			config:  auth{password: &woSecret{enabled: true, stored: s("new-password")}},
+			planned: auth{password: &woSecret{enabled: true, stored: s("new-password")}},
+			prior:   auth{password: &woSecret{enabled: false, stored: s("new-password")}},
+			want:    sentSecrets{password: "new-password"},
+		},
 		"ignored list, configuration without write-only values": {
 			// Nothing is taken from the configuration's list: the plan's
 			// stored values and versions are sent as they are.
@@ -1009,5 +1042,52 @@ func Test_headerAuthsChangedSincePlan(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Test_preserveAuthSecrets_enabledOutside: a refresh does not carry the
+// state's secret or version of a method or header auth that was disabled
+// (or absent) in the state over to one enabled on the server: NetBird holds
+// a secret Terraform never sent. They are read as null, so the next plan
+// sends the configured one. One that stays enabled keeps them.
+func Test_preserveAuthSecrets_enabledOutside(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	prior := woAuth(t,
+		&woSecret{enabled: false, stored: s("pw"), version: v(1)},
+		&woSecret{enabled: false, version: v(1)},
+		[]woHeader{
+			{enabled: false, header: "X-Wo", version: v(1)},
+			{enabled: false, header: "X-Stored", value: s("stored")},
+			{enabled: true, header: "X-Kept", value: s("kept"), version: v(1)},
+		})
+	read := woAuth(t,
+		&woSecret{enabled: true, stored: types.StringNull()},
+		&woSecret{enabled: true, stored: types.StringNull()},
+		[]woHeader{
+			{enabled: true, header: "X-Wo", value: s("")},
+			{enabled: true, header: "X-Stored", value: s("")},
+			{enabled: true, header: "X-Kept", value: s("")},
+		})
+	got, d := preserveAuthSecrets(prior, read)
+	if d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	want := woAuth(t,
+		&woSecret{enabled: true},
+		&woSecret{enabled: true},
+		[]woHeader{
+			{enabled: true, header: "X-Wo"},
+			{enabled: true, header: "X-Stored"},
+			{enabled: true, header: "X-Kept", value: s("kept"), version: v(1)},
+		})
+	if !got.Equal(want) {
+		t.Errorf("expected\n%v\nfound\n%v", want, got)
+	}
+	// Disabled on both sides, the state's are kept.
+	off := woAuth(t, &woSecret{enabled: false, stored: s("pw"), version: v(1)}, nil, []woHeader{{enabled: false, header: "X-Stored", value: s("stored")}})
+	readOff := woAuth(t, &woSecret{enabled: false}, nil, []woHeader{{enabled: false, header: "X-Stored", value: s("")}})
+	if got, _ := preserveAuthSecrets(off, readOff); !got.Equal(off) {
+		t.Errorf("expected the disabled ones kept, found\n%v", got)
 	}
 }

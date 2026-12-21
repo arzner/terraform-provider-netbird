@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -118,23 +119,54 @@ resource "netbird_reverse_proxy_service" %q {
 // copy of the management store; the API returns none of its secrets.
 func testStoredServiceAuth(t *testing.T, env *e2eStack, id string) (storedAuth, error) {
 	var auth storedAuth
-	path, err := env.srv.SnapshotStoreDB(t.TempDir())
+	raw, err := testStoredServiceAuthJSON(t, env, id)
 	if err != nil {
 		return auth, err
-	}
-	db, err := sql.Open("sqlite3", path)
-	if err != nil {
-		return auth, err
-	}
-	defer func() { _ = db.Close() }()
-	var raw string
-	if err := db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw); err != nil {
-		return auth, fmt.Errorf("read the stored auth of %s: %w", id, err)
 	}
 	if err := json.Unmarshal([]byte(raw), &auth); err != nil {
 		return auth, fmt.Errorf("decode the stored auth of %s: %w", id, err)
 	}
 	return auth, nil
+}
+
+// testStoredServiceAuthJSON reads a reverse proxy service's stored auth
+// column from a copy of the management store. Without cgo the go-sqlite3
+// driver is a stub, so it reads the copy with the sqlite3 command line tool
+// (read-only) when that is installed: the store checks then run locally too.
+func testStoredServiceAuthJSON(t *testing.T, env *e2eStack, id string) (string, error) {
+	path, err := env.srv.SnapshotStoreDB(t.TempDir())
+	if err != nil {
+		return "", err
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	var raw string
+	err = db.QueryRowContext(context.Background(), `SELECT auth FROM services WHERE id = ?`, id).Scan(&raw)
+	if err == nil {
+		return raw, nil
+	}
+	if !strings.Contains(err.Error(), "CGO_ENABLED=0") {
+		return "", fmt.Errorf("read the stored auth of %s: %w", id, err)
+	}
+	cli, lookErr := exec.LookPath("sqlite3")
+	if lookErr != nil {
+		return "", fmt.Errorf("read the stored auth of %s: %w (and no sqlite3 command to fall back to)", id, err)
+	}
+	// NetBird IDs are alphanumeric; anything else is not put in SQL.
+	if id == "" || strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != "" {
+		return "", fmt.Errorf("unexpected service ID %q", id)
+	}
+	out, cliErr := exec.CommandContext(context.Background(), cli, "-readonly", path, "SELECT auth FROM services WHERE id = '"+id+"'").Output()
+	if cliErr != nil {
+		return "", fmt.Errorf("read the stored auth of %s with sqlite3: %w", id, cliErr)
+	}
+	if raw = strings.TrimSpace(string(out)); raw == "" {
+		return "", fmt.Errorf("read the stored auth of %s: no such service", id)
+	}
+	return raw, nil
 }
 
 type storedAuth struct {
@@ -1222,6 +1254,217 @@ resource "netbird_reverse_proxy_service" %q {
 				Config:          service(rName, fmt.Sprintf(`{ enabled = false, password = %q }`, password)),
 				ConfigVariables: vars,
 				Check:           notPlain(),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_MethodsEnabledAfterPlan: a password or pin
+// method that is new or enabled again carries its own write-only secret,
+// since the server may hold one set after the plan (here, enabled through
+// the API between plan and apply with other secrets). Enabled again with
+// the state's version, or added without a version, the apply is refused
+// before the write; with a new or a set version the configured secrets are
+// the ones NetBird holds.
+func Test_ReverseProxyService_MethodsEnabledAfterPlan(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	peerID := testPeerID(t, "peer1")
+	for _, tc := range []struct {
+		name string
+		// before is the methods before the enable: "disabled" (version 1)
+		// or "" (none).
+		before string
+		// version is the enable's version ("" for none), refused whether
+		// it is refused; then fixed is the version that sends.
+		version string
+		refused bool
+		fixed   string
+	}{
+		{name: "enabled again, same version", before: "disabled", version: "1", refused: true, fixed: "2"},
+		{name: "added without a version", version: "", refused: true, fixed: "1"},
+		{name: "added with a version", version: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+			address := "netbird_reverse_proxy_service." + rName
+			desired, other := newRPSecrets("desired"), newRPSecrets("outside")
+			other.pin = "584219"
+			if desired.pin == other.pin {
+				desired.pin = "413572"
+			}
+			service := func(on bool, version string) string {
+				auth := ""
+				if on || tc.before == "disabled" {
+					v := func(attr string) string {
+						if version == "" {
+							return ""
+						}
+						return ", " + attr + " = " + version
+					}
+					auth = fmt.Sprintf("password_auth = { enabled = %t, password_wo = var.password%s }\n    pin_auth = { enabled = %t, pin_wo = var.pin%s }",
+						on, v("password_wo_version"), on, v("pin_wo_version"))
+				}
+				return fmt.Sprintf(`
+variable "password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "pin" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    %s
+  }
+}
+`, rName, rName, rName+"."+cluster.Address, peerID, auth)
+			}
+			vars := config.Variables{"password": config.StringVariable(desired.password), "pin": config.StringVariable(desired.pin)}
+			var id string
+			hashes := map[string]string{}
+			outside := serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+				req.Auth.PasswordAuth = &api.PasswordAuthConfig{Enabled: true, Password: other.password}
+				req.Auth.PinAuth = &api.PINAuthConfig{Enabled: true, Pin: other.pin}
+			}}
+			enable := resource.TestStep{
+				Config:          service(true, tc.version),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(desired.password, desired.pin), outside,
+				}},
+			}
+			configured := testStoredSecrets(t, env, &id, map[string]string{"password": desired.password, "pin": desired.pin}, nil, hashes)
+			steps := []resource.TestStep{{Config: service(false, "1"), ConfigVariables: vars, Check: testRecordID(address, &id)}}
+			if tc.refused {
+				enable.ExpectError = regexp.MustCompile(`New secret required`)
+				steps = append(steps, enable, resource.TestStep{
+					Config:          service(true, tc.fixed),
+					ConfigVariables: vars,
+					Check:           resource.ComposeAggregateTestCheckFunc(configured, testStateLacks(desired.password, desired.pin)),
+				})
+			} else {
+				enable.Check = resource.ComposeAggregateTestCheckFunc(configured, testStateLacks(desired.password, desired.pin))
+				steps = append(steps, enable)
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+				Steps:                    steps,
+			})
+		})
+	}
+}
+
+// Test_ReverseProxyService_EnabledOutsideBeforePlan: the methods and header
+// auths of a service are disabled (NetBird holds no secret for them), then
+// enabled through the API with other secrets before the next plan. The
+// refresh does not carry the state's versions or stored value over to them,
+// so enabling them in the configuration with the same versions and value
+// sends the configured secrets, and the next plan is empty.
+func Test_ReverseProxyService_EnabledOutsideBeforePlan(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	desired, other := newRPSecrets("desired"), newRPSecrets("outside")
+	other.pin = "584219"
+	if desired.pin == other.pin {
+		desired.pin = "413572"
+	}
+	service := func(on bool) string {
+		return fmt.Sprintf(`
+variable "password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "pin" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+variable "key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+resource "netbird_reverse_proxy_service" %[1]q {
+  name    = "%[1]s-%[4]t"
+  domain  = %[2]q
+  enabled = true
+
+  targets = [{
+    target_id   = %[3]q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = { enabled = %[4]t, password_wo = var.password, password_wo_version = 1 }
+    pin_auth      = { enabled = %[4]t, pin_wo = var.pin, pin_wo_version = 1 }
+    header_auths = [
+      { enabled = %[4]t, header = "X-Wo", value_wo = var.key, value_wo_version = 1 },
+      { enabled = %[4]t, header = "X-Stored", value = %[5]q },
+    ]
+  }
+}
+`, rName, rName+"."+cluster.Address, testPeerID(t, "peer1"), on, desired.other)
+	}
+	vars := config.Variables{
+		"password": config.StringVariable(desired.password), "pin": config.StringVariable(desired.pin), "key": config.StringVariable(desired.key),
+	}
+	var id string
+	hashes := map[string]string{}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config:          service(false),
+				ConfigVariables: vars,
+				Check:           testRecordID(address, &id),
+			},
+			{
+				PreConfig: func() {
+					if err := changeServiceOutside(context.Background(), id, func(req *api.ServiceRequest) {
+						req.Auth.PasswordAuth = &api.PasswordAuthConfig{Enabled: true, Password: other.password}
+						req.Auth.PinAuth = &api.PINAuthConfig{Enabled: true, Pin: other.pin}
+						req.Auth.HeaderAuths = &[]api.HeaderAuthConfig{
+							{Enabled: true, Header: "X-Wo", Value: other.key}, {Enabled: true, Header: "X-Stored", Value: other.other},
+						}
+					}); err != nil {
+						t.Fatalf("enable the methods on the server: %v", err)
+					}
+				},
+				Config:          service(true),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(desired.password, desired.pin, desired.key),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": desired.password, "pin": desired.pin, "X-Wo": desired.key, "X-Stored": desired.other,
+					}, nil, hashes),
+					testStateLacks(desired.password, desired.pin, desired.key, other.password, other.pin, other.key, other.other),
+				),
 			},
 		},
 	})

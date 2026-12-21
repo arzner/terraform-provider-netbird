@@ -770,3 +770,116 @@ func Test_reverseProxyService_disabledMethodsSendNothing(t *testing.T) {
 		state = updated.State.Raw
 	}
 }
+
+// Test_reverseProxyService_unknownHeaderAuthValidates: a header auth not
+// known at validation (a whole element from a value known only at apply)
+// is skipped by the repeated-name check, not converted, and two of them do
+// not repeat a name.
+func Test_reverseProxyService_unknownHeaderAuthValidates(t *testing.T) {
+	p := newHostPlanner(t)
+	list, _ := p.authType.AttributeTypes["header_auths"].(tftypes.List)
+	unknown := tftypes.NewValue(list, []tftypes.Value{
+		tftypes.NewValue(list.ElementType, tftypes.UnknownValue), tftypes.NewValue(list.ElementType, tftypes.UnknownValue),
+	})
+	config := p.withAuth(p.public(p.service("http", false, hostTarget{id: "peer1", targetType: "peer"})), "header_auths", unknown)
+	for _, d := range p.validate(config) {
+		if strings.Contains(d.Summary, "Value Conversion Error") || strings.Contains(d.Summary, "Header auth names repeat") {
+			t.Errorf("unexpected %s: %s", d.Summary, d.Detail)
+		}
+	}
+}
+
+// Test_reverseProxyService_methodsEnabledAcrossUpdates: a password or pin
+// method that is new or enabled again carries its own write-only secret,
+// since the server may hold one set after the plan. Enabled again with the
+// state's version, or added without one, the update is refused before the
+// write; with a new version it sends the secret, and a rename then keeps it.
+func Test_reverseProxyService_methodsEnabledAcrossUpdates(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	mode := api.ServiceMode("http")
+	fake := &fakeServices{t: t, live: api.Service{
+		Id: "s1", Name: "svc", Domain: "svc.example", Enabled: true, Mode: &mode,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: "peer", Port: 8080, Protocol: "http", Enabled: true}},
+		Auth:    api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{}},
+	}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	hc, err := newAPIClient(5*time.Second, 0, connection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(hc))}
+	peer := hostTarget{id: "peer1", targetType: "peer"}
+	// service has the password (enabled, version) and, with pin, the pin.
+	service := func(name string, enabled bool, version any, wo bool, pin bool, pinVersion any) tftypes.Value {
+		v := p.set(p.public(p.service("http", true, peer)), "name", tftypes.NewValue(tftypes.String, name))
+		var pwWo, pinWo any
+		if wo {
+			pwWo, pinWo = "pw-"+name, "123456"
+		}
+		v = p.withAuth(v, "password_auth", p.planPassword(enabled, nil, pwWo, version))
+		if !pin {
+			return v
+		}
+		return p.withAuth(v, "pin_auth", p.planPin(true, pinWo, pinVersion))
+	}
+	state := service("svc", false, 1, false, false, nil)
+	for _, step := range []struct {
+		name           string
+		service        string
+		version        any
+		pin            bool
+		pinVersion     any
+		live           func(*api.Service)
+		refused        string
+		password, pin2 string
+	}{
+		{
+			// Enabled on the server after the plan, maybe with another
+			// password.
+			name: "password enabled again, same version", service: "svc", version: 1,
+			live:    func(s *api.Service) { s.Auth.PasswordAuth = &api.PasswordAuthConfig{Enabled: true} },
+			refused: "New secret required",
+		},
+		{name: "password enabled again, new version", service: "svc", version: 2, password: "pw-svc"},
+		{
+			// A pin added without a version while the server has one.
+			name: "pin added without a version", service: "svc", version: 2, pin: true,
+			live:    func(s *api.Service) { s.Auth.PinAuth = &api.PINAuthConfig{Enabled: true} },
+			refused: "New secret required",
+		},
+		{name: "pin added with a version", service: "svc", version: 2, pin: true, pinVersion: 1, pin2: "123456"},
+		{name: "rename", service: "renamed", version: 2, pin: true, pinVersion: 1},
+	} {
+		if step.live != nil {
+			step.live(&fake.live)
+		}
+		before := len(fake.bodies)
+		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+		r.Update(ctx, resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, true, step.version, false, step.pin, step.pinVersion)},
+			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, true, step.version, true, step.pin, step.pinVersion)},
+			State:  tfsdk.State{Schema: p.schema, Raw: state},
+		}, &updated)
+		text := diagText(updated.Diagnostics)
+		if step.refused != "" {
+			if !strings.Contains(text, step.refused) || len(fake.bodies) != before {
+				t.Fatalf("%s: expected %q and nothing sent, found %s (%d writes)", step.name, step.refused, text, len(fake.bodies)-before)
+			}
+			continue
+		}
+		if updated.Diagnostics.HasError() || len(fake.bodies) != before+1 {
+			t.Fatalf("%s: expected one write, found %s (%d writes)", step.name, text, len(fake.bodies)-before)
+		}
+		body := fake.bodies[len(fake.bodies)-1]
+		var pinSent string
+		if body.Auth.PinAuth != nil {
+			pinSent = body.Auth.PinAuth.Pin
+		}
+		if body.Auth.PasswordAuth.Password != step.password || pinSent != step.pin2 {
+			t.Errorf("%s: expected password %q and pin %q sent, found %q and %q", step.name, step.password, step.pin2, body.Auth.PasswordAuth.Password, pinSent)
+		}
+		state = updated.State.Raw
+	}
+}

@@ -186,23 +186,13 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 					"new value: set value, or set value_wo and change value_wo_version (set one on a new header auth). An empty value would "+
 					"keep whatever value the server has, or enable it without one. Nothing was changed.", i))
 		}
-		switch {
-		case create:
-			if !hasWo {
-				newSecret()
-				continue
-			}
-		case priorEnabled && !rotate:
-			// Kept: NetBird holds its value.
-			if !held {
-				newSecret()
-			}
+		switch writeOnlyDecision(create, priorEnabled, held, rotate, hasWo) {
+		case secretKeep:
 			continue
-		case !rotate:
-			// New or enabled again without a changed version.
+		case secretNew:
 			newSecret()
 			continue
-		case !hasWo:
+		case secretUnmatched:
 			diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
 				fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed), but the configuration "+
 					"holds no value_wo for it. Nothing was changed.", i))
@@ -317,22 +307,21 @@ func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string
 	// removed, or kept by ignore_changes, is none.
 	version, _ := planned[name+"_wo_version"].(types.Int64)
 	var before types.Int64
-	beforeObj := objectAttr(prior, method)
-	if beforeObj != nil {
+	var priorEnabled bool
+	if beforeObj := objectAttr(prior, method); beforeObj != nil {
 		before, _ = beforeObj[name+"_wo_version"].(types.Int64)
+		wasEnabled, _ := beforeObj["enabled"].(types.Bool)
+		priorEnabled = wasEnabled.Equal(types.BoolValue(true))
 	}
 	rotate := !version.IsNull() && !version.IsUnknown() && !version.Equal(before)
-	if !held {
-		if !hasWo || (beforeObj != nil && !rotate) {
-			diags.AddAttributeError(at, "New secret required", methodNewSecretText(name))
-			return "", false
-		}
-		return wo.ValueString(), true
-	}
-	if !rotate {
+	create := prior.IsNull() || prior.IsUnknown()
+	switch writeOnlyDecision(create, priorEnabled, held, rotate, hasWo) {
+	case secretKeep:
 		return "", false
-	}
-	if !hasWo {
+	case secretNew:
+		diags.AddAttributeError(at, "New secret required", methodNewSecretText(name))
+		return "", false
+	case secretUnmatched:
 		diags.AddAttributeError(at.AtName(name+"_wo"), "Write-only secret not matched",
 			fmt.Sprintf("%[1]s_wo_version changed, but the configuration holds no %[1]s_wo to send: ignore_changes keeps another value in the plan. "+
 				"Nothing was changed.", name))
@@ -341,9 +330,47 @@ func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string
 	return wo.ValueString(), true
 }
 
+// secretAction is what an update does with an enabled password, pin or
+// header auth that has no stored secret in the plan.
+type secretAction int
+
+const (
+	secretSend      secretAction = iota // send the configured write-only secret
+	secretKeep                          // send "": NetBird keeps the one it has
+	secretNew                           // refuse: it needs a new secret
+	secretUnmatched                     // refuse: a rotation without a configured secret
+)
+
+// writeOnlyDecision is the one rule for the write-only secret of a password,
+// pin or header auth that is enabled in the plan. "" keeps NetBird's secret
+// only for one the state has enabled (priorEnabled), with no rotation (a
+// planned version set and different from the state's), while NetBird holds
+// it enabled (held). One that is new or enabled again may already be on the
+// server with a secret set after the plan, so it carries its own: a
+// write-only one with a rotation, any set version where the state has none.
+// A create sends the configured secret.
+func writeOnlyDecision(create, priorEnabled, held, rotate, hasWo bool) secretAction {
+	switch {
+	case create && hasWo:
+		return secretSend
+	case create:
+		return secretNew
+	case priorEnabled && !rotate && held:
+		return secretKeep
+	case !rotate:
+		// New or enabled again without a changed version, or no longer
+		// held by NetBird.
+		return secretNew
+	case !hasWo:
+		return secretUnmatched
+	}
+	return secretSend
+}
+
 func methodNewSecretText(name string) string {
-	return fmt.Sprintf("The %[1]s method is enabled while NetBird holds no %[1]s for it: it hashes only the secrets of enabled methods, and an "+
-		"empty %[1]s would enable it without one. Set %[1]s, or set %[1]s_wo and change %[1]s_wo_version.", name)
+	return fmt.Sprintf("The %[1]s method is new or enabled again, or NetBird holds no %[1]s for it, so it needs its own %[1]s: an empty one "+
+		"would keep whatever the server holds (maybe set after the plan), or enable it without one. Set %[1]s, or set %[1]s_wo and change "+
+		"%[1]s_wo_version (set one on a new method). Nothing was changed.", name)
 }
 
 // methodEnableProblems refuses, at plan, a password or pin method that a new
@@ -508,12 +535,24 @@ func writeOnlyName(name string) bool {
 // canonical names repeat (headerRepeatProblems). It depends on the
 // configuration alone; names that repeat only once ignore_changes merges
 // stored ones into the plan are refused before the update is sent.
-func headerAuthRepeatProblems(ctx context.Context, auth types.Object) diag.Diagnostics {
-	var headers []ReverseProxyHeaderAuthModel
-	diags := headerAuthModels(ctx, auth, &headers)
-	if diags.HasError() {
-		return diags
+//
+// The elements are read one by one: one not known yet (from a value known
+// only at apply) is skipped rather than converted, and counts as a name not
+// known yet.
+func headerAuthRepeatProblems(_ context.Context, auth types.Object) diag.Diagnostics {
+	list := objectListAttr(auth, "header_auths")
+	if list.IsNull() || list.IsUnknown() {
+		return nil
 	}
-	diags.Append(headerRepeatProblems(headers, "the configuration")...)
-	return diags
+	headers := make([]ReverseProxyHeaderAuthModel, 0, len(list.Elements()))
+	for _, e := range list.Elements() {
+		name := types.StringUnknown()
+		if obj, ok := e.(types.Object); ok && !obj.IsNull() && !obj.IsUnknown() {
+			if header, ok := obj.Attributes()["header"].(types.String); ok {
+				name = header
+			}
+		}
+		headers = append(headers, ReverseProxyHeaderAuthModel{Header: name})
+	}
+	return headerRepeatProblems(headers, "the configuration")
 }
