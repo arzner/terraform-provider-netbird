@@ -288,6 +288,26 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			},
 			want: sentSecrets{password: "password-2", headers: []string{"header-2"}},
 		},
+		"update, methods disabled with stored secrets": {
+			// NetBird stores a disabled method's secret in plaintext: none
+			// is sent.
+			live: liveAll,
+			config: struct {
+				password, pin *woSecret
+				headers       []woHeader
+			}{
+				password: &woSecret{enabled: false, stored: s("password-1")},
+				pin:      &woSecret{enabled: false, stored: s("123456")},
+			},
+			prior: struct {
+				password, pin *woSecret
+				headers       []woHeader
+			}{
+				password: &woSecret{enabled: true, stored: s("password-1")},
+				pin:      &woSecret{enabled: false, stored: s("123456")},
+			},
+			want: sentSecrets{},
+		},
 		"update, nothing held": {
 			// The methods and the headers were disabled or absent on the
 			// server: there is nothing to keep. Enabled again, each needs a
@@ -778,14 +798,52 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			planned: auth{password: &woSecret{enabled: true, version: v(1)}},
 			prior:   auth{password: &woSecret{enabled: true, version: v(1)}},
 		},
-		"header added, live one kept": {
+		"header added, live one not kept": {
 			// A header the state does not have, with value = "", while the
 			// service on the server has one enabled header of that name
-			// (added after the plan): "" keeps its value.
-			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
-			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			// (added after the plan): a keep would leave whatever value the
+			// server has. Only a header enabled in the state is kept.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			prior:     auth{headers: []woHeader{}},
+			wantError: "New secret required",
+		},
+		"header enabled again with its stored value, enabled on the server": {
+			// Enabled on the server after the plan, maybe with another
+			// value: the enable sends the configured one.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			prior:   auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			want:    sentSecrets{headers: []string{"a-value"}},
+		},
+		"new write-only header without a version, on the server": {
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key"}}},
+			prior:     auth{headers: []woHeader{}},
+			wantError: "New secret required",
+		},
+		"new write-only header without a version": {
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value")}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-New"}}},
+			prior:     auth{headers: []woHeader{}},
+			wantError: "New secret required",
+		},
+		"new write-only header with a version, on the server": {
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
 			prior:   auth{headers: []woHeader{}},
-			want:    sentSecrets{headers: []string{""}},
+			want:    sentSecrets{headers: []string{"new-value"}},
+		},
+		"disabled password sends nothing": {
+			// NetBird stores a disabled method's secret in plaintext.
+			config:  auth{password: &woSecret{enabled: false, stored: s("old-password")}},
+			planned: auth{password: &woSecret{enabled: false, stored: s("old-password")}},
+			prior:   auth{password: &woSecret{enabled: false, stored: s("old-password")}},
+		},
+		"disabled password moved from write-only to stored": {
+			config:  auth{password: &woSecret{enabled: false, stored: s("new-password")}},
+			planned: auth{password: &woSecret{enabled: false, stored: s("new-password")}},
+			prior:   auth{password: &woSecret{enabled: false, version: v(1)}},
 		},
 		"header added, none live": {
 			// "" would enable it without a value.

@@ -892,6 +892,7 @@ func Test_ReverseProxyService_HeaderAuthKeeps(t *testing.T) {
 	aServer, aServer2 := "a-server-"+acctest.RandString(12), "a-server2-"+acctest.RandString(12)
 	bStored := "b-stored-" + acctest.RandString(12)
 	otherRotated := "other-rotated-" + acctest.RandString(12)
+	aSwapped, cServer := "a-swapped-"+acctest.RandString(12), "c-server-"+acctest.RandString(12)
 	wo := newRPSecrets("wo")
 	service := func(name, headers, ignored string) string {
 		lifecycle := ""
@@ -932,8 +933,15 @@ resource "netbird_reverse_proxy_service" %q {
 		return fmt.Sprintf(`{ enabled = true, header = "X-B", value_wo = var.other, value_wo_version = %d }`, version)
 	}
 	woB := woBv(1)
+	woC := func(version string) string {
+		if version == "" {
+			return `{ enabled = true, header = "X-C", value_wo = var.key }`
+		}
+		return fmt.Sprintf(`{ enabled = true, header = "X-C", value_wo = var.key, value_wo_version = %s }`, version)
+	}
 	offA := fmt.Sprintf(`{ enabled = false, header = "X-A", value = %q }`, aCred2)
 	vars := config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(wo.other)}
+	rotated := config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(otherRotated)}
 	var id string
 	hashes := map[string]string{}
 	rotateA := func(value string) func(*api.ServiceRequest) {
@@ -1030,10 +1038,18 @@ resource "netbird_reverse_proxy_service" %q {
 				Check:           testStoredHeaderNot(t, env, &id, "X-A", aCred2),
 			},
 			{
-				// Enabled again: its stored value is sent.
+				// Enabled again while someone enabled it on the server with
+				// another value after the plan: its stored value is sent,
+				// not a keep.
 				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
 				ConfigVariables: vars,
-				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2}, []string{"X-B"}, hashes),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+						(*req.Auth.HeaderAuths)[0].Enabled = true
+						(*req.Auth.HeaderAuths)[0].Value = aSwapped
+					}},
+				}},
+				Check: testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2}, []string{"X-B"}, hashes),
 			},
 			{
 				// X-B rotates while X-A is disabled on the server after the
@@ -1072,8 +1088,33 @@ resource "netbird_reverse_proxy_service" %q {
 					}
 				},
 				Config:          service(rName, storedA(aCred2)+", "+woBv(2), ""),
-				ConfigVariables: config.Variables{"key": config.StringVariable(wo.key), "other": config.StringVariable(otherRotated)},
+				ConfigVariables: rotated,
 				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated}, nil, hashes),
+			},
+			{
+				// X-C added with value_wo but no version while one appears on
+				// the server after the plan: a keep would leave the server's
+				// value, so a new header auth needs a version.
+				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC(""), ""),
+				ConfigVariables: rotated,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
+						*req.Auth.HeaderAuths = append(*req.Auth.HeaderAuths, api.HeaderAuthConfig{Enabled: true, Header: "X-C", Value: cServer})
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`New secret required`),
+			},
+			{
+				// With a version: X-C's own value replaces the server's.
+				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
+				ConfigVariables: rotated,
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-C": wo.key}, []string{"X-A", "X-B"}, hashes),
+			},
+			{
+				// A rename keeps each one.
+				Config:          service(rName+"-renamed", storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
+				ConfigVariables: rotated,
+				Check:           testStoredSecrets(t, env, &id, nil, []string{"X-A", "X-B", "X-C"}, hashes),
 			},
 			{
 				Config:          service(rName, "", ""),
@@ -1092,6 +1133,95 @@ resource "netbird_reverse_proxy_service" %q {
 					}},
 				}},
 				ExpectError: regexp.MustCompile(`changed after the plan`),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_DisabledMethodSecrets: NetBird stores the
+// secret of a disabled password or pin method in plaintext, so none is
+// sent for one: on create, on a rename, and when the password moves from
+// password_wo to a stored one while disabled.
+func Test_ReverseProxyService_DisabledMethodSecrets(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	peerID := testPeerID(t, "peer1")
+	pin, password := acctest.RandStringFromCharSet(6, "0123456789"), "pw-plain-"+acctest.RandString(12)
+	secrets := newRPSecrets("disabled")
+	service := func(name, passwordAuth string) string {
+		return fmt.Sprintf(`
+variable "password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    password_auth = %s
+    pin_auth      = { enabled = false, pin = %q }
+  }
+}
+`, rName, name, domain, peerID, passwordAuth, pin)
+	}
+	vars := config.Variables{"password": config.StringVariable(secrets.password)}
+	var id string
+	notPlain := func() resource.TestCheckFunc {
+		return testStoredRetry(func() error {
+			auth, err := testStoredServiceAuth(t, env, id)
+			if err != nil {
+				return err
+			}
+			for what, value := range map[string]string{"password": password, "pin": pin} {
+				if auth.hash(what) == value {
+					return fmt.Errorf("the server stores the disabled %s in plaintext", what)
+				}
+			}
+			if auth.hash("password") == secrets.password {
+				return fmt.Errorf("the server stores the disabled write-only password in plaintext")
+			}
+			return nil
+		})
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config:          service(rName, `{ enabled = false, password_wo = var.password, password_wo_version = 1 }`),
+				ConfigVariables: vars,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID("netbird_reverse_proxy_service."+rName, &id),
+					notPlain(),
+				),
+			},
+			{
+				Config:          service(rName+"-renamed", `{ enabled = false, password_wo = var.password, password_wo_version = 1 }`),
+				ConfigVariables: vars,
+				Check:           notPlain(),
+			},
+			{
+				Config:          service(rName+"-renamed", fmt.Sprintf(`{ enabled = false, password = %q }`, password)),
+				ConfigVariables: vars,
+				Check:           notPlain(),
+			},
+			{
+				Config:          service(rName, fmt.Sprintf(`{ enabled = false, password = %q }`, password)),
+				ConfigVariables: vars,
+				Check:           notPlain(),
 			},
 		},
 	})

@@ -154,9 +154,13 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			h.Value = ""
 			continue
 		}
+		// Only a header auth the state has enabled may be kept with "": one
+		// that is new or enabled again may already be on the server with
+		// another value (set after the plan), so it carries its own.
+		priorEnabled := inState && before.Enabled.Equal(types.BoolValue(true))
 		if storedSecret(p.Value) {
 			// A stored value is sent only when it is new: on create, for a
-			// header NetBird does not hold enabled, or changed in the
+			// header the state does not have enabled, or changed in the
 			// configuration (the plan follows it). Otherwise "" keeps what
 			// NetBird has, which may have been rotated outside Terraform
 			// since the state's value was written.
@@ -170,24 +174,35 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 					continue
 				}
 				h.Value = ""
-			case held && inState && before.Value.Equal(p.Value):
+			case priorEnabled && held && before.Value.Equal(p.Value):
 				h.Value = ""
 			}
 			continue
 		}
 		rotate := !p.ValueWoVersion.IsNull() && !p.ValueWoVersion.IsUnknown() && (!inState || !p.ValueWoVersion.Equal(before.ValueWoVersion))
-		if !create && held && !rotate {
-			continue
-		}
-		if !held && (!hasWo || (inState && !rotate)) {
-			// NetBird holds no usable value: a header the state has needs a
-			// changed version, as a password or pin method does.
+		newSecret := func() {
 			diags.AddAttributeError(at, "New secret required",
-				fmt.Sprintf("auth.header_auths[%d] is enabled while NetBird holds no enabled header auth of its name, so it needs a new value: "+
-					"set value, or set value_wo and change value_wo_version. An empty value would enable it without one. Nothing was changed.", i))
-			continue
+				fmt.Sprintf("auth.header_auths[%d] is new or enabled again, or NetBird holds no enabled header auth of its name, so it needs a "+
+					"new value: set value, or set value_wo and change value_wo_version (set one on a new header auth). An empty value would "+
+					"keep whatever value the server has, or enable it without one. Nothing was changed.", i))
 		}
-		if !hasWo {
+		switch {
+		case create:
+			if !hasWo {
+				newSecret()
+				continue
+			}
+		case priorEnabled && !rotate:
+			// Kept: NetBird holds its value.
+			if !held {
+				newSecret()
+			}
+			continue
+		case !rotate:
+			// New or enabled again without a changed version.
+			newSecret()
+			continue
+		case !hasWo:
 			diags.AddAttributeError(at.AtName("value_wo"), "Write-only secret not matched",
 				fmt.Sprintf("The update has to send the value of auth.header_auths[%d] (its value_wo_version changed), but the configuration "+
 					"holds no value_wo for it. Nothing was changed.", i))
@@ -284,15 +299,18 @@ func writeOnlyMethodSecret(config, plan, prior types.Object, method, name string
 	}
 	hasWo := !wo.IsNull() && !wo.IsUnknown()
 	stored, _ := planned[name].(types.String)
-	if storedSecret(stored) {
-		if hasWo {
-			diags.AddAttributeError(at.AtName(name), "Stored secret kept",
-				fmt.Sprintf("The configuration sets %[1]s_wo, but the plan keeps the stored %[1]s, which ignore_changes on %[1]s or an attribute above it does. "+
-					"The stored value would stay in the state. Remove it from ignore_changes. Nothing was changed.", name))
-		}
+	if storedSecret(stored) && hasWo {
+		diags.AddAttributeError(at.AtName(name), "Stored secret kept",
+			fmt.Sprintf("The configuration sets %[1]s_wo, but the plan keeps the stored %[1]s, which ignore_changes on %[1]s or an attribute above it does. "+
+				"The stored value would stay in the state. Remove it from ignore_changes. Nothing was changed.", name))
 		return "", false
 	}
 	if !enabled {
+		// NetBird stores a disabled method's secret in plaintext: it
+		// carries none.
+		return "", true
+	}
+	if storedSecret(stored) {
 		return "", false
 	}
 	// A rotation: the planned version known, set and changed. A version

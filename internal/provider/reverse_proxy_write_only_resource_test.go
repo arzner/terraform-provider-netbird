@@ -610,6 +610,9 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 		live    func(*api.Service)
 		refused string
 		want    []string
+		// c adds a write-only X-C with that version (nil: none).
+		c    bool
+		cVer any
 	}{
 		{name: "X-A disabled", service: "svc", a: a(false), version: 1, want: []string{"", ""}},
 		{name: "rename, X-A disabled", service: "renamed", a: a(false), version: 1, want: []string{"", ""}},
@@ -636,15 +639,52 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 			want: []string{"", "b-2"},
 		},
 		{name: "rename", service: "svc", a: a(true), version: 2, want: []string{"", ""}},
+		{name: "X-A disabled again", service: "svc", a: a(false), version: 2, want: []string{"", ""}},
+		{
+			// Someone enabled X-A on the server with another value after
+			// the plan: the plan's enable sends X-A's own value, not a keep.
+			name: "X-A enabled, swapped on the server", service: "svc", a: a(true), version: 2,
+			live: func(s *api.Service) {
+				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}}
+			},
+			want: []string{"a-cred", ""},
+		},
+		{
+			// X-C added with value_wo but no version, and on the server
+			// too after the plan: a keep would leave the server's value.
+			name: "X-C added without a version", service: "svc", a: a(true), version: 2, c: true,
+			live: func(s *api.Service) {
+				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}, {Enabled: true, Header: "X-C"}}
+			},
+			refused: "New secret required",
+		},
+		{name: "X-C added with a version", service: "svc", a: a(true), version: 2, c: true, cVer: 1, want: []string{"", "", "c-1"}},
+		{name: "rename with X-C", service: "renamed", a: a(true), version: 2, c: true, cVer: 1, want: []string{"", "", ""}},
 	} {
 		if step.live != nil {
 			step.live(&fake.live)
 		}
+		// rows are the plan's, or with the write-only values the
+		// configuration's.
+		rows := func(config bool) []headerRow {
+			out := []headerRow{step.a, b(nil, step.version)}
+			if config {
+				out[1] = b("b-"+strconv.Itoa(step.version), step.version)
+			}
+			if step.c {
+				c := headerRow{enabled: true, header: "X-C", woVer: step.cVer}
+				if config {
+					c.wo = "c-1"
+				}
+				out = append(out, c)
+			}
+			return out
+		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
 		r.Update(ctx, resource.UpdateRequest{
-			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, step.a, b(nil, step.version))},
-			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, step.a, b("b-"+strconv.Itoa(step.version), step.version))},
+			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, rows(false)...)},
+			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, rows(true)...)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
 		}, &updated)
 		text := diagText(updated.Diagnostics)
@@ -666,6 +706,66 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, step.want) {
 			t.Errorf("%s: expected %q sent, found %q", step.name, step.want, got)
+		}
+		state = updated.State.Raw
+	}
+}
+
+// Test_reverseProxyService_disabledMethodsSendNothing: NetBird stores the
+// secret of a disabled password or pin method in plaintext, so an update
+// sends none for it: a rename, and a password moved from password_wo to a
+// stored password while disabled.
+func Test_reverseProxyService_disabledMethodsSendNothing(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	mode := api.ServiceMode("http")
+	fake := &fakeServices{t: t, live: api.Service{
+		Id: "s1", Name: "svc", Domain: "svc.example", Enabled: true, Mode: &mode,
+		Targets: []api.ServiceTarget{{TargetId: "peer1", TargetType: "peer", Port: 8080, Protocol: "http", Enabled: true}},
+		Auth:    api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{}, PinAuth: &api.PINAuthConfig{}},
+	}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	hc, err := newAPIClient(5*time.Second, 0, connection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(hc))}
+	peer := hostTarget{id: "peer1", targetType: "peer"}
+	pinType, _ := p.authType.AttributeTypes["pin_auth"].(tftypes.Object)
+	service := func(name string, password, passwordWo, passwordVer any) tftypes.Value {
+		v := p.set(p.public(p.service("http", true, peer)), "name", tftypes.NewValue(tftypes.String, name))
+		v = p.withAuth(v, "password_auth", p.planPassword(false, password, passwordWo, passwordVer))
+		return p.withAuth(v, "pin_auth", tftypes.NewValue(pinType, map[string]tftypes.Value{
+			"enabled":        tftypes.NewValue(tftypes.Bool, false),
+			"pin":            tftypes.NewValue(tftypes.String, "482916"),
+			"pin_wo":         tftypes.NewValue(tftypes.String, nil),
+			"pin_wo_version": tftypes.NewValue(tftypes.Number, nil),
+		}))
+	}
+	state := service("svc", nil, nil, 1)
+	for _, step := range []struct{ name, service string }{
+		{name: "rename", service: "renamed"},
+		{name: "password moved to a stored one", service: "renamed"},
+		{name: "rename again", service: "svc"},
+	} {
+		plan, config := service(step.service, nil, nil, 1), service(step.service, nil, "pw-wo", 1)
+		if step.name != "rename" {
+			plan, config = service(step.service, "pw-plain", nil, nil), service(step.service, "pw-plain", nil, nil)
+		}
+		before := len(fake.bodies)
+		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+		r.Update(ctx, resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
+			Config: tfsdk.Config{Schema: p.schema, Raw: config},
+			State:  tfsdk.State{Schema: p.schema, Raw: state},
+		}, &updated)
+		if updated.Diagnostics.HasError() || len(fake.bodies) != before+1 {
+			t.Fatalf("%s: expected one write, found %s", step.name, diagText(updated.Diagnostics))
+		}
+		body := fake.bodies[len(fake.bodies)-1]
+		if got := [2]string{body.Auth.PasswordAuth.Password, body.Auth.PinAuth.Pin}; got != [2]string{} {
+			t.Errorf("%s: expected no secret sent for the disabled methods, found %q", step.name, got)
 		}
 		state = updated.State.Raw
 	}
