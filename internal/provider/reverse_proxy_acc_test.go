@@ -4760,9 +4760,10 @@ resource "netbird_reverse_proxy_service" "%[1]s-replaced" {
 
 // Test_ReverseProxyService_ClusterTargetsShareID: two targets of one cluster
 // share target_type and target_id, so a position does not tell them apart.
-// Reordered with the hosts left out, the plan refuses (#219, round 2): taking
-// each host by position would move a backend to the other path. NetBird
-// keeps both hosts where they were. A single target whose port changes with
+// Reordered with the hosts left out, the in-place update stops before it
+// writes (#219, rounds 2 and 3; the plan only warns, as it may be the first
+// plan of a replacement): taking each host by position would move a backend
+// to the other path. NetBird keeps both hosts where they were. A single target whose port changes with
 // its host left out keeps the host.
 func Test_ReverseProxyService_ClusterTargetsShareID(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
@@ -4896,6 +4897,104 @@ resource "netbird_reverse_proxy_service" %[1]q {
 				// Replaced with another input: another ID, no host.
 				Config: config(other, "terraform_data.ref.output", ""),
 				Check:  testExpectTargets(&createdID, fmt.Sprintf("cluster %s :8080 ", other)),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_AmbiguousHostReplacement: with replace_triggered_by,
+// Terraform plans against the current service first, with the values
+// ignore_changes keeps, and only then plans the new service. A host left out
+// of targets that share target_type and target_id in that first plan is a
+// warning, not the "Host needed" error, so a valid replacement goes through
+// (#219, round 3): two subnet targets replaced by one host target while
+// ignore_changes keeps targets[0]'s type and ID, and an HTTP service with two
+// cluster targets replaced by a TCP service with one, without a host.
+func Test_ReverseProxyService_AmbiguousHostReplacement(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	subnetFull := "netbird_reverse_proxy_service." + rName + "-subnet"
+	clusterFull := "netbird_reverse_proxy_service." + rName + "-cluster"
+	subnetID, hostID := e2eResourceSubnetID(), e2eResourceHostID()
+	var subnetFirst, subnetSecond, clusterFirst, clusterSecond string
+	two := func(id, targetType string) string {
+		return fmt.Sprintf(`[
+    { target_id = %[1]q, target_type = %[2]q, path = "/a", host = "192.168.10.5", port = 8080, protocol = "http", options = { direct_upstream = true } },
+    { target_id = %[1]q, target_type = %[2]q, path = "/b", host = "192.168.10.6", port = 8080, protocol = "http", options = { direct_upstream = true } },
+  ]`, id, targetType)
+	}
+	config := func(trigger string, replaced bool) string {
+		subnetTargets, clusterService := two(subnetID, "subnet"), fmt.Sprintf(`
+  targets = %s`, two(cluster.Address, "cluster"))
+		if replaced {
+			subnetTargets = fmt.Sprintf(`[{ target_id = %q, target_type = "host", port = 8080, protocol = "http" }]`, hostID)
+			clusterService = fmt.Sprintf(`
+  mode        = "tcp"
+  listen_port = 15472
+  targets = [{ target_id = %q, target_type = "cluster", port = 8080, protocol = "tcp", options = { direct_upstream = true } }]`, cluster.Address)
+		}
+		return fmt.Sprintf(`
+resource "terraform_data" "trigger" {
+  input = %[3]q
+}
+
+resource "netbird_reverse_proxy_service" "%[1]s-subnet" {
+  name    = "%[1]s-subnet"
+  domain  = "%[1]s-subnet.%[2]s"
+  auth    = {}
+  targets = %[4]s
+
+  lifecycle {
+    ignore_changes       = [targets[0].target_type, targets[0].target_id]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}
+
+resource "netbird_reverse_proxy_service" "%[1]s-cluster" {
+  name   = "%[1]s-cluster"
+  domain = "%[1]s-cluster.%[2]s"
+  auth   = {}
+  %[5]s
+
+  lifecycle {
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, rName, cluster.Address, trigger, subnetTargets, clusterService)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(s *terraform.State) error {
+			for _, id := range []*string{&subnetFirst, &subnetSecond, &clusterFirst, &clusterSecond} {
+				if err := testCheckGone(testClient().ReverseProxyServices.Get, id)(s); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config("1", false),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(subnetFull, &subnetFirst), testRecordID(clusterFull, &clusterFirst)),
+			},
+			{
+				Config: config("2", true),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(subnetFull, plancheck.ResourceActionDestroyBeforeCreate),
+					plancheck.ExpectResourceAction(clusterFull, plancheck.ResourceActionDestroyBeforeCreate),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(subnetFull, &subnetSecond),
+					testRecordID(clusterFull, &clusterSecond),
+					testExpectTargets(&subnetSecond, fmt.Sprintf("host %s 10.0.0.5:8080 ", hostID)),
+					testExpectTargets(&clusterSecond, fmt.Sprintf("cluster %s :8080 ", cluster.Address)),
+					func(*terraform.State) error {
+						if subnetSecond == subnetFirst || clusterSecond == clusterFirst {
+							return fmt.Errorf("expected new services, found the same IDs")
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})

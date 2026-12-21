@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
@@ -157,7 +158,10 @@ func Test_reverseProxyService_updateClusterTarget(t *testing.T) {
 // occurs once among the current targets and once in the configuration:
 // several targets of one cluster or subnet share it, and taking a host by
 // position would move a backend to another path. With the pair repeated the
-// plan refuses the omission. Any other target plans "", as NetBird answers
+// plan warns ("Host needed", at the index only) and leaves the host unknown:
+// the plan may be the first one of a replacement, which plans against the
+// current targets, and an in-place update refuses it before writing
+// (Test_reverseProxyService_updateRefusesAmbiguousHost). Any other target plans "", as NetBird answers
 // for no host; explicit "" is kept; a target_id or target_type not known yet
 // plans the host unknown where it could still be adopted. A peer target's
 // host stays the address NetBird looks up (unknown).
@@ -187,7 +191,7 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 	}
 	type want struct {
 		host    *string // nil: not known
-		refused bool    // "Host needed" at this index
+		refused bool    // "Host needed" warned at this index
 	}
 	known := func(h string) want { return want{host: hostOf(h)} }
 	unknown := want{}
@@ -298,11 +302,11 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 			}
 			refused := map[int]bool{}
 			for _, d := range resp.Diagnostics {
-				if d.Severity != tfprotov6.DiagnosticSeverityError {
+				if d.Severity == tfprotov6.DiagnosticSeverityError {
+					t.Errorf("unexpected error: %s: %s", d.Summary, d.Detail)
 					continue
 				}
 				if d.Summary != "Host needed" || d.Attribute == nil {
-					t.Errorf("unexpected error: %s: %s", d.Summary, d.Detail)
 					continue
 				}
 				if strings.Contains(d.Detail, "192.168") {
@@ -319,9 +323,6 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 					t.Errorf("targets[%d]: expected refused %v, found %v", i, w.refused, resp.Diagnostics)
 				}
 			}
-			if len(refused) > 0 {
-				return
-			}
 			planned, err := resp.PlannedState.Unmarshal(p.typ)
 			if err != nil {
 				t.Fatal(err)
@@ -334,6 +335,10 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 				host, _ := v.(tftypes.Value)
 				var got string
 				switch {
+				case w.refused:
+					if host.IsKnown() {
+						t.Errorf("targets[%d]: expected the host planned unknown, found %v", i, host)
+					}
 				case w.host != nil:
 					if !host.IsKnown() || host.IsNull() || host.As(&got) != nil || got != *w.host {
 						t.Errorf("targets[%d]: expected host %q planned, found %v", i, *w.host, host)
@@ -343,6 +348,88 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 						t.Errorf("targets[%d]: expected the host planned unknown, found %v", i, host)
 					}
 				}
+			}
+		})
+	}
+}
+
+// Test_reverseProxyService_updateRefusesAmbiguousHost: an in-place update
+// whose configuration leaves out the host of targets that share
+// target_type and target_id stops before the PUT with the plan's warning as
+// an error, at the indices only: their positions do not tell which current
+// target each one is, and taking a host by position would move a backend
+// to another path.
+func Test_reverseProxyService_updateRefusesAmbiguousHost(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	puts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			puts++
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http",`+
+			`"terminated":false,"targets":[],"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
+	}))
+	defer srv.Close()
+	r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
+	cluster := func(path string, host *string, unknownHost bool) hostTarget {
+		return hostTarget{id: "eu.proxy.example", targetType: "cluster", direct: directOf(true), path: hostOf(path), host: host, unknownHost: unknownHost}
+	}
+	subnet := func(path string, host *string, unknownHost bool) hostTarget {
+		return hostTarget{id: "res1", targetType: "subnet", path: hostOf(path), host: host, unknownHost: unknownHost}
+	}
+	for name, tc := range map[string]struct {
+		state, config, plan tftypes.Value
+		want                []string
+	}{
+		"reordered": {
+			state:  p.service("http", true, cluster("/a", hostOf("192.168.10.5"), false), cluster("/b", hostOf("192.168.10.6"), false)),
+			config: p.service("http", false, cluster("/b", nil, false), cluster("/a", nil, false)),
+			plan:   p.service("http", true, cluster("/b", nil, true), cluster("/a", nil, true)),
+			want:   []string{"targets[0].host", "targets[1].host"},
+		},
+		// ignore_changes keeps targets[0]'s subnet type and ID in the plan,
+		// while the configuration names a host target: the plan's targets
+		// are the ones judged.
+		"type and ID kept by ignore_changes": {
+			state:  p.service("http", true, subnet("/a", hostOf("192.168.10.5"), false), subnet("/b", hostOf("192.168.10.6"), false)),
+			config: p.service("http", false, hostTarget{id: "res2", targetType: "host"}),
+			plan:   p.service("http", true, subnet("", nil, true)),
+			want:   []string{"targets[0].host"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			puts = 0
+			state, config, plan := tc.state, tc.config, tc.plan
+			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+			r.Update(ctx, resource.UpdateRequest{
+				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: config},
+				State: tfsdk.State{Schema: p.schema, Raw: state},
+			}, &resp)
+			if puts != 0 {
+				t.Errorf("expected no PUT, found %d", puts)
+			}
+			at := map[string]bool{}
+			for _, d := range resp.Diagnostics.Errors() {
+				wp, ok := d.(diag.DiagnosticWithPath)
+				if d.Summary() != "Host needed" || !ok {
+					t.Errorf("unexpected error: %s: %s", d.Summary(), d.Detail())
+					continue
+				}
+				if strings.Contains(d.Detail(), "192.168") {
+					t.Errorf("the hosts must not be repeated: %s", d.Detail())
+				}
+				at[wp.Path().String()] = true
+			}
+			for _, w := range tc.want {
+				if !at[w] {
+					t.Errorf("expected Host needed at %s, found %v", w, resp.Diagnostics)
+				}
+			}
+			if len(at) != len(tc.want) {
+				t.Errorf("expected Host needed at %v only, found %v", tc.want, at)
 			}
 		})
 	}

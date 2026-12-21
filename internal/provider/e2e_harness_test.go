@@ -525,7 +525,7 @@ func e2eGroupNotAllID() string    { return mustE2E().GroupNotAllID }
 func e2eNetworkID() string        { return mustE2E().NetworkID }
 func e2eResourceDomainID() string { return mustE2E().ResourceDomainID }
 func e2eResourceSubnetID() string { return mustE2E().ResourceSubnetID }
-func e2eResourceHostID() string   { return mustE2E().ResourceHostID } //nolint:unused // completes the fixture set
+func e2eResourceHostID() string   { return mustE2E().ResourceHostID }
 func e2eUpstreamURL() string      { return mustE2E().UpstreamURL }
 
 // TestMain tears the deployment down after the suite. Without this the

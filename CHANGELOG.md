@@ -30,8 +30,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   same `target_type` and `target_id` and that pair occurs once among the current and once among
   the configured targets, so an imported service plans no change and a rename or a port change
   does not drop the host. Where several targets share the pair, a position does not tell them
-  apart, and leaving the host out of one fails the plan ("Host needed") instead of moving a
-  backend to another path. Any other target plans `""`, as NetBird stores, and never takes
+  apart, and leaving the host out of one stops an in-place update before it writes ("Host
+  needed") instead of moving a backend to another path; the plan only warns, as it may be the
+  first plan of a replacement. An `ignore_changes` on `targets[N].host` keeps hosts by index, as
+  Terraform defines it, so that check does not apply there. Any other target plans `""`, as NetBird stores, and never takes
   another target's host; with a `target_id` or `target_type` not known yet the host is known
   after apply. The type exists in every supported NetBird version (#144).
 - Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).

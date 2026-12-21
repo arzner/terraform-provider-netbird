@@ -369,7 +369,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet", "cluster")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target with the same `target_type` and `target_id` at the same index, the host stays as stored, provided no other current or configured target shares that `target_type` and `target_id`; where several do, leaving it out fails the plan, as their positions do not tell them apart. On any other target a left-out host is planned `\"\"`. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
+							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target with the same `target_type` and `target_id` at the same index, the host stays as stored, provided no other current or configured target shares that `target_type` and `target_id`; where several do, their positions do not tell them apart, and leaving it out stops an in-place update before it writes (the plan warns, as it may be the first plan of a replacement, whose new service keeps nothing). On any other target a left-out host is planned `\"\"`. An `ignore_changes` on `targets[N].host` keeps hosts by index instead: Terraform passes the kept host as if configured, so a target moved to another index takes the host stored there, and the check for shared `target_type` and `target_id` does not apply. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -1792,6 +1792,19 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// A host left out of targets that share target_type and target_id: the
+	// plan only warned, as it may have been the first plan of a
+	// replacement; this is an in-place update, so it stops here.
+	var configTargets types.List
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("targets"), &configTargets)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if _, _, ambiguous, d := adoptOmittedHosts(ctx, withConfiguredHosts(ctx, data.Targets, configTargets), prior.Targets, false); d.HasError() || ambiguous.HasError() {
+		resp.Diagnostics.Append(d...)
+		resp.Diagnostics.Append(ambiguous...)
+		return
+	}
 	live, err := r.client.ReverseProxyServices.Get(ctx, data.Id.ValueString())
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error reading reverse proxy service", err)
@@ -2133,10 +2146,13 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	// A host the configuration leaves out on a target whose host NetBird
 	// keeps (subnet, cluster): the current target's when it is the same
 	// target, none otherwise. The checks below see the planned host.
-	if adopted, hosts, d := adoptOmittedHosts(ctx, config.Targets, state.Targets, create); d.HasError() {
+	if adopted, hosts, ambiguous, d := adoptOmittedHosts(ctx, config.Targets, state.Targets, create); d.HasError() {
 		resp.Diagnostics.Append(d...)
 		return
 	} else if len(hosts) > 0 {
+		// A replacement plans against the current targets first, with the
+		// values ignore_changes keeps, and its new service keeps nothing.
+		resp.Diagnostics.Append(inPlaceOnly(ambiguous)...)
 		config.Targets = adopted
 		resp.Diagnostics.Append(planHosts(ctx, hosts, resp)...)
 		// What follows plans from these targets (planOmittedPaths).
@@ -3678,17 +3694,21 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 // and stays as planned; an explicit host, "" included, is the configuration's.
 // It returns the configured targets with those hosts in, and the hosts by
 // index.
-func adoptOmittedHosts(ctx context.Context, configured, stored types.List, create bool) (types.List, map[int]types.String, diag.Diagnostics) {
-	var diags diag.Diagnostics
-	hosts := map[int]types.String{}
+//
+// ambiguous holds the "Host needed" errors of repeated pairs, at the target's
+// index only; those targets plan the host unknown. They depend on the
+// current targets, which a replacement does not keep, so the plan passes
+// them on as in-place-only warnings and Update refuses them before writing.
+func adoptOmittedHosts(ctx context.Context, configured, stored types.List, create bool) (adopted types.List, hosts map[int]types.String, ambiguous, diags diag.Diagnostics) {
+	hosts = map[int]types.String{}
 	if configured.IsNull() || configured.IsUnknown() {
-		return configured, hosts, diags
+		return configured, hosts, ambiguous, diags
 	}
 	var current []ReverseProxyServiceTargetModel
 	if !create && !stored.IsNull() && !stored.IsUnknown() {
 		diags.Append(stored.ElementsAs(ctx, &current, false)...)
 		if diags.HasError() {
-			return configured, hosts, diags
+			return configured, hosts, ambiguous, diags
 		}
 	}
 	// A target by type and ID, as NetBird compares IDs: by their bytes, the
@@ -3747,11 +3767,11 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 				planned = types.StringUnknown()
 			}
 		case !create && (priorCount[key] > 1 || configCount[key] > 1):
-			diags.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host needed",
+			ambiguous.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host needed",
 				"Several targets share this target's target_type and target_id, so its position does not tell which current "+
 					"target it is, and its host cannot be kept from the current service. Set host on each target that shares "+
 					"them.")
-			continue
+			planned = types.StringUnknown()
 		case prior != nil && prior.TargetType.Equal(targetType) && sameText(prior.TargetId.ValueString(), targetID.ValueString()):
 			switch {
 			case notKnownYet:
@@ -3767,11 +3787,11 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 		elements[i] = obj
 	}
 	if diags.HasError() || len(hosts) == 0 {
-		return configured, hosts, diags
+		return configured, hosts, ambiguous, diags
 	}
 	list, d := types.ListValue(configured.ElementType(ctx), elements)
 	diags.Append(d...)
-	return list, hosts, diags
+	return list, hosts, ambiguous, diags
 }
 
 // planHosts writes hosts into the planned targets, by index, in one write.
@@ -3830,4 +3850,32 @@ func unknownKeptHosts(targets types.List) diag.Diagnostics {
 		}
 	}
 	return diags
+}
+
+// withConfiguredHosts is the planned targets with each host as configured:
+// the targets the plan judged (with the target_type and target_id that
+// ignore_changes keeps), and which hosts the configuration leaves out.
+func withConfiguredHosts(ctx context.Context, planned, configured types.List) types.List {
+	if planned.IsNull() || planned.IsUnknown() || configured.IsNull() || configured.IsUnknown() {
+		return configured
+	}
+	elements := slices.Clone(planned.Elements())
+	configElems := configured.Elements()
+	for i, e := range elements {
+		o, ok := e.(types.Object)
+		if !ok || o.IsNull() || o.IsUnknown() || i >= len(configElems) {
+			continue
+		}
+		host, _ := member(configElems[i], "host").(types.String)
+		attrs := o.Attributes()
+		attrs["host"] = host
+		if obj, d := types.ObjectValue(o.AttributeTypes(ctx), attrs); !d.HasError() {
+			elements[i] = obj
+		}
+	}
+	list, d := types.ListValue(planned.ElementType(ctx), elements)
+	if d.HasError() {
+		return configured
+	}
+	return list
 }
