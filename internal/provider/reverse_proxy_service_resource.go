@@ -2033,6 +2033,21 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 		resp.Diagnostics.AddError(changedAfterPlanSummary("reverse proxy service"), changedAfterPlanText("reverse proxy service", lines))
 		return
 	}
+	// A state recorded before #254 holds the service but no record of the
+	// order of its group lists. Its refresh kept the state's order of the
+	// same elements, so the record of the service can hold NetBird's order
+	// while the state, and an ignored index in the plan, hold another one:
+	// without a record of the lists, compare NetBird's order with the state
+	// by position, and ask for a refresh when they differ.
+	if record, d := idListOrderOf(ctx, private); d.HasError() || record == nil {
+		resp.Diagnostics.Append(d...)
+		var priorAccess types.List
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("access_groups"), &priorAccess)...)
+		if resp.Diagnostics.HasError() ||
+			idListsChangedAfterPlan(ctx, private, "reverse proxy service", reverseProxyServiceIDLists(live), reverseProxyServicePriorIDLists(ctx, priorAccess, priorAuth), &resp.Diagnostics) {
+			return
+		}
+	}
 
 	if d := unknownKeptHosts(data.Targets); d.HasError() {
 		resp.Diagnostics.Append(d...)
@@ -4157,6 +4172,15 @@ func reverseProxyServiceIDLists(svc *api.Service) []idListOrder {
 	return []idListOrder{
 		{path.Root("access_groups"), idsOf(svc.AccessGroups)},
 		{path.Root("auth").AtName("bearer_auth").AtName("distribution_groups"), distribution},
+	}
+}
+
+// reverseProxyServicePriorIDLists are reverseProxyServiceIDLists as the
+// state holds them.
+func reverseProxyServicePriorIDLists(ctx context.Context, access types.List, auth types.Object) []idListOrder {
+	return []idListOrder{
+		{path.Root("access_groups"), listIDs(ctx, access)},
+		{path.Root("auth").AtName("bearer_auth").AtName("distribution_groups"), listIDs(ctx, objectListAttr(auth, "bearer_auth", "distribution_groups"))},
 	}
 }
 

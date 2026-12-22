@@ -253,12 +253,12 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 		PeerGroups: stringListDefaultPointer(ctx, data.PeerGroups, nil),
 	}
 
-	var state NetworkRouterModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	reordered := sameElements(state.PeerGroups, data.PeerGroups) && !state.PeerGroups.Equal(data.PeerGroups)
+	// A reorder of what NetBird holds, not of the state: after an earlier
+	// reorder NetBird did not store, the state's order differs from
+	// NetBird's, and an update that keeps the state's order reorders
+	// NetBird's list (reorderedIDLists, as for a policy or a group).
+	sent := networkRouterIDLists(&api.NetworkRouter{PeerGroups: networkRouterReq.PeerGroups})
+	reordered := len(reorderedIDLists(sent, previous)) > 0
 
 	routers := r.client.Networks.Routers(data.NetworkId.ValueString())
 	networkRouter, err := routers.Update(ctx, data.Id.ValueString(), networkRouterReq)
@@ -274,7 +274,7 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 	written := networkRouterIDLists(networkRouter)
 	if reordered {
 		var d diag.Diagnostics
-		written, d = peerGroupOrderNotStored(ctx, routers, data, networkRouterIDLists(&api.NetworkRouter{PeerGroups: networkRouterReq.PeerGroups}), previous)
+		written, d = peerGroupOrderNotStored(ctx, routers, data, sent, previous)
 		resp.Diagnostics.Append(d...)
 	}
 

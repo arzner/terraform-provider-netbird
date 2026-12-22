@@ -244,8 +244,8 @@ next plan and apply set it. This applies to the updates of
 One exception: the ID lists NetBird keeps in the order it was given
 (`auto_groups` of `netbird_setup_key` and `netbird_user`, `groups` and
 `domains` of `netbird_nameserver_group`, `disabled_management_groups` of
-`netbird_dns_settings`, the lists of `netbird_policy`, a rule's `ports` and
-`port_ranges` included, `resources` of
+`netbird_dns_settings`, `source_posture_checks` and a rule's `sources`,
+`destinations`, `ports` and `port_ranges` of `netbird_policy`, `resources` of
 `netbird_group`, the lists of `netbird_agent_network_policy`, `groups`,
 `peer_groups`, `access_control_groups` and `domains` of `netbird_route`,
 `peer_groups` of `netbird_network_router`, `jwt_allow_groups`,
@@ -254,8 +254,9 @@ One exception: the ID lists NetBird keeps in the order it was given
 `netbird_agent_network_budget_rule`) are
 compared with NetBird's order as the refresh before the plan read it,
 position by position, since the state keeps its own order of the same
-elements. A plan from A to B stops there also when the server already
-holds B, writing nothing. The next plan shows no change, or, when the state
+elements as long as NetBird still holds the order recorded at the last
+refresh or write; otherwise a refresh reads NetBird's order. A plan from A
+to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
 
 `netbird_reverse_proxy_service` is checked as a whole and more strictly. The

@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -469,4 +470,72 @@ func Test_IDListOrder_OldStateReorderedOutside(t *testing.T) {
 			resource.Test(t, test)
 		})
 	}
+}
+
+// Test_NetworkRouter_UpdateAfterOrderNotStored: after a reorder NetBird did
+// not store, the state holds [B, A] and NetBird [A, B]. A saved plan that
+// only sets masquerade, applied after another client set the same value,
+// is a write NetBird skips (NetworkRouter.Equal) and answers with the
+// request. The update sends the state's order, a reorder of what NetBird
+// holds, so it reads the router back and records NetBird's order, not the
+// answer's, and the next plan is empty (#254).
+func Test_NetworkRouter_UpdateAfterOrderNotStored(t *testing.T) {
+	testE2E(t)
+	rName := "nro" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	ids := testGroupPair(t, rName)
+	slices.Sort(ids)
+	a, b := ids[0], ids[1]
+	netID := e2eNetworkID()
+	routers := testClient().Networks.Routers(netID)
+	config := func(masquerade bool, list ...string) string {
+		return fmt.Sprintf(`resource "netbird_network_router" %[1]q {
+  network_id  = %[2]q
+  masquerade  = %[3]t
+  peer_groups = %[4]s
+}
+`, rName, netID, masquerade, hclList(list))
+	}
+	var id string
+	onServer := func(masquerade bool, want ...string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			r, err := routers.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			if r.Masquerade != masquerade || !slices.Equal(idsOf(r.PeerGroups), want) {
+				return fmt.Errorf("NetBird holds masquerade %t and the peer groups in another order or with other IDs than expected", r.Masquerade)
+			}
+			return nil
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(func(ctx context.Context, id string) (*api.NetworkRouter, error) { return routers.Get(ctx, id) }, &id),
+		Steps: []resource.TestStep{
+			{Config: config(false, a, b), Check: resource.ComposeAggregateTestCheckFunc(testRecordID("netbird_network_router."+rName, &id), onServer(false, a, b))},
+			// NetBird keeps [A, B]; the state holds [B, A].
+			{Config: config(false, b, a), Check: onServer(false, a, b)},
+			{
+				Config: config(true, b, a),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace("netbird_network_router." + rName),
+					afterPlan(func() error {
+						r, err := routers.Get(context.Background(), id)
+						if err != nil {
+							return err
+						}
+						_, err = routers.Update(context.Background(), id, api.NetworkRouterRequest{
+							Enabled: r.Enabled, Masquerade: true, Metric: r.Metric, Peer: r.Peer, PeerGroups: r.PeerGroups})
+						return err
+					}),
+				}},
+				Check: onServer(true, a, b),
+			},
+			{
+				Config:           config(true, b, a),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+		},
+	})
 }

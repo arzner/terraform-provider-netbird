@@ -329,8 +329,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   update planned without a refresh plans the host as known after apply.
 - `netbird_reverse_proxy_service`: `access_groups` keeps the order NetBird returns, which is the
   order it was sent in, so an import of a configuration whose groups do not sort plans nothing.
-  A state with the same groups in another order is kept as it is. The data source still returns
-  the list sorted (#76).
+  A state with the same groups in another order keeps its order only while the record of
+  NetBird's order backs it (#254). The data source still returns the list sorted (#76).
 - Built against the NetBird client library v0.85.2 (was v0.85.0); the acceptance suite runs
   against a NetBird v0.85.2 server. The Management API spec is the same as in v0.85.0, and
   the provider is unchanged.
@@ -398,8 +398,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   NetBird's order when the record does not back the state's, and the update of a route, router,
   account settings or budget rule compares NetBird's order with the record by position, so a
   reorder after the plan stops it ("... changed after the plan"); the service's check already
-  compares these lists by position. A router whose update only reorders `peer_groups`, which
-  NetBird does not store, records the order NetBird kept, so the next refresh plans nothing.
+  compares these lists by position; a service state without the record of the lists, which only
+  a build between #205 and this change writes, is compared with the state instead, and an update
+  without a refresh asks for one when the orders differ. An update that sends a router's
+  `peer_groups` in another order than NetBird holds them, which NetBird does not store when
+  nothing else changes, reads the router back and records the order NetBird kept, also when the
+  state kept an order NetBird did not store, so the next refresh plans nothing.
   `network_traffic_logs_groups`, which a self-hosted server does not store, stays sorted.
 - `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
   after a change outside Terraform, instead of planning the peer at another index twice (#243).
@@ -803,8 +807,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `ipv6_enabled_groups`, `peer_expose_groups`) plan nothing after an import of a configuration that
   lists them in an order that does not sort. NetBird keeps these lists in the order it was given,
   and the resources now read them in that order when the state holds no list with the same
-  elements, as after an import; a state that does, sorted by an earlier version included, is kept
-  as it is. The data sources still return these lists sorted. One exception is NetBird's: a change
+  elements, as after an import; a state that does keeps its order only while the record of
+  NetBird's order backs it, and otherwise, sorted by an earlier version included, refreshes to
+  NetBird's order (#254). The data sources still return these lists sorted. One exception is NetBird's: a change
   of a network router's `peer_groups` order alone is not stored by NetBird, which compares the
   groups ignoring their order and skips the write; the state holds the new order, an import
   afterwards shows the server's, and the apply reads the router back and warns when this happened
