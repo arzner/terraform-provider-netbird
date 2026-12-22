@@ -224,10 +224,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   a target whose endpoint (target ID, type, port, protocol and path as written) occurs once in
   state and once on the server, and on any other target that means what a stored target says;
   a target that shares its endpoint and means what no stored target says keeps the server's
-  spelling. A
-  `host` left out of a cluster or subnet target keeps the one of the current target with the same
-  `target_type` and `target_id` wherever it moved, and header auth secrets stay with their
-  header name (#216). The first plan after upgrading shows a reorder where NetBird already holds
+  spelling. A `host` left out of a cluster or subnet target keeps the one of the current target
+  with the same `target_type` and `target_id` wherever it moved; where several targets share that
+  pair, nothing tells them apart and an in-place update still stops before it writes ("Host
+  needed"), and an `ignore_changes` on `targets[N].host` still keeps hosts by index, as Terraform
+  defines it. Header auth secrets stay with their header name (#216). The first plan after upgrading shows a reorder where NetBird already holds
   the targets in another order than the configuration; applying it writes the configured order.
 - **Behaviour change:** an Optional attribute left out of the configuration now keeps the value
   NetBird holds on an update, instead of being reset to the provider's default (#212). A new object

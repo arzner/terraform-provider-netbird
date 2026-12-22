@@ -1789,7 +1789,8 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 
 // readServiceOnto maps svc onto data, which holds the prior state, as a
 // refresh does: the server's values, with the auth secrets NetBird does not
-// return and the stored spelling and order of the targets kept. Read and the
+// return kept, and the targets in NetBird's order with each one's stored
+// spelling kept by identity (preserveTargetPlanValues). Read and the
 // changed-after-plan guard of Update use it alike.
 func readServiceOnto(ctx context.Context, svc *api.Service, data *ReverseProxyServiceModel) diag.Diagnostics {
 	var diags diag.Diagnostics
@@ -4014,8 +4015,7 @@ func planHosts(ctx context.Context, hosts map[int]types.String, resp *resource.M
 // An update replaces the whole service, so a change made on the server after
 // the plan would be overwritten without the plan showing it. The guard is
 // strict and compares NetBird's own API objects, never the resource's
-// models, which keep the stored order and spelling and 0 for an
-// auto-assigned port. Before the PUT the live service, projected as
+// models, which keep stored spellings and 0 for an auto-assigned port. Before the PUT the live service, projected as
 // comparedService, must be either:
 //   - the service as recorded when the plan's state was written (by a
 //     refresh, a create or an update: serviceReadKey), exactly: every field
