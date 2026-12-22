@@ -22,6 +22,8 @@ import (
 func Test_DNSZone_Create(t *testing.T) {
 	testE2E(t)
 	rName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	// Zone domains are unique in an account, and the tests run in parallel.
+	domain := strings.ToLower(rName) + ".local"
 	rNameFull := "netbird_dns_zone." + rName
 	var createdID string
 	resource.Test(t, resource.TestCase{
@@ -31,12 +33,12 @@ func Test_DNSZone_Create(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
-				Config:       testDNSZoneResource(rName, "test.local", true, false, fmt.Sprintf("[%q]", e2eGroupAllID())),
+				Config:       testDNSZoneResource(rName, domain, true, false, fmt.Sprintf("[%q]", e2eGroupAllID())),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
-					resource.TestCheckResourceAttr(rNameFull, "domain", "test.local"),
+					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "enable_search_domain", "false"),
 				),
@@ -55,6 +57,8 @@ func Test_DNSZone_Create(t *testing.T) {
 func Test_DNSZone_Update(t *testing.T) {
 	testE2E(t)
 	rName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	// Zone domains are unique in an account, and the tests run in parallel.
+	domain := strings.ToLower(rName) + ".local"
 	rNameFull := "netbird_dns_zone." + rName
 	var createdID string
 	resource.Test(t, resource.TestCase{
@@ -64,23 +68,23 @@ func Test_DNSZone_Update(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
-				Config:       testDNSZoneResource(rName, "test.local", true, false, fmt.Sprintf("[%q]", e2eGroupAllID())),
+				Config:       testDNSZoneResource(rName, domain, true, false, fmt.Sprintf("[%q]", e2eGroupAllID())),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
-					resource.TestCheckResourceAttr(rNameFull, "domain", "test.local"),
+					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "true"),
 					resource.TestCheckResourceAttr(rNameFull, "enable_search_domain", "false"),
 				),
 			},
 			{
 				ResourceName: rName,
-				Config:       testDNSZoneResource(rName, "test.local", false, true, fmt.Sprintf("[%q]", e2eGroupAllID())),
+				Config:       testDNSZoneResource(rName, domain, false, true, fmt.Sprintf("[%q]", e2eGroupAllID())),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
 					resource.TestCheckResourceAttr(rNameFull, "name", rName),
-					resource.TestCheckResourceAttr(rNameFull, "domain", "test.local"),
+					resource.TestCheckResourceAttr(rNameFull, "domain", domain),
 					resource.TestCheckResourceAttr(rNameFull, "enabled", "false"),
 					resource.TestCheckResourceAttr(rNameFull, "enable_search_domain", "true"),
 				),
@@ -92,17 +96,19 @@ func Test_DNSZone_Update(t *testing.T) {
 func Test_DNSZone_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "z" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	// Zone domains are unique in an account, and the tests run in parallel.
+	domain := strings.ToLower(rName) + ".local"
 	dsNameFull := "data.netbird_dns_zone." + rName
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testDNSZoneResourceAndDataSource(rName, "datasource.local", true, false, fmt.Sprintf("[%q]", e2eGroupAllID())),
+				Config: testDNSZoneResourceAndDataSource(rName, domain, true, false, fmt.Sprintf("[%q]", e2eGroupAllID())),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet(dsNameFull, "id"),
 					resource.TestCheckResourceAttr(dsNameFull, "name", rName),
-					resource.TestCheckResourceAttr(dsNameFull, "domain", "datasource.local"),
+					resource.TestCheckResourceAttr(dsNameFull, "domain", domain),
 					resource.TestCheckResourceAttr(dsNameFull, "enabled", "true"),
 					resource.TestCheckResourceAttr(dsNameFull, "enable_search_domain", "false"),
 				),

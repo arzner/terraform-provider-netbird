@@ -2293,6 +2293,11 @@ resource "netbird_reverse_proxy_service" %q {
 			if svc.ListenPort == nil || *svc.ListenPort == 0 {
 				return fmt.Errorf("expected an assigned listen port on the server, found %v", svc.ListenPort)
 			}
+			// The deployment assigns from e2eProxyPortMin up, above every
+			// port a test fixes (NB_PROXY_PORT_MIN).
+			if *svc.ListenPort < e2eProxyPortMin {
+				return fmt.Errorf("expected a listen port assigned from %d up, found %d", e2eProxyPortMin, *svc.ListenPort)
+			}
 			if *want == 0 {
 				*want = *svc.ListenPort
 			} else if *svc.ListenPort != *want {
@@ -5168,6 +5173,8 @@ resource "netbird_reverse_proxy_service" "%[1]s-cluster" {
 // An expected provider error is matched with "Error:" because Terraform
 // prints the plan's warning with the same summary first.
 func Test_ReverseProxyService_OmittedHostEdgeCases(t *testing.T) {
+	// Before t.Run: the test runs in parallel, its subtests one by one.
+	testE2E(t)
 	for _, kind := range []string{"cluster", "subnet"} {
 		scenarios := []string{"IgnoredHosts"}
 		// Only a cluster could take an empty host in a different mode. A subnet
