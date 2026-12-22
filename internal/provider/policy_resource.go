@@ -949,10 +949,10 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				if v == nil {
 					v = []string{} // every local user, as an empty list
 				}
-				// The prior list only decides the order, when it holds the
-				// same names byte for byte (localUsersInPriorOrder); the names
-				// are always NetBird's bytes, which Terraform normalizes with
-				// its own tables.
+				// The prior list only decides where the names go: a name it
+				// holds byte for byte keeps its index (localUsersInPriorOrder);
+				// the names are always NetBird's bytes, which Terraform
+				// normalizes with its own tables.
 				var priorNames []string
 				if !priorList.IsNull() && !priorList.IsUnknown() {
 					ret.Append(priorList.ElementsAs(ctx, &priorNames, false)...)

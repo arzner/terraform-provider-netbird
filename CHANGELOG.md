@@ -363,6 +363,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   create is refused. `lifecycle { create_before_destroy = true }` keeps the current policy in
   that case. `destinations` and `source_posture_checks` may repeat an ID, which NetBird keeps as
   given (#243).
+- `netbird_policy`: `ignore_changes` on one index of a rule's `authorized_groups` local users
+  keeps the user NetBird holds there after a change outside Terraform, instead of planning the
+  user at another index twice (#243). NetBird keeps the names as a set and answers in an order of
+  its own, so the read sorted them by their bytes whenever they differed from the state: with
+  `["charlie", "alice"]` configured, index 0 ignored and the server changed to `["bob", "alice"]`,
+  a refresh read `["alice", "bob"]`, the plan proposed `["alice", "alice"]`, and the update
+  removed bob's access. As for a group's `peers` (#252), a name the state holds byte for byte now
+  keeps its index there while that index exists, and the other names fill the remaining indexes
+  sorted by their bytes. Names are matched by their bytes, never in NFC, and the check for changes
+  after the plan still compares the map's digest (#234). The data source still sorts the names.
 - The ID lists NetBird keeps in the order given, and a policy rule's `ports` and `port_ranges`,
   are read in NetBird's order unless the record of the last refresh or verified write (#242) backs
   the state's order (#243). The read kept the state's order whenever NetBird held the same
@@ -574,9 +584,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   state, without a refresh, no longer ends with "Provider produced inconsistent result after
   apply". A refresh, also an import's, warns about such a map, and reads the names as
   NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
-  spellings apart; the stored list decides their order only when it holds the same names byte
-  for byte, otherwise they are sorted by their bytes, so NetBird's order, which may change
-  between reads, never moves an unchanged list; a data source sorts them by their bytes as
+  spellings apart; a name the stored list holds byte for byte keeps its index there, and the
+  others are sorted by their bytes into the remaining indexes (#243), so NetBird's order, which
+  may change between reads, never moves a name; a data source sorts them by their bytes as
   before. An update compares the map NetBird holds with the one the refresh read,
   recorded as digests in the private state, by its bytes, and stops when it changed after the
   plan ("Policy changed after the plan"); for a rule that has or had a map, a state written by an

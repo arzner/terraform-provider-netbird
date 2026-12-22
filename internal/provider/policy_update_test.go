@@ -992,8 +992,9 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 	}
 }
 
-// Test_localUsersInPriorOrder (#234): the prior list only decides the order;
-// the names are NetBird's bytes.
+// Test_localUsersInPriorOrder (#234, #243): a name the prior list holds byte
+// for byte keeps its index while that index exists; the other indexes take
+// the rest sorted by their bytes. The names are NetBird's bytes.
 func Test_localUsersInPriorOrder(t *testing.T) {
 	for _, tc := range []struct {
 		prior, live, want []string
@@ -1001,15 +1002,27 @@ func Test_localUsersInPriorOrder(t *testing.T) {
 		{[]string{"zed", "Kate"}, []string{"\u212Aate", "zed"}, []string{"zed", "\u212Aate"}},
 		{[]string{"Kate", "\u212Aate"}, []string{"\u212Aate", "Kate"}, []string{"Kate", "\u212Aate"}},
 		{nil, []string{"root", "\u212Aate", "admin"}, []string{"admin", "root", "\u212Aate"}},
-		{[]string{"root"}, []string{"admin", "root"}, []string{"admin", "root"}},
+		{[]string{"root"}, []string{"admin", "root"}, []string{"root", "admin"}},
 		{[]string{"root"}, []string{}, []string{}},
 		{[]string{"\u212Aate", "Kate"}, []string{"Kate", "\u212Aate"}, []string{"\u212Aate", "Kate"}},
-		// Names one in the provider's NFC but not in the CLI's: the order
-		// does not follow NetBird's, which may change between reads.
-		{[]string{"Kate", "zed"}, []string{"zed", "\u212Aate"}, []string{"zed", "\u212Aate"}},
-		{[]string{"Kate", "zed"}, []string{"\u212Aate", "zed"}, []string{"zed", "\u212Aate"}},
-		{[]string{"zed", "Kate", "Kate"}, []string{"\u212Aate", "Kate", "zed"}, []string{"Kate", "zed", "\u212Aate"}},
-		{[]string{"zed", "Kate", "Kate"}, []string{"zed", "Kate", "\u212Aate"}, []string{"Kate", "zed", "\u212Aate"}},
+		// The same names in another order: the prior order.
+		{[]string{"root", "admin"}, []string{"admin", "root"}, []string{"root", "admin"}},
+		// #243: [charlie, alice] in the state, NetBird [bob, alice]: alice
+		// keeps index 1, so ignore_changes on index 0 keeps bob there
+		// instead of planning [alice, alice].
+		{[]string{"charlie", "alice"}, []string{"bob", "alice"}, []string{"bob", "alice"}},
+		// A removal moves no name that stays.
+		{[]string{"alice", "bob", "carol"}, []string{"carol", "alice"}, []string{"alice", "carol"}},
+		{[]string{"carol", "bob", "alice"}, []string{"carol", "alice"}, []string{"carol", "alice"}},
+		// A name whose prior index is past the end joins the sorted rest.
+		{[]string{"alice", "bob", "zed"}, []string{"zed", "carol"}, []string{"carol", "zed"}},
+		// A name prior holds in another form, one in the provider's NFC but
+		// not in the CLI's, is new to prior: it is placed by its bytes, not
+		// in NetBird's order, which may change between reads.
+		{[]string{"Kate", "zed"}, []string{"zed", "\u212Aate"}, []string{"\u212Aate", "zed"}},
+		{[]string{"Kate", "zed"}, []string{"\u212Aate", "zed"}, []string{"\u212Aate", "zed"}},
+		{[]string{"zed", "Kate", "Kate"}, []string{"\u212Aate", "Kate", "zed"}, []string{"zed", "Kate", "\u212Aate"}},
+		{[]string{"zed", "Kate", "Kate"}, []string{"zed", "Kate", "\u212Aate"}, []string{"zed", "Kate", "\u212Aate"}},
 	} {
 		if got := localUsersInPriorOrder(tc.prior, tc.live); !slices.Equal(got, tc.want) {
 			t.Errorf("localUsersInPriorOrder(%+q, %+q) = %+q, expected %+q", tc.prior, tc.live, got, tc.want)

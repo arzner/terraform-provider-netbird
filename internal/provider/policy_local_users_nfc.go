@@ -304,24 +304,24 @@ func vouchedAuthorizedGroups(groups *map[string][]string) bool {
 	return true
 }
 
-// localUsersInPriorOrder is the local user names NetBird holds, in prior's
-// order when prior holds the same names byte for byte, and sorted by their
-// bytes otherwise (an import, a data source, a change, or a name Terraform
-// holds in another form). Matching in the provider's NFC would take names
-// Terraform tells apart for one, and put them in NetBird's order, which can
-// differ from one read to the next. The names are always NetBird's bytes,
-// never prior's.
+// localUsersInPriorOrder is the local user names NetBird holds, placed by
+// the rule of a group's peers (atPriorIndex, #243): NetBird keeps them as a
+// set and answers in an order of its own, so a name prior holds byte for
+// byte keeps its index there while that index exists, and the other indexes
+// take, sorted by their bytes, the names new to prior and those whose index
+// is past the end. Without prior (an import, a data source) the names are
+// sorted by their bytes. A change outside Terraform thus moves no name that
+// stays, and ignore_changes on an index keeps naming the user NetBird holds
+// there, instead of a neighbour sorted into it, which the next update would
+// write twice and so drop the user it replaced. Matching is by bytes, never
+// in the provider's NFC: that would take names Terraform tells apart for
+// one (#234). The names are always NetBird's bytes, never prior's.
 func localUsersInPriorOrder(prior []string, live []string) []string {
-	sorted := append([]string{}, live...)
-	slices.Sort(sorted)
-	if len(prior) == len(live) {
-		p := slices.Clone(prior)
-		slices.Sort(p)
-		if slices.Equal(p, sorted) {
-			return append([]string{}, prior...)
-		}
+	before := make([]*string, len(prior))
+	for i := range prior {
+		before[i] = &prior[i]
 	}
-	return sorted
+	return stringsAtPriorIndex(before, live)
 }
 
 // policyLocalUsersReadKey is the private state key of a digest of each
