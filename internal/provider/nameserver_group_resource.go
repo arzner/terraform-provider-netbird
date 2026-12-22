@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32default"
@@ -295,6 +296,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
 }
 
 func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -326,6 +328,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
 }
 
 func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -347,6 +350,10 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 		group, err := r.client.DNS.GetNameserverGroup(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "nameserver group", nameserverGroupIDLists(group), nameserverGroupPriorIDLists(ctx, live), &d) {
+			return d, nil
 		}
 		return nameserverGroupAPIToTerraform(ctx, group, live), nil
 	}) {
@@ -372,6 +379,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
 }
 
 func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -428,4 +436,15 @@ func nameserverDomainProblem(d string) string {
 		return fmt.Sprintf("%q is not a valid domain: %s.", d, err) // not an API error: parsing a configured domain
 	}
 	return ""
+}
+
+// nameserverGroupIDLists are the nameserver group's ID lists NetBird keeps
+// in the order given, at their attributes.
+func nameserverGroupIDLists(g *api.NameserverGroup) []idListOrder {
+	return []idListOrder{{path.Root("groups"), g.Groups}, {path.Root("domains"), g.Domains}}
+}
+
+// nameserverGroupPriorIDLists are those lists as the state holds them.
+func nameserverGroupPriorIDLists(ctx context.Context, m *NameserverGroupModel) []idListOrder {
+	return []idListOrder{{path.Root("groups"), listIDs(ctx, m.Groups)}, {path.Root("domains"), listIDs(ctx, m.Domains)}}
 }

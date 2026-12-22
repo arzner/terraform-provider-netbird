@@ -180,13 +180,25 @@ func sortedStringListPointer(ctx context.Context, prior types.List, values *[]st
 // order plans nothing.
 func apiOrderStringList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
 	l, d := types.ListValueFrom(ctx, types.StringType, values)
-	if d.HasError() || l.IsNull() {
+	if d.HasError() {
 		return l, d
 	}
-	if ordered, ok := inPriorOrder(ctx, prior, l); ok {
+	return apiOrderList(ctx, prior, l)
+}
+
+// apiOrderList is apiOrderStringList for a list of any element type: prior's
+// order when prior holds the same elements (inPriorOrder), current, in the
+// server's order, otherwise. The order the server holds is what the
+// changed-after-plan check compares (idListsChangedAfterPlan), not this
+// list, which may keep prior's.
+func apiOrderList(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics) {
+	if current.IsNull() || current.IsUnknown() {
+		return current, nil
+	}
+	if ordered, ok := inPriorOrder(ctx, prior, current); ok {
 		return ordered, nil
 	}
-	return l, nil
+	return current, nil
 }
 
 // apiOrderStringListPointer is apiOrderStringList for optional API slices; a
@@ -668,16 +680,19 @@ func keptPreviousOrder(previous, stored []idListOrder) []path.Path {
 // v0.85.2 and v0.84.1), so only a read after the write shows it. The state
 // keeps the planned order, which the plan promised; the warning says why an
 // import reads another. It has no path, so Terraform prints no configuration
-// line, which would quote the IDs, and merges no warnings.
-func orderNotStored(diags *diag.Diagnostics, paths []path.Path, object, advice string) {
+// line, which would quote the IDs. Terraform merges warnings with one summary
+// across resources, so the summary names the resource type and the paths.
+func orderNotStored(diags *diag.Diagnostics, paths []path.Path, typeName, object, advice string) {
 	if len(paths) == 0 {
 		return
 	}
+	names := make([]string, len(paths))
 	lines := make([]string, len(paths))
 	for i, at := range paths {
+		names[i] = at.String()
 		lines[i] = "  - " + at.String()
 	}
-	diags.AddWarning("Order not stored",
+	diags.AddWarning(fmt.Sprintf("Order not stored: %s %s", typeName, strings.Join(names, ", ")),
 		fmt.Sprintf("NetBird does not store a change of the order of a %[1]s's IDs alone, so it keeps the "+
 			"previous order of:\n%[2]s\nThe state holds the configured order and plans nothing; an import reads "+
 			"NetBird's order. %[3]s", object, strings.Join(lines, "\n"), advice))

@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
@@ -136,6 +137,7 @@ func (r *DNSSettings) Create(ctx context.Context, req resource.CreateRequest, re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings))...)
 }
 
 func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -163,6 +165,7 @@ func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings))...)
 }
 
 func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -178,6 +181,10 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 		settings, err := r.client.DNS.GetSettings(ctx)
 		if err != nil {
 			return nil, err
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "DNS settings", dnsSettingsIDLists(settings), dnsSettingsPriorIDLists(ctx, live), &d) {
+			return d, nil
 		}
 		return dnsSettingsAPIToTerraform(ctx, settings, live), nil
 	}) {
@@ -200,8 +207,20 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings))...)
 }
 
 func (r *DNSSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	// Do nothing
+}
+
+// dnsSettingsIDLists are the DNS settings' ID lists NetBird keeps in the
+// order given, at their attributes.
+func dnsSettingsIDLists(s *api.DNSSettings) []idListOrder {
+	return []idListOrder{{path.Root("disabled_management_groups"), s.DisabledManagementGroups}}
+}
+
+// dnsSettingsPriorIDLists are those lists as the state holds them.
+func dnsSettingsPriorIDLists(ctx context.Context, m *DNSSettingsModel) []idListOrder {
+	return []idListOrder{{path.Root("disabled_management_groups"), listIDs(ctx, m.DisabledManagementGroups)}}
 }

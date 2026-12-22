@@ -307,6 +307,7 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
 }
 
 func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -338,6 +339,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
 }
 
 func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -364,8 +366,10 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	}
 	var live GroupModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &live)...)
+	priorResources := []idListOrder{{path.Root("resources"), listIDs(ctx, live.Resources)}}
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, currentGroup, &live)...)
-	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) {
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) ||
+		idListsChangedAfterPlan(ctx, req.Private, "group", groupResourceIDLists(&currentGroup.Resources), priorResources, &resp.Diagnostics) {
 		return
 	}
 
@@ -396,13 +400,20 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	// The answer is the request; only a read shows a new order NetBird did
-	// not store. A failed read adds nothing: the update itself succeeded.
-	if len(reordered) > 0 {
-		if stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString()); getErr == nil {
-			orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, groupResourceIDLists(&stored.Resources)), "group",
-				"To store the new order, change another attribute of the group, such as its name, in the same apply.")
-		}
+	// not store. A failed read warns about nothing, as the update itself
+	// succeeded, and removes the record of the order.
+	if len(reordered) == 0 {
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
+		return
 	}
+	stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString())
+	var storedLists []idListOrder
+	if getErr == nil {
+		storedLists = groupResourceIDLists(&stored.Resources)
+		orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, storedLists), "netbird_group", "group",
+			"To store the new order, change another attribute of the group, such as its name, in the same apply.")
+	}
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists))...)
 }
 
 // groupResourceIDLists are the IDs of a group's resources, at resources. The

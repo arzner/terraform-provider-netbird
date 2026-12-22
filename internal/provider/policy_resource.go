@@ -1024,6 +1024,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy))...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
 }
 
@@ -1060,6 +1061,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy))...)
 }
 
 func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -1112,7 +1114,8 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 		guardReq := req
 		guardReq.Plan, d = policyPlanAsSent(ctx, req.Plan, data)
 		resp.Diagnostics.Append(d...)
-		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_policy", "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
+		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_policy", "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) ||
+			idListsChangedAfterPlan(ctx, req.Private, "policy", policyStoredIDLists(live), policyPriorIDLists(ctx, prior), &resp.Diagnostics) {
 			return
 		}
 		resp.Diagnostics.Append(keepLiveAuthorizedGroups(netbirdSSHRules(rules), rules, data, prior, live)...)
@@ -1136,14 +1139,33 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
 	// The answer is the request; only a read shows a new order NetBird did
-	// not store. A failed read adds nothing: the update itself succeeded.
-	if len(reordered) > 0 {
-		if stored, getErr := r.client.Policies.Get(ctx, data.Id.ValueString()); getErr == nil {
-			orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, policyStoredIDLists(stored)), "policy",
-				"To store the new order, change another attribute of the policy, such as its description, in the same apply, "+
-					"or replace the policy.")
-		}
+	// not store. A failed read warns about nothing, as the update itself
+	// succeeded, and removes the record of the order.
+	if len(reordered) == 0 {
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy))...)
+		return
 	}
+	stored, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
+	var storedLists []idListOrder
+	if getErr == nil {
+		storedLists = policyStoredIDLists(stored)
+		orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, storedLists), "netbird_policy", "policy",
+			"To store the new order, change another attribute of the policy, such as its description, in the same apply, "+
+				"or replace the policy.")
+	}
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(policyRequestIDLists(policyReq), reordered, storedLists))...)
+}
+
+// policyPriorIDLists are policyStoredIDLists as the state holds them.
+func policyPriorIDLists(ctx context.Context, m PolicyModel) []idListOrder {
+	lists := []idListOrder{{path.Root("source_posture_checks"), listIDs(ctx, m.SourcePostureChecks)}}
+	for i := range m.Rules.Elements() {
+		rule := listElementObject(m.Rules, i)
+		at := path.Root("rule").AtListIndex(i)
+		lists = append(lists, idListOrder{at.AtName("sources"), listIDs(ctx, objectListAttr(rule, "sources"))},
+			idListOrder{at.AtName("destinations"), listIDs(ctx, objectListAttr(rule, "destinations"))})
+	}
+	return lists
 }
 
 // policyRequestIDLists are the posture check and rule group IDs an update

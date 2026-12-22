@@ -397,6 +397,7 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 		Valid:               setupKey.Valid,
 	}, &data)...)
 	data.Key = types.StringValue(setupKey.Key)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups))...)
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -493,6 +494,13 @@ func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *res
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups))...)
+}
+
+// setupKeyIDLists are the setup key's ID lists NetBird keeps in the order
+// given, at their attributes.
+func setupKeyIDLists(autoGroups []string) []idListOrder {
+	return []idListOrder{{path.Root("auto_groups"), autoGroups}}
 }
 
 func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -513,6 +521,10 @@ func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp 
 		key, err := r.client.SetupKeys.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "setup key", setupKeyIDLists(key.AutoGroups), setupKeyIDLists(listIDs(ctx, live.AutoGroups)), &d) {
+			return d, nil
 		}
 		return setupKeyAPIToTerraform(ctx, key, live), nil
 	}) {
@@ -536,7 +548,9 @@ func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp 
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-
+	// NetBird writes a setup key on every update and answers with what it
+	// stored.
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups))...)
 }
 
 func (r *SetupKey) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

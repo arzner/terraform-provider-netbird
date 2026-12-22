@@ -891,9 +891,6 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 			if !ok {
 				t.Fatal("schema type is not an object")
 			}
-			groups := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
-				tftypes.NewValue(tftypes.String, "a"), tftypes.NewValue(tftypes.String, "b"),
-			})
 			// config: only the role, and what the case adds.
 			config := map[string]tftypes.Value{}
 			for n, at := range typ.AttributeTypes {
@@ -920,7 +917,12 @@ func Test_user_updateSendsLiveValues(t *testing.T) {
 				state["issued"] = tftypes.NewValue(tftypes.String, c.issued)
 			}
 			state["is_blocked"] = tftypes.NewValue(tftypes.Bool, c.blocked)
-			state["auto_groups"] = groups
+			// The state holds the groups in NetBird's order, as a refresh
+			// without a record of that order reads them; another order would
+			// ask for a refresh (idListsChangedAfterPlan).
+			state["auto_groups"] = tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+				tftypes.NewValue(tftypes.String, "b"), tftypes.NewValue(tftypes.String, "a"),
+			})
 			if c.nullBlock {
 				state["is_blocked"] = tftypes.NewValue(tftypes.Bool, nil)
 			}

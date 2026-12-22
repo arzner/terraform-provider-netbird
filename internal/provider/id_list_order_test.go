@@ -107,16 +107,21 @@ func reorderServer(t *testing.T, before, after any, put func(body map[string]any
 }
 
 // orderWarnings returns the candidate paths the "Order not stored" warning
-// lists. There is at most one, without a path, and it quotes no ID.
-func orderWarnings(t *testing.T, diags diag.Diagnostics, candidates []path.Path, ids ...string) []path.Path {
+// lists. There is at most one, without a path, and it quotes no ID; its
+// summary names typeName and the same paths, as Terraform merges warnings
+// with one summary.
+func orderWarnings(t *testing.T, diags diag.Diagnostics, typeName string, candidates []path.Path, ids ...string) []path.Path {
 	t.Helper()
 	var paths []path.Path
 	n := 0
 	for _, d := range diags.Warnings() {
-		if d.Summary() != "Order not stored" {
+		if !strings.HasPrefix(d.Summary(), "Order not stored") {
 			continue
 		}
 		n++
+		if !strings.HasPrefix(d.Summary(), "Order not stored: "+typeName+" ") {
+			t.Errorf("the summary does not name %s: %q", typeName, d.Summary())
+		}
 		if wp, ok := d.(diag.DiagnosticWithPath); ok {
 			t.Errorf("the warning has the path %s, want none", wp.Path())
 		}
@@ -128,6 +133,9 @@ func orderWarnings(t *testing.T, diags diag.Diagnostics, candidates []path.Path,
 		for _, at := range candidates {
 			if strings.Contains(d.Detail(), "- "+at.String()+"\n") {
 				paths = append(paths, at)
+			}
+			if listed := strings.Contains(d.Detail(), "- "+at.String()+"\n"); listed != slices.Contains(strings.Split(strings.TrimPrefix(d.Summary(), "Order not stored: "+typeName+" "), ", "), at.String()) {
+				t.Errorf("the summary %q and the detail disagree about %s", d.Summary(), at)
 			}
 		}
 	}
@@ -266,7 +274,7 @@ func Test_policy_reorderWarning(t *testing.T) {
 			if (*reads > 0) != tc.wantRead {
 				t.Errorf("expected a read back %v, found %d reads", tc.wantRead, *reads)
 			}
-			if got := orderWarnings(t, resp.Diagnostics, []path.Path{
+			if got := orderWarnings(t, resp.Diagnostics, "netbird_policy", []path.Path{
 				path.Root("source_posture_checks"), path.Root("rule").AtListIndex(0).AtName("sources"),
 				path.Root("rule").AtListIndex(0).AtName("destinations"),
 			}, "g1", "g2", "g3", "g4", "c1", "c2"); !slices.EqualFunc(got, tc.want, path.Path.Equal) {
@@ -352,7 +360,7 @@ func Test_group_reorderWarning(t *testing.T) {
 			if (*reads > 0) != tc.wantRead {
 				t.Errorf("expected a read back %v, found %d reads", tc.wantRead, *reads)
 			}
-			got := orderWarnings(t, resp.Diagnostics, []path.Path{path.Root("resources"), path.Root("peers")}, "r1", "r2", "p1", "p2")
+			got := orderWarnings(t, resp.Diagnostics, "netbird_group", []path.Path{path.Root("resources"), path.Root("peers")}, "r1", "r2", "p1", "p2")
 			if want := tc.wantWarning; (len(got) == 1 && got[0].Equal(path.Root("resources"))) != want || (!want && len(got) > 0) {
 				t.Errorf("expected the warning %v, found %v", want, got)
 			}

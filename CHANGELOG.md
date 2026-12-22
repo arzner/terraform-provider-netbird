@@ -613,10 +613,18 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   spelling, also for the lists that stay sorted. NetBird stores no change of order alone of a
   policy's or a group's lists, as for a router: the apply reads the object back and, when NetBird
   still holds the previous order of a list the update reordered, warns once per resource
-  ("Order not stored"), naming the attributes without their IDs. Changing another attribute in the
-  same apply stores the new order. A group's `peers` stay sorted: NetBird returns them in an order
-  of its own, so a configuration that lists them in another order plans one update after an
-  import, which changes nothing in NetBird (#76).
+  ("Order not stored: <resource type> <attributes>", naming the attributes without their IDs).
+  Changing another attribute in the same apply stores the new order. Since the state keeps its
+  order of a list NetBird holds with the same elements, a refresh, a create and a write record
+  NetBird's order of each of these lists as digests in the private state, and an update compares
+  NetBird's order with the record by position before it writes: a reorder made after the plan,
+  which the state cannot show, stops the update ("... changed after the plan") instead of being
+  overwritten, as with `ignore_changes` on one index of the list. A state written by an older
+  version has no record; with `-refresh=false` the update compares NetBird's order with the state
+  and asks for a refresh when they differ ("... not recorded"). The reverse proxy service's record
+  of the whole service (#205) does this already. A group's `peers` stay sorted: NetBird returns
+  them in an order of its own, so a configuration that lists them in another order plans one
+  update after an import, which changes nothing in NetBird (#76).
 - `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
   same update after every apply. The server takes an update that only changes the list from none
   to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now
