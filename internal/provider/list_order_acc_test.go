@@ -433,6 +433,9 @@ data "netbird_agent_network_guardrail" "%[1]s" {
 
 // Test_ListOrder_PostureCheck covers lists of objects: geo locations nested in a block,
 // network ranges nested in a block, and the process_check blocks themselves.
+// NetBird keeps these lists in the order it was given, and the resource reads
+// them in that order (#237): after the reorder behind Terraform's back the
+// import reads the server's order, which is the sorted one here.
 func Test_ListOrder_PostureCheck(t *testing.T) {
 	testE2E(t)
 	rName := "lo" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)

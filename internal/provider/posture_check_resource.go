@@ -231,7 +231,20 @@ func (r *PostureCheck) Configure(ctx context.Context, req resource.ConfigureRequ
 	r.client = client
 }
 
+// postureCheckListOrder orders a list read from the server against its prior
+// value: apiOrderList for the resource, sortedList for the data sources,
+// serverOrderList for the check for changes after the plan.
+type postureCheckListOrder func(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics)
+
+// postureCheckAPIToTerraform maps a posture check as the resource reads it.
+// NetBird stores the processes, locations, ranges and CA certificates in the
+// order it was given and returns them in that order, so they keep it
+// (apiOrderList, #237).
 func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCheck, data *PostureCheckModel) diag.Diagnostics {
+	return postureCheckAPIToTerraformOrdered(ctx, postureCheck, data, apiOrderList)
+}
+
+func postureCheckAPIToTerraformOrdered(ctx context.Context, postureCheck *api.PostureCheck, data *PostureCheckModel, order postureCheckListOrder) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
 	data.Id = types.StringValue(postureCheck.Id)
@@ -324,7 +337,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 		}}
 		geoValues.Locations, d = types.ListValueFrom(ctx, locationType, locations)
 		ret.Append(d...)
-		geoValues.Locations, d = alignedList(ctx, objectListAttr(data.GeoLocationCheck, "locations"), geoValues.Locations)
+		geoValues.Locations, d = order(ctx, objectListAttr(data.GeoLocationCheck, "locations"), geoValues.Locations)
 		ret.Append(d...)
 		data.GeoLocationCheck, d = types.ObjectValueFrom(
 			ctx,
@@ -357,7 +370,9 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 	}
 
 	if postureCheck.Checks.PeerNetworkRangeCheck != nil {
-		ranges, rd := alignedStringList(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
+		ranges, rd := types.ListValueFrom(ctx, types.StringType, postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
+		ret.Append(rd...)
+		ranges, rd = order(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), ranges)
 		ret.Append(rd...)
 		data.PeerNetworkRangeCheck, d = types.ObjectValueFrom(
 			ctx,
@@ -382,7 +397,9 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 	}
 
 	if postureCheck.Checks.CertificateCheck != nil {
-		cas, cd := alignedStringList(ctx, objectListAttr(data.CertificateCheck, "ca_certificates"), postureCheck.Checks.CertificateCheck.CaCertificates)
+		cas, cd := types.ListValueFrom(ctx, types.StringType, postureCheck.Checks.CertificateCheck.CaCertificates)
+		ret.Append(cd...)
+		cas, cd = order(ctx, objectListAttr(data.CertificateCheck, "ca_certificates"), cas)
 		ret.Append(cd...)
 		data.CertificateCheck, d = types.ObjectValue(certificateCheckTypes, map[string]attr.Value{"ca_certificates": cas})
 		ret.Append(d...)
@@ -430,7 +447,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 			processData,
 		)
 		ret.Append(d...)
-		data.ProcessCheck, d = alignedList(ctx, prior, data.ProcessCheck)
+		data.ProcessCheck, d = order(ctx, prior, data.ProcessCheck)
 		ret.Append(d...)
 	} else {
 		data.ProcessCheck = types.ListNull(types.ObjectType{
@@ -711,7 +728,8 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 		if err != nil {
 			return nil, err
 		}
-		return postureCheckAPIToTerraform(ctx, check, live), nil
+		// The server's order as it is: the plan is compared in order.
+		return postureCheckAPIToTerraformOrdered(ctx, check, live, serverOrderList), nil
 	}) {
 		return
 	}

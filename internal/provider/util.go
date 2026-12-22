@@ -179,13 +179,32 @@ func sortedStringListPointer(ctx context.Context, prior types.List, values *[]st
 // written in, and a configuration in that order plans nothing.
 func apiOrderStringList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
 	l, d := types.ListValueFrom(ctx, types.StringType, values)
-	if d.HasError() || l.IsNull() {
+	if d.HasError() {
 		return l, d
 	}
-	if sameElements(prior, l) {
+	return apiOrderList(ctx, prior, l)
+}
+
+// apiOrderList is apiOrderStringList for a list of any element type, such
+// as a posture check's processes (#237): prior when it holds the same
+// elements in any order, current, in the server's order, otherwise. An index
+// into the list then names the element the server holds there, so
+// ignore_changes on one index keeps that element.
+func apiOrderList(_ context.Context, prior, current types.List) (types.List, diag.Diagnostics) {
+	if current.IsNull() || current.IsUnknown() {
+		return current, nil
+	}
+	if sameElements(prior, current) {
 		return prior, nil
 	}
-	return l, nil
+	return current, nil
+}
+
+// serverOrderList is current exactly as the server returns it, for the check
+// for changes after the plan, which compares what the server holds with the
+// plan in order, before any order is kept.
+func serverOrderList(_ context.Context, _, current types.List) (types.List, diag.Diagnostics) {
+	return current, nil
 }
 
 // apiOrderStringListPointer is apiOrderStringList for optional API slices; a
@@ -225,63 +244,6 @@ func sortedList(ctx context.Context, prior, current types.List) (types.List, dia
 	elems := slices.Clone(current.Elements())
 	slices.SortStableFunc(elems, compareAttrValues)
 	return types.ListValue(current.ElementType(ctx), elems)
-}
-
-// alignedList is sortedList for a list the server stores and returns in the
-// order it was given, where an index into the list keeps its meaning, such as
-// a posture check's processes (#237): ignore_changes on one element keeps
-// that element by index. Without a prior list the elements are sorted, as
-// sortedList does. Otherwise each element the server reports stays at the
-// index of an equal prior element (so the same elements keep prior's order), and the elements that changed take the indexes left
-// free in the order the server reports them, then follow at the end. A read
-// after one element changed outside Terraform then moves no other element.
-func alignedList(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics) {
-	if current.IsNull() || current.IsUnknown() || prior.IsNull() || prior.IsUnknown() {
-		return sortedList(ctx, prior, current)
-	}
-	priorElems := prior.Elements()
-	slots := make([]attr.Value, len(priorElems))
-	used := make([]bool, len(priorElems))
-	var changed []attr.Value
-	for _, e := range current.Elements() {
-		j := slices.IndexFunc(priorElems, func(p attr.Value) bool { return p.Equal(e) })
-		for j >= 0 && used[j] {
-			next := slices.IndexFunc(priorElems[j+1:], func(p attr.Value) bool { return p.Equal(e) })
-			if next < 0 {
-				j = -1
-				break
-			}
-			j += 1 + next
-		}
-		if j < 0 {
-			changed = append(changed, e)
-			continue
-		}
-		used[j] = true
-		slots[j] = e
-	}
-	out := make([]attr.Value, 0, len(current.Elements()))
-	for j := range slots {
-		switch {
-		case used[j]:
-			out = append(out, slots[j])
-		case len(changed) > 0:
-			out = append(out, changed[0])
-			changed = changed[1:]
-		}
-	}
-	out = append(out, changed...)
-	return types.ListValue(current.ElementType(ctx), out)
-}
-
-// alignedStringList builds a list from values with the semantics of
-// alignedList.
-func alignedStringList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
-	l, d := types.ListValueFrom(ctx, types.StringType, values)
-	if d.HasError() {
-		return l, d
-	}
-	return alignedList(ctx, prior, l)
 }
 
 // sortedSubsetList is sortedStringList for a list the server may store with some of the
