@@ -62,7 +62,7 @@ Required:
 
 Optional:
 
-- `ns_type` (String) Nameserver Type. Left out of the configuration, it is `udp`, also on an update.
+- `ns_type` (String) Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update. The final plan, after `ignore_changes`, is checked, so a type left to the state keeps working: a plan with another type may warn, and the apply stops before writing such a nameserver group; it never fails the plan, so a replacement or a destroy is not blocked by it. For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new nameserver group has another type destroys the current one before the create is refused. Set `lifecycle { create_before_destroy = true }` on a nameserver group whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two nameserver groups with one name, so with it a replacement also needs a new `name`.
 - `port` (Number) Nameserver Port. Left out of the configuration, it is `53`, also on an update.
 
 ## Import
