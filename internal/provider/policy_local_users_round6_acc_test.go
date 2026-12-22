@@ -127,7 +127,9 @@ func Test_Policy_LocalUsersKeyReplace(t *testing.T) {
 				t.Errorf("expected a warning at plan time unless the map is ignored, and no error\n%s", plan)
 			}
 			// No POST or PUT: the new policy was never created.
-			if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") {
+			// The refusal does not claim that nothing changed: a replacement
+			// deleted the current policy first.
+			if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") || !strings.Contains(out, "did not send this policy") {
 				t.Errorf("expected the apply to stop before writing\n%s", out)
 			}
 			switch tc {

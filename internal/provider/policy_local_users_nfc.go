@@ -154,7 +154,7 @@ func plannedKeyProblems(rules []api.PolicyRuleUpdate, fromNetBird func(i int) bo
 				diags.AddError("ID not in Unicode normal form C",
 					fmt.Sprintf("A planned key of rule[%d].authorized_groups is a group ID that is not in Unicode normal form C "+
 						"(NFC) by the provider's Unicode tables. NetBird would store it, and the provider could not read it "+
-						"back. Nothing was changed. Use the group's ID as NetBird issues it.", i))
+						"back. The provider did not send this policy to NetBird. Use the group's ID as NetBird issues it.", i))
 			}
 			break
 		}

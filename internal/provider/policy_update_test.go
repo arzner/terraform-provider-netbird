@@ -1080,7 +1080,8 @@ func Test_plannedKeyProblems(t *testing.T) {
 			}
 			for _, e := range d {
 				if !strings.Contains(e.Detail(), "rule[1].authorized_groups") || strings.ContainsAny(e.Detail(), "\u212A\u030A\u00C5") ||
-					strings.Contains(e.Detail(), "Correct the key in NetBird") != tc.kept {
+					strings.Contains(e.Detail(), "Correct the key in NetBird") != tc.kept ||
+					strings.Contains(e.Detail(), "The provider did not send this policy to NetBird") == tc.kept {
 					t.Errorf("unexpected diagnostic %v", e)
 				}
 			}
