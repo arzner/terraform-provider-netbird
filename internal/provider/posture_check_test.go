@@ -697,3 +697,51 @@ func Test_postureCheck_oneOfQuiet(t *testing.T) {
 		}
 	}
 }
+
+// Test_postureCheck_emptyPathWarning: NetBird accepts an empty process path,
+// so its warning says the provider stops the apply, while a rule NetBird
+// itself enforces says NetBird would refuse the posture check.
+func Test_postureCheck_emptyPathWarning(t *testing.T) {
+	ctx := context.Background()
+	r := &PostureCheck{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	processType, _ := typ.AttributeTypes["process_check"].(tftypes.List)
+	processObj, _ := processType.ElementType.(tftypes.Object)
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	values := map[string]tftypes.Value{}
+	for n, at := range typ.AttributeTypes {
+		values[n] = tftypes.NewValue(at, nil)
+	}
+	values["name"] = str("pc")
+	values["process_check"] = tftypes.NewValue(processType, []tftypes.Value{
+		tftypes.NewValue(processObj, map[string]tftypes.Value{"linux_path": str("/a"), "mac_path": str(""), "windows_path": tftypes.NewValue(tftypes.String, nil)}),
+		tftypes.NewValue(processObj, map[string]tftypes.Value{"linux_path": tftypes.NewValue(tftypes.String, nil), "mac_path": tftypes.NewValue(tftypes.String, nil), "windows_path": tftypes.NewValue(tftypes.String, nil)}),
+	})
+	planned := tftypes.NewValue(typ, values)
+	var resp resource.ModifyPlanResponse
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+		State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+	}, &resp)
+	var empty, noPath string
+	for _, d := range resp.Diagnostics {
+		switch d.Summary() {
+		case emptyProcessPath:
+			empty = d.Detail()
+		case "Path required in process_check":
+			noPath = d.Detail()
+		}
+	}
+	if !strings.Contains(empty, "The provider stops the apply before writing this posture check.") || strings.Contains(empty, "NetBird would refuse") {
+		t.Errorf("empty path: expected the provider's stop, found %q", empty)
+	}
+	if !strings.Contains(noPath, "NetBird would refuse") {
+		t.Errorf("no path: expected NetBird's refusal, found %q", noPath)
+	}
+}
