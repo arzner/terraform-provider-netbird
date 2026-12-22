@@ -2208,7 +2208,8 @@ func Test_Policy_RuleSideEmptyResourceID(t *testing.T) {
 // Test_Policy_DuplicateGroups: the server stores a rule's group lists as
 // sent but answers with each source group once (toPolicyResponse, v0.84.1 and
 // v0.85.2), so sources = [g, g] read back as [g] and failed the apply with an
-// inconsistent result. Duplicate sources are refused at plan time. The server
+// inconsistent result. Duplicate sources are refused at plan time, by index,
+// without the ID (#243). The server
 // returns destinations as stored, so a duplicate there round-trips and stays
 // accepted.
 func Test_Policy_DuplicateGroups(t *testing.T) {
@@ -2245,7 +2246,7 @@ func Test_Policy_DuplicateGroups(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				Config:      config([]string{all, all}, []string{notAll}),
-				ExpectError: regexp.MustCompile(`(?s)Duplicate List Value.*sources +=`),
+				ExpectError: regexp.MustCompile(`(?s)Source group listed twice.*rule\[0\]\.sources\[1\]\s+is\s+the\s+group\s+at\s+rule\[0\]\.sources\[0\]`),
 			},
 			{
 				Config: config([]string{all}, []string{notAll, notAll}),
@@ -2278,7 +2279,7 @@ func Test_Policy_DuplicateGroups(t *testing.T) {
 				// An update to duplicate sources is refused as well, and
 				// nothing changes on the server.
 				Config:      config([]string{all, all}, []string{notAll, notAll}),
-				ExpectError: regexp.MustCompile(`(?s)Duplicate List Value.*sources +=`),
+				ExpectError: regexp.MustCompile(`(?s)Source group listed twice.*rule\[0\]\.sources\[1\]\s+is\s+the\s+group\s+at\s+rule\[0\]\.sources\[0\]`),
 			},
 			{
 				Config:           config([]string{all}, []string{notAll, notAll}),
