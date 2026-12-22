@@ -489,6 +489,48 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   checked on the configuration, so `certificate_check {}` fails every plan, also with
   `ignore_changes` or `count = 0`.
 
+- `netbird_policy`: an update no longer rewrites a local user name or a group key of a
+  netbird-ssh rule's `authorized_groups` that NetBird holds in another Unicode form than NFC,
+  such as one set outside Terraform with U+212A KELVIN SIGN. NetBird matches the name against
+  the peers' local accounts by its bytes, while Terraform holds strings in NFC, so even a
+  description-only change sent the NFC spelling and NetBird then matched another account,
+  without any plan showing it. An update whose plan keeps a rule's map (left out, ignored, or
+  configured as the state holds it) now sends the map NetBird holds, keys and names byte for
+  byte, never the state's. An update that changes the map stops before writing anything while
+  NetBird holds a key or a name the provider cannot vouch Terraform holds with the same bytes
+  ("Local user name not representable"): one not in NFC, one with characters newer than the
+  provider's Unicode tables, or one with a run of 30 or more combining characters, whose normal
+  form depends on the Unicode version. Correct the spelling in NetBird. Removing the whole map
+  with `authorized_groups = {}` also works, but an enabled rule without a map lets every active
+  NetBird user log in as any local user, so set `enabled = false` on the rule in the same apply
+  and restore it with the new map in the next. Terraform and the
+  provider may normalize with different Unicode tables, as each follows the Go version it is
+  built with. An update whose plan keeps the map also stops before writing when the state holds
+  fewer keys than NetBird ("Ambiguous authorized_groups keys in NetBird"): Terraform took two of
+  NetBird's keys for one, so the state cannot stand for the map NetBird keeps. A create or an
+  update stops before writing a key not in NFC by the provider's tables ("ID not in Unicode
+  normal form C"), which NetBird stored before, so the result and every refresh after it failed;
+  that includes a key NetBird holds that the update would send as it is, which has to be
+  corrected in NetBird. The plan warns about a planned key of that kind without failing, as
+  Terraform also plans the create of a replacement and the refresh before a destroy with it: a
+  replacement (`-replace`, `replace_triggered_by`) whose new policy has such a key deletes the
+  current policy before its create is refused, unless `lifecycle { create_before_destroy = true }`
+  is set. An update that keeps the map, and that NetBird answers with the map it sent, returns
+  the planned map, so a plan made by a CLI with other Unicode tables than the one that wrote the
+  state, without a refresh, no longer ends with "Provider produced inconsistent result after
+  apply". A refresh, also an import's, warns about such a map, and reads the names as
+  NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
+  spellings apart; the stored list decides their order only when it holds the same names byte
+  for byte, otherwise they are sorted by their bytes, so NetBird's order, which may change
+  between reads, never moves an unchanged list; a data source sorts them by their bytes as
+  before. An update compares the map NetBird holds with the one the refresh read,
+  recorded as digests in the private state, by its bytes, and stops when it changed after the
+  plan ("Policy changed after the plan"); for a rule that has or had a map, a state written by an
+  older version needs one refresh first ("Policy not recorded"). The provider's diagnostics name
+  the rule and never a name or a key. With them, Terraform prints the line that declares the
+  resource, which in a single-line `.tf.json` file is the whole configuration, `sensitive()`
+  values included. The other strings of a policy that NetBird matches by their bytes are IDs,
+  which were already checked (#232).
 - `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
   `distribution_groups = []` no longer end with "Provider produced inconsistent result after
   apply" or a plan that never settles. NetBird stores no empty list and answers without them, and
