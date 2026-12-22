@@ -350,6 +350,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
+  supports, in any case, stops the apply before anything is written, instead of NetBird refusing
+  the request, and the plan may warn about it. NetBird reads the type regardless of case and
+  answers `udp`, so `UDP` or `Udp` ended the apply with "Provider produced inconsistent result";
+  the request now sends `udp`, and the state keeps the configured spelling. Like the rules from
+  #218, this checks the plan after `ignore_changes`: a group whose type `ignore_changes` keeps out
+  of the request, a destroy and an import work as before. The plan never fails on it, so for a
+  `-replace` or `replace_triggered_by` the plan may not warn, and a replacement whose new group
+  has another type destroys the current one before the create is refused, as it did before with
+  NetBird refusing the create; set `lifecycle { create_before_destroy = true }` (with a new
+  `name`, as NetBird refuses two groups with one name) to keep the current one. A new check
+  compares the values of every enum in NetBird's API spec with what the provider accepts, and
+  found this one (#211).
 - `netbird_group`: an update no longer rewrites the type of a network resource that NetBird holds
   in the group more than once with different types (#239). NetBird accepts such a group, and the
   update sent one type per ID, so changing only the name turned a `host` and a `domain` entry into
@@ -370,7 +383,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   for Required Attribute" for `country_code`
   ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
   the `locations` docs name it, and setting the location attribute by attribute works (#227).
-
 - `netbird_posture_check`: the apply stops before writing what NetBird's validation refuses,
   instead of NetBird refusing the request, and the plan may warn about it (#218): a posture check
   without any check, a present `netbird_version_check` without `min_version`, an
