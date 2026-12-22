@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -120,14 +121,31 @@ func Test_ListResources_Query(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = testClient().Groups.Delete(context.Background(), emptyGroup.Id) })
-	portPolicy, err := testClient().Policies.Create(ctx, api.PostApiPoliciesJSONRequestBody{Name: rName + "-port", Enabled: false, Rules: []api.PolicyRuleUpdate{{
-		Name: rName + "-port", Action: api.PolicyRuleUpdateActionAccept, Protocol: api.PolicyRuleUpdateProtocolTcp,
-		Ports: &[]string{"00080"}, Sources: &[]string{emptyGroup.Id}, Destinations: &[]string{emptyGroup.Id},
-	}}})
-	if err != nil {
-		t.Fatal(err)
+	// Policies, disabled and between empty groups, so no peer is affected.
+	newPolicy := func(suffix string, rule api.PolicyRuleUpdate) *api.Policy {
+		t.Helper()
+		rule.Name, rule.Action = rName+suffix, api.PolicyRuleUpdateActionAccept
+		rule.Sources, rule.Destinations = &[]string{emptyGroup.Id}, &[]string{emptyGroup.Id}
+		p, err := testClient().Policies.Create(ctx, api.PostApiPoliciesJSONRequestBody{Name: rName + suffix, Enabled: false, Rules: []api.PolicyRuleUpdate{rule}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = testClient().Policies.Delete(context.Background(), *p.Id) })
+		return p
 	}
-	t.Cleanup(func() { _ = testClient().Policies.Delete(context.Background(), *portPolicy.Id) })
+	portPolicy := newPolicy("-port", api.PolicyRuleUpdate{Protocol: api.PolicyRuleUpdateProtocolTcp, Ports: &[]string{"00080"}})
+	// A local user name with a Kelvin sign: Terraform would hold it as
+	// "Kate", and the next update would make it another login.
+	kelvin := "\u212Aate"
+	kelvinPolicy := newPolicy("-kelvin", api.PolicyRuleUpdate{Protocol: api.PolicyRuleUpdateProtocolNetbirdSsh,
+		AuthorizedGroups: &map[string][]string{emptyGroup.Id: {kelvin}}})
+	if got := (*kelvinPolicy.Rules[0].AuthorizedGroups)[emptyGroup.Id]; len(got) != 1 || got[0] != kelvin {
+		t.Fatalf("NetBird stored the local user name as %q", got)
+	}
+	// A rule description that is JSON: the warning's assignment, in the
+	// rule's block, plans the import unchanged.
+	descPolicy := newPolicy("-desc", api.PolicyRuleUpdate{Protocol: api.PolicyRuleUpdateProtocolTcp, Ports: &[]string{"80"},
+		Description: ptr(fmt.Sprintf(`["api", %q]`, rName))})
 	// Groups whose names are JSON, which the generator writes as
 	// jsonencode(...) of another string: each is listed with a warning of
 	// its own (Terraform merges warnings that share a summary), and the
@@ -143,18 +161,16 @@ func Test_ListResources_Query(t *testing.T) {
 	}
 	arrayGroup := jsonGroup(fmt.Sprintf(`["api", %q]`, rName))
 	objectGroup := jsonGroup(fmt.Sprintf(`{"b": 1, %q: [1, 2]}`, rName))
-	literal := func(generated string) string {
-		generated = regexp.MustCompile(`jsonencode\(\[\s*"api",\s*"`+rName+`"\s*\]\)`).ReplaceAllLiteralString(generated, strconv.Quote(arrayGroup.Name))
-		return regexp.MustCompile(`jsonencode\(\{\s*b\s*=\s*1\s*`+rName+`\s*=\s*\[\s*1,\s*2\s*\]\s*\}\)`).ReplaceAllLiteralString(generated, strconv.Quote(objectGroup.Name))
-	}
 	warnings := []string{
 		fmt.Sprintf(`Listed netbird_setup_key "[\"api\", \"prod\"]" (%s) left out: name is JSON, and a changed name replaces the object`, jsonKey.Id),
 		fmt.Sprintf(`Listed netbird_setup_key "null " (%s) left out: name is JSON, and a changed name replaces the object`, nullKey.Id),
 		fmt.Sprintf(`Listed netbird_policy %q (%s) left out: NetBird holds a value in rule[0].ports the resource refuses`, portPolicy.Name, *portPolicy.Id),
 		fmt.Sprintf(`Generated configuration of netbird_group %q (%s): write name as a string`, arrayGroup.Name, arrayGroup.Id),
 		fmt.Sprintf(`Generated configuration of netbird_group %q (%s): write name as a string`, objectGroup.Name, objectGroup.Id),
+		fmt.Sprintf(`Listed netbird_policy %q (%s) left out: string not in Unicode normal form C in rules[0].authorized_groups.%s[0]`, kelvinPolicy.Name, *kelvinPolicy.Id, emptyGroup.Id),
+		fmt.Sprintf(`Generated configuration of netbird_policy %q (%s): write rule[0].description as a string`, descPolicy.Name, *descPolicy.Id),
 	}
-	leftOutIDs := []string{jsonKey.Id, nullKey.Id, *portPolicy.Id}
+	leftOutIDs := []string{jsonKey.Id, nullKey.Id, *portPolicy.Id, *kelvinPolicy.Id}
 	var groupID, keyID, policyID, userID string
 	config := fmt.Sprintf(`
 resource "netbird_group" "g" {
@@ -259,7 +275,7 @@ list "netbird_peer" "mac" {
 					// The objects listed, by the same filters, generate a
 					// configuration that imports them unchanged.
 					func(*terraform.State) error {
-						return testGeneratedConfigPlansClean(t, query, literal, warnings, leftOutIDs,
+						return testGeneratedConfigPlansClean(t, query, warnings, leftOutIDs,
 							"netbird_group", "netbird_setup_key", "netbird_policy", "netbird_user", "netbird_peer")
 					},
 				),
@@ -296,6 +312,8 @@ list "netbird_peer" "mac" {
 					querycheck.ExpectNoIdentity("netbird_setup_key.k", map[string]knownvalue.Check{"id": knownvalue.StringExact(jsonKey.Id)}),
 					querycheck.ExpectNoIdentity("netbird_setup_key.k", map[string]knownvalue.Check{"id": knownvalue.StringExact(nullKey.Id)}),
 					querycheck.ExpectNoIdentity("netbird_policy.p", map[string]knownvalue.Check{"id": knownvalue.StringExact(*portPolicy.Id)}),
+					querycheck.ExpectNoIdentity("netbird_policy.p", map[string]knownvalue.Check{"id": knownvalue.StringExact(*kelvinPolicy.Id)}),
+					querycheck.ExpectIdentity("netbird_policy.p", map[string]knownvalue.Check{"id": knownvalue.StringExact(*descPolicy.Id)}),
 					querycheck.ExpectIdentity("netbird_group.api", map[string]knownvalue.Check{"id": knownvalue.StringExact(arrayGroup.Id)}),
 					querycheck.ExpectIdentity("netbird_group.api", map[string]knownvalue.Check{"id": knownvalue.StringExact(objectGroup.Id)}),
 				},
@@ -306,11 +324,11 @@ list "netbird_peer" "mac" {
 
 // testGeneratedConfigPlansClean runs `terraform query -generate-config-out`
 // with the list blocks of query against the provider served in this
-// process, then plans the generated configuration, after fix: every
-// generated import has to plan no change, and each of types has one at
-// least. The query has to warn with each of warnings, and generate nothing
-// of the objects leftOut names by ID.
-func testGeneratedConfigPlansClean(t *testing.T, query string, fix func(string) string, warnings, leftOut []string, types ...string) error {
+// process, then plans the generated configuration, after the assignments
+// the provider's warnings give are made: every generated import has to plan
+// no change, and each of types has one at least. The query has to warn with
+// each of warnings, and generate nothing of the objects leftOut names by ID.
+func testGeneratedConfigPlansClean(t *testing.T, query string, warnings, leftOut []string, types ...string) error {
 	t.Helper()
 	dir := t.TempDir()
 	const addr = "registry.terraform.io/hashicorp/netbird"
@@ -372,12 +390,29 @@ provider "netbird" {}
 	if _, err := run("init", "-input=false", "-no-color"); err != nil {
 		return err
 	}
-	queried, err := run("query", "-no-color", "-generate-config-out=generated.tf")
+	queried, err := run("query", "-no-color", "-json", "-generate-config-out=generated.tf")
 	if err != nil {
 		return err
 	}
+	var diags []struct{ Summary, Detail string }
+	for _, line := range strings.Split(queried, "\n") {
+		var msg struct {
+			Type       string `json:"type"`
+			Diagnostic struct {
+				Summary string `json:"summary"`
+				Detail  string `json:"detail"`
+			} `json:"diagnostic"`
+		}
+		if json.Unmarshal([]byte(line), &msg) == nil && msg.Type == "diagnostic" {
+			diags = append(diags, struct{ Summary, Detail string }{msg.Diagnostic.Summary, msg.Diagnostic.Detail})
+		}
+	}
 	for _, w := range warnings {
-		if !strings.Contains(queried, w) {
+		found := false
+		for _, d := range diags {
+			found = found || strings.Contains(d.Summary, w)
+		}
+		if !found {
 			return fmt.Errorf("expected the query to warn %q:\n%s", w, queried)
 		}
 	}
@@ -390,9 +425,21 @@ provider "netbird" {}
 			return fmt.Errorf("%s left out, and generated:\n%s", id, generated)
 		}
 	}
-	if fixed := fix(string(generated)); fixed == string(generated) {
+	fixed := string(generated)
+	for _, d := range diags {
+		m := suggestedAssignment.FindStringSubmatch(d.Detail)
+		if m == nil {
+			continue
+		}
+		var ok bool
+		if fixed, ok = applyAssignment(fixed, m[1], m[2]); !ok {
+			return fmt.Errorf("the assignment %s = %s the warning %q gives matches no expression generated:\n%s", m[1], m[2], d.Summary, generated)
+		}
+	}
+	if fixed == string(generated) {
 		return fmt.Errorf("nothing to fix in the generated configuration:\n%s", generated)
-	} else if err := os.WriteFile(filepath.Join(dir, "generated.tf"), []byte(fixed), 0o600); err != nil {
+	}
+	if err := os.WriteFile(filepath.Join(dir, "generated.tf"), []byte(fixed), 0o600); err != nil {
 		return err
 	}
 	imports := len(regexp.MustCompile(`(?m)^import\s*\{`).FindAll(generated, -1))
@@ -435,4 +482,51 @@ provider "netbird" {}
 		return fmt.Errorf("the generated configuration plans changes:\n%s\n\ngenerated:\n%s", strings.Join(changed, "\n"), generated)
 	}
 	return nil
+}
+
+// suggestedAssignment is the assignment a warning of a JSON string gives,
+// at the end of its detail.
+var suggestedAssignment = regexp.MustCompile(`In the generated resource block, (?:in the block \S+, )?set (\w+) = ("(?:[^"\\]|\\.)*")$`)
+
+// applyAssignment replaces the generated `name = jsonencode(...)` that
+// encodes the same JSON value as literal, a quoted string, with literal.
+func applyAssignment(generated, name, literal string) (string, bool) {
+	want, ok := evaluated([]byte(literal))
+	if !ok {
+		return generated, false
+	}
+	var wantJSON any
+	if json.Unmarshal([]byte(want.AsString()), &wantJSON) != nil {
+		return generated, false
+	}
+	start := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(name) + `\s*=\s*jsonencode\(`)
+	for _, loc := range start.FindAllStringIndex(generated, -1) {
+		end, depth, quoted := -1, 1, false
+		for i := loc[1]; i < len(generated) && end < 0; i++ {
+			switch c := generated[i]; {
+			case quoted && c == '\\':
+				i++
+			case c == '"':
+				quoted = !quoted
+			case !quoted && c == '(':
+				depth++
+			case !quoted && c == ')':
+				if depth--; depth == 0 {
+					end = i + 1
+				}
+			}
+		}
+		if end < 0 {
+			continue
+		}
+		expr := generated[strings.Index(generated[loc[0]:loc[1]], "jsonencode")+loc[0] : end]
+		got, ok := evaluated([]byte(expr))
+		var gotJSON any
+		if !ok || json.Unmarshal([]byte(got.AsString()), &gotJSON) != nil || !reflect.DeepEqual(gotJSON, wantJSON) {
+			continue
+		}
+		eq := strings.Index(generated[loc[0]:loc[1]], "=") + loc[0]
+		return generated[:eq] + "= " + literal + generated[end:], true
+	}
+	return generated, false
 }

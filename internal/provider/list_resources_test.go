@@ -339,19 +339,19 @@ func Test_listResources_refusesDecomposedID(t *testing.T) {
 	}{
 		"the group's ID": {
 			groups: []api.Group{{Id: decomposed, Name: "x", Peers: []api.PeerMinimum{}, Resources: []api.Resource{}}, {Id: "g1", Name: "y", Peers: []api.PeerMinimum{}, Resources: []api.Resource{}}},
-			want:   "in id of the resource identity netbird_group",
+			want:   " left out: ID not in Unicode normal form C",
 		},
 		"a peer ID of the group": {
 			groups:          []api.Group{{Id: "g0", Name: "x", Peers: []api.PeerMinimum{{Id: decomposed}}, Resources: []api.Resource{}}, {Id: "g1", Name: "y", Peers: []api.PeerMinimum{}, Resources: []api.Resource{}}},
 			includeResource: true,
-			want:            "in peers[",
+			want:            " left out: string not in Unicode normal form C in peers[0].id",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, schema := configuredServer(t, listStub(t, map[string]any{"/api/groups": tc.groups}).URL)
 			results := listAll(t, server, schema, "netbird_group", nil, tc.includeResource)
 			ids, errs, left := resultIDs(t, "netbird_group", results)
-			if ids != "g1" || errs != "" || !strings.Contains(left, " left out: ID not in Unicode normal form C") || !strings.Contains(left, tc.want) {
+			if ids != "g1" || errs != "" || !strings.Contains(left, tc.want) {
 				t.Fatalf("expected g1 listed and %q left out, found %q (%s) (%s)", tc.want, ids, errs, left)
 			}
 			for _, r := range results {
@@ -436,7 +436,7 @@ func Test_listResources_peerFilters(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			query = ""
-			ids, errs, _ := resultIDs(t, "netbird_peer", listAll(t, server, schema, "netbird_peer", tc.config, true))
+			ids, errs, _ := resultIDs(t, "netbird_peer", listAll(t, server, schema, "netbird_peer", tc.config, false))
 			if errs != "" {
 				t.Fatal(errs)
 			}
@@ -551,7 +551,7 @@ func Test_listResources_leftOut(t *testing.T) {
 					t.Errorf("expected the warning %q, found %q", w, left)
 				}
 			}
-			if n := strings.Count(left, "Import it by hand"); n != len(tc.wantLeft) {
+			if n := strings.Count(left, "left out of the results"); n != len(tc.wantLeft) {
 				t.Errorf("expected %d objects left out, found %d: %s", len(tc.wantLeft), n, left)
 			}
 			for _, r := range results {
@@ -590,7 +590,7 @@ func Test_listResources_jsonNames(t *testing.T) {
 	if ids != "g1,g2,g3,g4,g5,g6,g8" || errs != "" {
 		t.Errorf("expected all but g7 listed, found %q (%s)", ids, errs)
 	}
-	if w := `Listed netbird_group "{\"for\":1}" (g7) left out: Terraform would write name so that it does not parse`; !strings.Contains(left, w) || strings.Count(left, "Import it by hand") != 1 {
+	if w := `Listed netbird_group "{\"for\":1}" (g7) left out: Terraform would write name so that it does not parse`; !strings.Contains(left, w) || strings.Count(left, "left out of the results") != 1 {
 		t.Errorf("expected the warning %q alone, found %q", w, left)
 	}
 	warned := map[string][]*tfprotov6.Diagnostic{}
@@ -722,8 +722,8 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 		leftOut       int
 	}{
 		"identities, unmapped":     {false, 100, "p1,p2,p3", "", 0},
-		"one left out, one listed": {true, 1, "p2", `Listed netbird_policy "p1" (p1) left out: Ambiguous`, 1},
-		"two left out, one listed": {true, 100, "p2", `Listed netbird_policy "p3" (p3) left out: Ambiguous`, 2},
+		"one left out, one listed": {true, 1, "p2", `Listed netbird_policy "p1" (p1) left out: string not in Unicode normal form C in a key of rules[0].authorized_groups`, 1},
+		"two left out, one listed": {true, 100, "p2", `Listed netbird_policy "p3" (p3) left out: string not in Unicode normal form C in a key of rules[0].authorized_groups`, 2},
 		"a limit of 0, no listing": {true, 0, "", "", 0},
 		"identities to the limit":  {false, 2, "p1,p2", "", 0},
 	} {
@@ -736,9 +736,154 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 			if tc.limit == 0 && requests != 0 {
 				t.Errorf("a limit of 0 listed policies %d times", requests)
 			}
-			if strings.Count(left, "left out: Ambiguous authorized_groups keys") != tc.leftOut {
+			if strings.Count(left, "left out: string not in Unicode normal form C") != tc.leftOut {
 				t.Errorf("expected the objects left out one each, found %s", left)
 			}
 		})
+	}
+}
+
+// Test_listResources_nonNFC: Terraform holds every string in NFC, so a
+// listed object holding a string or map key that is not would be generated
+// in another spelling, which the next update writes to NetBird: an SSH local
+// user name with a Kelvin sign becomes another login. Such an object is left
+// out, checked on what the API returned (the mapping turns map keys into
+// NFC), with one warning for each string, which names the object and the
+// field. Two objects of one name get warnings of their own.
+func Test_listResources_nonNFC(t *testing.T) {
+	str := func(s string) *string { return &s }
+	policy := func(id, name string, groups map[string][]string, src, dst *api.Resource) api.Policy {
+		rule := api.PolicyRule{Id: str("r" + id), Name: name, Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolNetbirdSsh,
+			Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g1"}}, SourceResource: src, DestinationResource: dst}
+		if groups != nil {
+			rule.AuthorizedGroups = &groups
+		} else {
+			rule.Protocol = api.PolicyRuleProtocolTcp
+		}
+		return api.Policy{Id: str(id), Name: name, SourcePostureChecks: []string{}, Rules: []api.PolicyRule{rule}}
+	}
+	peer := func(id string) *api.Resource { return &api.Resource{Id: id, Type: api.ResourceTypePeer} }
+	fixtures := map[string]any{
+		"/api/policies": []api.Policy{
+			policy("pol1", "kelvin", map[string][]string{"g1": {"\u212Aate"}}, nil, nil),
+			policy("pol2", "same", nil, peer("Cafe\u0301"), peer("Jose\u0301")),
+			policy("pol3", "same", nil, peer("Cafe\u0301"), peer("Jose\u0301")),
+			policy("pol4", "kate", map[string][]string{"g1": {"Kate"}}, nil, nil),
+		},
+		"/api/groups": []api.Group{
+			{Id: "g1", Name: "Jose\u0301", Peers: []api.PeerMinimum{}, Resources: []api.Resource{}},
+			{Id: "g2", Name: "Jos\u00e9", Peers: []api.PeerMinimum{}, Resources: []api.Resource{}},
+		},
+	}
+	server, schema := configuredServer(t, listStub(t, fixtures).URL)
+	for _, tc := range []struct {
+		typeName, wantIDs string
+		wantLeft          []string
+	}{
+		{"netbird_policy", "pol4", []string{
+			`Listed netbird_policy "kelvin" (pol1) left out: string not in Unicode normal form C in rules[0].authorized_groups.g1[0]`,
+			`Listed netbird_policy "same" (pol2) left out: string not in Unicode normal form C in rules[0].destinationResource.id`,
+			`Listed netbird_policy "same" (pol2) left out: string not in Unicode normal form C in rules[0].sourceResource.id`,
+			`Listed netbird_policy "same" (pol3) left out: string not in Unicode normal form C in rules[0].destinationResource.id`,
+			`Listed netbird_policy "same" (pol3) left out: string not in Unicode normal form C in rules[0].sourceResource.id`,
+		}},
+		{"netbird_group", "g2", []string{
+			`Listed netbird_group "Jose\u0301" (g1) left out: string not in Unicode normal form C in name`,
+		}},
+	} {
+		t.Run(tc.typeName, func(t *testing.T) {
+			results := listAll(t, server, schema, tc.typeName, nil, true)
+			ids, errs, _ := resultIDs(t, tc.typeName, results)
+			if ids != tc.wantIDs || errs != "" {
+				t.Errorf("expected %q, found %q (%s)", tc.wantIDs, ids, errs)
+			}
+			var summaries []string
+			for _, r := range results {
+				if r.Identity != nil {
+					continue
+				}
+				for _, d := range r.Diagnostics {
+					summaries = append(summaries, d.Summary)
+					if !strings.Contains(d.Detail, "Correct the spelling in NetBird") || strings.Contains(d.Detail, "\u212A") || strings.Contains(d.Detail, "e\u0301") {
+						t.Errorf("the warning spells the string or gives no advice: %s", d.Detail)
+					}
+				}
+			}
+			if got, want := strings.Join(summaries, "\n"), strings.Join(tc.wantLeft, "\n"); got != want {
+				t.Errorf("expected the warnings\n%s\nfound\n%s", want, got)
+			}
+			if ids, _, left := resultIDs(t, tc.typeName, listAll(t, server, schema, tc.typeName, nil, false)); strings.Count(ids, ",") != len(results)-1 || left != "" {
+				t.Errorf("expected every identity listed without the resource, found %q (%s)", ids, left)
+			}
+		})
+	}
+}
+
+// Test_leftOut_summaries: a result the protocol server leaves out keeps
+// warnings whose summaries name the object and the attribute, so Terraform,
+// which merges warnings that share a summary, shows each.
+func Test_leftOut_summaries(t *testing.T) {
+	at := func(steps ...tftypes.AttributePathStep) *tftypes.AttributePath {
+		return tftypes.NewAttributePathWithSteps(steps)
+	}
+	diags := []*tfprotov6.Diagnostic{
+		{Severity: tfprotov6.DiagnosticSeverityError, Summary: "ID not in Unicode normal form C",
+			Attribute: at(tftypes.AttributeName("rule"), tftypes.ElementKeyInt(0), tftypes.AttributeName("source_resource"), tftypes.AttributeName("id"))},
+		{Severity: tfprotov6.DiagnosticSeverityError, Summary: "ID not in Unicode normal form C",
+			Attribute: at(tftypes.AttributeName("rule"), tftypes.ElementKeyInt(0), tftypes.AttributeName("destination_resource"), tftypes.AttributeName("id"))},
+	}
+	seen := map[string]bool{}
+	for _, label := range []string{objectLabel("netbird_policy", "pol1", "same"), objectLabel("netbird_policy", "pol2", "same")} {
+		for _, d := range leftOut(tfprotov6.ListResourceResult{}, label, diags, correctInNetBird).Diagnostics {
+			if seen[d.Summary] || d.Attribute != nil || d.Severity != tfprotov6.DiagnosticSeverityWarning || !strings.Contains(d.Detail, correctInNetBird) {
+				t.Errorf("a warning merged, pointing into the list block or without advice: %+v", d)
+			}
+			seen[d.Summary] = true
+		}
+	}
+	for _, want := range []string{
+		`Listed netbird_policy "same" (pol1) left out: ID not in Unicode normal form C in rule[0].source_resource.id`,
+		`Listed netbird_policy "same" (pol2) left out: ID not in Unicode normal form C in rule[0].destination_resource.id`,
+	} {
+		if !seen[want] {
+			t.Errorf("expected the summary %q, found %v", want, seen)
+		}
+	}
+}
+
+// Test_listResources_refusalAlone: an object left out keeps only the
+// refusal, not warnings that say to edit a block that is not generated; a
+// nested attribute's literal is given as the assignment in its block.
+func Test_listResources_refusalAlone(t *testing.T) {
+	str := func(s string) *string { return &s }
+	policy := func(id, name, description, ruleName, ruleDescription string) api.Policy {
+		return api.Policy{Id: str(id), Name: name, Description: str(description), SourcePostureChecks: []string{}, Rules: []api.PolicyRule{{
+			Id: str("r" + id), Name: ruleName, Description: str(ruleDescription), Action: api.PolicyRuleActionAccept, Protocol: api.PolicyRuleProtocolTcp,
+			Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g1"}},
+		}}}
+	}
+	fixtures := map[string]any{"/api/policies": []api.Policy{
+		policy("pol1", `["omit", 1]`, `["omit", 2]`, `["omit", 3]`, `{"for":1}`),
+		policy("pol2", "web", "", "web", `["api", "prod"]`),
+	}}
+	server, schema := configuredServer(t, listStub(t, fixtures).URL)
+	for range 5 {
+		results := listAll(t, server, schema, "netbird_policy", nil, true)
+		ids, errs, left := resultIDs(t, "netbird_policy", results)
+		if ids != "pol2" || errs != "" {
+			t.Fatalf("expected pol2 listed, found %q (%s)", ids, errs)
+		}
+		if n := strings.Count(left, "Listed netbird_policy"); n != 1 || strings.Contains(left, "Generated configuration") || !strings.Contains(left, `left out: Terraform would write rule[0].description so that it does not parse`) ||
+			!strings.Contains(left, `in the block rule[0], set description = "{\"for\":1}"`) {
+			t.Errorf("expected the refusal alone, found %d: %s", n, left)
+		}
+		for _, r := range results {
+			if r.Identity == nil {
+				continue
+			}
+			if w := warningTexts(r); !strings.Contains(w, `write rule[0].description as a string`) || !strings.HasSuffix(w, `In the generated resource block, in the block rule[0], set description = "[\"api\", \"prod\"]"`) {
+				t.Errorf("expected the assignment in the rule's block, found %s", w)
+			}
+		}
 	}
 }

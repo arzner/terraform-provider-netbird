@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -107,18 +109,20 @@ func (s *nfcIDServer) checkListResult(ctx context.Context, typeName string, resu
 	identity := s.emitIdentity(typeName, result.Identity, &diags)
 	if result.Identity != nil && identity == nil {
 		// The ID is not shown: it is not in NFC.
-		return leftOut(result, objectLabel(typeName, "", result.DisplayName), diags)
+		return leftOut(result, objectLabel(typeName, "", result.DisplayName), diags, correctInNetBird)
 	}
 	label := objectLabel(typeName, identityID(typeName, result.Identity), result.DisplayName)
 	if result.Resource == nil {
 		return result
 	}
 	if diags := s.check(ctx, "resource", typeName, result.Resource, false); len(diags) > 0 {
-		return leftOut(result, objectLabel(typeName, "", result.DisplayName), diags)
+		// The identity's ID is in NFC: the label names it.
+		return leftOut(result, label, diags, correctInNetBird)
 	}
 	warnings, refusal := s.reviewListed(ctx, typeName, label, result.Resource)
 	if refusal != nil {
-		return leftOut(result, label, append(warnings, refusal))
+		// The warnings would say to edit a block that is not generated.
+		return leftOut(result, label, []*tfprotov6.Diagnostic{refusal}, "")
 	}
 	result.Diagnostics = append(result.Diagnostics, warnings...)
 	return result
@@ -149,34 +153,57 @@ func identityID(typeName string, identity *tfprotov6.ResourceIdentityData) strin
 
 // objectLabel names a listed object in a warning: its type, its name and,
 // when it is in NFC, its ID. Terraform merges warnings with the same
-// summary, so each summary names its object.
+// summary, so each summary names its object. A name not in NFC is quoted
+// in ASCII, so the warning shows how it is spelled.
 func objectLabel(typeName, id, display string) string {
-	label := fmt.Sprintf("%s %q", typeName, display)
+	quoted := strconv.Quote(display)
+	if !norm.NFC.IsNormalString(display) {
+		quoted = strconv.QuoteToASCII(display)
+	}
+	label := typeName + " " + quoted
 	if id != "" && norm.NFC.IsNormalString(id) {
 		label += " (" + id + ")"
 	}
 	return label
 }
 
-// leftOut is a result that keeps only its diagnostics, as warnings that
-// name the object and say to import it by hand.
-func leftOut(result tfprotov6.ListResourceResult, label string, diags []*tfprotov6.Diagnostic) tfprotov6.ListResourceResult {
+// leftOut is a result that keeps only its diagnostics, as warnings whose
+// summaries name the object and the attribute (Terraform merges warnings
+// that share a summary), each error followed by advice.
+func leftOut(result tfprotov6.ListResourceResult, label string, diags []*tfprotov6.Diagnostic, advice string) tfprotov6.ListResourceResult {
 	out := result.Diagnostics
 	for _, d := range diags {
 		w := *d
-		// The path is the listed object's, not one of the list block:
-		// the detail names it.
-		w.Attribute = nil
 		if w.Severity == tfprotov6.DiagnosticSeverityError {
 			w.Severity = tfprotov6.DiagnosticSeverityWarning
 			w.Summary = "Listed " + label + " left out: " + w.Summary
-			w.Detail += " The object is left out of the results, as the provider cannot tell that a configuration " +
-				"generated for it would be safe to apply. Import it by hand, with a resource block you write and an " +
-				"import block."
+			if w.Attribute != nil && len(w.Attribute.Steps()) > 0 {
+				w.Summary += " in " + attributePathText(w.Attribute)
+			}
+			w.Detail += " The object is left out of the results."
+			if advice != "" {
+				w.Detail += " " + advice
+			}
 		}
+		// The path is the listed object's, not one of the list block:
+		// the summary names it.
+		w.Attribute = nil
 		out = append(out, &w)
 	}
 	return tfprotov6.ListResourceResult{Diagnostics: out}
+}
+
+// importByHand is the advice for an object left out that the resource can
+// read, but whose generated configuration the provider cannot vouch for.
+const importByHand = "Import it by hand, with a resource block you write and an import block."
+
+// assignment says where to set an attribute to a literal: a nested
+// attribute is set in its block, by its own name.
+func assignment(where, literal string) string {
+	if i := strings.LastIndex(where, "."); i >= 0 {
+		return fmt.Sprintf("in the block %s, set %s = %s", where[:i], where[i+1:], literal)
+	}
+	return fmt.Sprintf("set %s = %s", where, literal)
 }
 
 // replacingStrings are the string attributes whose change replaces the
@@ -236,7 +263,8 @@ func (s *nfcIDServer) reviewListed(ctx context.Context, typeName, label string, 
 		}
 		return nil, refuse("NetBird holds a value in "+where+" the resource refuses",
 			fmt.Sprintf("NetBird holds a value in %s of the %s that the resource's validation refuses (%s: %s), so the "+
-				"configuration generated for it would be invalid. Correct the value in NetBird and list it again.",
+				"configuration generated for it would be invalid, and so would a configuration that holds it. Correct "+
+				"the value in NetBird, then list or import the object.",
 				where, label, d.Summary, d.Detail))
 	}
 
@@ -287,7 +315,7 @@ func attributeReview(typeName, label, where string, v tftypes.Value) (*tfprotov6
 			Severity: tfprotov6.DiagnosticSeverityError,
 			Summary:  "Terraform would write " + where + " so that it does not read back",
 			Detail: fmt.Sprintf("Terraform's generator would write %s of the %s so that it does not parse, or parses to "+
-				"another value (as a map key \"for\" opens a for expression).", where, label),
+				"another value (as a map key \"for\" opens a for expression). %s", where, label, importByHand),
 		}
 	}
 	return nil, nil
@@ -303,8 +331,8 @@ func jsonStringReview(typeName, label, where, str string) (*tfprotov6.Diagnostic
 			Severity: tfprotov6.DiagnosticSeverityError,
 			Summary:  where + " is JSON, and a changed " + where + " replaces the object",
 			Detail: fmt.Sprintf("The %s of the %s is valid JSON, which Terraform's generator can write as jsonencode(...) "+
-				"of another string (\"null \" as null), and a changed %s replaces the object. In the resource block "+
-				"you write, set %s = %s.", where, label, where, where, literal),
+				"of another string (\"null \" as null), and a changed %s replaces the object. %s In the resource block "+
+				"you write, %s.", where, label, where, importByHand, assignment(where, literal)),
 		}
 	}
 	var decoded ctyjson.SimpleJSONValue
@@ -312,7 +340,7 @@ func jsonStringReview(typeName, label, where, str string) (*tfprotov6.Diagnostic
 		return nil, &tfprotov6.Diagnostic{
 			Severity: tfprotov6.DiagnosticSeverityError,
 			Summary:  where + " is JSON Terraform cannot read",
-			Detail:   fmt.Sprintf("Terraform's generator would leave %s of the %s out. In the resource block you write, set %s = %s.", where, label, where, literal),
+			Detail:   fmt.Sprintf("Terraform's generator would leave %s of the %s out. %s In the resource block you write, %s.", where, label, importByHand, assignment(where, literal)),
 		}
 	}
 	if decoded.Type().IsPrimitiveType() {
@@ -327,15 +355,15 @@ func jsonStringReview(typeName, label, where, str string) (*tfprotov6.Diagnostic
 			Severity: tfprotov6.DiagnosticSeverityError,
 			Summary:  "Terraform would write " + where + " so that it does not parse",
 			Detail: fmt.Sprintf("Terraform's generator would write %s of the %s as an expression that does not parse "+
-				"or evaluate (as a key \"for\" opens a for expression). In the resource block you write, set %s = %s.", where, label, where, literal),
+				"or evaluate (as a key \"for\" opens a for expression). %s In the resource block you write, %s.", where, label, importByHand, assignment(where, literal)),
 		}
 	}
 	return &tfprotov6.Diagnostic{
 		Severity: tfprotov6.DiagnosticSeverityWarning,
 		Summary:  "Generated configuration of " + label + ": write " + where + " as a string",
-		Detail: fmt.Sprintf("The %s of the %s is valid JSON, which Terraform's generator writes as jsonencode(...): "+
-			"it may encode another string, and the import would then plan to change it. In the generated "+
-			"configuration, replace the expression with the string itself: %s = %s", where, label, where, literal),
+		Detail: fmt.Sprintf("The %s of the %s is valid JSON, which Terraform's generator writes as jsonencode(...) of "+
+			"another string: left so, the plan changes the string, or fails where the resource does not let it change "+
+			"(a user's name). In the generated resource block, %s", where, label, assignment(where, literal)),
 	}, nil
 }
 

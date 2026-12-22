@@ -3,7 +3,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -52,9 +54,11 @@ import (
 // (nfcIDServer.ListResource).
 
 // listed is one object a list resource found: its ID, the name to show for
-// it, and the mapping of its resource model, as an import maps it.
+// it, the object as the API returned it, and the mapping of its resource
+// model, as an import maps it.
 type listed struct {
 	id, display string
+	raw         any
 	model       func() (any, diag.Diagnostics)
 }
 
@@ -93,11 +97,14 @@ func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListRe
 		MarkdownDescription: l.description + " Available in Terraform 1.14 and later: `terraform query " +
 			"-generate-config-out` writes a `netbird_" + l.typeName + "` resource and an import block by identity for each " +
 			"object found, as an import of it reads it. Review the generated configuration and the plan before applying. " +
-			"Where the provider cannot tell that the generated configuration of an object is safe to apply (a value " +
-			"the resource's validation refuses, a JSON string Terraform would re-encode in an attribute that forces " +
-			"replacement, a value that would not read back), it leaves the object out with a warning that names it: " +
-			"import that object by hand. Another JSON string Terraform would re-encode is listed with a warning that " +
-			"gives the literal to write. Two list blocks that find the same object import it under two addresses, so " +
+			"When Terraform asks for resource bodies (`include_resource`, `-generate-config-out`), the provider checks " +
+			"each object; where it cannot tell that the generated configuration is safe to apply, it leaves the object " +
+			"out with a warning that names it, so generation can list fewer objects than a plain query. The warning " +
+			"says to import the object by hand (a JSON string Terraform would re-encode in an attribute that forces " +
+			"replacement, a value that would not read back), or to correct it in NetBird first (a value the " +
+			"resource's validation refuses, a string outside Unicode normal form C). Another JSON string Terraform " +
+			"would re-encode is listed with a warning that gives the assignment to write. Two list blocks that find " +
+			"the same object import it under two addresses, so " +
 			"write list blocks whose filters do not overlap. A list block returns 100 objects unless its `limit` says otherwise, the " +
 			"first by ID. OpenTofu has no list resources: find the objects with the [`netbird_" + l.plural + "`](../data-sources/" +
 			l.plural + ".md) data source, which needs at least one filter, and import them with import blocks.",
@@ -172,6 +179,13 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 				Raw:    tftypes.NewValue(idType, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, f.id)}),
 			}
 			if req.IncludeResource {
+				if paths := nonNFCStrings(f.raw); len(paths) > 0 {
+					result = list.ListResult{Diagnostics: nonNFCResult(typeName, f.id, f.display, paths)}
+					if !push(result) {
+						return
+					}
+					continue
+				}
 				model, mapped := f.model()
 				res := &tfsdk.Resource{Schema: sch.Schema, Raw: tftypes.NewValue(stateType, nil)}
 				if !mapped.HasError() {
@@ -193,7 +207,9 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 
 // skippedResult turns the errors of an object that cannot be listed into
 // warnings that name it: Terraform stops a query at the first error, and the
-// other objects are still listed. A result of warnings only is skipped.
+// other objects are still listed. A result of warnings only is skipped. The
+// resource cannot read such an object either, so it is to be corrected in
+// NetBird before it is imported.
 func skippedResult(typeName, id, display string, diags diag.Diagnostics) diag.Diagnostics {
 	var out diag.Diagnostics
 	label := objectLabel(typeName, id, display)
@@ -202,9 +218,92 @@ func skippedResult(typeName, id, display string, diags diag.Diagnostics) diag.Di
 			out.Append(d)
 			continue
 		}
-		out.AddWarning("Listed "+label+" left out: "+d.Summary(),
-			d.Detail()+" The object is left out of the results. Import it by hand, with a resource block you write and an import block.")
+		summary := "Listed " + label + " left out: " + d.Summary()
+		if p, ok := d.(diag.DiagnosticWithPath); ok && len(p.Path().Steps()) > 0 {
+			summary += " in " + p.Path().String()
+		}
+		out.AddWarning(summary, d.Detail()+" The object is left out of the results. "+correctInNetBird)
 	}
+	return out
+}
+
+// correctInNetBird is the advice for an object left out that the resource
+// cannot read as NetBird holds it: an import by hand fails too.
+const correctInNetBird = "The resource cannot read the object as NetBird holds it, so an import fails as well: " +
+	"correct the object in NetBird, then list or import it."
+
+// nonNFCResult leaves out an object holding strings not in NFC, one warning
+// for each, which names the object and the API field but not the string.
+// Terraform holds every string in NFC: the generated configuration and the
+// state would hold another spelling, which the next update writes to
+// NetBird (an SSH local user name, a login NetBird looks up as written).
+func nonNFCResult(typeName, id, display string, paths []string) diag.Diagnostics {
+	var out diag.Diagnostics
+	label := objectLabel(typeName, id, display)
+	for _, p := range paths {
+		out.AddWarning("Listed "+label+" left out: string not in Unicode normal form C in "+p,
+			fmt.Sprintf("NetBird holds a string in %s of the %s that is not in Unicode normal form C (for example a "+
+				"decomposed accent, or a Kelvin sign for K). Terraform holds every string in NFC, so the configuration and "+
+				"the state would hold another spelling, and the next update of the object would write it to NetBird. The "+
+				"object is left out of the results. Correct the spelling in NetBird before managing the object with "+
+				"Terraform.", p, label))
+	}
+	return out
+}
+
+// nonNFCStrings are the paths, in the API's field names, of the strings and
+// map keys not in NFC in an API object, as the API returned them: the
+// resource's mapping turns some of them into NFC (map keys), and so does
+// every conversion to Terraform's values. A path names a key it passes by
+// only when the key is in NFC; a key not in NFC is named as "a key of" the
+// map that holds it.
+func nonNFCStrings(raw any) []string {
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return []string{"the object (it could not be read)"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return []string{"the object (it could not be read)"}
+	}
+	var out []string
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch v := v.(type) {
+		case string:
+			if !norm.NFC.IsNormalString(v) {
+				out = append(out, path)
+			}
+		case []any:
+			for i, e := range v {
+				walk(fmt.Sprintf("%s[%d]", path, i), e)
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				if !norm.NFC.IsNormalString(k) {
+					if path == "" {
+						out = append(out, "a key of the object")
+					} else {
+						out = append(out, "a key of "+path)
+					}
+					continue
+				}
+				next := k
+				if path != "" {
+					next = path + "." + k
+				}
+				walk(next, v[k])
+			}
+		}
+	}
+	walk("", v)
 	return out
 }
 
@@ -292,7 +391,7 @@ func NewGroupListResource() list.ListResource {
 				if g.Name == groupAllName {
 					continue // NetBird refuses every change of it
 				}
-				out = append(out, listed{id: g.Id, display: g.Name, model: func() (any, diag.Diagnostics) {
+				out = append(out, listed{id: g.Id, raw: &g, display: g.Name, model: func() (any, diag.Diagnostics) {
 					var data GroupModel
 					d := imported(g.Id, &data)
 					d.Append(groupAPIToTerraform(ctx, &g, &data)...)
@@ -419,7 +518,7 @@ func NewPeerListResource() list.ListResource {
 				if !filter.matches(&p) {
 					continue
 				}
-				out = append(out, listed{id: p.Id, display: p.Name, model: func() (any, diag.Diagnostics) {
+				out = append(out, listed{id: p.Id, raw: &p, display: p.Name, model: func() (any, diag.Diagnostics) {
 					var data PeerModel
 					d := imported(p.Id, &data)
 					d.Append(peerAPIToTerraform(ctx, &p, &data)...)
@@ -464,7 +563,7 @@ func NewUserListResource() list.ListResource {
 				if !filter.IsServiceUser.IsNull() && (u.IsServiceUser == nil || *u.IsServiceUser != filter.IsServiceUser.ValueBool()) {
 					continue
 				}
-				out = append(out, listed{id: u.Id, display: userDisplayName(&u), model: func() (any, diag.Diagnostics) {
+				out = append(out, listed{id: u.Id, raw: &u, display: userDisplayName(&u), model: func() (any, diag.Diagnostics) {
 					withCallerPermissions(ctx, client, &u)
 					var data UserModel
 					d := imported(u.Id, &data)
@@ -506,7 +605,7 @@ func NewPolicyListResource() list.ListResource {
 					continue // never so: NetBird names every policy
 				}
 				id := *p.Id
-				out = append(out, listed{id: id, display: p.Name, model: func() (any, diag.Diagnostics) {
+				out = append(out, listed{id: id, raw: &p, display: p.Name, model: func() (any, diag.Diagnostics) {
 					var data PolicyModel
 					d := imported(id, &data)
 					d.Append(policyAPIToTerraform(ctx, &p, &data)...)
@@ -535,7 +634,7 @@ func NewSetupKeyListResource() list.ListResource {
 			}
 			var out []listed
 			for _, k := range keys {
-				out = append(out, listed{id: k.Id, display: k.Name, model: func() (any, diag.Diagnostics) {
+				out = append(out, listed{id: k.Id, raw: &k, display: k.Name, model: func() (any, diag.Diagnostics) {
 					var data SetupKeyModel
 					d := imported(k.Id, &data)
 					d.Append(setupKeyAPIToTerraform(ctx, &k, &data)...)

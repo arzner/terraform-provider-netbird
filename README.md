@@ -112,24 +112,41 @@ the objects with `terraform query`, and `terraform query -generate-config-out=ge
 writes a resource block and an import block by identity for each, as an import of the object
 reads it. A list block returns the first 100 objects by ID unless its `limit` says otherwise.
 Review the generated file and the plan before applying, and do not apply a plan that replaces
-an imported object. Where the provider cannot tell that the generated configuration of an object
-is safe to apply, it leaves the object out of the results with a warning that names it (type,
-name and ID): import such an object by hand, with a resource block you write and an import
-block. The provider does not repair an object for you. It leaves out an object
+an imported object.
 
-- that the resource's own validation refuses, as NetBird can hold values the resource does not
-  accept (a role it does not know, a port written `00080` or `+80`);
+A plain `terraform query` lists the identity of every matching object. The provider checks an
+object only when Terraform asks for its resource body, with `include_resource = true` or
+`-generate-config-out`. Where it cannot tell that the generated configuration of an object is
+safe to apply, it leaves the object out of the results, with a warning whose summary names the
+object (type, name and ID) and the attribute. So generation can list fewer objects than a plain
+query. The limit counts the objects listed, so it can also reach further down the list. The
+provider does not repair an object for you.
+
+The resource can read some of the objects left out, but the provider cannot vouch for the
+configuration Terraform would generate for them. Import such an object by hand, with a resource
+block you write and an import block; the warning gives the value to write. That is an object
+
 - with a string that forces replacement and is valid JSON, which Terraform writes as
   `jsonencode(...)` of another string (a setup key named `null ` would be replaced by one named
   `null`);
 - with an attribute Terraform would write so that it does not read back, such as a map key or
-  JSON object key `for`;
-- holding an ID outside Unicode normal form C.
+  JSON object key `for`.
+
+Correct the other objects left out in NetBird before you import or manage them. An import by hand
+would fail, or would not keep what NetBird holds. That is an object
+
+- that the resource's own validation refuses, as NetBird can hold values the resource does not
+  accept (a role it does not know, a port written `00080` or `+80`);
+- holding a string or map key outside Unicode normal form C, which Terraform holds in NFC. An SSH
+  local user name with a Kelvin sign would be written back as `Kate` with the next update, which
+  makes it another login. An ID outside NFC, or two map keys that differ only in normalization,
+  fail the read as well.
 
 Another string that is valid JSON, which `jsonencode(...)` would write as a different string, is
-listed with a warning that gives the string to write instead; left as generated, the import plans
-an update. Two list blocks that find the same object import it under two addresses: write list
-blocks whose filters do not overlap.
+listed with a warning that gives the assignment to write in the generated block. If you leave the
+expression as generated, the plan proposes a change, or fails where the resource does not let the
+value change: a user's name cannot be changed. Two list blocks that find the same object import
+it under two addresses, so write list blocks whose filters do not overlap.
 
 OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
 above, which need at least one filter each, and import them with `import` blocks.
