@@ -230,10 +230,10 @@ func policySelectorTypes(rules types.List, visit func(at string, side string, t 
 
 // policyPlanProblems lists what the request would send wrongly in the
 // planned rules: a resource selector whose type is null, which the request
-// sends as "" and the state then reads back as "" instead of null. The
-// diagnostics name the attribute in the text and are not tied to it, so
-// Terraform does not print the configuration line, which holds the
-// resource ID. Unknown values pass.
+// sends as "" and the state then reads back as "" instead of null, and a
+// source group listed twice (sourceListedTwice). The diagnostics name the
+// attribute in the text and are not tied to it, so Terraform does not print
+// the configuration line, which holds the resource ID. Unknown values pass.
 func policyPlanProblems(rules types.List) diag.Diagnostics {
 	var diags diag.Diagnostics
 	policySelectorTypes(rules, func(at, _ string, t types.String) {
@@ -242,8 +242,51 @@ func policyPlanProblems(rules types.List) diag.Diagnostics {
 				fmt.Sprintf("%s is null: the request would send it as an empty type, which NetBird stores; set the type of the resource.", at))
 		}
 	})
+	diags.Append(sourceListedTwice(rules)...)
 	return diags
 }
+
+// sourceListedTwice reports a group a planned rule's sources list more than
+// once, at its later index (#243). NetBird keeps each source group once and
+// answers with it once, so the rule would not read back as planned, and the
+// apply would end with an inconsistent result after writing. The schema
+// refuses a repeated group in the configuration; ignore_changes on one
+// index can still plan one, when the group the state holds there is also
+// configured at another index. Destinations and source_posture_checks are
+// not checked: NetBird keeps them as given, repeats included. The message
+// names indexes, never the group.
+func sourceListedTwice(rules types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if rules.IsNull() || rules.IsUnknown() {
+		return diags
+	}
+	for i := range rules.Elements() {
+		sources, ok := listElementObject(rules, i).Attributes()["sources"].(types.List)
+		if !ok || sources.IsNull() || sources.IsUnknown() {
+			continue
+		}
+		first := map[string]int{}
+		for j, e := range sources.Elements() {
+			g, ok := e.(types.String)
+			if !ok || g.IsNull() || g.IsUnknown() {
+				continue
+			}
+			if k, seen := first[g.ValueString()]; seen {
+				diags.AddError(sourceListedTwiceSummary,
+					fmt.Sprintf("rule[%[1]d].sources[%[2]d] is the group at rule[%[1]d].sources[%[3]d]: list each source group once. "+
+						"NetBird keeps each source group once, so the rule would not read back as planned. With ignore_changes on "+
+						"an index, the group the state holds there counts too.", i, j, k))
+				continue
+			}
+			first[g.ValueString()] = j
+		}
+	}
+	return diags
+}
+
+// sourceListedTwiceSummary is the summary of the provider's rule for a
+// source group listed twice.
+const sourceListedTwiceSummary = "Source group listed twice"
 
 // policyResourceTypeWarnings warns about a resource selector of a type
 // NetBird does not use it with, without repeating the value: a destination
@@ -650,7 +693,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server keeps a source group once however often it is listed. A group listed twice in the plan, which `ignore_changes` on one index can make when the group the state holds there is also configured at another index, is refused before the write (the plan warns), as the rule would not read back as planned. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,

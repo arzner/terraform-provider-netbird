@@ -350,6 +350,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: a rule's `sources` that list a group twice in the plan are refused before the
+  write ("Source group listed twice", naming the indexes, not the group); the plan warns.
+  `ignore_changes` on one index of `sources` plans that when the group NetBird holds there after
+  a change outside Terraform is also configured at another index. NetBird keeps a source group
+  once, so such an apply wrote the policy and then ended with "Provider produced inconsistent
+  result after apply". With the read in NetBird's order (#242), the ignored index keeps the ID
+  NetBird holds there, so `sources`, `destinations` and `source_posture_checks` no longer plan a
+  neighbour's ID twice; `destinations` and `source_posture_checks` may still repeat an ID, which
+  NetBird keeps as given (#243).
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird
