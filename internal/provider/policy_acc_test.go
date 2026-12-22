@@ -1215,9 +1215,21 @@ func Test_Policy_AuthorizedGroupsIgnoredMap(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
 					testPolicyServerHas(&createdID, rName+"-second", changed),
+					// root keeps its index from the state (#243).
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.authorized_groups."+source+".0", "root"),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.authorized_groups."+source+".1", "ops"),
 				),
 			},
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// An import has no prior list: the names are sorted by their
+				// bytes.
+				ResourceName: rNameFull, ImportState: true,
+				ImportStateCheck: testImportedAttrs(&createdID, map[string]string{
+					"name": rName + "-second",
+					"rule.0.authorized_groups." + source + ".0": "ops",
+					"rule.0.authorized_groups." + source + ".1": "root",
+				}),
+			},
 		},
 	})
 }

@@ -372,7 +372,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   removed bob's access. As for a group's `peers` (#252), a name the state holds byte for byte now
   keeps its index there while that index exists, and the other names fill the remaining indexes
   sorted by their bytes. Names are matched by their bytes, never in NFC, and the check for changes
-  after the plan still compares the map's digest (#234). The data source still sorts the names.
+  after the plan still compares the map's digest (#234). An import, which has no state to keep an
+  index from, and the data source still sort the names by their bytes.
 - The ID lists NetBird keeps in the order given, and a policy rule's `ports` and `port_ranges`,
   are read in NetBird's order unless the record of the last refresh or verified write (#242) backs
   the state's order (#243). The read kept the state's order whenever NetBird held the same
