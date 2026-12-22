@@ -340,17 +340,16 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 				Check:           resource.TestCheckResourceAttr(address, "auth.pin_auth.enabled", "false"),
 			},
 			{
-				// Enabled again with the version unchanged: NetBird holds no
-				// pin to keep, and the request would carry no new one. The
-				// update stops before the write (the plan cannot tell an
-				// update from the first plan of a -replace).
+				// Enabled again with the version unchanged: disabled, the pin
+				// lost its record (NetBird holds none), so the configured pin
+				// is sent.
 				Config:          bumped.String(),
 				ConfigVariables: third.variables(),
-				ExpectError:     regexp.MustCompile(`New secret required`),
+				Check: testStoredSecrets(t, env, &id, map[string]string{"pin": third.pin},
+					[]string{"password", "X-Key", "X-Other"}, hashes),
 			},
 			{
-				// Enabled again with a new version: the configured pin is
-				// sent.
+				// Enabled with a new version: the configured pin is sent again.
 				Config:          pinOn.String(),
 				ConfigVariables: third.variables(),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -704,8 +703,8 @@ resource "netbird_reverse_proxy_service" %q {
 // ignored names, a reorder under ignored versions. Ignoring the list as a
 // whole keeps it. A rename then sends nothing, and a real bump of X-A
 // rotates X-A only. ignore_changes on a version keeps the secret over two
-// updates, removing the versions of the password, the pin and a header
-// sends nothing, and a header enabled again needs a new version.
+// updates, a write-only value without a version is refused at plan, and a
+// header enabled again sends its value, also with the same version.
 func Test_ReverseProxyService_WriteOnlyVersions(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -872,34 +871,35 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError:     regexp.MustCompile(`Header auths partly ignored`),
 			},
 			{
-				// Versions removed: no rotation.
+				// A write-only value without its version is refused at plan,
+				// from the configuration alone.
 				Config:          service(rName, versions{}, list(wo("X-A", "key", "2", false), wo("X-B", "other", "", false)), ""),
 				ConfigVariables: third.variables(),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckNoResourceAttr(address, "auth.password_auth.password_wo_version"),
-					resource.TestCheckNoResourceAttr(address, "auth.pin_auth.pin_wo_version"),
-					versionsAre("2", ""),
-					testStoredSecrets(t, env, &id, nil, all, hashes),
-				),
+				PlanOnly:        true,
+				ExpectError:     regexp.MustCompile(`Invalid Attribute Combination`),
 			},
 			{
-				Config:          service(rName, versions{}, list(wo("X-A", "key", "2", true), wo("X-B", "other", "", false)), ""),
+				Config:          service(rName, ones, list(wo("X-A", "key", "2", true), wo("X-B", "other", "1", false)), ""),
 				ConfigVariables: third.variables(),
 				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.0.enabled", "false"),
 			},
 			{
-				// Enabled again with the same version: NetBird holds no usable
-				// value for a disabled header.
-				Config:          service(rName, versions{}, list(wo("X-A", "key", "2", false), wo("X-B", "other", "", false)), ""),
-				ConfigVariables: enableA.variables(),
-				ExpectError:     regexp.MustCompile(`New secret required`),
-			},
-			{
-				Config:          service(rName, versions{}, list(wo("X-A", "key", "3", false), wo("X-B", "other", "", false)), ""),
+				// Enabled again with the same version: disabled, X-A lost the
+				// record of its value (NetBird holds none), so the configured
+				// one is sent.
+				Config:          service(rName, ones, list(wo("X-A", "key", "2", false), wo("X-B", "other", "1", false)), ""),
 				ConfigVariables: enableA.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					versionsAre("3", ""),
+					versionsAre("2", "1"),
 					testStoredSecrets(t, env, &id, map[string]string{"X-A": fourth.key}, []string{"password", "pin", "X-B"}, hashes),
+				),
+			},
+			{
+				Config:          service(rName, ones, list(wo("X-A", "key", "3", false), wo("X-B", "other", "1", false)), ""),
+				ConfigVariables: bumpA.variables(),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					versionsAre("3", "1"),
+					testStoredSecrets(t, env, &id, map[string]string{"X-A": second.key}, []string{"password", "pin", "X-B"}, hashes),
 				),
 			},
 		},
@@ -1124,23 +1124,24 @@ resource "netbird_reverse_proxy_service" %q {
 				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated}, nil, hashes),
 			},
 			{
-				// X-C added with value_wo but no version while one appears on
-				// the server after the plan: a keep would leave the server's
-				// value, so a new header auth needs a version.
+				// X-C added with value_wo but no version: refused at plan.
 				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC(""), ""),
+				ConfigVariables: rotated,
+				PlanOnly:        true,
+				ExpectError:     regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+			{
+				// With a version, while one appears on the server after the
+				// plan: there is no record of X-C, so its own value replaces
+				// the server's.
+				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
 				ConfigVariables: rotated,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					serviceChangedOutside{id: &id, change: func(req *api.ServiceRequest) {
 						*req.Auth.HeaderAuths = append(*req.Auth.HeaderAuths, api.HeaderAuthConfig{Enabled: true, Header: "X-C", Value: cServer})
 					}},
 				}},
-				ExpectError: regexp.MustCompile(`New secret required`),
-			},
-			{
-				// With a version: X-C's own value replaces the server's.
-				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
-				ConfigVariables: rotated,
-				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-C": wo.key}, []string{"X-A", "X-B"}, hashes),
+				Check: testStoredSecrets(t, env, &id, map[string]string{"X-C": wo.key}, []string{"X-A", "X-B"}, hashes),
 			},
 			{
 				// A rename keeps each one.
@@ -1262,10 +1263,10 @@ resource "netbird_reverse_proxy_service" %q {
 // Test_ReverseProxyService_MethodsEnabledAfterPlan: a password or pin
 // method that is new or enabled again carries its own write-only secret,
 // since the server may hold one set after the plan (here, enabled through
-// the API between plan and apply with other secrets). Enabled again with
-// the state's version, or added without a version, the apply is refused
-// before the write; with a new or a set version the configured secrets are
-// the ones NetBird holds.
+// the API between plan and apply with other secrets): the provider holds no
+// record of having sent one. Enabled again with the state's version, or
+// added with a version, the configured secrets are the ones NetBird holds;
+// added without a version, the configuration is refused at plan.
 func Test_ReverseProxyService_MethodsEnabledAfterPlan(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -1281,7 +1282,7 @@ func Test_ReverseProxyService_MethodsEnabledAfterPlan(t *testing.T) {
 		refused bool
 		fixed   string
 	}{
-		{name: "enabled again, same version", before: "disabled", version: "1", refused: true, fixed: "2"},
+		{name: "enabled again, same version", before: "disabled", version: "1"},
 		{name: "added without a version", version: "", refused: true, fixed: "1"},
 		{name: "added with a version", version: "1"},
 	} {
@@ -1351,7 +1352,9 @@ resource "netbird_reverse_proxy_service" %q {
 			configured := testStoredSecrets(t, env, &id, map[string]string{"password": desired.password, "pin": desired.pin}, nil, hashes)
 			steps := []resource.TestStep{{Config: service(false, "1"), ConfigVariables: vars, Check: testRecordID(address, &id)}}
 			if tc.refused {
-				enable.ExpectError = regexp.MustCompile(`New secret required`)
+				enable.ExpectError = regexp.MustCompile(`Invalid Attribute Combination`)
+				enable.PlanOnly = true
+				enable.ConfigPlanChecks = resource.ConfigPlanChecks{}
 				steps = append(steps, enable, resource.TestStep{
 					Config:          service(true, tc.fixed),
 					ConfigVariables: vars,

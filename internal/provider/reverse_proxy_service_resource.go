@@ -36,6 +36,7 @@ import (
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // NewReverseProxyService creates a new reverse proxy service resource.
@@ -275,18 +276,27 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 		MarkdownDescription: "Create and manage Reverse Proxy Services for the NetBird reverse proxy.\n\n" +
 			"**Keeping the secrets out of the state.** `auth.password_auth.password_wo`, `auth.pin_auth.pin_wo` and `auth.header_auths[*].value_wo` " +
 			"are write-only (Terraform 1.11+, OpenTofu 1.11+): Terraform sends them to NetBird but never stores them in the plan or the state, " +
-			"unlike `password`, `pin` and `value`, which are stored (sensitive only hides them from the output). Since the provider never sees " +
-			"the value again, it sends it on create, on an update while NetBird holds none to keep (the method or the header was not enabled), " +
-			"and on an update that changes its `*_wo_version`; otherwise the update leaves it out and NetBird keeps the one it has. " +
-			"Changing a write-only value alone plans nothing. Each header auth has its own `value_wo_version`, compared with the state's header " +
-			"auth of the same header name, as NetBird keeps values by header name: reordering the list sends nothing. The planned version " +
-			"decides: removing a `*_wo_version`, or keeping it with `ignore_changes`, sends nothing. " +
-			"A replacement creates the service anew and sends every write-only value from the configuration. " +
+			"unlike `password`, `pin` and `value`, which are stored (sensitive only hides them from the output). Each needs its `*_wo_version` " +
+			"(any number, for example 1), and a version needs its write-only value. Since NetBird never returns a secret, the provider records " +
+			"in the resource's private state which secret it last sent for each enabled method and header auth (the write-only one with its " +
+			"version, or the stored one), and only that record proves what NetBird holds. An update leaves a secret out, so that NetBird keeps the " +
+			"one it has, only while the record holds exactly the planned one (the same version, or the same stored header value) and NetBird " +
+			"still holds the method or header auth enabled; otherwise it sends the configured secret, and stops before writing anything with " +
+			"\"New secret required\" when the configuration holds none to send. So a secret is sent on create, when its version changes, when " +
+			"a method or header auth is added or enabled again, and when one was enabled outside Terraform or imported. Changing a write-only " +
+			"value alone plans nothing: change its version. Each header auth has its own `value_wo_version`, recorded by header name, as " +
+			"NetBird keeps values by header name: reordering the list sends nothing. `ignore_changes` on a version keeps the secret once it " +
+			"is recorded. A stored `password` or `pin` is sent on every update, a stored header `value` only when it is not the recorded one. " +
+			"A disabled password or PIN method or header auth carries no secret (NetBird would store it in plaintext), and its record is " +
+			"dropped. A refresh drops the record of a method or header auth NetBird no longer holds enabled, and reads one NetBird holds " +
+			"enabled without a record (enabled outside Terraform) with no secret and no version, so the next plan sets the configured one; " +
+			"with the version kept by `ignore_changes`, the plan shows `meta` as known after apply instead, with a warning, and the update " +
+			"sends it. A replacement creates the service anew and sends every write-only value from the configuration. " +
 			"Pass the secrets in variables declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored " +
-			"in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version " +
-			"(any number, for example 1), and remove the stored attribute from `ignore_changes` if it is listed there: the next apply updates the " +
-			"service in place, sends the secret and removes the stored one from the state. An update that would keep a stored secret in the state " +
-			"through `ignore_changes` while its write-only variant is set stops before writing anything. " +
+			"in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version, " +
+			"and remove the stored attribute from `ignore_changes` if it is listed there: the next apply updates the service in place, sends " +
+			"the secret and removes the stored one from the state. An update that would keep a stored secret in the state through " +
+			"`ignore_changes` while its write-only variant is set stops before writing anything. " +
 			"`ignore_changes` on an attribute above a write-only one (`auth`, `auth.header_auths`, a header's `header`) makes the plan keep the " +
 			"state's values while the configuration has moved on. `ignore_changes` on individual `header_auths` fields (such as " +
 			"`auth.header_auths[0].header` or a `value_wo_version`) is not supported: ignore `auth.header_auths` as a whole or not at all. " +
@@ -294,20 +304,11 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"the planned list is the configuration's or the state's unchanged; ignored as a whole, the list keeps what NetBird has and takes " +
 			"nothing from the configuration. An update stops when a header auth it does not change was added, removed, renamed (also in letter " +
 			"case only), enabled or disabled on the server after the plan, also while it changes another one, and when header auth names repeat " +
-			"on the server. Only a password or PIN method or a header auth the state has enabled is kept with its secret on the server (for a header " +
-			"auth, its stored `value` is sent only when changed in the " +
-			"configuration, and otherwise the update keeps the value NetBird has, also one rotated outside Terraform). A disabled header auth, " +
-			"password or PIN method carries no secret (NetBird would store it in plaintext). The update also stops when a stored secret would " +
-			"stay in the state (with the list ignored as a whole, the configuration's header auth of the same name sets `value_wo`). A password " +
-			"or PIN method or a header auth that is new or was disabled is enabled only with its own secret, since NetBird holds none or one " +
-			"set after the plan: `password` / `pin` / `value`, or the write-only one with a `*_wo_version` that is set and changed (set one on a " +
-			"new header auth). Header auth names that repeat (without regard to letter case) are " +
-			"refused, since NetBird keeps only the last nonempty value of a name; if the service on the server has repeated names, those header " +
-			"auths get no value or version from the state, and the next apply has to set them. The checks that depend on the state run before an " +
-			"update is sent rather than at plan, since a `-replace` first plans an update that it never applies. " +
-			"A refresh does not carry the state's secret or version over to a method or header auth that the state has disabled (or does not " +
-			"have) and that was enabled outside Terraform: NetBird holds a secret Terraform did not send, so they read as unset, and the next " +
-			"plan sends the configured one. An import sets no secret and no version.",
+			"on the server; a name is compared with the bytes NetBird answered on the last read, which the state holds normalized (NFC). " +
+			"Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last nonempty value of " +
+			"a name; if the service on the server has repeated names, those header auths get no value or version from the state, and the next " +
+			"apply has to set them. The checks that depend on the state run before an update is sent rather than at plan, since a `-replace` " +
+			"first plans an update that it never applies. An import records no secret and sets no version.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -512,19 +513,23 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("password_wo"))},
 							},
 							"password_wo": schema.StringAttribute{
-								MarkdownDescription: "Password, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). " +
-									"It is sent on create, on an update while NetBird holds none to keep (the method was not enabled), and on an update that changes `password_wo_version`; " +
-									"otherwise an update keeps the one NetBird has. A replacement creates the service anew and sends it from the configuration. " +
-									"Set this or `password`, not both. Must not be empty or blank.",
-								Optional:   true,
-								Sensitive:  true,
-								WriteOnly:  true,
-								Validators: []validator.String{nonBlankString{}},
+								MarkdownDescription: "Password, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). Requires `password_wo_version`. It " +
+									"is sent on create, on an update that changes `password_wo_version`, and on an update while the provider has no record of having sent it at the " +
+									"planned version (the method added, enabled again, enabled outside Terraform, or imported); otherwise an update keeps the one NetBird has. A " +
+									"replacement creates the service anew and sends it from the configuration. Set this or `password`, not both. Must not be empty or blank.",
+								Optional:  true,
+								Sensitive: true,
+								WriteOnly: true,
+								Validators: []validator.String{
+									nonBlankString{},
+									stringvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("password_wo_version")),
+								},
 							},
 							"password_wo_version": schema.Int64Attribute{
-								MarkdownDescription: "Any number that you change to send `password_wo` again on the next apply; NetBird does not return the password, so the provider cannot see when it changes.",
-								Optional:            true,
-								Validators:          []validator.Int64{int64validator.AlsoRequires(path.MatchRelative().AtParent().AtName("password_wo"))},
+								MarkdownDescription: "The version of `password_wo`, required with it: change it to send `password_wo` again on the next apply. NetBird does not return the password, so the " +
+									"provider cannot see when it changes.",
+								Optional:   true,
+								Validators: []validator.Int64{int64validator.AlsoRequires(path.MatchRelative().AtParent().AtName("password_wo"))},
 							},
 						},
 					},
@@ -542,19 +547,23 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 								Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("pin_wo"))},
 							},
 							"pin_wo": schema.StringAttribute{
-								MarkdownDescription: "PIN, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). " +
-									"It is sent on create, on an update while NetBird holds none to keep (the method was not enabled), and on an update that changes `pin_wo_version`; " +
-									"otherwise an update keeps the one NetBird has. A replacement creates the service anew and sends it from the configuration. " +
-									"Set this or `pin`, not both. Must not be empty or blank.",
-								Optional:   true,
-								Sensitive:  true,
-								WriteOnly:  true,
-								Validators: []validator.String{nonBlankString{}},
+								MarkdownDescription: "PIN, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). Requires `pin_wo_version`. It is sent " +
+									"on create, on an update that changes `pin_wo_version`, and on an update while the provider has no record of having sent it at the planned version " +
+									"(the method added, enabled again, enabled outside Terraform, or imported); otherwise an update keeps the one NetBird has. A replacement creates the " +
+									"service anew and sends it from the configuration. Set this or `pin`, not both. Must not be empty or blank.",
+								Optional:  true,
+								Sensitive: true,
+								WriteOnly: true,
+								Validators: []validator.String{
+									nonBlankString{},
+									stringvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("pin_wo_version")),
+								},
 							},
 							"pin_wo_version": schema.Int64Attribute{
-								MarkdownDescription: "Any number that you change to send `pin_wo` again on the next apply; NetBird does not return the PIN, so the provider cannot see when it changes.",
-								Optional:            true,
-								Validators:          []validator.Int64{int64validator.AlsoRequires(path.MatchRelative().AtParent().AtName("pin_wo"))},
+								MarkdownDescription: "The version of `pin_wo`, required with it: change it to send `pin_wo` again on the next apply. NetBird does not return the PIN, so the provider " +
+									"cannot see when it changes.",
+								Optional:   true,
+								Validators: []validator.Int64{int64validator.AlsoRequires(path.MatchRelative().AtParent().AtName("pin_wo"))},
 							},
 						},
 					},
@@ -601,22 +610,25 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 									Sensitive:           true,
 								},
 								"value_wo": schema.StringAttribute{
-									MarkdownDescription: "Expected header value, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). " +
-										"It is sent on create, on an update while NetBird holds none to keep for this header name (it was not enabled), and on an update that changes `value_wo_version`; " +
-										"otherwise an update keeps the one NetBird has for this header name. The versions go with the header names, so reordering the list sends nothing. " +
-										"A replacement creates the service anew and sends it from the configuration. Set this or `value`, not both. Must not be empty or blank.",
+									MarkdownDescription: "Expected header value, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). Requires " +
+										"`value_wo_version`. It is sent on create, on an update that changes `value_wo_version`, and on an update while the provider has no record of having " +
+										"sent it at the planned version for this header name (the header auth added, enabled again, enabled outside Terraform, or imported); otherwise an " +
+										"update keeps the one NetBird has for this header name. The versions go with the header names, so reordering the list sends nothing. A replacement " +
+										"creates the service anew and sends it from the configuration. Set this or `value`, not both. Must not be empty or blank.",
 									Optional:  true,
 									Sensitive: true,
 									WriteOnly: true,
 									Validators: []validator.String{
 										stringvalidator.ExactlyOneOf(path.MatchRelative().AtParent().AtName("value")),
 										nonBlankString{},
+										stringvalidator.AlsoRequires(path.MatchRelative().AtParent().AtName("value_wo_version")),
 									},
 								},
 								"value_wo_version": schema.Int64Attribute{
-									MarkdownDescription: "Any number that you change to send `value_wo` again on the next apply; NetBird does not return the value, so the provider cannot see when it changes.",
-									Optional:            true,
-									Validators:          []validator.Int64{int64validator.AlsoRequires(path.MatchRelative().AtParent().AtName("value_wo"))},
+									MarkdownDescription: "The version of `value_wo`, required with it: change it to send `value_wo` again on the next apply. NetBird does not return the value, so the provider " +
+										"cannot see when it changes.",
+									Optional:   true,
+									Validators: []validator.Int64{int64validator.AlsoRequires(path.MatchRelative().AtParent().AtName("value_wo"))},
 								},
 							},
 						},
@@ -1045,12 +1057,6 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			if pw, ok := priorPwAttrs["password"]; ok {
 				curPwAttrs["password"] = pw
 				curPwAttrs["password_wo_version"] = priorPwAttrs["password_wo_version"]
-				if enabledOutside(priorPwAttrs, curPwAttrs) {
-					// Disabled in the state, enabled on the server: the
-					// state's password is not the one NetBird holds.
-					curPwAttrs["password"] = types.StringNull()
-					curPwAttrs["password_wo_version"] = types.Int64Null()
-				}
 				obj, d := types.ObjectValue(ReverseProxyPasswordAuthModel{}.TFType().AttrTypes, curPwAttrs)
 				ret.Append(d...)
 				currentAttrs["password_auth"] = obj
@@ -1067,12 +1073,6 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			if pin, ok := priorPinAttrs["pin"]; ok {
 				curPinAttrs["pin"] = pin
 				curPinAttrs["pin_wo_version"] = priorPinAttrs["pin_wo_version"]
-				if enabledOutside(priorPinAttrs, curPinAttrs) {
-					// Disabled in the state, enabled on the server: the
-					// state's pin is not the one NetBird holds.
-					curPinAttrs["pin"] = types.StringNull()
-					curPinAttrs["pin_wo_version"] = types.Int64Null()
-				}
 				obj, d := types.ObjectValue(ReverseProxyPinAuthModel{}.TFType().AttrTypes, curPinAttrs)
 				ret.Append(d...)
 				currentAttrs["pin_auth"] = obj
@@ -1124,13 +1124,6 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 				if !ok || ambiguous[name] {
 					continue
 				}
-				if !p.Enabled.Equal(types.BoolValue(true)) && curModels[i].Enabled.Equal(types.BoolValue(true)) {
-					// Disabled in the state, enabled on the server: the
-					// state's value or version is not what NetBird holds.
-					curModels[i].Value = types.StringNull()
-					curModels[i].ValueWoVersion = types.Int64Null()
-					continue
-				}
 				curModels[i].Value = p.Value
 				curModels[i].ValueWoVersion = p.ValueWoVersion
 			}
@@ -1143,15 +1136,6 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 	result, d := types.ObjectValue(ReverseProxyServiceAuthModel{}.TFType().AttrTypes, currentAttrs)
 	ret.Append(d...)
 	return result, ret
-}
-
-// enabledOutside reports whether a method disabled in the state (prior) is
-// enabled as read (current): enabled outside Terraform, with a secret the
-// state does not hold.
-func enabledOutside(prior, current map[string]attr.Value) bool {
-	was, _ := prior["enabled"].(types.Bool)
-	now, _ := current["enabled"].(types.Bool)
-	return !was.Equal(types.BoolValue(true)) && now.Equal(types.BoolValue(true))
 }
 
 // preserveTargetPlanValues is the read of targets against the stored ones.
@@ -1806,17 +1790,25 @@ func reverseProxyServiceTerraformToAPI(ctx context.Context, data *ReverseProxySe
 
 // Create creates a new reverse proxy service.
 func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if written := r.create(ctx, req, resp); written != nil && resp.Private != nil {
+		resp.Diagnostics.Append(storeWrittenSecrets(ctx, resp.Private, *written)...)
+	}
+}
+
+// create creates the service and returns what it wrote of the secrets (nil
+// when nothing was created).
+func (r *ReverseProxyService) create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) *writtenSecrets {
 	var data ReverseProxyServiceModel
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	serviceReq, d := reverseProxyServiceTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	// A target_type known only at apply may be peer, host or domain while
@@ -1824,26 +1816,28 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	// which would contradict the plan.
 	if d := lookedUpHostProblems(data.Targets); d.HasError() {
 		resp.Diagnostics.Append(d...)
-		return
+		return nil
 	}
 	var configAuth types.Object
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("auth"), &configAuth)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes), nil, &serviceReq)...)
+	written, d := reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes), nil, writtenSecrets{}, &serviceReq)
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	resp.Diagnostics.Append(requestHeaderAuthProblems(serviceReq)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	svc, err := r.client.ReverseProxyServices.Create(withReverseProxyRequestSecrets(ctx, serviceReq), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
-		return
+		return nil
 	}
+	written.HeaderNames = answeredHeaderNames(svc)
 
 	// Save plan values to preserve fields the API may override
 	planAuth := data.Auth
@@ -1851,13 +1845,13 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 
 	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return &written
 	}
 
 	auth, authDiags := preserveAuthSecrets(planAuth, data.Auth)
 	resp.Diagnostics.Append(authDiags...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	data.Auth = auth
 
@@ -1884,15 +1878,30 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	return &written
 }
 
 // Read refreshes the Terraform state with the latest data from the API.
 func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var priorAuth types.Object
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("auth"), &priorAuth)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if written := r.read(ctx, req, resp, loadWrittenSecrets(ctx, req.Private, priorAuth)); written != nil && resp.Private != nil {
+		resp.Diagnostics.Append(storeWrittenSecrets(ctx, resp.Private, *written)...)
+	}
+}
+
+// read refreshes the state with the record of the secrets written
+// (written), and returns the record as the read leaves it (nil when the
+// service is gone or could not be read).
+func (r *ReverseProxyService) read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse, written writtenSecrets) *writtenSecrets {
 	var data ReverseProxyServiceModel
 
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	// Save prior state to preserve fields the API may override
@@ -1903,47 +1912,67 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 	if err != nil {
 		if netbird.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
-			return
+			return nil
 		}
 		addAPIError(&resp.Diagnostics, "Error getting reverse proxy service", err)
-		return
+		return nil
 	}
 
 	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	auth, authDiags := preserveAuthSecrets(priorAuth, data.Auth)
 	resp.Diagnostics.Append(authDiags...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
+	}
+	auth, written, authDiags = readWrittenSecrets(ctx, svc, auth, written)
+	written.HeaderNames = answeredHeaderNames(svc)
+	resp.Diagnostics.Append(authDiags...)
+	if resp.Diagnostics.HasError() {
+		return nil
 	}
 	data.Auth = auth
 
 	targets, targetDiags := preserveTargetPlanValues(ctx, priorTargets, data.Targets)
 	resp.Diagnostics.Append(targetDiags...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	data.Targets = targets
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	return &written
 }
 
 // Update modifies an existing reverse proxy service.
 func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var priorAuth types.Object
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("auth"), &priorAuth)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if written := r.update(ctx, req, resp, loadWrittenSecrets(ctx, req.Private, priorAuth)); written != nil && resp.Private != nil {
+		resp.Diagnostics.Append(storeWrittenSecrets(ctx, resp.Private, *written)...)
+	}
+}
+
+// update updates the service with the record of the secrets written
+// (written), and returns what the update wrote (nil when nothing was sent).
+func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse, written writtenSecrets) *writtenSecrets {
 	var data ReverseProxyServiceModel
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	serviceReq, d := reverseProxyServiceTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	// The update replaces the whole service, so an access setting the plan
@@ -1953,12 +1982,12 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	var prior ReverseProxyServiceModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	live, err := r.client.ReverseProxyServices.Get(ctx, data.Id.ValueString())
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error reading reverse proxy service", err)
-		return
+		return nil
 	}
 	// Against the live mode: a state from before the attribute holds none.
 	liveMode := types.StringValue("http")
@@ -1967,14 +1996,14 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	if d := modeChangeProblem(liveMode, data.Mode); d.HasError() {
 		resp.Diagnostics.Append(d...)
-		return
+		return nil
 	}
-	if changed := serviceAccessChangedSincePlan(prior, data, live); len(changed) > 0 {
+	if changed := serviceAccessChangedSincePlan(prior, data, live, written.HeaderNames); len(changed) > 0 {
 		resp.Diagnostics.AddError("Reverse proxy service changed after the plan",
 			"The service's access settings changed after this plan was made, so applying the plan would overwrite "+
 				"that change although the plan shows the setting unchanged:\n\n"+strings.Join(changed, "\n")+
 				"\n\nNothing was changed. Run plan again.")
-		return
+		return nil
 	}
 	if serviceReq.Mode == nil && live.Mode != nil && *live.Mode != "" {
 		// A mode the plan does not know is the live one, and the warnings the
@@ -1989,7 +2018,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	var configPort types.Int64
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("listen_port"), &configPort)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	if !configPort.Equal(data.ListenPort) && serviceReq.ListenPort != nil && live.PortAutoAssigned != nil && *live.PortAutoAssigned &&
 		live.ListenPort != nil && *serviceReq.ListenPort == *live.ListenPort && liveMode.ValueString() != "tls" {
@@ -2010,7 +2039,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if liveMode.ValueString() == "tls" && serviceReq.ListenPort != nil && *serviceReq.ListenPort == 0 {
 		resp.Diagnostics.AddAttributeError(path.Root("listen_port"), "TLS needs a listen port",
 			"A TLS service needs a nonzero listen_port, which the server validates before keeping the current one. Nothing was changed.")
-		return
+		return nil
 	}
 	if liveMode.ValueString() == "http" && data.Enabled.ValueBool() {
 		// The proxy drops an HTTP service with a tcp or udp target: refuse
@@ -2021,7 +2050,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		// serves nothing, so it is not refused either.
 		if d := httpTargetProtocolProblems(data.Targets, "http"); d.HasError() {
 			resp.Diagnostics.Append(d...)
-			return
+			return nil
 		}
 	}
 	if liveMode.ValueString() != "http" {
@@ -2029,7 +2058,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		// the write, also when the plan could not check it (no stored mode).
 		if d := l4DisabledTargetProblems(data.Targets); d.HasError() {
 			resp.Diagnostics.Append(d...)
-			return
+			return nil
 		}
 	}
 	// The hosts the request carries, with every value known. The plan only
@@ -2040,20 +2069,20 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	// an L4 service.
 	if d := requestHostProblems(serviceReq, liveMode.ValueString()); d.HasError() {
 		resp.Diagnostics.Append(d...)
-		return
+		return nil
 	}
 	// The headers it sends, which ignore_changes on one key may merge from
 	// stored and configured ones; the plan checks the configured map only.
 	if d := requestHeaderProblems(serviceReq); d.HasError() {
 		resp.Diagnostics.Append(d...)
-		return
+		return nil
 	}
 	// A host the plan holds for a peer, host or domain target (kept by
 	// ignore_changes) has to be the one NetBird looks up for it, or the
 	// answer contradicts the plan after the write.
 	if d := r.keptHostProblems(ctx, data.Targets, live); d.HasError() {
 		resp.Diagnostics.Append(d...)
-		return
+		return nil
 	}
 	keepLiveUnknownAccess(&serviceReq, data, live)
 	// Everything a private service cannot have, whatever the plan warned
@@ -2063,36 +2092,38 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	var configGroups types.List
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("access_groups"), &configGroups)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	blankKept := configGroups.IsNull() && live.Private != nil && *live.Private
 	if err := privateRequestProblem(serviceReq, blankKept); err != nil {
 		addAPIError(&resp.Diagnostics, "Private service not usable", err)
-		return
+		return nil
 	}
 	resp.Diagnostics.Append(requestActionProblems(ctx, serviceReq, live)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	var configAuth types.Object
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("auth"), &configAuth)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, prior.Auth, live, &serviceReq)...)
+	written, d = reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, prior.Auth, live, written, &serviceReq)
+	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	resp.Diagnostics.Append(requestHeaderAuthProblems(serviceReq)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 
 	svc, err := r.client.ReverseProxyServices.Update(withReverseProxyRequestSecrets(ctx, serviceReq), data.Id.ValueString(), serviceReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
-		return
+		return nil
 	}
+	written.HeaderNames = answeredHeaderNames(svc)
 
 	// Save plan values to preserve fields the API may override
 	planAuth := data.Auth
@@ -2101,13 +2132,13 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 
 	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
-		return
+		return &written
 	}
 
 	auth, authDiags := preserveAuthSecrets(planAuth, data.Auth)
 	resp.Diagnostics.Append(authDiags...)
 	if resp.Diagnostics.HasError() {
-		return
+		return nil
 	}
 	data.Auth = auth
 
@@ -2125,6 +2156,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	return &written
 }
 
 // Delete removes a reverse proxy service.
@@ -2144,6 +2176,10 @@ func (r *ReverseProxyService) Delete(ctx context.Context, req resource.DeleteReq
 // ImportState imports an existing reverse proxy service into Terraform state.
 func (r *ReverseProxyService) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	// No secret of the imported service was sent by this provider.
+	if resp.Private != nil {
+		resp.Diagnostics.Append(storeWrittenSecrets(ctx, resp.Private, writtenSecrets{})...)
+	}
 }
 
 var (
@@ -2187,6 +2223,13 @@ func (r *ReverseProxyService) ValidateConfig(ctx context.Context, req resource.V
 // update through UseNonNullStateForUnknown, and the update sends their live
 // values.
 func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	r.modifyPlan(ctx, req, resp)
+	if !resp.Diagnostics.HasError() && !req.Plan.Raw.IsNull() && !req.State.Raw.IsNull() {
+		planUnsentSecrets(ctx, req, resp)
+	}
+}
+
+func (r *ReverseProxyService) modifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
 	}
@@ -3727,7 +3770,7 @@ func privateServiceProblems(mode types.String, groups types.List, auth types.Obj
 // serviceAccessChangedSincePlan lists the access settings that the plan shows
 // unchanged from prior but that the live service no longer has; settings the
 // plan changes get the planned value.
-func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *api.Service) []string {
+func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *api.Service, readNames []string) []string {
 	var changed []string
 	livePrivate := live.Private != nil && *live.Private
 	if plan.Private.Equal(prior.Private) && !prior.Private.IsNull() && !prior.Private.IsUnknown() && prior.Private.ValueBool() != livePrivate {
@@ -3748,7 +3791,7 @@ func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *a
 			changed = append(changed, fmt.Sprintf("- access_groups: %v when planned, now %v", sortedCopy(was), sortedCopy(now)))
 		}
 	}
-	changed = append(changed, headerAuthsChangedSincePlan(prior.Auth, plan.Auth, live)...)
+	changed = append(changed, headerAuthsChangedSincePlan(prior.Auth, plan.Auth, live, readNames)...)
 	return changed
 }
 
@@ -3761,7 +3804,7 @@ func serviceAccessChangedSincePlan(prior, plan ReverseProxyServiceModel, live *a
 // matched by canonical name; names that repeat on the server are refused
 // apart (reverseProxyWriteOnlySecrets). The names are not printed, since
 // they may be sensitive: lines name the state's or the plan's index.
-func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service) []string {
+func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service, readNames []string) []string {
 	rows := func(list types.List) (map[string]api.HeaderAuthConfig, map[string]int, bool) {
 		out, at := map[string]api.HeaderAuthConfig{}, map[string]int{}
 		if list.IsUnknown() {
@@ -3794,6 +3837,11 @@ func headerAuthsChangedSincePlan(prior, plan types.Object, live *api.Service) []
 	now := map[string]api.HeaderAuthConfig{}
 	if live.Auth.HeaderAuths != nil {
 		for _, h := range *live.Auth.HeaderAuths {
+			if slices.Contains(readNames, h.Header) {
+				// The name as NetBird answered it on the last read, which
+				// the state holds normalized (NFC).
+				h.Header = norm.NFC.String(h.Header)
+			}
 			key := http.CanonicalHeaderKey(h.Header)
 			if _, repeated := now[key]; repeated {
 				return nil

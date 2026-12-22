@@ -56,7 +56,7 @@ func (p hostPlanner) headerAuthWo(header, value string) tftypes.Value {
 		"header":           tftypes.NewValue(tftypes.String, header),
 		"value":            tftypes.NewValue(tftypes.String, nil),
 		"value_wo":         tftypes.NewValue(tftypes.String, value),
-		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
 	})})
 }
 

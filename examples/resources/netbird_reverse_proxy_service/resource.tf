@@ -38,8 +38,8 @@ resource "netbird_reverse_proxy_service" "web_app" {
 
   auth = {
     # Write-only: sent to NetBird, never stored in the plan or the state.
-    # Change the version to send a new password; changing the password alone
-    # plans nothing.
+    # The version is required; change it to send a new password, as changing
+    # the password alone plans nothing.
     password_auth = {
       enabled             = true
       password_wo         = var.web_app_password

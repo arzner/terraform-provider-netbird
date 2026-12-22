@@ -189,7 +189,7 @@ func Test_serviceAccessChangedSincePlan(t *testing.T) {
 		"unknown is no promise": {model(true, "g1"), ReverseProxyServiceModel{Private: types.BoolUnknown(), AccessGroups: types.ListUnknown(types.StringType)}, &api.Service{Private: &off}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := serviceAccessChangedSincePlan(tc.prior, tc.plan, tc.live)
+			got := serviceAccessChangedSincePlan(tc.prior, tc.plan, tc.live, nil)
 			if len(got) != len(tc.want) {
 				t.Fatalf("expected %v, found %v", tc.want, got)
 			}

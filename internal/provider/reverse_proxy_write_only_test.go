@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -155,6 +156,45 @@ func woRequest(password, pin *woSecret, headers []woHeader) api.ServiceRequest {
 		auth.HeaderAuths = &hs
 	}
 	return api.ServiceRequest{Auth: auth}
+}
+
+// writtenAsState is the private state's record when this provider wrote
+// what the state (prior) shows: every enabled method and header auth, stored
+// or write-only with the state's version.
+func writtenAsState(t *testing.T, prior types.Object) writtenSecrets {
+	t.Helper()
+	w := writtenSecrets{Headers: map[string]writtenSecret{}}
+	of := func(stored types.String, version types.Int64) *writtenSecret {
+		if storedSecret(stored) {
+			r := storedWritten(stored.ValueString())
+			return &r
+		}
+		r := writeOnlyWritten(version)
+		return &r
+	}
+	for _, m := range []struct{ method, name string }{{"password_auth", "password"}, {"pin_auth", "pin"}} {
+		attrs := objectAttr(prior, m.method)
+		if enabled, _ := attrs["enabled"].(types.Bool); !enabled.Equal(types.BoolValue(true)) {
+			continue
+		}
+		stored, _ := attrs[m.name].(types.String)
+		version, _ := attrs[m.name+"_wo_version"].(types.Int64)
+		if m.name == "password" {
+			w.Password = of(stored, version)
+		} else {
+			w.Pin = of(stored, version)
+		}
+	}
+	var headers []ReverseProxyHeaderAuthModel
+	if d := headerAuthModels(context.Background(), prior, &headers); d.HasError() {
+		t.Fatalf("headers: %v", d)
+	}
+	for _, h := range headers {
+		if h.Enabled.ValueBool() {
+			w.Headers[http.CanonicalHeaderKey(h.Header.ValueString())] = *of(h.Value, h.ValueWoVersion)
+		}
+	}
+	return w
 }
 
 type sentSecrets struct {
@@ -347,7 +387,7 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 				prior = woAuth(t, tc.prior.password, tc.prior.pin, tc.prior.headers)
 			}
 			req := woRequest(woPlanned(tc.config.password), woPlanned(tc.config.pin), plannedHeaders)
-			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, tc.live, &req)
+			_, d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, tc.live, writtenAsState(t, prior), &req)
 			if d.HasError() {
 				t.Fatalf("unexpected diagnostics: %v", d)
 			}
@@ -501,9 +541,11 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 	for name, tc := range map[string]struct {
 		config, planned, prior auth
 		create                 bool
-		live                   *api.Service // default: live
-		wantError              string       // empty: no error
+		live                   *api.Service    // default: live
+		written                *writtenSecrets // default: writtenAsState(prior)
+		wantError              string          // empty: no error
 		want                   sentSecrets
+		wantWritten            *writtenSecrets // checked when set
 	}{
 		"repeated header names": {
 			// NetBird keeps both values by the same name, so neither can be
@@ -551,10 +593,12 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			wantError: "Stored secret kept",
 		},
 		"password rotation without the secret": {
+			// The planned version is not the recorded one, and the
+			// configuration holds no password to send.
 			config:    auth{password: &woSecret{enabled: true}},
 			planned:   auth{password: &woSecret{enabled: true, version: v(2)}},
 			prior:     auth{password: &woSecret{enabled: true, version: v(1)}},
-			wantError: "Write-only secret not matched",
+			wantError: "New secret required",
 		},
 		"repeated stored header names": {
 			// NetBird keeps only the last nonempty value of a name: a
@@ -591,11 +635,11 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			wantError: "New secret required",
 		},
 		"method enabled again with an unchanged version": {
-			config:    auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
-			planned:   auth{password: &woSecret{enabled: true, version: v(1)}},
-			prior:     auth{password: &woSecret{enabled: false, version: v(1)}},
-			live:      &api.Service{Auth: api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{Enabled: false}}},
-			wantError: "New secret required",
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned: auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:   auth{password: &woSecret{enabled: false, version: v(1)}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{Enabled: false}}},
+			want:    sentSecrets{password: "new-password"},
 		},
 		"method enabled again with a new version": {
 			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(2)}},
@@ -610,13 +654,15 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			planned:   auth{password: &woSecret{enabled: true}},
 			wantError: "New secret required",
 		},
-		"imported placeholder is not a stored value": {
-			// An import reads "" for a header value: the plan keeps it
-			// under ignore_changes, and "" keeps the live value.
-			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value")}}},
-			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
-			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
-			want:    sentSecrets{headers: []string{""}},
+		"imported, then write-only": {
+			// An import records nothing: the configured value_wo is sent,
+			// though the version is the plan's first.
+			config:      auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:       auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("")}}},
+			written:     &writtenSecrets{},
+			want:        sentSecrets{headers: []string{"new-value"}},
+			wantWritten: &writtenSecrets{Headers: map[string]writtenSecret{"X-Key": writeOnlyWritten(v(1))}},
 		},
 		"ignored list kept": {
 			// ignore_changes on auth.header_auths as a whole: the plan is
@@ -646,13 +692,13 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			wantError: "Header auths partly ignored",
 		},
 		"header enabled again with the same version": {
-			// NetBird holds no usable value for a disabled header: enabling
-			// it needs a changed version.
-			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
-			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
-			prior:     auth{headers: []woHeader{{enabled: false, header: "X-Key", version: v(1)}}},
-			live:      &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}}},
-			wantError: "New secret required",
+			// Disabled, the header has no record: the configured value is
+			// sent, whatever the version.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: false, header: "X-Key", version: v(1)}}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{HeaderAuths: &[]api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}}}},
+			want:    sentSecrets{headers: []string{"new-value"}},
 		},
 		"header enabled again with a new version": {
 			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(2)}}},
@@ -662,11 +708,12 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{headers: []string{"new-value"}},
 		},
 		"header gone from the server, same version": {
-			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
-			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
-			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
-			live:      &api.Service{Auth: api.ServiceAuthConfig{}},
-			wantError: "New secret required",
+			// NetBird holds none to keep: the configured one is sent.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{}},
+			want:    sentSecrets{headers: []string{"new-value"}},
 		},
 		"unchanged list keeps the live value": {
 			// A rename: the plan keeps the stored value, which NetBird may
@@ -729,24 +776,25 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 		},
 		"password enabled again, same version, enabled on the server": {
 			// Enabled on the server after the plan, maybe with another
-			// password: only a method the state has enabled is kept.
-			config:    auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
-			planned:   auth{password: &woSecret{enabled: true, version: v(1)}},
-			prior:     auth{password: &woSecret{enabled: false, version: v(1)}},
-			wantError: "New secret required",
+			// password: the state has it disabled, so there is no record,
+			// and the configured one is sent.
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned: auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:   auth{password: &woSecret{enabled: false, version: v(1)}},
+			want:    sentSecrets{password: "new-password"},
 		},
 		"new password without a version, on the server": {
-			config:    auth{password: &woSecret{enabled: true, wo: s("new-password")}},
-			planned:   auth{password: &woSecret{enabled: true}},
-			prior:     auth{},
-			wantError: "New secret required",
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password")}},
+			planned: auth{password: &woSecret{enabled: true}},
+			prior:   auth{},
+			want:    sentSecrets{password: "new-password"},
 		},
 		"new password without a version": {
-			config:    auth{password: &woSecret{enabled: true, wo: s("new-password")}},
-			planned:   auth{password: &woSecret{enabled: true}},
-			prior:     auth{},
-			live:      &api.Service{Auth: api.ServiceAuthConfig{}},
-			wantError: "New secret required",
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password")}},
+			planned: auth{password: &woSecret{enabled: true}},
+			prior:   auth{},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{}},
+			want:    sentSecrets{password: "new-password"},
 		},
 		"new password with a version, on the server": {
 			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
@@ -821,10 +869,12 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{headers: []string{""}},
 		},
 		"password version removed": {
-			// A version going to null is no rotation.
+			// The record holds version 1, the plan none: what NetBird holds
+			// is not proven to be the planned one, so it is sent.
 			config:  auth{password: &woSecret{enabled: true, wo: s("new-password")}},
 			planned: auth{password: &woSecret{enabled: true}},
 			prior:   auth{password: &woSecret{enabled: true, version: v(1)}},
+			want:    sentSecrets{password: "new-password"},
 		},
 		"password version ignored": {
 			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(2)}},
@@ -850,16 +900,17 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			want:    sentSecrets{headers: []string{"a-value"}},
 		},
 		"new write-only header without a version, on the server": {
-			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value")}}},
-			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key"}}},
-			prior:     auth{headers: []woHeader{}},
-			wantError: "New secret required",
+			// Enabled on the server, with no record: sent.
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key"}}},
+			prior:   auth{headers: []woHeader{}},
+			want:    sentSecrets{headers: []string{"new-value"}},
 		},
 		"new write-only header without a version": {
-			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value")}}},
-			planned:   auth{headers: []woHeader{{enabled: true, header: "X-New"}}},
-			prior:     auth{headers: []woHeader{}},
-			wantError: "New secret required",
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-New", wo: s("new-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-New"}}},
+			prior:   auth{headers: []woHeader{}},
+			want:    sentSecrets{headers: []string{"new-value"}},
 		},
 		"new write-only header with a version, on the server": {
 			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("new-value"), version: v(1)}}},
@@ -877,6 +928,120 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			config:  auth{password: &woSecret{enabled: false, stored: s("new-password")}},
 			planned: auth{password: &woSecret{enabled: false, stored: s("new-password")}},
 			prior:   auth{password: &woSecret{enabled: false, version: v(1)}},
+		},
+		"enabled outside, refreshed as enabled": {
+			// A refresh made the state show the method and the header enabled
+			// (NetBird holds secrets set outside Terraform), with the same
+			// version as the configuration: no record, so the configured
+			// ones are sent.
+			config:      auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}, headers: []woHeader{{enabled: true, header: "X-Key", wo: s("key-value"), version: v(1)}}},
+			planned:     auth{password: &woSecret{enabled: true, version: v(1)}, headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			prior:       auth{password: &woSecret{enabled: true, version: v(1)}, headers: []woHeader{{enabled: true, header: "X-Key", version: v(1)}}},
+			written:     &writtenSecrets{},
+			want:        sentSecrets{password: "new-password", headers: []string{"key-value"}},
+			wantWritten: &writtenSecrets{Password: ptr(writeOnlyWritten(v(1))), Headers: map[string]writtenSecret{"X-Key": writeOnlyWritten(v(1))}},
+		},
+		"enabled outside, version ignored": {
+			// ignore_changes on the version keeps the null a refresh read:
+			// no record matches, so the configured password is sent,
+			// recorded without a version.
+			config:      auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned:     auth{password: &woSecret{enabled: true}},
+			prior:       auth{password: &woSecret{enabled: true}},
+			written:     &writtenSecrets{},
+			want:        sentSecrets{password: "new-password"},
+			wantWritten: &writtenSecrets{Password: ptr(writeOnlyWritten(types.Int64Null()))},
+		},
+		"enabled outside, header version ignored": {
+			// The same for a header auth: the plan keeps the state's list,
+			// so nothing is taken from the configuration, whose value_wo
+			// for the name says it is not left out. Refused.
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", wo: s("key-value"), version: v(1)}}},
+			planned:   auth{headers: []woHeader{{enabled: true, header: "X-Key"}}},
+			prior:     auth{headers: []woHeader{{enabled: true, header: "X-Key"}}},
+			written:   &writtenSecrets{},
+			wantError: "New secret required",
+		},
+		"recorded, version ignored": {
+			// The same once recorded: kept.
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned: auth{password: &woSecret{enabled: true}},
+			prior:   auth{password: &woSecret{enabled: true}},
+			written: &writtenSecrets{Password: ptr(writeOnlyWritten(types.Int64Null()))},
+		},
+		"back to write-only from a stored password": {
+			// The stored password kept the write-only version 1 (ignored):
+			// the record is the stored one, so the configured write-only
+			// password is sent although the version is 1 again.
+			config:      auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned:     auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:       auth{password: &woSecret{enabled: true, stored: s("old-password"), version: v(1)}},
+			want:        sentSecrets{password: "new-password"},
+			wantWritten: &writtenSecrets{Password: ptr(writeOnlyWritten(v(1)))},
+		},
+		"stored header, recorded as another value": {
+			// The record is of another stored value: the planned one is
+			// sent.
+			config:      auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned:     auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			prior:       auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			written:     &writtenSecrets{Headers: map[string]writtenSecret{"X-Key": storedWritten("b-value")}},
+			want:        sentSecrets{headers: []string{"a-value"}},
+			wantWritten: &writtenSecrets{Headers: map[string]writtenSecret{"X-Key": storedWritten("a-value")}},
+		},
+		"stored header, recorded as write-only": {
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			prior:   auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			written: &writtenSecrets{Headers: map[string]writtenSecret{"X-Key": writeOnlyWritten(types.Int64Null())}},
+			want:    sentSecrets{headers: []string{"a-value"}},
+		},
+		"recorded, not held": {
+			// Recorded, but NetBird no longer holds it enabled (disabled
+			// after the last refresh): sent.
+			config:  auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}},
+			planned: auth{password: &woSecret{enabled: true, version: v(1)}},
+			prior:   auth{password: &woSecret{enabled: true, version: v(1)}},
+			live:    &api.Service{Auth: api.ServiceAuthConfig{PasswordAuth: &api.PasswordAuthConfig{Enabled: false}}},
+			want:    sentSecrets{password: "new-password"},
+		},
+		"recorded, kept": {
+			config:      auth{password: &woSecret{enabled: true, wo: s("new-password"), version: v(1)}, headers: []woHeader{{enabled: true, header: "x-key", wo: s("key-value"), version: v(3)}}},
+			planned:     auth{password: &woSecret{enabled: true, version: v(1)}, headers: []woHeader{{enabled: true, header: "x-key", version: v(3)}}},
+			prior:       auth{password: &woSecret{enabled: true, version: v(1)}, headers: []woHeader{{enabled: true, header: "X-Key", version: v(3)}}},
+			want:        sentSecrets{headers: []string{""}},
+			wantWritten: &writtenSecrets{Password: ptr(writeOnlyWritten(v(1))), Headers: map[string]writtenSecret{"X-Key": writeOnlyWritten(v(3))}},
+		},
+		"left out of the configuration, recorded": {
+			// No secret configured at all (as after an import): NetBird
+			// keeps its own, and the record stays.
+			config:      auth{password: &woSecret{enabled: true}},
+			planned:     auth{password: &woSecret{enabled: true}},
+			prior:       auth{password: &woSecret{enabled: true}},
+			written:     &writtenSecrets{Password: ptr(writeOnlyWritten(v(4)))},
+			wantWritten: &writtenSecrets{Password: ptr(writeOnlyWritten(v(4)))},
+		},
+		"left out of the configuration, disabled in the state": {
+			config:    auth{password: &woSecret{enabled: true}},
+			planned:   auth{password: &woSecret{enabled: true}},
+			prior:     auth{password: &woSecret{enabled: false}},
+			wantError: "New secret required",
+		},
+		"disabled drops the record": {
+			config:      auth{password: &woSecret{enabled: false, wo: s("new-password"), version: v(1)}, headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			planned:     auth{password: &woSecret{enabled: false, version: v(1)}, headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			prior:       auth{password: &woSecret{enabled: true, version: v(1)}, headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			want:        sentSecrets{headers: []string{""}},
+			wantWritten: &writtenSecrets{},
+		},
+		"stored password, recorded": {
+			// A stored password or pin is sent on every update, recorded or
+			// not (#220); a stored header value is kept while recorded.
+			config:      auth{password: &woSecret{enabled: true, stored: s("old-password")}, headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned:     auth{password: &woSecret{enabled: true, stored: s("old-password")}, headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			prior:       auth{password: &woSecret{enabled: true, stored: s("old-password")}, headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			want:        sentSecrets{password: "old-password", headers: []string{""}},
+			wantWritten: &writtenSecrets{Password: ptr(storedWritten("old-password")), Headers: map[string]writtenSecret{"X-Key": storedWritten("a-value")}},
 		},
 		"header added, none live": {
 			// "" would enable it without a value.
@@ -901,7 +1066,11 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 				l = nil
 			}
 			req := woRequest(tc.planned.password, nil, tc.planned.headers)
-			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, &req)
+			written := writtenAsState(t, prior)
+			if tc.written != nil {
+				written = *tc.written
+			}
+			next, d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, written, &req)
 			text := diagText(d)
 			for _, secret := range []string{"a-value", "b-value", "new-value", "old-value", "new-password", "old-password", "key-value", "other-value"} {
 				if strings.Contains(text, secret) {
@@ -926,6 +1095,14 @@ func Test_reverseProxyWriteOnlySecrets_refused(t *testing.T) {
 			}
 			if got := sentOf(req); !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("expected %+v, found %+v", tc.want, got)
+			}
+			if tc.wantWritten != nil {
+				if tc.wantWritten.Headers == nil {
+					tc.wantWritten.Headers = map[string]writtenSecret{}
+				}
+				if !reflect.DeepEqual(next, *tc.wantWritten) {
+					t.Errorf("expected the record %+v, found %+v", *tc.wantWritten, next)
+				}
 			}
 		})
 	}
@@ -987,8 +1164,10 @@ func Test_headerAuthsChangedSincePlan(t *testing.T) {
 	v := types.Int64Value
 	state := []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other", version: v(1)}}
 	for name, tc := range map[string]struct {
+		state   []woHeader // default: state
 		plan    []woHeader // default: the state's
 		live    []api.HeaderAuthConfig
+		read    []string // the names as the last read answered them
 		changed bool
 	}{
 		"same":             {live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}}},
@@ -1016,6 +1195,22 @@ func Test_headerAuthsChangedSincePlan(t *testing.T) {
 			live:    []api.HeaderAuthConfig{{Enabled: false, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}},
 			changed: true,
 		},
+		"removed by the plan, read unnormalized": {
+			// NetBird keeps the name's bytes as set outside Terraform; the
+			// state holds them normalized (NFC).
+			state: []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other"}, {enabled: false, header: "X-caf\u00e9"}},
+			plan:  []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other"}},
+			live:  []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}, {Enabled: false, Header: "X-cafe\u0301"}},
+			read:  []string{"X-Key", "X-Other", "X-cafe\u0301"},
+		},
+		"unnormalized name not read": {
+			// Not as the last read answered it: renamed since.
+			state:   []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other"}, {enabled: false, header: "X-caf\u00e9"}},
+			plan:    []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other"}},
+			live:    []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}, {Enabled: false, Header: "X-cafe\u0301"}},
+			read:    []string{"X-Key", "X-Other", "X-caf\u00e9"},
+			changed: true,
+		},
 		"added by the plan, not yet live": {
 			plan: []woHeader{{enabled: true, header: "X-Key"}, {enabled: true, header: "X-Other", version: v(1)}, {enabled: true, header: "X-New"}},
 			live: []api.HeaderAuthConfig{{Enabled: true, Header: "X-Key"}, {Enabled: true, Header: "X-Other"}},
@@ -1026,11 +1221,15 @@ func Test_headerAuthsChangedSincePlan(t *testing.T) {
 			if tc.live != nil {
 				live.Auth.HeaderAuths = &tc.live
 			}
-			plan := state
+			prior := state
+			if tc.state != nil {
+				prior = tc.state
+			}
+			plan := prior
 			if tc.plan != nil {
 				plan = tc.plan
 			}
-			got := headerAuthsChangedSincePlan(woAuth(t, nil, nil, state), woAuth(t, nil, nil, plan), live)
+			got := headerAuthsChangedSincePlan(woAuth(t, nil, nil, prior), woAuth(t, nil, nil, plan), live, tc.read)
 			if (len(got) > 0) != tc.changed {
 				t.Errorf("expected changed %v, found %v", tc.changed, got)
 			}
@@ -1045,49 +1244,147 @@ func Test_headerAuthsChangedSincePlan(t *testing.T) {
 	}
 }
 
-// Test_preserveAuthSecrets_enabledOutside: a refresh does not carry the
-// state's secret or version of a method or header auth that was disabled
-// (or absent) in the state over to one enabled on the server: NetBird holds
-// a secret Terraform never sent. They are read as null, so the next plan
-// sends the configured one. One that stays enabled keeps them.
-func Test_preserveAuthSecrets_enabledOutside(t *testing.T) {
+// Test_readWrittenSecrets: a refresh drops the record of a method or header
+// auth NetBird no longer holds enabled (or holds twice), and reads one NetBird
+// holds enabled without a record with no secret and no version: the next
+// plan sets the configured one, and the update sends it. One recorded keeps
+// what the state has.
+func Test_readWrittenSecrets(t *testing.T) {
 	v := types.Int64Value
 	s := types.StringValue
-	prior := woAuth(t,
-		&woSecret{enabled: false, stored: s("pw"), version: v(1)},
-		&woSecret{enabled: false, version: v(1)},
+	auth := woAuth(t,
+		&woSecret{enabled: true, stored: s("pw"), version: v(1)},
+		&woSecret{enabled: true, version: v(1)},
 		[]woHeader{
-			{enabled: false, header: "X-Wo", version: v(1)},
-			{enabled: false, header: "X-Stored", value: s("stored")},
+			{enabled: true, header: "X-Wo", version: v(1)},
+			{enabled: true, header: "X-Stored", value: s("stored")},
 			{enabled: true, header: "X-Kept", value: s("kept"), version: v(1)},
+			{enabled: false, header: "X-Off", value: s("off"), version: v(1)},
 		})
-	read := woAuth(t,
-		&woSecret{enabled: true, stored: types.StringNull()},
-		&woSecret{enabled: true, stored: types.StringNull()},
-		[]woHeader{
-			{enabled: true, header: "X-Wo", value: s("")},
-			{enabled: true, header: "X-Stored", value: s("")},
-			{enabled: true, header: "X-Kept", value: s("")},
-		})
-	got, d := preserveAuthSecrets(prior, read)
+	svc := &api.Service{Auth: api.ServiceAuthConfig{
+		PasswordAuth: &api.PasswordAuthConfig{Enabled: true},
+		PinAuth:      &api.PINAuthConfig{Enabled: true},
+		HeaderAuths: &[]api.HeaderAuthConfig{
+			{Enabled: true, Header: "X-Wo"}, {Enabled: true, Header: "X-Stored"}, {Enabled: true, Header: "X-Kept"}, {Enabled: false, Header: "X-Off"},
+		},
+	}}
+	written := writtenSecrets{
+		Pin: ptr(writeOnlyWritten(v(1))),
+		Headers: map[string]writtenSecret{
+			"X-Kept": storedWritten("kept"),
+			"X-Off":  storedWritten("off"),
+			"X-Gone": storedWritten("gone"),
+		},
+	}
+	got, next, d := readWrittenSecrets(context.Background(), svc, auth, written)
 	if d.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", d)
 	}
 	want := woAuth(t,
 		&woSecret{enabled: true},
-		&woSecret{enabled: true},
+		&woSecret{enabled: true, version: v(1)},
 		[]woHeader{
 			{enabled: true, header: "X-Wo"},
 			{enabled: true, header: "X-Stored"},
 			{enabled: true, header: "X-Kept", value: s("kept"), version: v(1)},
+			{enabled: false, header: "X-Off", value: s("off"), version: v(1)},
 		})
 	if !got.Equal(want) {
 		t.Errorf("expected\n%v\nfound\n%v", want, got)
 	}
-	// Disabled on both sides, the state's are kept.
-	off := woAuth(t, &woSecret{enabled: false, stored: s("pw"), version: v(1)}, nil, []woHeader{{enabled: false, header: "X-Stored", value: s("stored")}})
-	readOff := woAuth(t, &woSecret{enabled: false}, nil, []woHeader{{enabled: false, header: "X-Stored", value: s("")}})
-	if got, _ := preserveAuthSecrets(off, readOff); !got.Equal(off) {
-		t.Errorf("expected the disabled ones kept, found\n%v", got)
+	wantNext := writtenSecrets{Pin: ptr(writeOnlyWritten(v(1))), Headers: map[string]writtenSecret{"X-Kept": storedWritten("kept")}}
+	if !reflect.DeepEqual(next, wantNext) {
+		t.Errorf("expected the record %+v, found %+v", wantNext, next)
+	}
+	// Disabled or gone on the server: the records are dropped, the state's
+	// values kept.
+	off := &api.Service{Auth: api.ServiceAuthConfig{
+		PasswordAuth: &api.PasswordAuthConfig{Enabled: false},
+		HeaderAuths:  &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-Kept"}, {Enabled: true, Header: "x-kept"}},
+	}}
+	stateOff := woAuth(t, &woSecret{enabled: false, stored: s("pw")}, nil, []woHeader{{enabled: true, header: "X-Kept", value: s("kept")}, {enabled: true, header: "x-kept", value: s("kept")}})
+	got, next, _ = readWrittenSecrets(context.Background(), off, stateOff,
+		writtenSecrets{Password: ptr(storedWritten("pw")), Pin: ptr(writeOnlyWritten(v(1))), Headers: map[string]writtenSecret{"X-Kept": storedWritten("kept")}})
+	if next.Password != nil || next.Pin != nil || len(next.Headers) != 0 {
+		t.Errorf("expected every record dropped, found %+v", next)
+	}
+	if pw := objectAttr(got, "password_auth"); !pw["password"].Equal(s("pw")) {
+		t.Errorf("expected the disabled password kept in the state, found %v", pw["password"])
+	}
+}
+
+// Test_loadWrittenSecrets: a state from before the record takes the stored
+// secrets of enabled methods and header auths as written, as the provider
+// that wrote it sent every stored secret; a record, also an empty one, is
+// read as it is.
+func Test_loadWrittenSecrets(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	prior := woAuth(t,
+		&woSecret{enabled: true, stored: s("pw")},
+		&woSecret{enabled: false, stored: s("123456")},
+		[]woHeader{
+			{enabled: true, header: "X-Stored", value: s("stored")},
+			{enabled: true, header: "X-Empty", value: s("")},
+			{enabled: true, header: "X-Wo", version: v(1)},
+			{enabled: false, header: "X-Off", value: s("off")},
+		})
+	got := loadWrittenSecrets(context.Background(), fakePrivate{}, prior)
+	want := writtenSecrets{Password: ptr(storedWritten("pw")), Headers: map[string]writtenSecret{"X-Stored": storedWritten("stored")}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expected %+v, found %+v", want, got)
+	}
+	if got := loadWrittenSecrets(context.Background(), fakePrivate{writtenSecretsKey: []byte("{}")}, prior); got.Password != nil || len(got.Headers) != 0 {
+		t.Errorf("expected the empty record, found %+v", got)
+	}
+}
+
+type fakePrivate map[string][]byte
+
+func (f fakePrivate) GetKey(_ context.Context, key string) ([]byte, diag.Diagnostics) {
+	return f[key], nil
+}
+
+// Test_unsentWriteOnlySecrets: an enabled method or header auth whose
+// write-only secret the configuration sets is unsent while the record does
+// not hold it at the planned version; a stored secret, a disabled one, or
+// one recorded at the planned version is not.
+func Test_unsentWriteOnlySecrets(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	config := woAuth(t,
+		&woSecret{enabled: true, wo: s("pw"), version: v(1)},
+		&woSecret{enabled: false, wo: s("123456"), version: v(1)},
+		[]woHeader{
+			{enabled: true, header: "X-Wo", wo: s("key"), version: v(1)},
+			{enabled: true, header: "X-Stored", value: s("stored")},
+			{enabled: true, header: "X-Recorded", wo: s("rec"), version: v(2)},
+		})
+	plan := woAuth(t,
+		&woSecret{enabled: true},
+		&woSecret{enabled: false, version: v(1)},
+		[]woHeader{
+			{enabled: true, header: "X-Wo"},
+			{enabled: true, header: "X-Stored", value: s("stored")},
+			{enabled: true, header: "x-recorded", version: v(2)},
+		})
+	got := unsentWriteOnlySecrets(context.Background(), config, plan, writtenSecrets{
+		Password: ptr(writeOnlyWritten(v(1))),
+		Headers:  map[string]writtenSecret{"X-Recorded": writeOnlyWritten(v(2)), "X-Wo": writeOnlyWritten(v(1))},
+	})
+	want := []string{`auth.password_auth`, `auth.header_auths[0]`}
+	var paths []string
+	for _, p := range got {
+		paths = append(paths, p.String())
+	}
+	if !reflect.DeepEqual(paths, want) {
+		t.Errorf("expected %v, found %v", want, paths)
+	}
+	// Recorded at the planned versions: nothing.
+	if got := unsentWriteOnlySecrets(context.Background(), config, plan, writtenSecrets{
+		Password: ptr(writeOnlyWritten(types.Int64Null())),
+		Headers:  map[string]writtenSecret{"X-Recorded": writeOnlyWritten(v(2)), "X-Wo": writeOnlyWritten(types.Int64Null())},
+	}); len(got) != 0 {
+		t.Errorf("expected nothing unsent, found %v", got)
 	}
 }
