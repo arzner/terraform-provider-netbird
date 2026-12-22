@@ -329,7 +329,7 @@ func runApply(t *testing.T, planned, stored []applyTarget, answer func([]api.Ser
 	} else {
 		prior := tfsdk.State{Schema: sch.Schema, Raw: refreshedServiceState(t, r, sch.Schema, object(stored))}
 		resp := resource.UpdateResponse{State: prior}
-		r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: prior}, &resp)
+		recordedUpdate(t, r, ctx, resource.UpdateRequest{Plan: plan, Config: config, State: prior}, &resp)
 		state, diags = resp.State, resp.Diagnostics
 		if state.Raw.Equal(prior.Raw) {
 			return sent, nil, diags

@@ -12,11 +12,14 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/client/rest"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // Test_reverseProxyService_updateGuardsChangedAfterPlan runs Update against a
@@ -24,22 +27,25 @@ import (
 // settable value that is neither the one the plan was made from nor the
 // planned one stops the update before the PUT; what NetBird resolves (the
 // looked-up host of a peer target) and a change the server already made to
-// the planned value do not. Targets pair by their endpoint, not by index.
+// the planned value do not. Targets compare in NetBird's order; a state
+// without a record refuses.
 func Test_reverseProxyService_updateGuardsChangedAfterPlan(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
 	target := func(id, host string, port int) string {
 		return `{"target_id":"` + id + `","target_type":"peer","port":` + itoa(port) + `,"protocol":"http","enabled":true,` +
-			`"access_action":"inherit","host":"` + host + `","path":"/` + id + `"}`
+			`"access_action":"inherit","host":"` + host + `","path":"/` + id + `","options":{}}`
 	}
 	stored := []hostTarget{
 		{id: "peer1", targetType: "peer", host: hostOf("100.64.0.1"), path: hostOf("/peer1")},
 		{id: "peer2", targetType: "peer", host: hostOf("100.64.0.2"), path: hostOf("/peer2")},
 	}
 	for name, tc := range map[string]struct {
-		live    string
-		refused []string // the stale paths named, nil when sent
+		live       string
+		refused    []string // the stale paths named, nil when sent
+		unrecorded bool     // the state holds no record (an older provider, -refresh=false)
 	}{
+		"no record": {live: serviceJSON("svc", "false", target("peer1", "100.64.0.1", 8080)+","+target("peer2", "100.64.0.2", 8080)), unrecorded: true},
 		"unchanged": {live: serviceJSON("svc", "false", target("peer1", "100.64.0.1", 8080)+","+target("peer2", "100.64.0.2", 8080))},
 		"name already the planned one": {
 			live: serviceJSON("renamed", "false", target("peer1", "100.64.0.1", 8080)+","+target("peer2", "100.64.0.2", 8080)),
@@ -50,13 +56,13 @@ func Test_reverseProxyService_updateGuardsChangedAfterPlan(t *testing.T) {
 		},
 		"a target's port changed": {
 			live:    serviceJSON("svc", "false", target("peer1", "100.64.0.1", 8080)+","+target("peer2", "100.64.0.2", 9090)),
-			refused: []string{"targets"},
+			refused: []string{"targets[1].port"},
 		},
 		// Targets in their order: one NetBird lists in another order was
 		// reordered after the plan.
 		"targets answered in another order": {
 			live:    serviceJSON("svc", "false", target("peer2", "100.64.0.2", 8080)+","+target("peer1", "100.64.0.1", 8080)),
-			refused: []string{"targets"},
+			refused: []string{"targets[0].path", "targets[0].target_id", "targets[1].path", "targets[1].target_id"},
 		},
 		"a peer moved to another address": {
 			live: serviceJSON("svc", "false", target("peer1", "100.64.0.9", 8080)+","+target("peer2", "100.64.0.2", 8080)),
@@ -84,11 +90,28 @@ func Test_reverseProxyService_updateGuardsChangedAfterPlan(t *testing.T) {
 			}
 			plan := p.set(p.set(p.service("http", true, planned...), "proxy_cluster", tftypes.NewValue(tftypes.String, "example")),
 				"name", tftypes.NewValue(tftypes.String, "renamed"))
+			// The record of the refresh the plan was made from.
+			private := fakePrivate{}
+			if !tc.unrecorded {
+				var before api.Service
+				if err := json.Unmarshal([]byte(serviceJSON("svc", "false", target("peer1", "100.64.0.1", 8080)+","+target("peer2", "100.64.0.2", 8080))), &before); err != nil {
+					t.Fatal(err)
+				}
+				if d := saveServiceRead(ctx, private, &before); d.HasError() {
+					t.Fatal(d)
+				}
+			}
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			r.update(ctx, resource.UpdateRequest{
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
-			}, &resp)
+			}, private, &resp)
+			if tc.unrecorded {
+				if puts != 0 || !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != "Reverse proxy service not recorded" {
+					t.Fatalf("expected the update refused for want of a record, found %d PUTs and %v", puts, resp.Diagnostics)
+				}
+				return
+			}
 			if tc.refused == nil {
 				if puts != 1 || resp.Diagnostics.HasError() {
 					t.Errorf("expected the update sent, found %d PUTs and %v", puts, resp.Diagnostics)
@@ -166,10 +189,9 @@ func liveTargetsJSON(targets ...liveTarget) string {
 			h, _ := json.Marshal(t.headers)
 			opts = append(opts, `"custom_headers":`+string(h))
 		}
-		options := ""
-		if len(opts) > 0 {
-			options = `,"options":{` + strings.Join(opts, ",") + `}`
-		}
+		// NetBird answers with options always, holding the ones set
+		// (targetOptionsToAPI).
+		options := `,"options":{` + strings.Join(opts, ",") + `}`
 		targetType := t.targetType
 		if targetType == "" {
 			targetType = "peer"
@@ -194,4 +216,36 @@ func (f fakePrivate) SetKey(_ context.Context, key string, value []byte) diag.Di
 	}
 	f[key] = value
 	return nil
+}
+
+// recordedUpdate runs Update with the record a refresh against r's server
+// leaves in the private state (serviceReadKey): the stub's service as it
+// answers now, before the update.
+func recordedUpdate(t *testing.T, r *ReverseProxyService, ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	t.Helper()
+	private := fakePrivate{}
+	var id types.String
+	if d := req.Plan.GetAttribute(ctx, path.Root("id"), &id); !d.HasError() && !id.IsNull() && !id.IsUnknown() {
+		if svc, err := r.client.ReverseProxyServices.Get(ctx, id.ValueString()); err == nil {
+			if d := saveServiceRead(ctx, private, svc); d.HasError() {
+				t.Fatal(d)
+			}
+		}
+	}
+	r.update(ctx, req, private, resp)
+}
+
+// recordOf is the record a refresh against r's server leaves in the private
+// state (serviceReadKey) for the service s1.
+func recordOf(t *testing.T, r *ReverseProxyService, ctx context.Context) fakePrivate {
+	t.Helper()
+	private := fakePrivate{}
+	svc, err := r.client.ReverseProxyServices.Get(ctx, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := saveServiceRead(ctx, private, svc); d.HasError() {
+		t.Fatal(d)
+	}
+	return private
 }

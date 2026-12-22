@@ -293,23 +293,24 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   IDs, in every resource that runs the check, `netbird_user` and `netbird_account_settings`
   included (#204).
 - `netbird_reverse_proxy_service`: an in-place update stops before writing when the service
-  changed on the server after the plan. The rule is strict: the live service must still be the
-  one the plan was made from on every compared field, exactly and byte by byte (targets in their
-  order with all their values, options and custom headers; paths, hosts and the domain; auth
-  rules by presence, name and enabled; access groups; the real listen port), or it must already
-  be the planned result, in which case the update writes nothing new (a planned value not known
-  yet, such as an `access_action` left out, proves nothing there). Anything else, a change
-  that matches the plan only in part included, refuses the update with "Reverse proxy service
-  changed after the plan", which lists the changed fields by path and never their values; a new
-  plan starts from the service as it is. The provider keeps the service as a refresh read it in
-  its private state, as Terraform keeps state strings in Unicode normal form C and an
-  auto-assigned port as 0; a refresh warns about a value NetBird holds in another form ("Value
-  not in Unicode normal form C"), which the next update writes in the configured form. Without
-  such a read (the first update after an apply with `-refresh=false`) the state stands for it.
-  Never compared: the auth secrets NetBird answers with `""`, and what the server computes and
-  the update does not send (`id`, `meta`, `proxy_cluster`, `terminated`, the host NetBird looks
-  up for a `peer`, `host` or `domain` target). The error for a changed `private` or
-  `access_groups` no longer shows their values (#204).
+  changed on the server after the plan. The rule is strict and compares NetBird's own answers,
+  not the resource's state: the live service must still be the one recorded when the plan's
+  state was written, exactly (every field byte by byte, every list in NetBird's order, the real
+  listen port, durations as NetBird spells them), or it must already be what the update sends,
+  in which case it writes nothing new. A field the update leaves to NetBird (an `access_action`
+  left out) or sends in another spelling than NetBird answers with (`2m` for `2m0s`) does not
+  count as already sent. Anything else, a change that matches the plan only in part included,
+  refuses the update with "Reverse proxy service changed after the plan", which lists the changed
+  fields by path and never their values; a new plan starts from the service as it is. The
+  provider records the service in its private state on every refresh, create and update (one
+  more read of the service after each write); a refresh also warns about a value NetBird holds in
+  another Unicode form ("Value not in Unicode normal form C"), which the next update writes in
+  the configured form. A state without the record (written by an older provider version) and a
+  plan made with `-refresh=false` refuse with "Reverse proxy service not recorded": plan again
+  with refresh, which records it. Never compared: the auth secrets NetBird answers with `""`,
+  and what the server computes and the update does not send (`id`, `meta`, `proxy_cluster`,
+  `terminated`, the host NetBird looks up for a `peer`, `host` or `domain` target). The error for
+  a changed `private` or `access_groups` no longer shows their values (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after

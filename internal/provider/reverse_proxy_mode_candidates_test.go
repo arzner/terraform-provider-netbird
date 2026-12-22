@@ -263,7 +263,7 @@ func Test_reverseProxyService_updateRefusesMergedHeadersBeforeWrite(t *testing.T
 			plan := p.service("http", true, hostTarget{id: "peer1", targetType: "peer", headers: tc.headers})
 			state = refreshedServiceState(t, r, p.schema, state)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			recordedUpdate(t, r, ctx, resource.UpdateRequest{
 				Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
 				Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State:  tfsdk.State{Schema: p.schema, Raw: state},

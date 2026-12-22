@@ -668,13 +668,14 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			// The state a plan starts from: refreshed against the stub. Its
 			// read is not one of the update's requests.
 			state = refreshedServiceState(t, r, p.schema, state)
+			private := recordOf(t, r, ctx)
 			clear(requests)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			r.update(ctx, resource.UpdateRequest{
 				Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
 				Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State:  tfsdk.State{Schema: p.schema, Raw: state},
-			}, &resp)
+			}, private, &resp)
 			summary := tc.summary
 			if summary == "" {
 				summary = "Host not usable"

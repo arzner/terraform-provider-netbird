@@ -8,12 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
-	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/http/api"
-	"golang.org/x/text/unicode/norm"
 )
 
 // strictService is a service as NetBird answers with it: a plain HTTP
@@ -23,7 +18,7 @@ func strictService(t *testing.T, overrides ...string) *api.Service {
 	fields := map[string]json.RawMessage{}
 	base := `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http","terminated":false,` +
 		`"pass_host_header":false,"rewrite_redirects":false,"private":false,"listen_port":0,"port_auto_assigned":false,"proxy_cluster":"example",` +
-		`"access_groups":[],"targets":[` + liveTargetsJSON(liveTarget{id: "peer1", path: "/a"}) + `],"auth":{},` +
+		`"targets":[` + liveTargetsJSON(liveTarget{id: "peer1", path: "/a"}) + `],"auth":{},` +
 		`"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`
 	for _, raw := range append([]string{base}, overrides...) {
 		if !strings.HasPrefix(raw, "{") {
@@ -46,63 +41,41 @@ func strictService(t *testing.T, overrides ...string) *api.Service {
 	return &svc
 }
 
-// inState is m as Terraform keeps it in a state or plan: every string in
-// NFC.
-func inState(t *testing.T, m ReverseProxyServiceModel) ReverseProxyServiceModel {
+// strictRequest is the request a plan sends, as written by JSON overrides
+// of strictService (a service request has the same field names); drop
+// removes fields the plan leaves out, by target index and name.
+func strictRequest(t *testing.T, svc *api.Service, drop map[int][]string) api.ServiceRequest {
 	t.Helper()
-	ctx := context.Background()
-	var sch resource.SchemaResponse
-	(&ReverseProxyService{}).Schema(ctx, resource.SchemaRequest{}, &sch)
-	st := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
-	if d := st.Set(ctx, &m); d.HasError() {
-		t.Fatal(d)
-	}
-	raw, err := tftypes.Transform(st.Raw, func(_ *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
-		if !v.Type().Is(tftypes.String) || !v.IsKnown() || v.IsNull() {
-			return v, nil
-		}
-		var s string
-		if err := v.As(&s); err != nil {
-			return v, err
-		}
-		return tftypes.NewValue(tftypes.String, norm.NFC.String(s)), nil
-	})
+	raw, err := json.Marshal(svc)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Raw = raw
-	var out ReverseProxyServiceModel
-	if d := st.Get(ctx, &out); d.HasError() {
-		t.Fatal(d)
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
 	}
-	return out
+	targets, _ := m["targets"].([]any)
+	for i, names := range drop {
+		for _, n := range names {
+			delete(targets[i].(map[string]any), n) //nolint:forcetypeassert // a target is an object
+		}
+	}
+	raw, err = json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req api.ServiceRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatal(err)
+	}
+	return req
 }
 
-// withTarget is m with f applied to its target i.
-func withTarget(t *testing.T, m ReverseProxyServiceModel, i int, f func(*ReverseProxyServiceTargetModel)) ReverseProxyServiceModel {
-	t.Helper()
-	ctx := context.Background()
-	var targets []ReverseProxyServiceTargetModel
-	if d := m.Targets.ElementsAs(ctx, &targets, false); d.HasError() {
-		t.Fatal(d)
-	}
-	f(&targets[i])
-	l, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), targets)
-	if d.HasError() {
-		t.Fatal(d)
-	}
-	m.Targets = l
-	return m
-}
-
-// Test_reverseProxyService_strictChangedAfterPlan: before the PUT, the live
-// service must be the one the plan was made from on every compared field,
-// exactly, or already the planned result; anything else, a partial match
-// included, is refused with the fields named. Each case runs with the read
-// the private state keeps (byte-exact, with the real listen port) and
-// without one (the state stands for it, in NFC as Terraform keeps it).
+// Test_reverseProxyService_strictChangedAfterPlan: before the PUT the live
+// service must be the recorded one exactly, in NetBird's order and
+// spelling, or already what the request writes; anything else, a partial
+// match included, is refused with the fields named.
 func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
-	ctx := context.Background()
 	targets := func(ts ...liveTarget) string { return `"targets":[` + liveTargetsJSON(ts...) + `]` }
 	one := targets(liveTarget{id: "peer1", path: "/a"})
 	two := targets(liveTarget{id: "peer1", path: "/a"}, liveTarget{id: "peer2", path: "/b"})
@@ -113,25 +86,19 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 			a = "true"
 		}
 		return `{"mode":"tcp","listen_port":` + itoa(port) + `,"port_auto_assigned":` + a + `,"targets":[{"target_id":"peer1",` +
-			`"target_type":"peer","port":8080,"protocol":"tcp","enabled":true,"host":"100.64.0.1"}]}`
+			`"target_type":"peer","port":8080,"protocol":"tcp","enabled":true,"access_action":"inherit","host":"100.64.0.1","options":{}}]}`
 	}
 	headerAuth := func(header, value string) string {
 		return `"auth":{"header_auths":[{"header":"` + header + `","enabled":true,"value":"` + value + `"}]}`
 	}
-	same := func(paths ...string) *[]string { return &paths }
-	pinned := func(port int64) func(ReverseProxyServiceModel) ReverseProxyServiceModel {
-		return func(m ReverseProxyServiceModel) ReverseProxyServiceModel {
-			m.ListenPort, m.PortAutoAssigned = types.Int64Value(port), types.BoolUnknown()
-			return m
-		}
-	}
+	headers := func(h map[string]string) string { return targets(liveTarget{id: "peer1", path: "/a", headers: h}) }
+	private := `"private":true,"access_groups":["g1","g2"]`
+	countries := `"access_restrictions":{"allowed_countries":["DE","US"]}`
+	bearer := `"auth":{"bearer_auth":{"enabled":true,"distribution_groups":["g1","g2"]}}`
 	for name, tc := range map[string]struct {
 		before, planned, live []string // overrides of strictService
-		autoPort              bool     // the state keeps 0 for the listen port
-		legacyMode            bool     // the state holds the legacy mode ""
-		plan                  func(ReverseProxyServiceModel) ReverseProxyServiceModel
-		want                  []string  // the fields named, nil when sent
-		withoutRead           *[]string // without a read, when it differs
+		drop                  map[int][]string
+		want                  []string // the fields named, nil when sent
 	}{
 		"unchanged":                  {planned: []string{renamed}},
 		"the update already applied": {planned: []string{renamed}, live: []string{renamed}},
@@ -140,10 +107,34 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 			live:    []string{renamed},
 			want:    []string{"name"},
 		},
-		"targets in another order on separate paths": {
-			before: []string{two}, planned: []string{renamed, two},
-			live: []string{targets(liveTarget{id: "peer2", path: "/b"}, liveTarget{id: "peer1", path: "/a"})},
-			want: []string{"targets[0].path", "targets[0].target_id", "targets[1].path", "targets[1].target_id"}, withoutRead: same("targets"),
+		// Round 7: an order changed with the rename made too.
+		"targets in another order, the rename made": {
+			before: []string{two}, planned: []string{renamed},
+			live: []string{renamed, targets(liveTarget{id: "peer2", path: "/b"}, liveTarget{id: "peer1", path: "/a"})},
+			want: []string{"name", "targets[0].path", "targets[0].target_id", "targets[1].path", "targets[1].target_id"},
+		},
+		"targets sharing an endpoint in another order, the rename made": {
+			before: []string{targets(liveTarget{id: "peer1", path: "/a", disabled: true, headers: map[string]string{"X": "a"}},
+				liveTarget{id: "peer1", path: "/a", disabled: true, headers: map[string]string{"X": "b"}})},
+			planned: []string{renamed},
+			live: []string{renamed, targets(liveTarget{id: "peer1", path: "/a", disabled: true, headers: map[string]string{"X": "b"}},
+				liveTarget{id: "peer1", path: "/a", disabled: true, headers: map[string]string{"X": "a"}})},
+			want: []string{"name", "targets[0].options.custom_headers", "targets[1].options.custom_headers"},
+		},
+		"access groups in another order, the rename made": {
+			before: []string{private}, planned: []string{renamed},
+			live: []string{renamed, `"private":true,"access_groups":["g2","g1"]`},
+			want: []string{"access_groups[0]", "access_groups[1]", "name"},
+		},
+		"allowed countries in another order": {
+			before: []string{countries}, planned: []string{renamed},
+			live: []string{`"access_restrictions":{"allowed_countries":["US","DE"]}`},
+			want: []string{"access_restrictions.allowed_countries[0]", "access_restrictions.allowed_countries[1]"},
+		},
+		"bearer groups in another order, the rename made": {
+			before: []string{bearer}, planned: []string{renamed},
+			live: []string{renamed, `"auth":{"bearer_auth":{"enabled":true,"distribution_groups":["g2","g1"]}}`},
+			want: []string{"auth.bearer_auth.distribution_groups[0]", "auth.bearer_auth.distribution_groups[1]", "name"},
 		},
 		"a removed target already gone, the rename not yet": {
 			before: []string{two}, planned: []string{renamed, one}, live: []string{one},
@@ -151,100 +142,93 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 		},
 		"a removal and the rename already applied": {before: []string{two}, planned: []string{renamed, one}, live: []string{renamed, one}},
 		"an action the plan leaves out changed": {
-			planned: []string{renamed},
-			plan: func(m ReverseProxyServiceModel) ReverseProxyServiceModel {
-				return withTarget(t, m, 0, func(tg *ReverseProxyServiceTargetModel) { tg.AccessAction = types.StringUnknown() })
-			},
+			planned: []string{renamed}, drop: map[int][]string{0: {"access_action"}},
 			live: []string{targets(liveTarget{id: "peer1", path: "/a", action: "block"})},
 			want: []string{"targets[0].access_action"},
 		},
-		// A value the plan does not know yet can be anything: the update
-		// is not proven done.
+		// A value the request leaves out is NetBird's to decide: the
+		// update is not proven done.
 		"the update applied, an action the plan leaves out": {
-			planned: []string{renamed},
-			plan: func(m ReverseProxyServiceModel) ReverseProxyServiceModel {
-				return withTarget(t, m, 0, func(tg *ReverseProxyServiceTargetModel) { tg.AccessAction = types.StringUnknown() })
-			},
+			planned: []string{renamed}, drop: map[int][]string{0: {"access_action"}},
 			live: []string{renamed},
 			want: []string{"name"},
 		},
-		// Round 6 (newSecondAction): the plan adds two targets on /p; the
-		// server got only the second, with block.
+		// NetBird answers with 2m0s for a sent 2m: a safe refusal.
+		"the update applied, a duration in another spelling": {
+			planned: []string{renamed, targets(liveTarget{id: "peer1", path: "/a", timeout: "2m"})},
+			live:    []string{renamed, targets(liveTarget{id: "peer1", path: "/a", timeout: "2m0s"})},
+			want:    []string{"name", "targets[0].options.request_timeout"},
+		},
+		// NetBird answers with the options set only, and without empty
+		// access groups (answeredAs).
+		"the update applied, default options and no groups sent": {
+			planned: []string{renamed, `"access_groups":[]`, `"targets":[{"target_id":"peer1","target_type":"peer","port":8080,"protocol":"http",` +
+				`"enabled":true,"access_action":"inherit","path":"/a","options":{"skip_tls_verify":false,"path_rewrite":"","custom_headers":{},"direct_upstream":false}}]`},
+			live: []string{renamed},
+		},
+		"the update applied, an option set": {
+			planned: []string{renamed, `"targets":[{"target_id":"peer1","target_type":"peer","port":8080,"protocol":"http",` +
+				`"enabled":true,"access_action":"inherit","path":"/a","options":{"skip_tls_verify":true,"direct_upstream":false}}]`},
+			live: []string{renamed, `"targets":[{"target_id":"peer1","target_type":"peer","port":8080,"protocol":"http",` +
+				`"enabled":true,"access_action":"inherit","host":"100.64.0.1","path":"/a","options":{"skip_tls_verify":true}}]`},
+		},
+		"durations as recorded": {
+			before:  []string{targets(liveTarget{id: "peer1", path: "/a", timeout: "2m0s"}, liveTarget{id: "peer1", path: "/a", timeout: "3m0s", disabled: true})},
+			planned: []string{renamed},
+		},
 		"a target added on the server, the plan adds it too": {
 			planned: []string{renamed, targets(liveTarget{id: "peer1", path: "/a"}, liveTarget{id: "peer1", path: "/p", port: 8081, disabled: true},
 				liveTarget{id: "peer1", path: "/p", port: 8082})},
-			plan: func(m ReverseProxyServiceModel) ReverseProxyServiceModel {
-				return withTarget(t, m, 2, func(tg *ReverseProxyServiceTargetModel) { tg.AccessAction = types.StringUnknown() })
-			},
+			drop: map[int][]string{2: {"access_action"}},
 			live: []string{targets(liveTarget{id: "peer1", path: "/a"}, liveTarget{id: "peer1", path: "/p", port: 8082, action: "block"})},
 			want: []string{"targets"},
 		},
-		// Headers compare as a whole: no header name is shown.
 		"a custom header removed": {
-			before:  []string{targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "a", "X-B": "b"}})},
-			planned: []string{renamed, targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "a", "X-B": "b"}})},
-			live:    []string{targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "a"}})},
-			want:    []string{"targets[0].options.custom_headers"},
+			before: []string{headers(map[string]string{"X-A": "a", "X-B": "b"})}, planned: []string{renamed},
+			live: []string{headers(map[string]string{"X-A": "a"})},
+			want: []string{"targets[0].options.custom_headers"},
 		},
-		// Round 6 (nonNFCCustomHeader): NetBird forwards the value's bytes.
 		"a custom header value in another Unicode form": {
-			before:  []string{targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "caf\u00e9"}})},
-			planned: []string{renamed, targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "caf\u00e9"}})},
-			live:    []string{targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "cafe\u0301"}})},
-			want:    []string{"targets[0].options.custom_headers"},
+			before: []string{headers(map[string]string{"X-A": "caf\u00e9"})}, planned: []string{renamed},
+			live: []string{headers(map[string]string{"X-A": "cafe\u0301"})},
+			want: []string{"targets[0].options.custom_headers"},
 		},
-		// The read holds the bytes the state cannot; without it the state's
-		// NFC form differs from the server's, which is refused.
-		"a custom header read in another Unicode form, unchanged": {
-			before:      []string{targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "cafe\u0301"}})},
-			planned:     []string{renamed, targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "cafe\u0301"}})},
-			live:        []string{targets(liveTarget{id: "peer1", path: "/a", headers: map[string]string{"X-A": "cafe\u0301"}})},
-			withoutRead: same("targets[0].options.custom_headers"),
+		"a custom header recorded in another Unicode form, unchanged": {
+			before: []string{headers(map[string]string{"X-A": "cafe\u0301"})}, planned: []string{renamed},
 		},
-		"a path read in another Unicode form, planned back": {
-			before:      []string{targets(liveTarget{id: "peer1", path: "/cafe\u0301"})},
-			planned:     []string{targets(liveTarget{id: "peer1", path: "/caf\u00e9"})},
-			live:        []string{targets(liveTarget{id: "peer1", path: "/cafe\u0301"})},
-			withoutRead: same("targets[0].path"),
+		"a path recorded in another Unicode form, planned back": {
+			before:  []string{targets(liveTarget{id: "peer1", path: "/cafe\u0301"})},
+			planned: []string{targets(liveTarget{id: "peer1", path: "/caf\u00e9"})},
 		},
 		"a path changed to another Unicode form": {
-			before:  []string{targets(liveTarget{id: "peer1", path: "/caf\u00e9"})},
-			planned: []string{renamed, targets(liveTarget{id: "peer1", path: "/caf\u00e9"})},
-			live:    []string{targets(liveTarget{id: "peer1", path: "/cafe\u0301"})},
-			want:    []string{"targets[0].path"},
+			before: []string{targets(liveTarget{id: "peer1", path: "/caf\u00e9"})}, planned: []string{renamed},
+			live: []string{targets(liveTarget{id: "peer1", path: "/cafe\u0301"})},
+			want: []string{"targets[0].path"},
 		},
 		"a target ID in another Unicode form": {
-			before:  []string{targets(liveTarget{id: "caf\u00e9", path: "/a"})},
-			planned: []string{renamed, targets(liveTarget{id: "caf\u00e9", path: "/a"})},
-			live:    []string{targets(liveTarget{id: "cafe\u0301", path: "/a"})},
-			want:    []string{"targets[0].target_id"},
+			before: []string{targets(liveTarget{id: "caf\u00e9", path: "/a"})}, planned: []string{renamed},
+			live: []string{targets(liveTarget{id: "cafe\u0301", path: "/a"})},
+			want: []string{"targets[0].target_id"},
 		},
 		"the domain in another Unicode form": {
-			before: []string{`"domain":"caf\u00e9.example"`}, planned: []string{renamed, `"domain":"caf\u00e9.example"`},
+			before: []string{`"domain":"caf\u00e9.example"`}, planned: []string{renamed},
 			live: []string{`"domain":"cafe\u0301.example"`},
 			want: []string{"domain"},
 		},
 		"a subnet host changed": {
 			before:  []string{targets(liveTarget{id: "res1", targetType: "subnet", host: "10.0.0.1", path: "/a"})},
-			planned: []string{renamed, targets(liveTarget{id: "res1", targetType: "subnet", host: "10.0.0.1", path: "/a"})},
+			planned: []string{renamed},
 			live:    []string{targets(liveTarget{id: "res1", targetType: "subnet", host: "10.0.0.2", path: "/a"})},
 			want:    []string{"targets[0].host"},
 		},
-		// The address NetBird looks up for a peer is the server's.
 		"a peer moved to another address": {
 			planned: []string{renamed},
 			live:    []string{targets(liveTarget{id: "peer1", path: "/a", host: "100.64.0.9"})},
 		},
-		// Round 6 (newHeaderAuthAlreadyApplied): NetBird answers with ""
-		// for the value; the rule's presence, name and enabled compare.
-		// The plan leaves listen_port of an HTTP service to the server.
+		// NetBird answers with "" for a header auth's value.
 		"a header auth added as planned": {
 			planned: []string{renamed, headerAuth("X-Example", "secret")},
-			plan: func(m ReverseProxyServiceModel) ReverseProxyServiceModel {
-				m.ListenPort = types.Int64Unknown()
-				return m
-			},
-			live: []string{renamed, headerAuth("X-Example", "")},
+			live:    []string{renamed, headerAuth("X-Example", "")},
 		},
 		"a header auth added, the rename not yet": {
 			planned: []string{renamed, headerAuth("X-Example", "secret")},
@@ -252,53 +236,53 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 			want:    []string{"auth.header_auths"},
 		},
 		"a header auth's header changed": {
-			before:  []string{headerAuth("X-Example", "")},
-			planned: []string{renamed, headerAuth("X-Example", "secret")},
-			live:    []string{headerAuth("X-Other", "")},
-			want:    []string{"auth.header_auths[0].header"},
+			before: []string{headerAuth("X-Example", "")}, planned: []string{renamed, headerAuth("X-Example", "secret")},
+			live: []string{headerAuth("X-Other", "")},
+			want: []string{"auth.header_auths[0].header"},
 		},
-		// Round 6 (autoToFixed): the state keeps 0 for the auto-assigned
-		// port; the read holds the real one.
 		"an auto-assigned port pinned on the server": {
-			before: []string{tcp(15600, true)}, autoPort: true, planned: []string{tcp(15603, false)}, plan: pinned(15603), live: []string{tcp(15602, false)},
-			want: []string{"listen_port", "port_auto_assigned"}, withoutRead: same("port_auto_assigned"),
+			before: []string{tcp(15600, true)}, planned: []string{tcp(15603, false)}, live: []string{tcp(15602, false)},
+			want: []string{"listen_port", "port_auto_assigned"},
 		},
 		"an auto-assigned port pinned as planned": {
-			before: []string{tcp(15600, true)}, autoPort: true, planned: []string{tcp(15603, false)}, plan: pinned(15603), live: []string{tcp(15603, false)},
+			before: []string{tcp(15600, true)}, planned: []string{tcp(15603, false)}, live: []string{tcp(15603, false)},
 		},
-		// The plan keeps the assignment (0); another port pinned meanwhile.
-		"an auto-assigned port pinned, the plan keeps it auto-assigned": {
-			before: []string{tcp(15600, true)}, autoPort: true, planned: []string{renamed}, live: []string{renamed, tcp(15602, false)},
-			want: []string{"listen_port", "name", "port_auto_assigned"}, withoutRead: same("name", "port_auto_assigned"),
+		// The request sends 0, which keeps the recorded port.
+		"an auto-assigned port pinned, the plan keeps it": {
+			before: []string{tcp(15600, true)}, planned: []string{renamed, tcp(0, true)}, live: []string{renamed, tcp(15602, false)},
+			want: []string{"listen_port", "name", "port_auto_assigned"},
+		},
+		// Round 7: a fixed port the state keeps as 0.
+		"a fixed port changed, the plan pins another": {
+			before: []string{tcp(16700, false)}, planned: []string{tcp(16702, false)}, live: []string{tcp(16701, false)},
+			want: []string{"listen_port"},
+		},
+		"a fixed port kept by 0, unchanged": {before: []string{tcp(16700, false)}, planned: []string{renamed, tcp(0, false)}},
+		// The request's 0 keeps the recorded port, which the live service
+		// still has.
+		"a fixed port kept by 0, the rename already made": {
+			before: []string{tcp(16700, false)}, planned: []string{renamed, tcp(0, false)}, live: []string{renamed},
 		},
 		"an access group revoked": {
-			before:  []string{`"private":true,"access_groups":["g1","g2"]`},
-			planned: []string{renamed, `"private":true,"access_groups":["g1","g2"]`},
-			live:    []string{`"private":true,"access_groups":["g1"]`},
-			want:    []string{"access_groups"},
+			before: []string{private}, planned: []string{renamed},
+			live: []string{`"private":true,"access_groups":["g1"]`},
+			want: []string{"access_groups"},
 		},
 		"the service opened": {
-			before:  []string{`"private":true,"access_groups":["g1"]`},
-			planned: []string{renamed, `"private":true,"access_groups":["g1"]`},
-			live:    []string{`"private":false,"access_groups":["g1"]`},
-			want:    []string{"private"},
+			before: []string{private}, planned: []string{renamed},
+			live: []string{`"private":false,"access_groups":["g1","g2"]`},
+			want: []string{"private"},
 		},
-		// Earlier rounds, now under the strict rule.
 		"two enabled targets on one path reversed": {
 			before:  []string{targets(liveTarget{id: "peer1", path: "/p"}, liveTarget{id: "peer2", path: "/p"})},
 			planned: []string{renamed},
 			live:    []string{targets(liveTarget{id: "peer2", path: "/p"}, liveTarget{id: "peer1", path: "/p"})},
-			want:    []string{"targets[0].target_id", "targets[1].target_id"}, withoutRead: same("targets", "targets[0].target_id", "targets[1].target_id"),
+			want:    []string{"targets[0].target_id", "targets[1].target_id"},
 		},
 		"a target the plan removes got an action": {
-			before:  []string{two},
-			planned: []string{renamed, one},
-			live:    []string{targets(liveTarget{id: "peer1", path: "/a"}, liveTarget{id: "peer2", path: "/b", action: "block"})},
-			want:    []string{"targets[1].access_action"},
-		},
-		"durations by length, unchanged": {
-			before:  []string{targets(liveTarget{id: "peer1", path: "/a", timeout: "2m0s"}, liveTarget{id: "peer1", path: "/a", timeout: "3m0s"})},
-			planned: []string{renamed},
+			before: []string{two}, planned: []string{renamed, one},
+			live: []string{targets(liveTarget{id: "peer1", path: "/a"}, liveTarget{id: "peer2", path: "/b", action: "block"})},
+			want: []string{"targets[1].access_action"},
 		},
 		"seven targets sharing an endpoint, unchanged": {
 			before: []string{targets(liveTarget{id: "peer1", path: "/d", timeout: "1m0s"}, liveTarget{id: "peer1", path: "/d", timeout: "2m0s"},
@@ -307,8 +291,6 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 				liveTarget{id: "peer1", path: "/d", timeout: "7m0s"})},
 			planned: []string{renamed},
 		},
-		// Round 6 (duplicateDropKey): the plan keeps one of two targets on
-		// one endpoint; a header of the other was removed meanwhile.
 		"targets sharing an endpoint, the dropped one changed": {
 			before: []string{targets(liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "a", "X-B": "b", "X-C": "c"}},
 				liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "a"}})},
@@ -317,22 +299,12 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 				liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "a"}})},
 			want: []string{"targets[0].options.custom_headers"},
 		},
-		// Round 6 (duplicateAlreadyGone): the dropped one is gone, the kept
-		// one still has its old value: the plan is done in part.
 		"targets sharing an endpoint, the dropped one gone, the kept one not updated": {
 			before: []string{targets(liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "a", "X-B": "b"}},
 				liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "old"}})},
 			planned: []string{renamed, targets(liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "a"}})},
 			live:    []string{targets(liveTarget{id: "peer1", path: "/p", headers: map[string]string{"X-A": "old"}})},
 			want:    []string{"targets"},
-		},
-		"the serving target switched, its timeout not yet": {
-			before: []string{targets(liveTarget{id: "peer1", path: "/p", timeout: "1m0s"}, liveTarget{id: "peer2", path: "/p", timeout: "2m0s", disabled: true})},
-			planned: []string{targets(liveTarget{id: "peer1", path: "/p", timeout: "1m0s", disabled: true},
-				liveTarget{id: "peer2", path: "/p", timeout: "3m0s"})},
-			live: []string{targets(liveTarget{id: "peer1", path: "/p", timeout: "1m0s", disabled: true},
-				liveTarget{id: "peer2", path: "/p", timeout: "2m0s"})},
-			want: []string{"targets[0].enabled", "targets[1].enabled"},
 		},
 		"cluster targets sharing an endpoint, a host changed": {
 			before: []string{targets(liveTarget{id: "eu.proxy.example", targetType: "cluster", host: "10.0.0.1", direct: true, path: "/d"},
@@ -342,59 +314,21 @@ func Test_reverseProxyService_strictChangedAfterPlan(t *testing.T) {
 				liveTarget{id: "eu.proxy.example", targetType: "cluster", host: "10.0.0.9", direct: true, path: "/d", disabled: true})},
 			want: []string{"targets[1].host"},
 		},
-		"the legacy mode kept": {legacyMode: true, planned: []string{renamed}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			before := strictService(t, tc.before...)
-			prior := ReverseProxyServiceModel{}
-			if tc.autoPort {
-				prior.ListenPort = types.Int64Value(0)
-			}
-			if d := readServiceOnto(ctx, before, &prior); d.HasError() {
-				t.Fatal(d)
-			}
-			if tc.legacyMode {
-				prior.Mode = types.StringValue("")
-			}
-			plan := prior
-			if d := readServiceOnto(ctx, strictService(t, append(slices.Clone(tc.before), tc.planned...)...), &plan); d.HasError() {
-				t.Fatal(d)
-			}
-			if tc.legacyMode {
-				plan.Mode = types.StringValue("")
-			}
-			if tc.plan != nil {
-				plan = tc.plan(plan)
-			}
-			prior, plan = inState(t, prior), inState(t, plan)
-			live := strictService(t, append(slices.Clone(tc.before), tc.live...)...)
 			read, err := comparedService(before)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, run := range []struct {
-				name string
-				read map[string]any
-				want []string
-			}{
-				{"with the read", read, tc.want},
-				{"without a read", nil, func() []string {
-					if tc.withoutRead != nil {
-						return *tc.withoutRead
-					}
-					return tc.want
-				}()},
-			} {
-				got, d := serviceChangedAfterPlan(ctx, run.read, prior, plan, live)
-				if d.HasError() {
-					t.Fatalf("%s: %v", run.name, d)
-				}
-				if len(run.want) == 0 {
-					run.want = nil
-				}
-				if !slices.Equal(got, run.want) {
-					t.Errorf("%s: expected %v, found %v", run.name, run.want, got)
-				}
+			req := strictRequest(t, strictService(t, append(slices.Clone(tc.before), tc.planned...)...), tc.drop)
+			live := strictService(t, append(slices.Clone(tc.before), tc.live...)...)
+			got, err := serviceChangedAfterPlan(read, req, live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("expected %v, found %v", tc.want, got)
 			}
 		})
 	}
@@ -437,7 +371,7 @@ func Test_reverseProxyService_comparedService(t *testing.T) {
 		t.Errorf("expected the read back, found %v %v", read, d)
 	}
 	if d := saveServiceRead(ctx, private, nil); d.HasError() || len(private[serviceReadKey]) != 0 {
-		t.Errorf("expected the read removed after a write, found %v", private)
+		t.Errorf("expected the record removed without a service, found %v", private)
 	}
 	if read, _ := serviceReadOf(ctx, private); read != nil {
 		t.Errorf("expected no read, found %v", read)

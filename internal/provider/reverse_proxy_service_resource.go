@@ -1709,17 +1709,19 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	// stored, it keeps the precision of the database (microseconds on
 	// PostgreSQL). Read it back, so the next refresh does not change it and
 	// an update planned before that refresh holds the stored value.
-	if stored, err := r.client.ReverseProxyServices.Get(ctx, svc.Id); err != nil {
+	stored, err := r.client.ReverseProxyServices.Get(ctx, svc.Id)
+	if err != nil {
 		resp.Diagnostics.AddWarning("Could not read the service back",
-			"The service was created and is saved with what NetBird answered; the next refresh reads meta.created_at again.\n\n"+
-				apiErrorDetail(err))
+			"The service was created and is saved with what NetBird answered; the next refresh reads meta.created_at "+
+				"again, and records the service for the next update.\n\n"+apiErrorDetail(err))
+		stored = nil
 	} else {
 		meta, d := serviceMetaAPIToTerraform(stored.Meta)
 		resp.Diagnostics.Append(d...)
 		data.Meta = meta
 	}
 
-	resp.Diagnostics.Append(saveServiceRead(ctx, resp.Private, nil)...)
+	resp.Diagnostics.Append(saveServiceRead(ctx, resp.Private, stored)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -1777,6 +1779,13 @@ func readServiceOnto(ctx context.Context, svc *api.Service, data *ReverseProxySe
 
 // Update modifies an existing reverse proxy service.
 func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	r.update(ctx, req, req.Private, resp)
+}
+
+// update is Update with the private state it reads the record from
+// (serviceReadKey), which a test provides as it cannot build the
+// framework's.
+func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateRequest, private privateGetter, resp *resource.UpdateResponse) {
 	var data ReverseProxyServiceModel
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
@@ -1790,15 +1799,6 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		return
 	}
 
-	// The update replaces the whole service, so a setting changed on the
-	// server since the plan (a closed service, a revoked group, a target's
-	// action) would be overwritten without the plan saying so. Stop instead
-	// and let a new plan show the change (serviceChangedAfterPlan).
-	var prior ReverseProxyServiceModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
 	live, err := r.client.ReverseProxyServices.Get(ctx, data.Id.ValueString())
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error reading reverse proxy service", err)
@@ -1811,21 +1811,6 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	if d := modeChangeProblem(liveMode, data.Mode); d.HasError() {
 		resp.Diagnostics.Append(d...)
-		return
-	}
-	read, d := serviceReadOf(ctx, req.Private)
-	resp.Diagnostics.Append(d...)
-	changed, d := serviceChangedAfterPlan(ctx, read, prior, data, live)
-	resp.Diagnostics.Append(d...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if len(changed) > 0 {
-		lines := make([]string, len(changed))
-		for i, c := range changed {
-			lines[i] = "- " + c
-		}
-		resp.Diagnostics.AddError(changedAfterPlanSummary("reverse proxy service"), changedAfterPlanText("reverse proxy service", lines))
 		return
 	}
 	if serviceReq.Mode == nil && live.Mode != nil && *live.Mode != "" {
@@ -1926,6 +1911,37 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The update replaces the whole service, so a setting changed on the
+	// server since the plan (a closed service, a revoked group, a target's
+	// action) would be overwritten without the plan saying so. Stop instead
+	// and let a new plan show the change (serviceChangedAfterPlan), against
+	// the request as it is sent.
+	read, d := serviceReadOf(ctx, private)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if read == nil {
+		resp.Diagnostics.AddError("Reverse proxy service not recorded",
+			"The state holds no record of the service as NetBird last returned it, which a state written by an "+
+				"older provider version lacks, so the update cannot check whether the service changed after the "+
+				"plan. Nothing was changed. Run plan again with refresh (without -refresh=false): the refresh "+
+				"records the service.")
+		return
+	}
+	changed, err := serviceChangedAfterPlan(read, serviceReq, live)
+	if err != nil {
+		addAPIError(&resp.Diagnostics, "Provider error", providerError("cannot compare the live service with the plan"))
+		return
+	}
+	if len(changed) > 0 {
+		lines := make([]string, len(changed))
+		for i, c := range changed {
+			lines[i] = "- " + c
+		}
+		resp.Diagnostics.AddError(changedAfterPlanSummary("reverse proxy service"), changedAfterPlanText("reverse proxy service", lines))
+		return
+	}
 
 	svc, err := r.client.ReverseProxyServices.Update(withRequestSecrets(ctx, reverseProxyRequestSecrets(serviceReq)...), data.Id.ValueString(), serviceReq)
 	if err != nil {
@@ -1963,8 +1979,27 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 		data.Mode = planMode
 	}
 
-	resp.Diagnostics.Append(saveServiceRead(ctx, resp.Private, nil)...)
+	resp.Diagnostics.Append(r.recordServiceRead(ctx, resp.Private, data.Id.ValueString())...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// recordServiceRead reads the service back after a write and records it
+// (saveServiceRead): the answer to the write is the request's service, not
+// the stored one, which the next update without a refresh compares with.
+func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private privateSetter, id string) diag.Diagnostics {
+	if isNilPrivate(private) {
+		return nil
+	}
+	var diags diag.Diagnostics
+	stored, err := r.client.ReverseProxyServices.Get(ctx, id)
+	if err != nil {
+		diags.AddWarning("Could not read the service back",
+			"The service was written, but could not be read back to record it; the next update needs a plan "+
+				"with refresh.\n\n"+apiErrorDetail(err))
+		stored = nil
+	}
+	diags.Append(saveServiceRead(ctx, private, stored)...)
+	return diags
 }
 
 // Delete removes a reverse proxy service.
@@ -3611,41 +3646,36 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 //
 // An update replaces the whole service, so a change made on the server after
 // the plan would be overwritten without the plan showing it. The guard is
-// strict: before the PUT, the live service must equal the service the plan
-// was made from on every compared field, exactly and byte by byte (targets in
-// their order, each with all its fields, options and custom headers; paths,
-// hosts and the domain; auth by presence, name and enabled; groups; the real
-// listen port). The only other outcome accepted is a live service that
-// already equals the planned result on every compared field: the update is
-// then done, and the PUT changes nothing. Anything else, a partial match
-// included, refuses the update, and a new plan starts from the service as it
-// is.
+// strict and compares NetBird's own API objects, never the resource's
+// models, which keep the stored order and spelling and 0 for an
+// auto-assigned port. Before the PUT the live service, projected as
+// comparedService, must be either:
+//   - the service as recorded when the plan's state was written (by a
+//     refresh, a create or an update: serviceReadKey), exactly: every field
+//     byte by byte and every list in NetBird's order; or
+//   - the request the update is about to send, projected the same way: the
+//     update is then already done. A field the request leaves out, or sends
+//     in another spelling than NetBird answers with (2m for 2m0s, a default
+//     NetBird leaves out), does not match, which refuses: a safe refusal in a
+//     rare case.
 //
-// Never compared (uncomparedAttributes, comparedService):
-//   - the secret values NetBird answers with "" (a password, a PIN, a
-//     header auth's value): their rule's presence, name and enabled are;
-//   - what the server computes and the update does not send: id, meta,
-//     proxy_cluster (from the domain), terminated, and the host of a peer,
-//     host or domain target (the address NetBird looks up, #51);
-//   - against the plan only, port_auto_assigned, which the plan cannot know.
+// Anything else refuses the update, with the field paths named and never
+// their values. A state without a record (written by an older provider
+// version, applied with -refresh=false) refuses with a request to plan
+// again with refresh, which records the service.
+//
+// Never compared (comparedService): the secret values NetBird answers with
+// "" (a password, a PIN, a header auth's value), and what the server
+// computes and the update does not send: id, meta, proxy_cluster,
+// terminated, and the host of a peer, host or domain target (the address
+// NetBird looks up, #51).
 
-// serviceReadKey is the private state key of the service as a refresh last
-// read it (comparedService), the service the next plan is made from.
-// Terraform keeps every string of a state in NFC, so the state cannot hold
-// NetBird's bytes of a value in another form, and keeps 0 for an
-// auto-assigned listen port; the read holds both as NetBird answered.
+// serviceReadKey is the private state key of the service as NetBird last
+// answered a GET for it (comparedService), recorded by Read, Create and
+// Update: the service the next plan is made from. Terraform keeps every
+// string of a state in NFC and 0 for an auto-assigned port, so the state
+// alone cannot stand for it.
 const serviceReadKey = "service_read"
-
-// uncomparedAttributes are the paths of the model, by attribute names, that
-// the guard never compares; uncomparedWithPlan are those it does not compare
-// with the plan either.
-var (
-	uncomparedAttributes = map[string]bool{
-		"id": true, "meta": true, "proxy_cluster": true, "terminated": true,
-		"auth.password_auth.password": true, "auth.pin_auth.pin": true, "auth.header_auths.value": true,
-	}
-	uncomparedWithPlan = map[string]bool{"port_auto_assigned": true}
-)
 
 type privateGetter interface {
 	GetKey(ctx context.Context, key string) ([]byte, diag.Diagnostics)
@@ -3655,10 +3685,10 @@ type privateSetter interface {
 	SetKey(ctx context.Context, key string, value []byte) diag.Diagnostics
 }
 
-// comparedService is svc as the guard compares it, the API's JSON without
-// what it never compares.
-func comparedService(svc *api.Service) (map[string]any, error) {
-	raw, err := json.Marshal(svc)
+// comparedService is v, a service or a service request, as the guard
+// compares it: its JSON without what the guard never compares.
+func comparedService(v any) (map[string]any, error) {
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
@@ -3698,10 +3728,9 @@ func comparedService(svc *api.Service) (map[string]any, error) {
 	return out, nil
 }
 
-// saveServiceRead keeps svc, as a refresh read it, in the private state.
-// Without svc it removes the read: the answer to a create or an update is
-// the request's service, not the stored one, so the next update without a
-// refresh compares with the state.
+// saveServiceRead records svc, as a GET answered it, in the private state;
+// without svc (a read back that failed) it removes the record, and the next
+// update without a refresh refuses until one records it again.
 func saveServiceRead(ctx context.Context, private privateSetter, svc *api.Service) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
@@ -3714,15 +3743,15 @@ func saveServiceRead(ctx context.Context, private privateSetter, svc *api.Servic
 		}
 		if err != nil {
 			var diags diag.Diagnostics
-			addAPIError(&diags, "Provider error", providerError("cannot keep the service as read in the private state"))
+			addAPIError(&diags, "Provider error", providerError("cannot record the service in the private state"))
 			return diags
 		}
 	}
 	return private.SetKey(ctx, serviceReadKey, raw)
 }
 
-// serviceReadOf is the service the private state keeps as read, nil when it
-// keeps none or one it cannot read.
+// serviceReadOf is the service the private state records, nil when it holds
+// none or one it cannot read.
 func serviceReadOf(ctx context.Context, private privateGetter) (map[string]any, diag.Diagnostics) {
 	if isNilPrivate(private) {
 		return nil, nil
@@ -3740,81 +3769,82 @@ func serviceReadOf(ctx context.Context, private privateGetter) (map[string]any, 
 	return read, diags
 }
 
-// serviceChangedAfterPlan lists the compared fields of the live service
-// that differ from the service the plan was made from, nil when there are
-// none or the live service already is the planned result. read is that
-// service as the private state keeps it; without one the prior state stands
-// for it, with the live service mapped onto it as a refresh maps it.
-func serviceChangedAfterPlan(ctx context.Context, read map[string]any, prior, plan ReverseProxyServiceModel, live *api.Service) ([]string, diag.Diagnostics) {
-	var diags diag.Diagnostics
+// serviceChangedAfterPlan lists the compared fields of the live service that
+// differ from the recorded one, nil when there are none or the live service
+// already is what req, the request about to be sent, writes.
+func serviceChangedAfterPlan(read map[string]any, req api.ServiceRequest, live *api.Service) ([]string, error) {
+	now, err := comparedService(live)
+	if err != nil {
+		return nil, err
+	}
 	var changed []string
-	if read != nil {
-		now, err := comparedService(live)
-		if err != nil {
-			addAPIError(&diags, "Provider error", providerError("cannot compare the live service with the plan"))
-			return nil, diags
-		}
-		readChanges("", read, now, &changed)
+	readChanges("", read, now, &changed)
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	sent, err := comparedService(req)
+	if err != nil {
+		return nil, err
+	}
+	answeredAs(sent)
+	// port_auto_assigned is the server's; a port left out or 0 keeps the
+	// current port and its assignment, which the record holds.
+	if p, ok := sent["listen_port"].(json.Number); ok && p.String() != "0" {
+		sent["port_auto_assigned"] = false
 	} else {
-		now := prior
-		diags.Append(readServiceOnto(ctx, live, &now)...)
-		c, d := modelChanges(ctx, prior, now, false)
-		diags.Append(d...)
-		changed = append(c, reorderedTargets(ctx, prior, live)...)
+		sent["listen_port"], sent["port_auto_assigned"] = read["listen_port"], read["port_auto_assigned"]
 	}
-	if diags.HasError() || len(changed) == 0 {
-		return nil, diags
+	var rest []string
+	readChanges("", sent, now, &rest)
+	if len(rest) == 0 {
+		return nil, nil
 	}
-	slices.Sort(changed)
-	changed = slices.Compact(changed)
-	// The live service as the update would store it, against the plan.
-	applied := plan
-	diags.Append(readServiceOnto(ctx, live, &applied)...)
-	if plan.ListenPort.IsUnknown() {
-		// A port the plan leaves to the server: the request leaves it out,
-		// which keeps the live one.
-		plan.ListenPort = applied.ListenPort
-	}
-	rest, d := modelChanges(ctx, plan, applied, true)
-	diags.Append(d...)
-	if plan.ListenPort.Equal(types.Int64Value(0)) && prior.PortAutoAssigned.ValueBool() && (live.PortAutoAssigned == nil || !*live.PortAutoAssigned) {
-		// The state keeps 0 for an auto-assigned port, and so does the
-		// mapping: the planned 0 keeps the assignment, which the live
-		// service no longer has.
-		rest = append(rest, "listen_port")
-	}
-	if diags.HasError() || len(rest) == 0 {
-		return nil, diags
-	}
-	return changed, diags
+	return changed, nil
 }
 
-// reorderedTargets is "targets" when the live service lists the prior
-// targets in another order, which a refresh hides where it routes the same
-// (preserveTargetPlanValues).
-func reorderedTargets(ctx context.Context, prior ReverseProxyServiceModel, live *api.Service) []string {
-	var targets []ReverseProxyServiceTargetModel
-	if prior.Targets.IsNull() || prior.Targets.IsUnknown() || prior.Targets.ElementsAs(ctx, &targets, false).HasError() {
-		return nil
+// answeredAs puts the projected request sent in the shape NetBird answers
+// with for what it stores (Service.ToAPIResponse, targetOptionsToAPI,
+// v0.85.2): no access_groups when there are none, and each target's options
+// as an object holding only the options set (true, a non-empty string or
+// map). Values themselves are left as sent: a duration NetBird answers with
+// in another spelling (2m as 2m0s) does not match.
+func answeredAs(sent map[string]any) {
+	if groups, ok := sent["access_groups"].([]any); ok && len(groups) == 0 {
+		delete(sent, "access_groups")
 	}
-	for i, l := range live.Targets {
-		if i >= len(targets) {
-			break
+	targets, _ := sent["targets"].([]any)
+	for _, t := range targets {
+		target, ok := t.(map[string]any)
+		if !ok {
+			continue
 		}
-		// In NFC, as the state holds the prior target: a value in another
-		// form is a change of its own leaf, not of the order.
-		t, livePath := targets[i], types.StringPointerValue(l.Path)
-		nfc := norm.NFC.String
-		if t.TargetId.ValueString() != nfc(l.TargetId) || t.TargetType.ValueString() != string(l.TargetType) ||
-			t.Protocol.ValueString() != string(l.Protocol) || t.Port.ValueInt64() != int64(l.Port) || nfc(routePath(t.Path)) != nfc(routePath(livePath)) {
-			return []string{"targets"}
+		opts, _ := target["options"].(map[string]any)
+		if opts == nil {
+			opts = map[string]any{}
 		}
+		for k, v := range opts {
+			switch v := v.(type) {
+			case bool:
+				if !v {
+					delete(opts, k)
+				}
+			case string:
+				if v == "" {
+					delete(opts, k)
+				}
+			case map[string]any:
+				if len(v) == 0 {
+					delete(opts, k)
+				}
+			}
+		}
+		target["options"] = opts
 	}
-	return nil
 }
 
-// readChanges adds the paths at which the reads was and now differ. Custom
-// headers compare as a whole, so that no header name is shown.
+// readChanges adds the paths at which was and now differ: maps by key, lists
+// by index in their order. Custom headers compare as a whole, so that no
+// header name is shown.
 func readChanges(p string, was, now any, changed *[]string) {
 	at := func(name string) string {
 		if p == "" {
@@ -3862,72 +3892,6 @@ func unionKeys[V any](maps ...map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
-}
-
-// modelChanges lists the compared fields at which the models want and got
-// differ, exactly; withPlan when want is the plan, of which a value not
-// known yet differs from any.
-func modelChanges(ctx context.Context, want, got ReverseProxyServiceModel, withPlan bool) ([]string, diag.Diagnostics) {
-	for _, m := range []*ReverseProxyServiceModel{&want, &got} {
-		// An older read stored "" for HTTP (normalMode).
-		if m.Mode.Equal(types.StringValue("")) {
-			m.Mode = types.StringValue("http")
-		}
-	}
-	var sch resource.SchemaResponse
-	(&ReverseProxyService{}).Schema(ctx, resource.SchemaRequest{}, &sch)
-	attrTypes := sch.Schema.Type().(types.ObjectType).AttrTypes //nolint:forcetypeassert // a schema's type is an object type
-	w, diags := types.ObjectValueFrom(ctx, attrTypes, want)
-	g, d := types.ObjectValueFrom(ctx, attrTypes, got)
-	diags.Append(d...)
-	if diags.HasError() {
-		return nil, diags
-	}
-	var changed []string
-	valueChanges(path.Empty(), w, g, withPlan, &changed)
-	return changed, diags
-}
-
-// valueChanges adds the paths at which want and got differ (modelChanges).
-func valueChanges(p path.Path, want, got attr.Value, withPlan bool, changed *[]string) {
-	key := attributeKey(p)
-	if uncomparedAttributes[key] || withPlan && uncomparedWithPlan[key] {
-		return
-	}
-	if want.IsUnknown() || got.IsUnknown() {
-		*changed = append(*changed, p.String())
-		return
-	}
-	switch w := want.(type) {
-	case types.Object:
-		g, ok := got.(types.Object)
-		if !ok || w.IsNull() || g.IsNull() {
-			break
-		}
-		wa, ga := w.Attributes(), g.Attributes()
-		// The host of a peer, host or domain target is the server's.
-		typ, isString := wa["target_type"].(types.String)
-		resolved := key == "targets" && isString && typ.Equal(ga["target_type"]) && serverResolvesHost(typ.ValueString())
-		for _, name := range unionKeys(wa, ga) {
-			if resolved && name == "host" {
-				continue
-			}
-			valueChanges(p.AtName(name), wa[name], ga[name], withPlan, changed)
-		}
-		return
-	case types.List:
-		g, ok := got.(types.List)
-		if !ok || w.IsNull() || g.IsNull() || len(w.Elements()) != len(g.Elements()) {
-			break
-		}
-		for i := range w.Elements() {
-			valueChanges(p.AtListIndex(i), w.Elements()[i], g.Elements()[i], withPlan, changed)
-		}
-		return
-	}
-	if !want.Equal(got) {
-		*changed = append(*changed, p.String())
-	}
 }
 
 // notNFCWarnings warns about each value of data, as NetBird returned it, that
