@@ -158,6 +158,18 @@ func (r *NameserverGroup) Configure(ctx context.Context, req resource.ConfigureR
 	r.client = client
 }
 
+// nameserverGroupDataSourceAPIToTerraform is nameserverGroupAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func nameserverGroupDataSourceAPIToTerraform(ctx context.Context, v *api.NameserverGroup, data *NameserverGroupModel) diag.Diagnostics {
+	ret := nameserverGroupAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.Groups:  types.ListNull(types.StringType),
+		&data.Domains: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func nameserverGroupAPIToTerraform(ctx context.Context, nameserverGroup *api.NameserverGroup, data *NameserverGroupModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
@@ -167,9 +179,9 @@ func nameserverGroupAPIToTerraform(ctx context.Context, nameserverGroup *api.Nam
 	data.Enabled = types.BoolValue(nameserverGroup.Enabled)
 	data.SearchDomainsEnabled = types.BoolValue(nameserverGroup.SearchDomainsEnabled)
 	data.Primary = types.BoolValue(nameserverGroup.Primary)
-	data.Groups, d = sortedStringList(ctx, data.Groups, nameserverGroup.Groups)
+	data.Groups, d = apiOrderStringList(ctx, data.Groups, nameserverGroup.Groups)
 	ret.Append(d...)
-	data.Domains, d = sortedStringList(ctx, data.Domains, nameserverGroup.Domains)
+	data.Domains, d = apiOrderStringList(ctx, data.Domains, nameserverGroup.Domains)
 	ret.Append(d...)
 	nameservers := make([]struct {
 		IP     types.String `tfsdk:"ip"`

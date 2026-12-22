@@ -237,6 +237,19 @@ func (r *AgentNetworkPolicy) ModifyPlan(ctx context.Context, req resource.Modify
 	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }
 
+// agentNetworkPolicyDataSourceAPIToTerraform is agentNetworkPolicyAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func agentNetworkPolicyDataSourceAPIToTerraform(ctx context.Context, v *api.AgentNetworkPolicy, data *AgentNetworkPolicyModel) diag.Diagnostics {
+	ret := agentNetworkPolicyAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.SourceGroups:           types.ListNull(types.StringType),
+		&data.DestinationProviderIds: types.ListNull(types.StringType),
+		&data.GuardrailIds:           types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPolicy, data *AgentNetworkPolicyModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
@@ -245,11 +258,11 @@ func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPo
 	data.Description = types.StringValue(p.Description)
 	data.Enabled = types.BoolValue(p.Enabled)
 
-	data.SourceGroups, d = sortedStringList(ctx, data.SourceGroups, p.SourceGroups)
+	data.SourceGroups, d = apiOrderStringList(ctx, data.SourceGroups, p.SourceGroups)
 	ret.Append(d...)
-	data.DestinationProviderIds, d = sortedStringList(ctx, data.DestinationProviderIds, p.DestinationProviderIds)
+	data.DestinationProviderIds, d = apiOrderStringList(ctx, data.DestinationProviderIds, p.DestinationProviderIds)
 	ret.Append(d...)
-	data.GuardrailIds, d = sortedStringList(ctx, data.GuardrailIds, p.GuardrailIds)
+	data.GuardrailIds, d = apiOrderStringList(ctx, data.GuardrailIds, p.GuardrailIds)
 	ret.Append(d...)
 
 	data.TokenLimit, data.BudgetLimit, d = agentNetworkLimitsToTerraform(ctx, p.Limits)

@@ -64,7 +64,7 @@ resource "netbird_policy" "ssh_example" {
 - `description` (String) Policy Description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
 - `enabled` (Boolean) Policy enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `rule` (Block List) (see [below for nested schema](#nestedblock--rule))
-- `source_posture_checks` (List of String) Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.
+- `source_posture_checks` (List of String) Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.
 
 ### Read-Only
 
@@ -84,13 +84,13 @@ Optional:
 - `bidirectional` (Boolean) Policy Rule Bidirectional. Left out of the configuration, it is `true`, also on an update.
 - `description` (String) Policy description. Left out of the configuration, the rule has no description; one set in NetBird is removed by the next update of the policy.
 - `destination_resource` (Object) Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. (see [below for nested schema](#nestedatt--rule--destination_resource))
-- `destinations` (List of String) Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.
+- `destinations` (List of String) Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.
 - `enabled` (Boolean) Policy Rule Enabled. Left out of the configuration, it is `true`, also on an update.
 - `port_ranges` (Attributes List) Policy Rule Port Ranges (mutually exclusive with ports). Left out, together with `ports`, the rule applies to every port; port ranges set in NetBird are removed by the next update of the policy. (see [below for nested schema](#nestedatt--rule--port_ranges))
 - `ports` (List of String) Policy Rule Ports (mutually exclusive with port_ranges). Left out, together with `port_ranges`, the rule applies to every port; ports set in NetBird are removed by the next update of the policy.
 - `protocol` (String) Policy Rule Protocol (tcp|udp|icmp|all|netbird-ssh). Left out of the configuration, it is `all`, also on an update.
 - `source_resource` (Object) Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. (see [below for nested schema](#nestedatt--rule--source_resource))
-- `sources` (List of String) Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed.
+- `sources` (List of String) Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.
 
 Read-Only:
 

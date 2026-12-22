@@ -83,9 +83,20 @@ func (r *DNSSettings) Configure(ctx context.Context, req resource.ConfigureReque
 	r.client = client
 }
 
+// dnsSettingsDataSourceAPIToTerraform is dnsSettingsAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func dnsSettingsDataSourceAPIToTerraform(ctx context.Context, v *api.DNSSettings, data *DNSSettingsModel) diag.Diagnostics {
+	ret := dnsSettingsAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.DisabledManagementGroups: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func dnsSettingsAPIToTerraform(ctx context.Context, dnsSettings *api.DNSSettings, data *DNSSettingsModel) diag.Diagnostics {
 	var ret diag.Diagnostics
-	l, diag := sortedStringList(ctx, data.DisabledManagementGroups, dnsSettings.DisabledManagementGroups)
+	l, diag := apiOrderStringList(ctx, data.DisabledManagementGroups, dnsSettings.DisabledManagementGroups)
 	ret.Append(diag...)
 	data.DisabledManagementGroups = l
 	return ret

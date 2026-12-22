@@ -34,8 +34,8 @@ resource "netbird_group" "example" {
 
 ### Optional
 
-- `peers` (List of String) List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
-- `resources` (List of String) List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
+- `peers` (List of String) List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird returns the peers in an order of its own, so an import reads them sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird.
+- `resources` (List of String) List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.
 
 ### Read-Only
 

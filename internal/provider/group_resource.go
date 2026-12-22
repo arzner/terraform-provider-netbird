@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
@@ -70,7 +71,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"peers": schema.ListAttribute{
-				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
+				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird returns the peers in an order of its own, so an import reads them sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -78,7 +79,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -109,6 +110,17 @@ func (r *Group) Configure(ctx context.Context, req resource.ConfigureRequest, re
 	r.client = client
 }
 
+// groupDataSourceAPIToTerraform is groupAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func groupDataSourceAPIToTerraform(ctx context.Context, v *api.Group, data *GroupModel) diag.Diagnostics {
+	ret := groupAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.Resources: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	data.Id = types.StringValue(group.Id)
@@ -118,6 +130,9 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 	for i, v := range group.Peers {
 		peers[i] = v.Id
 	}
+	// NetBird stores a group's peers in a join table and returns them in an
+	// order of its own (v0.85.2), so they stay sorted; its resources it keeps
+	// in the order given.
 	l, diag := sortedStringList(ctx, data.Peers, peers)
 	ret.Append(diag...)
 	data.Peers = l
@@ -125,7 +140,7 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 	for i, j := range group.Resources {
 		resources[i] = j.Id
 	}
-	l, diag = sortedStringList(ctx, data.Resources, resources)
+	l, diag = apiOrderStringList(ctx, data.Resources, resources)
 	ret.Append(diag...)
 	data.Resources = l
 	return ret
@@ -315,6 +330,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		Resources: resources,
 	}
 
+	reordered := reorderedIDLists(groupResourceIDLists(groupReq.Resources), groupResourceIDLists(&currentGroup.Resources))
 	group, err := r.client.Groups.Update(ctx, data.Id.ValueString(), groupReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Group", err)
@@ -328,6 +344,26 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	// The answer is the request; only a read shows a new order NetBird did
+	// not store. A failed read adds nothing: the update itself succeeded.
+	if len(reordered) > 0 {
+		if stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString()); getErr == nil {
+			orderNotStored(&resp.Diagnostics, reorderedIDLists(groupResourceIDLists(groupReq.Resources), groupResourceIDLists(&stored.Resources)), "group")
+		}
+	}
+}
+
+// groupResourceIDLists are the IDs of a group's resources, at resources. The
+// peers are left out: they stay sorted.
+func groupResourceIDLists(resources *[]api.Resource) []idListOrder {
+	if resources == nil {
+		return nil
+	}
+	ids := make([]string, len(*resources))
+	for i, res := range *resources {
+		ids[i] = res.Id
+	}
+	return []idListOrder{{path.Root("resources"), ids}}
 }
 
 func (r *Group) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

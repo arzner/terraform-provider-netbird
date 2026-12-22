@@ -172,18 +172,19 @@ func sortedStringListPointer(ctx context.Context, prior types.List, values *[]st
 }
 
 // apiOrderStringList maps a list the server stores and returns in the order
-// it was given, such as a route's groups: prior when it holds the same
-// elements in any order, which keeps a state written before (sorted, by
-// older versions) or a configured order, and the server's order otherwise.
-// An import, which has no prior list, then reads the order the list was
-// written in, and a configuration in that order plans nothing.
+// it was given, such as a route's groups: when prior holds the same elements
+// in any order it keeps prior's order (inPriorOrder), which keeps a state
+// written before (sorted, by older versions) or a configured order, and it
+// takes the server's order otherwise. An import, which has no prior list,
+// then reads the order the list was written in, and a configuration in that
+// order plans nothing.
 func apiOrderStringList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
 	l, d := types.ListValueFrom(ctx, types.StringType, values)
 	if d.HasError() || l.IsNull() {
 		return l, d
 	}
-	if sameElements(prior, l) {
-		return prior, nil
+	if ordered, ok := inPriorOrder(ctx, prior, l); ok {
+		return ordered, nil
 	}
 	return l, nil
 }
@@ -212,44 +213,172 @@ func keepSorted(ctx context.Context, lists map[*types.List]types.List) diag.Diag
 	return ret
 }
 
+// keepSortedIn is keepSorted for the lists inside v, with no prior order:
+// each step names an object attribute, a list of objects takes the remaining
+// steps in each element, and the list the steps end at is sorted.
+func keepSortedIn[T attr.Value](ctx context.Context, v T, steps ...string) (T, diag.Diagnostics) {
+	got, d := sortedValueIn(ctx, v, steps)
+	if t, ok := got.(T); ok && !d.HasError() {
+		return t, d
+	}
+	return v, d
+}
+
+func sortedValueIn(ctx context.Context, v attr.Value, steps []string) (attr.Value, diag.Diagnostics) {
+	if v == nil || v.IsNull() || v.IsUnknown() {
+		return v, nil
+	}
+	switch tv := v.(type) {
+	case types.List:
+		if len(steps) == 0 {
+			return sortedList(ctx, types.ListNull(tv.ElementType(ctx)), tv)
+		}
+		var ret diag.Diagnostics
+		elems := make([]attr.Value, len(tv.Elements()))
+		for i, e := range tv.Elements() {
+			var d diag.Diagnostics
+			elems[i], d = sortedValueIn(ctx, e, steps)
+			ret.Append(d...)
+		}
+		l, d := types.ListValue(tv.ElementType(ctx), elems)
+		ret.Append(d...)
+		return l, ret
+	case types.Object:
+		if len(steps) == 0 {
+			return v, nil
+		}
+		attrs := maps.Clone(tv.Attributes())
+		a, ok := attrs[steps[0]]
+		if !ok {
+			return v, nil
+		}
+		var ret diag.Diagnostics
+		attrs[steps[0]], ret = sortedValueIn(ctx, a, steps[1:])
+		o, d := types.ObjectValue(tv.AttributeTypes(ctx), attrs)
+		ret.Append(d...)
+		return o, ret
+	}
+	return v, nil
+}
+
 // sortedList returns current with its elements sorted, so that the order the API happens to
-// return does not leak into state. When prior holds the same elements in any order it is
-// returned unchanged, which keeps a configured order stable and avoids inconsistent results.
+// return does not leak into state. When prior holds the same elements in any order current
+// keeps prior's order (inPriorOrder), which keeps a configured order stable and avoids
+// inconsistent results.
 func sortedList(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics) {
 	if current.IsNull() || current.IsUnknown() {
 		return current, nil
 	}
-	if sameElements(prior, current) {
-		return prior, nil
+	if ordered, ok := inPriorOrder(ctx, prior, current); ok {
+		return ordered, nil
 	}
 	elems := slices.Clone(current.Elements())
 	slices.SortStableFunc(elems, compareAttrValues)
 	return types.ListValue(current.ElementType(ctx), elems)
 }
 
-// sortedSubsetList is sortedStringList for a list the server may store with some of the
-// planned or stored elements left out: when every element it reports is one of prior's, the
-// list keeps prior's order without the others, so a configuration that drops them plans no
-// change of order.
-func sortedSubsetList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
-	if values == nil || prior.IsNull() || prior.IsUnknown() {
-		return sortedStringList(ctx, prior, values)
+// inPriorOrder reports whether prior and current hold the same elements in
+// any order and, if so, returns current's elements in prior's order. Strings
+// compare in Unicode normal form C (sameText), to which Terraform normalizes
+// configured strings while NetBird keeps the spelling it was given: a list
+// NetBird holds in another form keeps the configured order, so a plan shows
+// only the spelling, and the list keeps the server's spelling, so the plan
+// does show it. An element matches one with the same bytes before one that
+// only shares its normal form.
+func inPriorOrder(ctx context.Context, prior, current types.List) (types.List, bool) {
+	if prior.IsNull() || prior.IsUnknown() || current.IsNull() || current.IsUnknown() {
+		return current, false
 	}
-	left := map[string]int{}
-	for _, v := range values {
-		left[v]++
+	pe, ce := prior.Elements(), current.Elements()
+	if len(pe) != len(ce) {
+		return current, false
+	}
+	used := make([]bool, len(ce))
+	match := make([]int, len(pe))
+	for i, p := range pe {
+		match[i] = -1
+		for j, c := range ce {
+			if !used[j] && p.Equal(c) {
+				match[i], used[j] = j, true
+				break
+			}
+		}
+	}
+	ordered := make([]attr.Value, len(pe))
+	for i, p := range pe {
+		if match[i] < 0 {
+			for j, c := range ce {
+				if !used[j] && sameElement(p, c) {
+					match[i], used[j] = j, true
+					break
+				}
+			}
+		}
+		if match[i] < 0 {
+			return current, false
+		}
+		ordered[i] = ce[match[i]]
+	}
+	l, d := types.ListValue(current.ElementType(ctx), ordered)
+	if d.HasError() {
+		return current, false
+	}
+	return l, true
+}
+
+// sameElement is attr.Value.Equal, with known strings compared by sameText.
+func sameElement(a, b attr.Value) bool {
+	as, aok := a.(types.String)
+	bs, bok := b.(types.String)
+	if aok && bok && !as.IsNull() && !as.IsUnknown() && !bs.IsNull() && !bs.IsUnknown() {
+		return sameText(as.ValueString(), bs.ValueString())
+	}
+	return a.Equal(b)
+}
+
+// apiOrderSubsetList is apiOrderStringList for a list the server may store with some of
+// the planned or stored elements left out, such as a policy rule's groups once a group is
+// deleted: when every element it reports is one of prior's (by sameText, a byte-equal one
+// first), the list keeps prior's order without the others and the server's spelling, so a
+// configuration that drops them plans no change of order. Otherwise, and on import, it
+// takes the server's order.
+func apiOrderSubsetList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
+	if values == nil || prior.IsNull() || prior.IsUnknown() {
+		return apiOrderStringList(ctx, prior, values)
+	}
+	used := make([]bool, len(values))
+	take := func(s string, same func(a, b string) bool) (string, bool) {
+		for j, v := range values {
+			if !used[j] && same(s, v) {
+				used[j] = true
+				return v, true
+			}
+		}
+		return "", false
+	}
+	exact := func(a, b string) bool { return a == b }
+	var priorStrings []string
+	for _, e := range prior.Elements() {
+		if s, ok := e.(types.String); ok && !s.IsNull() && !s.IsUnknown() {
+			priorStrings = append(priorStrings, s.ValueString())
+		}
+	}
+	found := make([]string, len(priorStrings))
+	matched := make([]bool, len(priorStrings))
+	for i, s := range priorStrings {
+		found[i], matched[i] = take(s, exact)
 	}
 	kept := make([]attr.Value, 0, len(values))
-	for _, e := range prior.Elements() {
-		s, ok := e.(types.String)
-		if !ok || s.IsNull() || s.IsUnknown() || left[s.ValueString()] == 0 {
-			continue
+	for i, s := range priorStrings {
+		if !matched[i] {
+			found[i], matched[i] = take(s, sameText)
 		}
-		left[s.ValueString()]--
-		kept = append(kept, s)
+		if matched[i] {
+			kept = append(kept, types.StringValue(found[i]))
+		}
 	}
 	if len(kept) != len(values) {
-		return sortedStringList(ctx, prior, values)
+		return apiOrderStringList(ctx, prior, values)
 	}
 	return types.ListValue(types.StringType, kept)
 }
@@ -486,4 +615,45 @@ func sameCanonical(ctx context.Context, a, b attr.Value) bool {
 	ca, _ := canonical(ctx, "", path.Empty(), a, nil)
 	cb, _ := canonical(ctx, "", path.Empty(), b, nil)
 	return sameValue(ctx, ca, cb)
+}
+
+// idListOrder is an ID list a request sends or NetBird stores, at the
+// attribute path it maps to.
+type idListOrder struct {
+	at  path.Path
+	ids []string
+}
+
+// reorderedIDLists returns the paths at which sent holds the IDs stored holds
+// at the same path, the same number of times each, in another order.
+func reorderedIDLists(sent, stored []idListOrder) []path.Path {
+	var paths []path.Path
+	for _, s := range sent {
+		for _, st := range stored {
+			if !s.at.Equal(st.at) {
+				continue
+			}
+			if !slices.Equal(s.ids, st.ids) && sameStrings(s.ids, st.ids) {
+				paths = append(paths, s.at)
+			}
+			break
+		}
+	}
+	return paths
+}
+
+// orderNotStored warns at each path that NetBird kept the previous order of
+// the IDs there. NetBird compares a group's or a policy's ID lists ignoring
+// their order and skips a write that changes nothing else, answering with the
+// request (Group.Equal, Policy.Equal; v0.85.2 and v0.84.1), so only a read
+// after the write shows it. The state keeps the planned order, which the plan
+// promised; the warning says why an import reads another.
+func orderNotStored(diags *diag.Diagnostics, paths []path.Path, object string) {
+	for _, at := range paths {
+		diags.AddAttributeWarning(at, "Order not stored",
+			fmt.Sprintf("NetBird does not store a change of the order of a %[1]s's IDs alone, so it keeps the "+
+				"previous order. The state holds the configured order and plans nothing; an import reads "+
+				"NetBird's order. To store the new order, change another attribute of the %[1]s with it, or "+
+				"replace the %[1]s.", object))
+	}
 }

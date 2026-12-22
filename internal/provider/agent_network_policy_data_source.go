@@ -114,7 +114,7 @@ func (d *AgentNetworkPolicyDataSource) Read(ctx context.Context, req datasource.
 			resp.Diagnostics.AddError("No Match", "No Agent Network Policy matched the given filters")
 			return
 		}
-		resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, found, &data)...)
+		resp.Diagnostics.Append(agentNetworkPolicyDataSourceAPIToTerraform(ctx, found, &data)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -150,7 +150,7 @@ func (d *AgentNetworkPolicyDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, found, &data)...)
+	resp.Diagnostics.Append(agentNetworkPolicyDataSourceAPIToTerraform(ctx, found, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

@@ -552,6 +552,20 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   groups ignoring their order and skips the write; the state holds the new order, an import
   afterwards shows the server's, and the apply reads the router back and warns when this happened
   (#76).
+- The other ID lists NetBird keeps in the order it was given plan nothing after an import of a
+  configuration that lists them in an order that does not sort, as the lists above:
+  `netbird_setup_key` and `netbird_user` (`auto_groups`), `netbird_nameserver_group` (`groups`,
+  `domains`), `netbird_dns_settings` (`disabled_management_groups`), `netbird_policy`
+  (`source_posture_checks`, a rule's `sources` and `destinations`), `netbird_group` (`resources`),
+  `netbird_agent_network_policy` (`source_groups`, `destination_provider_ids`, `guardrail_ids`)
+  and `netbird_reverse_proxy_service` (a bearer auth's `distribution_groups`). A state with the
+  same elements in any order is kept as it is, and the data sources still return these lists
+  sorted. Matching a stored or planned list compares strings in Unicode normal form C and keeps
+  the server's spelling, also for the lists that stay sorted. NetBird stores no change of order
+  alone of a policy's or a group's lists, as for a router, and the apply warns when that happened
+  ("Order not stored"). A group's `peers` stay sorted: NetBird returns them in an order of its own,
+  so a configuration that lists them in another order plans one update after an import, which
+  changes nothing in NetBird (#76).
 - `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
   same update after every apply. The server takes an update that only changes the list from none
   to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now

@@ -251,6 +251,17 @@ func withCallerPermissions(ctx context.Context, client *netbird.Client, user *ap
 	}
 }
 
+// userDataSourceAPIToTerraform is userAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func userDataSourceAPIToTerraform(ctx context.Context, v *api.User, data *UserModel) diag.Diagnostics {
+	ret := userAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.AutoGroups: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 // userAPIToTerraform copies an API user into the Terraform model, mapping absent optional fields to null.
 func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) diag.Diagnostics {
 	var ret diag.Diagnostics
@@ -272,7 +283,7 @@ func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) di
 	data.Issued = types.StringPointerValue(user.Issued)
 	data.Role = types.StringValue(user.Role)
 	data.Status = types.StringValue(string(user.Status))
-	l, diag := sortedStringList(ctx, data.AutoGroups, user.AutoGroups)
+	l, diag := apiOrderStringList(ctx, data.AutoGroups, user.AutoGroups)
 	ret.Append(diag...)
 	data.AutoGroups = l
 	data.IdpId = types.StringPointerValue(user.IdpId)
