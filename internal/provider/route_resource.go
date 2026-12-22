@@ -264,6 +264,7 @@ func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route))...)
 }
 
 func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -287,6 +288,9 @@ func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, routeIDLists(route), map[string]*types.List{
+		"groups": &data.Groups, "peer_groups": &data.PeerGroups, "access_control_groups": &data.AccessControlGroups, "domains": &data.Domains,
+	})...)
 	resp.Diagnostics.Append(routeAPIToTerraform(ctx, route, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -295,6 +299,7 @@ func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route))...)
 }
 
 func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -316,6 +321,10 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		route, err := r.client.Routes.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "route", routeIDLists(route), routePriorIDLists(ctx, live), &d) {
+			return d, nil
 		}
 		return routeAPIToTerraform(ctx, route, live), nil
 	}) {
@@ -351,6 +360,26 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	// NetBird stores a reorder of a route's lists (Route.Equal compares them
+	// by position), so the answer is what it holds.
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route))...)
+}
+
+// routeIDLists are the route's lists NetBird keeps in the order given, at
+// their attributes (#254).
+func routeIDLists(r *api.Route) []idListOrder {
+	return []idListOrder{
+		{path.Root("groups"), r.Groups}, {path.Root("peer_groups"), idsOf(r.PeerGroups)},
+		{path.Root("access_control_groups"), idsOf(r.AccessControlGroups)}, {path.Root("domains"), idsOf(r.Domains)},
+	}
+}
+
+// routePriorIDLists are those lists as the state holds them.
+func routePriorIDLists(ctx context.Context, m *RouteModel) []idListOrder {
+	return []idListOrder{
+		{path.Root("groups"), listIDs(ctx, m.Groups)}, {path.Root("peer_groups"), listIDs(ctx, m.PeerGroups)},
+		{path.Root("access_control_groups"), listIDs(ctx, m.AccessControlGroups)}, {path.Root("domains"), listIDs(ctx, m.Domains)},
+	}
 }
 
 func (r *Route) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

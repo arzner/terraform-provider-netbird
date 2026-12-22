@@ -176,6 +176,7 @@ func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, 
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, networkRouterIDLists(networkRouter))...)
 }
 
 func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -199,6 +200,7 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, networkRouterIDLists(networkRouter), map[string]*types.List{"peer_groups": &data.PeerGroups})...)
 	resp.Diagnostics.Append(networkRouterAPIToTerraform(ctx, networkRouter, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -207,6 +209,7 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, networkRouterIDLists(networkRouter))...)
 }
 
 func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -224,10 +227,18 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
+	// previous is NetBird's order of the lists before the write, as the guard
+	// reads it, for the record after a reorder NetBird does not store.
+	var previous []idListOrder
 	if guardFromRead(ctx, "netbird_network_router", "network router", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NetworkRouterModel) (diag.Diagnostics, error) {
 		router, err := r.client.Networks.Routers(live.NetworkId.ValueString()).Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
+		}
+		previous = networkRouterIDLists(router)
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "network router", networkRouterIDLists(router), networkRouterPriorIDLists(ctx, live), &d) {
+			return d, nil
 		}
 		return networkRouterAPIToTerraform(ctx, router, live), nil
 	}) {
@@ -260,12 +271,27 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	written := networkRouterIDLists(networkRouter)
 	if reordered {
-		resp.Diagnostics.Append(peerGroupOrderNotStored(ctx, routers, data)...)
+		var d diag.Diagnostics
+		written, d = peerGroupOrderNotStored(ctx, routers, data, networkRouterIDLists(&api.NetworkRouter{PeerGroups: networkRouterReq.PeerGroups}), previous)
+		resp.Diagnostics.Append(d...)
 	}
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, written)...)
+}
+
+// networkRouterIDLists are the router's lists NetBird keeps in the order
+// given, at their attributes (#254).
+func networkRouterIDLists(r *api.NetworkRouter) []idListOrder {
+	return []idListOrder{{path.Root("peer_groups"), idsOf(r.PeerGroups)}}
+}
+
+// networkRouterPriorIDLists are those lists as the state holds them.
+func networkRouterPriorIDLists(ctx context.Context, m *NetworkRouterModel) []idListOrder {
+	return []idListOrder{{path.Root("peer_groups"), listIDs(ctx, m.PeerGroups)}}
 }
 
 // peerGroupOrderNotStored warns when NetBird did not store a new order of
@@ -274,31 +300,37 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 // UpdateNetworkRouter; v0.85.2 and v0.84.1), so only a read shows it. The
 // state keeps the planned order, which the plan promised; the warning says
 // why an import reads another. A failed read adds nothing: the update
-// itself succeeded.
-func peerGroupOrderNotStored(ctx context.Context, routers *netbird.NetworkRoutersAPI, data NetworkRouterModel) diag.Diagnostics {
+// itself succeeded. It returns the lists to record (writtenIDLists): what
+// the read shows when that is the sent order or the previous one, which
+// NetBird keeps, and nil otherwise, as after a failed read.
+func peerGroupOrderNotStored(ctx context.Context, routers *netbird.NetworkRoutersAPI, data NetworkRouterModel, sent, previous []idListOrder) ([]idListOrder, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	stored, err := routers.Get(ctx, data.Id.ValueString())
-	if err != nil || stored.PeerGroups == nil {
-		return diags
+	if err != nil {
+		return nil, diags
+	}
+	written := writtenIDLists(sent, previous, networkRouterIDLists(stored))
+	if stored.PeerGroups == nil {
+		return written, diags
 	}
 	var planned []string
 	diags.Append(data.PeerGroups.ElementsAs(ctx, &planned, false)...)
 	if diags.HasError() || slices.Equal(planned, *stored.PeerGroups) {
-		return diags
+		return written, diags
 	}
 	// Only a reorder: other members, or other counts of one, are a change
 	// made meanwhile, which the next refresh shows.
 	storedList, d := types.ListValueFrom(ctx, types.StringType, *stored.PeerGroups)
 	diags.Append(d...)
 	if diags.HasError() || !sameElements(data.PeerGroups, storedList) {
-		return diags
+		return written, diags
 	}
 	diags.AddAttributeWarning(path.Root("peer_groups"), "Order of peer_groups not stored",
 		"NetBird does not store a change of the order of a router's peer groups alone, so it keeps the "+
 			"previous order. The state holds the configured order and plans nothing; an import reads "+
 			"NetBird's order. To store the new order, change another attribute of the router with it, or "+
 			"replace the router.")
-	return diags
+	return written, diags
 }
 
 func (r *NetworkRouter) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

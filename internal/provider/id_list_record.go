@@ -234,3 +234,11 @@ func readInNetBirdOrder(ctx context.Context, private privateGetter, live []idLis
 	}
 	return diags
 }
+
+// idsOf is the IDs of an optional API list, nil for none.
+func idsOf(ids *[]string) []string {
+	if ids == nil {
+		return nil
+	}
+	return *ids
+}

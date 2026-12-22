@@ -246,7 +246,12 @@ One exception: the ID lists NetBird keeps in the order it was given
 `domains` of `netbird_nameserver_group`, `disabled_management_groups` of
 `netbird_dns_settings`, the lists of `netbird_policy`, a rule's `ports` and
 `port_ranges` included, `resources` of
-`netbird_group`, and the lists of `netbird_agent_network_policy`) are
+`netbird_group`, the lists of `netbird_agent_network_policy`, `groups`,
+`peer_groups`, `access_control_groups` and `domains` of `netbird_route`,
+`peer_groups` of `netbird_network_router`, `jwt_allow_groups`,
+`ipv6_enabled_groups` and `peer_expose_groups` of
+`netbird_account_settings`, and `target_groups` and `target_users` of
+`netbird_agent_network_budget_rule`) are
 compared with NetBird's order as the refresh before the plan read it,
 position by position, since the state keeps its own order of the same
 elements. A plan from A to B stops there also when the server already

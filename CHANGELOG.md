@@ -380,6 +380,23 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `netbird_nameserver_group` (`groups`, `domains`), `netbird_dns_settings`
   (`disabled_management_groups`), `netbird_policy`, `netbird_group` (`resources`) and
   `netbird_agent_network_policy` (`source_groups`, `destination_provider_ids`, `guardrail_ids`).
+- The other lists NetBird keeps in the order given follow the same rule (#254): `netbird_route`
+  (`groups`, `peer_groups`, `access_control_groups`, `domains`), `netbird_network_router`
+  (`peer_groups`), `netbird_account_settings` (`jwt_allow_groups`, `ipv6_enabled_groups`,
+  `peer_expose_groups`), `netbird_agent_network_budget_rule` (`target_groups`, `target_users`) and
+  `netbird_reverse_proxy_service` (`access_groups`, a bearer auth's `distribution_groups`). They
+  had no record of NetBird's order, so the read kept the state's order whenever NetBird held the
+  same elements: with the state at `[A, B]`, NetBird reordered to `[B, A]` by another client and
+  a configuration `[A, C]` that ignores index 0, the apply wrote `[A, C]` and dropped B, also with
+  a state written by v0.2.0. The reverse proxy service's check of the whole service did not stop
+  it, because the refresh records NetBird's order while the state keeps its own. Now each
+  refresh, create and verified write records NetBird's order of these lists, a refresh reads
+  NetBird's order when the record does not back the state's, and the update of a route, router,
+  account settings or budget rule compares NetBird's order with the record by position, so a
+  reorder after the plan stops it ("... changed after the plan"); the service's check already
+  compares these lists by position. A router whose update only reorders `peer_groups`, which
+  NetBird does not store, records the order NetBird kept, so the next refresh plans nothing.
+  `network_traffic_logs_groups`, which a self-hosted server does not store, stays sorted.
 - `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
   after a change outside Terraform, instead of planning the peer at another index twice (#243).
   NetBird keeps a group's peers as memberships and returns them in an order of its own, so the

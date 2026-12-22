@@ -509,6 +509,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account))...)
 }
 
 func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -532,6 +533,9 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, accountSettingsIDLists(account), map[string]*types.List{
+		"jwt_allow_groups": &data.JwtAllowGroups, "ipv6_enabled_groups": &data.Ipv6EnabledGroups, "peer_expose_groups": &data.PeerExposeGroups,
+	})...)
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -540,6 +544,7 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account))...)
 }
 
 func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -569,7 +574,12 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config})
+	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config, private: req.Private})
+	var listsChanged *settingsListsChangedError
+	if errors.As(err, &listsChanged) {
+		resp.Diagnostics.Append(listsChanged.diags...)
+		return
+	}
 	var changed *settingsChangedError
 	if errors.As(err, &changed) {
 		for _, name := range changed.names {
@@ -589,6 +599,25 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account))...)
+}
+
+// accountSettingsIDLists are the account's group lists NetBird keeps in the
+// order given, at their attributes (#254). Not network_traffic_logs_groups,
+// which stays sorted.
+func accountSettingsIDLists(a *api.Account) []idListOrder {
+	return []idListOrder{
+		{path.Root("jwt_allow_groups"), idsOf(a.Settings.JwtAllowGroups)}, {path.Root("ipv6_enabled_groups"), idsOf(a.Settings.Ipv6EnabledGroups)},
+		{path.Root("peer_expose_groups"), a.Settings.PeerExposeGroups},
+	}
+}
+
+// accountSettingsPriorIDLists are those lists as the state holds them.
+func accountSettingsPriorIDLists(ctx context.Context, m *AccountSettingsModel) []idListOrder {
+	return []idListOrder{
+		{path.Root("jwt_allow_groups"), listIDs(ctx, m.JwtAllowGroups)}, {path.Root("ipv6_enabled_groups"), listIDs(ctx, m.Ipv6EnabledGroups)},
+		{path.Root("peer_expose_groups"), listIDs(ctx, m.PeerExposeGroups)},
+	}
 }
 
 func (r *AccountSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

@@ -1797,6 +1797,7 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
+	resp.Diagnostics.Append(readServiceListsInNetBirdOrder(ctx, req.Private, svc, &data)...)
 	resp.Diagnostics.Append(readServiceOnto(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -4136,7 +4137,76 @@ func saveServiceRead(ctx context.Context, private privateSetter, svc *api.Servic
 			return diags
 		}
 	}
-	return private.SetKey(ctx, serviceReadKey, raw)
+	diags := private.SetKey(ctx, serviceReadKey, raw)
+	// The order of the group lists, for the read (readInNetBirdOrder, #254);
+	// the update compares the whole service with the record above.
+	var lists []idListOrder
+	if svc != nil {
+		lists = reverseProxyServiceIDLists(svc)
+	}
+	return append(diags, saveIDListOrder(ctx, private, lists)...)
+}
+
+// reverseProxyServiceIDLists are the service's group lists NetBird keeps in
+// the order given, at their attributes (#254).
+func reverseProxyServiceIDLists(svc *api.Service) []idListOrder {
+	var distribution []string
+	if svc.Auth.BearerAuth != nil {
+		distribution = idsOf(svc.Auth.BearerAuth.DistributionGroups)
+	}
+	return []idListOrder{
+		{path.Root("access_groups"), idsOf(svc.AccessGroups)},
+		{path.Root("auth").AtName("bearer_auth").AtName("distribution_groups"), distribution},
+	}
+}
+
+// readServiceListsInNetBirdOrder is readInNetBirdOrder for the service: it
+// clears the prior value of each group list the record does not back, the
+// bearer auth's distribution groups inside auth included, so the mapping
+// takes NetBird's order.
+func readServiceListsInNetBirdOrder(ctx context.Context, private privateGetter, svc *api.Service, data *ReverseProxyServiceModel) diag.Diagnostics {
+	inOrder, diags := idListsInNetBirdOrder(ctx, private, reverseProxyServiceIDLists(svc))
+	if inOrder["access_groups"] {
+		data.AccessGroups = types.ListNull(types.StringType)
+	}
+	if inOrder["auth.bearer_auth.distribution_groups"] {
+		auth, d := withNestedListNull(ctx, data.Auth, "bearer_auth", "distribution_groups")
+		diags.Append(d...)
+		data.Auth = auth
+	}
+	return diags
+}
+
+// withNestedListNull is obj with the list at the attribute path names set
+// to null; obj as it is when a step is null, unknown or not an object.
+func withNestedListNull(ctx context.Context, obj types.Object, names ...string) (types.Object, diag.Diagnostics) {
+	if obj.IsNull() || obj.IsUnknown() || len(names) == 0 {
+		return obj, nil
+	}
+	attrs := maps.Clone(obj.Attributes())
+	v, ok := attrs[names[0]]
+	if !ok {
+		return obj, nil
+	}
+	var diags diag.Diagnostics
+	if len(names) == 1 {
+		l, ok := v.(types.List)
+		if !ok {
+			return obj, nil
+		}
+		attrs[names[0]] = types.ListNull(l.ElementType(ctx))
+	} else {
+		inner, ok := v.(types.Object)
+		if !ok {
+			return obj, nil
+		}
+		inner, d := withNestedListNull(ctx, inner, names[1:]...)
+		diags.Append(d...)
+		attrs[names[0]] = inner
+	}
+	out, d := types.ObjectValue(obj.AttributeTypes(ctx), attrs)
+	diags.Append(d...)
+	return out, diags
 }
 
 // serviceReadOf is the service the private state records, nil when it holds
