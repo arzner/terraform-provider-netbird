@@ -55,6 +55,7 @@ type writeRelay struct {
 	answer     []byte // NetBird's answer to it
 	beforeRead func(r *http.Request)
 	afterWrite func(method string)
+	puts       atomic.Int32 // the PUTs of a service that reached the relay
 }
 
 func newWriteRelay(t *testing.T) *writeRelay {
@@ -83,6 +84,9 @@ func newWriteRelay(t *testing.T) *writeRelay {
 		return nil
 	}
 	relay.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, servicesPath) {
+			relay.puts.Add(1)
+		}
 		if (r.Method == http.MethodPost || r.Method == http.MethodPut) && strings.HasPrefix(r.URL.Path, servicesPath) {
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
