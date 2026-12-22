@@ -152,29 +152,70 @@ func Test_servedAt_unservedOptions(t *testing.T) {
 	}
 }
 
-// Test_swapsRouting_hostSpelling (#137, case 3): NetBird builds one upstream
-// URL for "fd00::1" and "[fd00::1]", so two subnet targets on one endpoint
-// with those hosts route alike in either order; another address does not.
+// Test_swapsRouting_hostSpelling (#137, case 3): NetBird strips the brackets
+// of a host and keeps its spelling, so "fd00::1" and "[fd00::1]" route alike
+// in either order, and so do "backend" and "[backend]"; another spelling of
+// one IPv6 address does not, as the proxy sends it as the Host header.
 func Test_swapsRouting_hostSpelling(t *testing.T) {
-	subnet := func(host string) ReverseProxyServiceTargetModel {
-		tgt := spellingTarget(t, true, nil)
-		tgt.TargetType, tgt.Host = types.StringValue("subnet"), types.StringValue(host)
-		return tgt
-	}
-	swap := map[int]int{0: 1, 1: 0}
-	for _, pair := range [][2]string{{"fd00::1", "[fd00::1]"}, {"FD00:0::1", "fd00::1"}, {"10.0.0.5", "[10.0.0.5]"}} {
-		if swapsRouting([]ReverseProxyServiceTargetModel{subnet(pair[0]), subnet(pair[1])}, swap) {
-			t.Errorf("hosts %q and %q count as a change in routing", pair[0], pair[1])
-		}
-	}
-	for _, pair := range [][2]string{{"fd00::1", "fd00::2"}, {"backend.lan", "[backend.lan]"}} {
-		if !swapsRouting([]ReverseProxyServiceTargetModel{subnet(pair[0]), subnet(pair[1])}, swap) {
-			t.Errorf("hosts %q and %q route alike in either order", pair[0], pair[1])
-		}
-	}
-	for host, want := range map[string]string{"[fd00::1]": "fd00::1", "FD00:0::1": "fd00::1", "10.0.0.5": "10.0.0.5", "backend.lan": "backend.lan"} {
+	for host, want := range map[string]string{"[fd00::1]": "fd00::1", "FD00:0::1": "FD00:0::1", "10.0.0.5": "10.0.0.5", "[backend]": "backend", "backend": "backend"} {
 		if got := upstreamHost(host); got != want {
 			t.Errorf("upstreamHost(%q) is %q, expected %q", host, got, want)
+		}
+	}
+}
+
+// Test_swapsRouting_routingCases are the routing cases of the #226 review
+// (two enabled HTTP subnet targets on path /, reversed on the server): a
+// reversal that routes alike keeps the stored order, any other is a change.
+// Test_ReverseProxyService_RoutingOrder runs them against NetBird.
+func Test_swapsRouting_routingCases(t *testing.T) {
+	subnet := func(host string, port int64, protocol string, opts map[string]attr.Value) ReverseProxyServiceTargetModel {
+		tgt := spellingTarget(t, true, nil)
+		tgt.TargetType, tgt.Host, tgt.Port, tgt.Protocol = types.StringValue("subnet"), types.StringValue(host), types.Int64Value(port), types.StringValue(protocol)
+		attrs := tgt.Options.Attributes()
+		for k, v := range opts {
+			attrs[k] = v
+		}
+		tgt.Options = types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs)
+		if opts == nil {
+			tgt.Options = types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes)
+		}
+		return tgt
+	}
+	str, yes := types.StringValue, types.BoolValue(true)
+	direct := map[string]attr.Value{"direct_upstream": yes}
+	headers := func(v string) map[string]attr.Value {
+		return map[string]attr.Value{"custom_headers": types.MapValueMust(types.StringType, map[string]attr.Value{"X-Review": str(v)})}
+	}
+	const mapped, expanded = "::ffff:172.18.0.5", "0000:0000:0000:0000:0000:ffff:ac12:0005"
+	for _, tc := range []struct {
+		name       string
+		first      ReverseProxyServiceTargetModel
+		second     ReverseProxyServiceTargetModel
+		wantChange bool
+	}{
+		{"mappedIPv6", subnet(expanded, 8080, "http", direct), subnet(mapped, 8080, "http", direct), true},
+		{"mappedDefault", subnet(expanded, 80, "http", direct), subnet(mapped, 80, "http", direct), true},
+		{"IPv6", subnet("FD00:0::1", 8080, "http", nil), subnet("fd00::1", 8080, "http", nil), true},
+		{"bracketIPv6", subnet("["+mapped+"]", 8080, "http", direct), subnet(mapped, 8080, "http", direct), false},
+		{"hostname", subnet("[backend]", 8080, "http", direct), subnet("backend", 8080, "http", direct), false},
+		{"hostDefault", subnet("[backend]", 0, "http", direct), subnet("backend", 0, "http", direct), false},
+		{"sessionSetUnset", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", nil), false},
+		{"sessionSetZero", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("0s")}), false},
+		{"sessionBoth", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("1m30s")}), false},
+		{"sessionWithDirect", subnet("backend", 8080, "http", map[string]attr.Value{"direct_upstream": yes, "session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", direct), false},
+		{"requestTimeout", subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("2m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("1m30s")}), true},
+		{"sessionVersusDefault", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s"), "skip_tls_verify": types.BoolValue(false)}), subnet("backend", 8080, "http", nil), false},
+		{"sessionAndTimeout", subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("2m0s"), "session_idle_timeout": str("1m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("2m0s")}), false},
+		{"differentPort", subnet("backend", 8080, "http", nil), subnet("backend", 8081, "http", nil), true},
+		{"direct", subnet("backend", 8080, "http", direct), subnet("backend", 8080, "http", nil), true},
+		{"pathRewrite", subnet("backend", 8080, "http", map[string]attr.Value{"path_rewrite": str("preserve")}), subnet("backend", 8080, "http", nil), true},
+		{"skipTLS", subnet("backend", 8080, "https", map[string]attr.Value{"skip_tls_verify": yes}), subnet("backend", 8080, "https", nil), true},
+		{"headers", subnet("backend", 8080, "http", headers("one")), subnet("backend", 8080, "http", headers("two")), true},
+		{"differentHost", subnet("fd00::1", 8080, "http", nil), subnet("fd00::2", 8080, "http", nil), true},
+	} {
+		if got := swapsRouting([]ReverseProxyServiceTargetModel{tc.first, tc.second}, map[int]int{0: 1, 1: 0}); got != tc.wantChange {
+			t.Errorf("%s: swapsRouting is %t, expected %t", tc.name, got, tc.wantChange)
 		}
 	}
 }

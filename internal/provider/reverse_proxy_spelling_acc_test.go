@@ -9,12 +9,15 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 // Test_ReverseProxyService_SharedEndpointDurationSpelling (#137, case 1): two
 // targets on one peer, port, protocol and path, with durations NetBird answers
 // in Go's spelling ("2m" as "2m0s"). Each keeps its configured spelling, so
-// the plans after apply, refresh and import of the state stay empty.
+// the plans after apply and refresh stay empty. An import has no stored
+// spelling to keep and reads 2m0s and 1m30s; the plans after it:
+// Test_ReverseProxyService_SharedEndpointDurationImport.
 func Test_ReverseProxyService_SharedEndpointDurationSpelling(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	peer := testPeerID(t, "peer1")
@@ -58,6 +61,17 @@ func Test_ReverseProxyService_SharedEndpointDurationSpelling(t *testing.T) {
 				// A refresh reads the server's 2m0s and 1m30s.
 				Config:           config,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+			{
+				// An import keeps no spelling: it reads NetBird's.
+				ResourceName: addr, ImportState: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if len(states) != 1 || states[0].Attributes["targets.0.options.request_timeout"] != "2m0s" ||
+						states[0].Attributes["targets.1.options.request_timeout"] != "1m30s" {
+						return fmt.Errorf("expected the import to read 2m0s and 1m30s, found %v", states)
+					}
+					return nil
+				},
 			},
 		},
 	})

@@ -1380,22 +1380,20 @@ func servedAt(t ReverseProxyServiceTargetModel, pathKey func(types.String) strin
 	if !t.Host.IsNull() && !t.Host.IsUnknown() {
 		t.Host = types.StringValue(upstreamHost(t.Host.ValueString()))
 	}
-	t.Options = withoutUnservedOptions(t.Options)
+	t.Options = servedOptions(t.Options)
 	return t
 }
 
 // upstreamHost is a target's host as the proxy dials it. NetBird v0.85.2
-// strips the brackets of an IP address and puts them back for IPv6 when it
-// builds the upstream URL (Service.buildPathMappings, bracketIPv6Host,
-// management/internals/modules/reverseproxy/service/service.go), so
-// "fd00::1" and "[fd00::1]" are one upstream; an IP address is compared in
-// its canonical form.
+// strips the brackets of a host before it checks the address type, and
+// puts them back only for an IPv6 address when it builds the upstream URL
+// (Service.buildPathMappings, bracketIPv6Host,
+// management/internals/modules/reverseproxy/service/service.go): "fd00::1"
+// and "[fd00::1]" are one upstream, and so are "backend" and "[backend]".
+// The address keeps its spelling, which the proxy sends as the Host header
+// without pass_host_header, so "FD00:0::1" and "fd00::1" differ.
 func upstreamHost(host string) string {
-	bare := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if addr, err := netip.ParseAddr(bare); err == nil {
-		return addr.String()
-	}
-	return host
+	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 }
 
 // unservedOptions are the target options NetBird stores but does not send
@@ -1409,8 +1407,11 @@ func upstreamHost(host string) string {
 // NetBird bump (Test_servedAt_unservedOptions).
 var unservedOptions = []string{"session_idle_timeout"}
 
-// withoutUnservedOptions is options with unservedOptions null.
-func withoutUnservedOptions(options types.Object) types.Object {
+// servedOptions is options as the routing check compares them:
+// unservedOptions null, and null as a whole when nothing but defaults is
+// left, as for a target without options. The read keeps the options as
+// they are.
+func servedOptions(options types.Object) types.Object {
 	if options.IsNull() || options.IsUnknown() {
 		return options
 	}
@@ -1419,6 +1420,13 @@ func withoutUnservedOptions(options types.Object) types.Object {
 		if v, ok := attrs[name]; ok {
 			attrs[name] = nullOf(v)
 		}
+	}
+	defaults := true
+	for name, v := range attrs {
+		defaults = defaults && sameOption(name, v, nullOf(v))
+	}
+	if defaults {
+		return types.ObjectNull(options.AttributeTypes(context.Background()))
 	}
 	out, d := types.ObjectValue(options.AttributeTypes(context.Background()), attrs)
 	if d.HasError() {
