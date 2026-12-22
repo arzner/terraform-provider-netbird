@@ -20,7 +20,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -35,30 +34,16 @@ const luPreamble = `terraform {
 }
 `
 
-// luProviderDir holds the provider built once from this checkout; GOFLAGS
+// luProvider builds the provider from this checkout for one test; GOFLAGS
 // reach the build, so an -overlay applies to it.
-var (
-	luProviderOnce sync.Once
-	luProviderDir  string
-	luProviderErr  error
-)
-
 func luProvider(t *testing.T) string {
 	t.Helper()
-	luProviderOnce.Do(func() {
-		luProviderDir, luProviderErr = os.MkdirTemp("", "netbird-provider-")
-		if luProviderErr != nil {
-			return
-		}
-		out, err := exec.Command("go", "build", "-o", filepath.Join(luProviderDir, "terraform-provider-netbird"), "../..").CombinedOutput()
-		if err != nil {
-			luProviderErr = fmt.Errorf("build provider: %w\n%s", err, out)
-		}
-	})
-	if luProviderErr != nil {
-		t.Fatal(luProviderErr)
+	dir := t.TempDir()
+	out, err := exec.Command("go", "build", "-o", filepath.Join(dir, "terraform-provider-netbird"), "../..").CombinedOutput()
+	if err != nil {
+		t.Fatalf("build provider: %v\n%s", err, out)
 	}
-	return luProviderDir
+	return dir
 }
 
 type luCLI struct {
@@ -68,7 +53,7 @@ type luCLI struct {
 	writes   atomic.Int32
 }
 
-func luNewCLI(t *testing.T, env *e2eStack) *luCLI {
+func luNewCLI(t *testing.T, env *e2eStack, bin string) *luCLI {
 	c := &luCLI{t: t, dir: t.TempDir()}
 	target, err := url.Parse(env.ManagementURL)
 	if err != nil {
@@ -83,7 +68,7 @@ func luNewCLI(t *testing.T, env *e2eStack) *luCLI {
 	}))
 	t.Cleanup(observer.Close)
 	c.endpoint = observer.URL
-	c.write("override.tfrc", fmt.Sprintf("provider_installation {\n dev_overrides {\n  \"arzner/netbird\" = %q\n }\n direct {}\n}\n", luProvider(t)))
+	c.write("override.tfrc", fmt.Sprintf("provider_installation {\n dev_overrides {\n  \"arzner/netbird\" = %q\n }\n direct {}\n}\n", bin))
 	return c
 }
 
@@ -165,13 +150,14 @@ func luConfig(name, groups, lifecycle string) string {
 func Test_Policy_LocalUsersReviewDataOrder(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
+	bin := luProvider(t)
 	src := e2eGroupNotAllID()
 	original := map[string][]string{src: {"root", "\u212Aate"}}
 	p, _ := luPolicy(t, original)
 	for _, tc := range []struct{ ds, ref string }{{"netbird_policy", "data.netbird_policy.source"}, {"netbird_policies", "data.netbird_policies.source.policies[0]"}} {
 		t.Run(tc.ds, func(t *testing.T) {
 			target, _ := luPolicy(t, map[string][]string{src: {"admin"}})
-			c := luNewCLI(t, env)
+			c := luNewCLI(t, env, bin)
 			cfg := luPreamble + fmt.Sprintf(`data %q "source" {
   name = %q
 }
@@ -197,6 +183,7 @@ locals {
 func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
+	bin := luProvider(t)
 	ctx := context.Background()
 	src, dst := e2eGroupNotAllID(), e2eGroupAllID()
 	const k = "\u212Aate"
@@ -253,7 +240,7 @@ func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 		{name: "corrected_concurrently", before: group(k), config: entry(`["Kate"]`), during: group("Kate"), want: group("Kate")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := luNewCLI(t, env)
+			c := luNewCLI(t, env, bin)
 			p, req := luPolicy(t, tc.before)
 			id := *p.Id
 			cfg := luPreamble + tc.extra + luConfig(p.Name, tc.config, tc.lifecycle)
@@ -329,9 +316,10 @@ func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 func Test_Policy_LocalUsersReviewRuleIDs(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
+	bin := luProvider(t)
 	src, dst := e2eGroupNotAllID(), e2eGroupAllID()
 	p, req := luPolicy(t, map[string][]string{src: {"\u212Aate"}})
-	c := luNewCLI(t, env)
+	c := luNewCLI(t, env, bin)
 	r1 := luConfig(p.Name, fmt.Sprintf("authorized_groups = { %q = [\"root\"] }", src), "")
 	r2 := fmt.Sprintf(luRule, "newrule", src, dst, fmt.Sprintf("authorized_groups = { %q = [\"Kate\"] }", src))
 	for _, cfg := range []string{strings.Replace(r1, "  rule {", r2+"  rule {", 1), strings.TrimSuffix(r1, "}\n") + r2 + "}\n"} {
@@ -366,6 +354,7 @@ func Test_Policy_LocalUsersReviewRuleIDs(t *testing.T) {
 func Test_Policy_LocalUsersReviewJSON(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
+	bin := luProvider(t)
 	src, dst := e2eGroupNotAllID(), e2eGroupAllID()
 	for _, tc := range []struct {
 		name  string
@@ -377,7 +366,7 @@ func Test_Policy_LocalUsersReviewJSON(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _ := luPolicy(t, map[string][]string{src: tc.users})
-			c := luNewCLI(t, env)
+			c := luNewCLI(t, env, bin)
 			c.write("main.tf", luPreamble)
 			c.write("policy.tf.json", fmt.Sprintf(`{"resource":{"netbird_policy":{"test":{"name":%[1]q,"enabled":true,"description":"after","rule":[{"name":%[1]q,"enabled":true,"action":"accept","protocol":"netbird-ssh","bidirectional":false,"sources":[%[2]q],"destinations":[%[3]q],"authorized_groups":{%[2]q:"${sensitive([\"Kate\"])}"}}]}}}}`, p.Name, src, dst))
 			imported := c.run(0, "import", "netbird_policy.test", *p.Id)
@@ -408,13 +397,14 @@ func Test_Policy_LocalUsersReviewJSON(t *testing.T) {
 func Test_Policy_LocalUsersReviewUnicodeVersions(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
+	bin := luProvider(t)
 	src := e2eGroupNotAllID()
 	const name = "dev\U000105D2\u0307"
 	client := testClient().Policies
 	ctx := context.Background()
 	for _, create := range []bool{false, true} {
 		t.Run(fmt.Sprintf("create=%v", create), func(t *testing.T) {
-			c := luNewCLI(t, env)
+			c := luNewCLI(t, env, bin)
 			var id, policyName string
 			if create {
 				policyName = "policy" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
