@@ -990,11 +990,16 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			listed = listed || !resolved.isMap
 		}
 	}
+	// An allOf of plain enums alone keeps its parts, for specEnumAllOfUnion.
+	plainParts := !out.enum.set && d.Ref == "" && len(d.AllOf) > 1
+	var parts [][]string
 	for _, part := range d.AllOf {
 		p, err := s.property(part, depth+1)
 		if err != nil {
 			return specProperty{}, err
 		}
+		plainParts = plainParts && p.enum.set && !p.enum.nonString
+		parts = append(parts, p.enum.values)
 		out.readOnly = out.readOnly || p.readOnly
 		out.object = out.object || p.object
 		out.openMap = out.openMap || p.openMap
@@ -1017,6 +1022,9 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		case len(d.AllOf) == 1 && out.inline == nil:
 			out.inline = p.inline
 		}
+	}
+	if plainParts {
+		out.enum.parts = parts
 	}
 	if d.Type == "array" && !listed {
 		// Nothing says what the array holds, so it would pass for one value,

@@ -346,6 +346,35 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_policy`: a `source_resource` or `destination_resource` whose `type` is left null stops
+  the apply before writing such a policy, and the plan may warn about it (#238). The request sent
+  it as `""`, which NetBird stored, so the apply ended with "Provider produced inconsistent
+  result". Like the rules from #218, this checks the plan after `ignore_changes`, also for a type
+  known only at apply: a type `ignore_changes` keeps out of the request, a destroy and an import
+  work as before. The plan never fails on it, so for a `-replace` or `replace_triggered_by` the
+  plan may not warn, and a replacement whose new policy has a null type destroys the current one
+  before the create is refused; set `lifecycle { create_before_destroy = true }` to keep the
+  current one. The plan also warns, without refusing it, about a `destination_resource` whose
+  `type` is not one of `domain`, `host`, `peer` and `subnet`, the types NetBird knows: NetBird
+  stores this type without checking it. A destination with an unknown type can work by network
+  resource ID, but may be ignored, including when another policy selects the same resource. Set
+  the resource's actual type; a future NetBird version may reject an unknown type. It warns as
+  well about a `source_resource` whose `type` is not `peer`: NetBird uses a source resource only
+  as a peer, and for another type looks the source up in the rule's source groups, which such a
+  rule has none of.
+- `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
+  supports, in any case, stops the apply before writing such a nameserver group, instead of
+  NetBird refusing the request, and the plan may warn about it. NetBird reads the type regardless
+  of case and answers `udp`, so `UDP` or `Udp` ended the apply with "Provider produced
+  inconsistent result"; the request now sends `udp`, and the state keeps the configured spelling.
+  Like the rules from #218, this checks the plan after `ignore_changes`: a group whose type
+  `ignore_changes` keeps out of the request, a destroy and an import work as before. The plan
+  never fails on it, so for a `-replace` or `replace_triggered_by` the plan may not warn, and a
+  replacement whose new group has another type destroys the current one before the create is
+  refused, as it did before with NetBird refusing the create; set
+  `lifecycle { create_before_destroy = true }` (with a new `name`, as NetBird refuses two groups
+  with one name) to keep the current one. A new check compares the values of every enum in
+  NetBird's API spec with what the provider accepts, and found this one (#211).
 - `netbird_posture_check`: processes, locations, ranges and CA certificates are read in exactly
   the order NetBird holds them. NetBird stores these lists in the order it was given, but the read
   sorted them whenever they differed from the state, so `ignore_changes` on one element
@@ -364,20 +393,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   a saved plan applies when every index holds the value the plan was made from or the planned
   one, and stops when an index holds neither, as after a reorder or a third value on the
   server (#237).
-
-- `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
-  supports, in any case, stops the apply before anything is written, instead of NetBird refusing
-  the request, and the plan may warn about it. NetBird reads the type regardless of case and
-  answers `udp`, so `UDP` or `Udp` ended the apply with "Provider produced inconsistent result";
-  the request now sends `udp`, and the state keeps the configured spelling. Like the rules from
-  #218, this checks the plan after `ignore_changes`: a group whose type `ignore_changes` keeps out
-  of the request, a destroy and an import work as before. The plan never fails on it, so for a
-  `-replace` or `replace_triggered_by` the plan may not warn, and a replacement whose new group
-  has another type destroys the current one before the create is refused, as it did before with
-  NetBird refusing the create; set `lifecycle { create_before_destroy = true }` (with a new
-  `name`, as NetBird refuses two groups with one name) to keep the current one. A new check
-  compares the values of every enum in NetBird's API spec with what the provider accepts, and
-  found this one (#211).
 
 - `netbird_agent_network_guardrail` and `netbird_reverse_proxy_service`: `model_allowlist.models`
   and the `access_restrictions` lists (`allowed_cidrs`, `blocked_cidrs`, `allowed_countries`,
