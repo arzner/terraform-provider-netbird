@@ -139,14 +139,33 @@ func (r *AgentNetworkGuardrail) Configure(_ context.Context, req resource.Config
 	r.client = client.AgentNetwork
 }
 
+// agentNetworkGuardrailGuardOptions compares the models by index: NetBird
+// keeps their order, and an index names a model (#243).
+var agentNetworkGuardrailGuardOptions = changedAfterPlanOptions{orderedStrings: []string{"model_allowlist.models"}}
+
+// agentNetworkGuardrailAPIToTerraform maps a guardrail as the resource reads
+// it. NetBird stores the models in the order it was given, also a reorder
+// only, and returns them in that order, so they are read in that order
+// exactly (#243): an index names the model NetBird holds there, which
+// ignore_changes on that index keeps, and a reorder on the server is a
+// change.
 func agentNetworkGuardrailAPIToTerraform(ctx context.Context, g *api.AgentNetworkGuardrail, data *AgentNetworkGuardrailModel) diag.Diagnostics {
+	return agentNetworkGuardrailAPIToTerraformOrdered(ctx, g, data, serverOrderList)
+}
+
+// agentNetworkGuardrailAPIToTerraformOrdered is agentNetworkGuardrailAPIToTerraform
+// with the models ordered against their prior value by order: serverOrderList
+// for the resource, sortedList for the data source.
+func agentNetworkGuardrailAPIToTerraformOrdered(ctx context.Context, g *api.AgentNetworkGuardrail, data *AgentNetworkGuardrailModel, order func(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics)) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
 	data.Id = types.StringValue(g.Id)
 	data.Name = types.StringValue(g.Name)
 	data.Description = types.StringValue(g.Description)
 
-	modelsList, d := sortedStringList(ctx, objectListAttr(data.ModelAllowlist, "models"), g.Checks.ModelAllowlist.Models)
+	modelsList, d := types.ListValueFrom(ctx, types.StringType, g.Checks.ModelAllowlist.Models)
+	ret.Append(d...)
+	modelsList, d = order(ctx, objectListAttr(data.ModelAllowlist, "models"), modelsList)
 	ret.Append(d...)
 	data.ModelAllowlist, d = types.ObjectValueFrom(ctx, AgentNetworkModelAllowlistModel{}.TFType().AttrTypes, AgentNetworkModelAllowlistModel{
 		Enabled: types.BoolValue(g.Checks.ModelAllowlist.Enabled),
@@ -240,7 +259,7 @@ func (r *AgentNetworkGuardrail) Update(ctx context.Context, req resource.UpdateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "netbird_agent_network_guardrail", "Agent Network guardrail", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkGuardrailModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_agent_network_guardrail", "Agent Network guardrail", req, &resp.Diagnostics, agentNetworkGuardrailGuardOptions, func(live *AgentNetworkGuardrailModel) (diag.Diagnostics, error) {
 		g, err := r.client.GetGuardrail(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
