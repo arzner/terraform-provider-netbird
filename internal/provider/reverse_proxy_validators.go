@@ -78,10 +78,12 @@ func (maskedPrefix) ValidateString(_ context.Context, req validator.StringReques
 
 // countryCode accepts a country code NetBird takes (normalizeCountryList,
 // v0.85.2 and v0.84.1): 2 bytes, and still 2 bytes once upper-cased.
-// NetBird checks the length, upper-cases the code in place and validates the
-// service again before it stores it (Manager.CreateService), so a code whose
-// upper case has another length, such as "ı" (2 bytes) to "I" (1 byte), is
-// refused only then. Not restricted to ASCII: NetBird does not do that
+// NetBird checks the length, then upper-cases the code in place. It checks the
+// service again before it stores it only when a target blocks or bypasses
+// (validateTargetAccessControl, HasTargetAccessControl). So a code whose upper
+// case has another length, such as "ı" (2 bytes) to "I" (1 byte), is stored
+// as "I" when every target inherits, and refused (HTTP 422) when one blocks.
+// The provider refuses it either way. Not restricted to ASCII: NetBird does not do that
 // either, and a stricter check would refuse what it stores. A code not in
 // upper case is refused too: NetBird stores and answers with its upper case,
 // so the state would not hold what the configuration says (#222).
