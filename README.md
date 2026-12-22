@@ -247,7 +247,8 @@ One exception: the ID lists NetBird keeps in the order it was given
 compared with NetBird's order as the refresh before the plan read it,
 position by position, since the state keeps its own order of the same
 elements. A plan from A to B stops there also when the server already
-holds B, writing nothing; the next plan shows no change.
+holds B, writing nothing. The next plan shows no change, or, when the state
+holds the same IDs in another order than NetBird, one update of the order.
 
 `netbird_reverse_proxy_service` is checked as a whole and more strictly. The
 provider records the service as NetBird last returned it, on every refresh

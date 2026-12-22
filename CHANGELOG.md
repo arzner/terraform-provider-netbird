@@ -667,7 +667,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   which the state cannot show, stops the update ("... changed after the plan") instead of being
   overwritten, as with `ignore_changes` on one index of the list. Unlike other values, such a
   list stops the update also when NetBird already holds the planned list by then (a plan from A
-  to B with B on the server), writing nothing; the next plan shows no change. A key created with
+  to B with B on the server), writing nothing. The next plan shows no change, or, when the state holds the
+  same IDs in another order than NetBird, one update of the order. A key created with
   `revoked = true` records the order the revoking update answered, or the read back when its
   answer is lost, so a later update without a refresh is not refused. A state written by an older
   version has no record; with `-refresh=false` the update compares NetBird's order with the state
