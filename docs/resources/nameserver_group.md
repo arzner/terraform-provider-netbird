@@ -62,7 +62,7 @@ Required:
 
 Optional:
 
-- `ns_type` (String) Nameserver Type. Left out of the configuration, it is `udp`, also on an update.
+- `ns_type` (String) Nameserver Type: `udp`, the only type NetBird supports. Left out of the configuration, it is `udp`, also on an update.
 - `port` (Number) Nameserver Port. Left out of the configuration, it is `53`, also on an update.
 
 ## Import

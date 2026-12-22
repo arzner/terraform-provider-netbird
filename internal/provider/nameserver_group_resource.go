@@ -101,10 +101,14 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 							Required:            true,
 						},
 						"ns_type": schema.StringAttribute{
-							MarkdownDescription: "Nameserver Type. Left out of the configuration, it is `udp`, also on an update.",
+							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports. Left out of the configuration, it is `udp`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("udp"),
+							// NetBird refuses any other type, and stores "UDP" as
+							// "udp" (ParseNameServerURL), which ended the apply
+							// with an inconsistent result.
+							Validators: []validator.String{stringvalidator.OneOf("udp")},
 						},
 						"port": schema.Int32Attribute{
 							MarkdownDescription: "Nameserver Port. Left out of the configuration, it is `53`, also on an update.",

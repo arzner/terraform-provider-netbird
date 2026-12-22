@@ -43,7 +43,7 @@ func Test_SpecConformance(t *testing.T) {
 	seenAllowlist := map[string]bool{}
 	checked := map[string]bool{}
 	specRenamedApplied = map[string]bool{}
-	walk := &specWalk{t: t, spec: spec, seen: seenAllowlist, checked: checked, expanded: map[string]bool{}, projected: map[string]bool{}}
+	walk := &specWalk{t: t, spec: spec, seen: seenAllowlist, checked: checked, expanded: map[string]bool{}, projected: map[string]bool{}, enums: map[string]bool{}}
 	// A flattened child schema of a read-only parent is read-only throughout;
 	// the child is checked as its own entry, so the flag is carried over.
 	readOnlyChild := map[string]bool{} // resource type + "/" + child schema
@@ -113,6 +113,7 @@ func Test_SpecConformance(t *testing.T) {
 			t.Errorf("specProjected lists %s, which no check applied; remove it or fix it", key)
 		}
 	}
+	walk.staleEnumEntries()
 }
 
 // checkRequest compares one request schema of a resource with the resource's
@@ -255,6 +256,9 @@ type attrInfo struct {
 	// children are the attributes and blocks of a nested attribute or block;
 	// nil for a plain attribute.
 	children map[string]attrInfo
+	// accepted is what the attribute's value validators accept, or for a
+	// list or set what its element validators accept (attributeAccepts).
+	accepted acceptedValues
 }
 
 // shapeKind is the structure of a value, in the spec or in Terraform.
@@ -370,7 +374,7 @@ func objectElem(typ attr.Type) (attr.TypeWithAttributeTypes, bool) {
 func schemaMembers(attributes map[string]rschema.Attribute, blocks map[string]rschema.Block) map[string]attrInfo {
 	out := map[string]attrInfo{}
 	for name, a := range attributes {
-		info := attrInfo{name: name, configurable: a.IsRequired() || a.IsOptional(), shape: typeShape(a.GetType())}
+		info := attrInfo{name: name, configurable: a.IsRequired() || a.IsOptional(), shape: typeShape(a.GetType()), accepted: attributeAccepts(a)}
 		if n, ok := a.(rschema.NestedAttribute); ok {
 			info.children = schemaMembers(nestedAttributes(n.GetNestedObject().GetAttributes()), nil)
 		} else if o, ok := objectElem(a.GetType()); ok {
@@ -472,6 +476,9 @@ type specProperty struct {
 	// openMap is set when the property is an object whose members are not
 	// named (additionalProperties: true), here or in a part or reference.
 	openMap bool
+	// enum is what the spec's enum keywords allow for the value, and
+	// itemEnum for an array's items or a map's values.
+	enum, itemEnum specEnum
 	// owner is the outermost component the property was found in when a
 	// schema without a name of its own was resolved, so nested keys and
 	// renames follow the component; empty for members defined inline.
@@ -892,6 +899,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		return specProperty{}, err
 	}
 	out := specProperty{readOnly: d.ReadOnly, object: d.Type == "object" || d.OpenMap || len(d.Properties) > 0, openMap: d.OpenMap, shaped: shaped}
+	out.enum = ownEnum(d)
 	if d.AdditionalProperties != nil || d.OpenMap {
 		if len(d.Properties) > 0 || d.Items != nil {
 			// Named members or items beside the map's values: one Terraform
@@ -925,6 +933,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			}
 		}
 		out.inline, out.array = item.inline, true
+		out.itemEnum = item.enum
 		if !item.array {
 			// Items that are collections have no members of their own.
 			out.items = item.ref
@@ -959,6 +968,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		out.readOnly = out.readOnly || resolved.readOnly
 		out.object = out.object || resolved.object
 		out.openMap = out.openMap || resolved.openMap
+		out.enum = out.enum.and(resolved.enum)
 		switch {
 		case resolved.array && out.array:
 			// Items beside a named collection: two item schemas.
@@ -968,6 +978,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			out.items, out.inline, out.array = resolved.items, resolved.inline, true
 			out.itemReadOnly, out.isMap = resolved.itemReadOnly, resolved.isMap
 			out.itemSchema = resolved.itemSchema
+			out.itemEnum = resolved.itemEnum
 			listed = listed || !resolved.isMap
 		}
 	}
@@ -979,6 +990,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		out.readOnly = out.readOnly || p.readOnly
 		out.object = out.object || p.object
 		out.openMap = out.openMap || p.openMap
+		out.enum = out.enum.and(p.enum)
 		if len(d.AllOf) == 1 && out.ref == "" {
 			out.ref = p.ref
 		}
@@ -992,6 +1004,7 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 			out.items, out.inline, out.array = p.items, p.inline, true
 			out.itemReadOnly, out.isMap = p.itemReadOnly, p.isMap
 			out.itemSchema = p.itemSchema
+			out.itemEnum = p.itemEnum
 			listed = listed || !p.isMap
 		case len(d.AllOf) == 1 && out.inline == nil:
 			out.inline = p.inline
@@ -1653,7 +1666,8 @@ schemas:
 	for name, w := range want {
 		got := props[name]
 		got.owner, got.object, got.itemSchema, got.shaped, got.openMap = "", false, nil, false, false
-		if got != w {
+		got.enum, got.itemEnum = specEnum{}, specEnum{}
+		if !reflect.DeepEqual(got, w) {
 			t.Errorf("%s: expected %+v, found %+v", name, w, got)
 		}
 	}
@@ -1698,6 +1712,7 @@ type specWalk struct {
 	checked   map[string]bool // every property key compared
 	expanded  map[string]bool // specNestedFlattened entries that were applied
 	projected map[string]bool // specProjected entries that were applied
+	enums     map[string]bool // specEnum* entries that were applied
 }
 
 // checkScalar checks a single-value attribute against its spec property. An
@@ -1706,6 +1721,7 @@ type specWalk struct {
 // listed in specUnmodelled.
 func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrInfo) {
 	w.t.Helper()
+	w.checkEnum(typeName, key, prop, a)
 	leaf, projected := specProjected[key]
 	members := prop.members()
 	if members != nil && w.spec.openOnly(prop) {
