@@ -36,19 +36,36 @@ func r6NeedsDRefused(t *testing.T) {
 	}
 }
 
-// r6Find is the ID of the policy named name, or "".
-func r6Find(t *testing.T, name string) string {
-	t.Helper()
-	policies, err := testClient().Policies.List(context.Background())
+// r6StateID is the ID of the policy in the state, or "".
+func r6StateID(c *luCLI) string {
+	c.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(c.dir, "terraform.tfstate"))
 	if err != nil {
-		t.Fatal(err)
+		c.t.Fatal(err)
 	}
-	for _, p := range policies {
-		if p.Name == name {
-			return *p.Id
+	var state struct {
+		Resources []struct {
+			Type, Mode string
+			Instances  []struct {
+				Attributes struct{ ID string }
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		c.t.Fatal(err)
+	}
+	for _, r := range state.Resources {
+		if r.Type == "netbird_policy" && r.Mode == "managed" && len(r.Instances) > 0 {
+			return r.Instances[0].Attributes.ID
 		}
 	}
 	return ""
+}
+
+// r6Exists reports whether NetBird holds the policy with ID id.
+func r6Exists(t *testing.T, id string) bool {
+	t.Helper()
+	return testCheckGone(testClient().Policies.Get, &id)(nil) != nil
 }
 
 // Test_Policy_LocalUsersKeyReplace: a planned key D the provider refuses
@@ -65,13 +82,6 @@ func Test_Policy_LocalUsersKeyReplace(t *testing.T) {
 	for _, tc := range []string{"update", "forced", "trigger", "trigger_ignored", "create_first"} {
 		t.Run(tc, func(t *testing.T) {
 			name := "policy" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
-			t.Cleanup(func() {
-				for id := r6Find(t, name); id != ""; id = r6Find(t, name) {
-					if err := testClient().Policies.Delete(context.Background(), id); err != nil {
-						t.Fatal(err)
-					}
-				}
-			})
 			c := luNewCLI(t, env, luProvider(t))
 			entry := fmt.Sprintf("authorized_groups = { %q = [\"initial\"] }", src)
 			extra, lc := "", ""
@@ -88,10 +98,17 @@ func Test_Policy_LocalUsersKeyReplace(t *testing.T) {
 			}
 			c.write("main.tf", luPreamble+extra+luConfig(name, entry, lc))
 			c.run(0, "apply", "-auto-approve")
-			old := r6Find(t, name)
+			old := r6StateID(c)
 			if old == "" {
 				t.Fatal("no policy created")
 			}
+			t.Cleanup(func() {
+				if r6Exists(t, old) {
+					if err := testClient().Policies.Delete(context.Background(), old); err != nil {
+						t.Error(err)
+					}
+				}
+			})
 			c.writes.Store(0)
 			bad := fmt.Sprintf("authorized_groups = { %q = [\"initial\"], %+q = [\"ops\"] }", src, r3D)
 			c.write("main.tf", luPreamble+strings.Replace(extra, "v1", "v2", 1)+luConfig(name, bad, lc))
@@ -102,27 +119,28 @@ func Test_Policy_LocalUsersKeyReplace(t *testing.T) {
 			plan := c.run(0, "plan", args...)
 			warned := strings.Contains(plan, "ID not in Unicode normal form C")
 			code, out := r3Cmd(c, "apply", "saved")
-			now := r6Find(t, name)
-			t.Logf("warned=%t exit=%d writes=%d kept=%t exists=%t %s", warned, code, c.writes.Load(), now == old, now != "", r4Reason(out))
+			kept := r6Exists(t, old)
+			t.Logf("warned=%t exit=%d writes=%d kept=%t %s", warned, code, c.writes.Load(), kept, r4Reason(out))
 			// With ignore_changes on the map, Terraform plans the
 			// replacement from the stored map and shows no warning.
 			if warned != (tc != "trigger_ignored") || strings.Contains(plan, "Error:") {
 				t.Errorf("expected a warning at plan time unless the map is ignored, and no error\n%s", plan)
 			}
+			// No POST or PUT: the new policy was never created.
 			if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") {
 				t.Errorf("expected the apply to stop before writing\n%s", out)
 			}
 			switch tc {
 			case "update", "create_first":
-				if now != old {
+				if !kept {
 					t.Error("expected the current policy kept")
 				}
 				if err := testPolicyServerHas(&old, name, map[string][]string{src: {"initial"}})(nil); err != nil {
 					t.Error(err)
 				}
 			default:
-				if now != "" {
-					t.Error("expected no policy: the current one deleted, the new one refused")
+				if kept {
+					t.Error("expected the current policy deleted before the create was refused")
 				}
 			}
 		})

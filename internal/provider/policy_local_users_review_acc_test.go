@@ -408,22 +408,17 @@ func Test_Policy_LocalUsersReviewUnicodeVersions(t *testing.T) {
 			var id, policyName string
 			if create {
 				policyName = "policy" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+				// The policy created is found by the ID in the state, not by
+				// listing every policy, which other tests change meanwhile.
 				t.Cleanup(func() {
-					policies, err := client.List(ctx)
-					if err != nil {
-						t.Error(err)
+					if id == "" || !r6Exists(t, id) {
 						return
 					}
-					for _, p := range policies {
-						if p.Name != policyName {
-							continue
-						}
-						if err := client.Delete(ctx, *p.Id); err != nil {
-							t.Error(err)
-						}
-						if err := testCheckGone(client.Get, p.Id)(nil); err != nil {
-							t.Error(err)
-						}
+					if err := client.Delete(ctx, id); err != nil {
+						t.Error(err)
+					}
+					if err := testCheckGone(client.Get, &id)(nil); err != nil {
+						t.Error(err)
 					}
 				})
 			} else {
@@ -440,16 +435,7 @@ func Test_Policy_LocalUsersReviewUnicodeVersions(t *testing.T) {
 				t.Errorf("expected one write, found %d", c.writes.Load())
 			}
 			if create {
-				policies, err := client.List(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, p := range policies {
-					if p.Name == policyName {
-						id = *p.Id
-					}
-				}
-				if id == "" {
+				if id = r6StateID(c); id == "" {
 					t.Fatal("missing policy after create")
 				}
 			}

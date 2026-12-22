@@ -238,7 +238,8 @@ func Test_Policy_LocalUsersKeysAtWrite(t *testing.T) {
 
 // Test_Policy_LocalUsersKeysAtCreate: a new policy with a planned group key
 // not in NFC by the provider's tables is refused before it is created, so
-// NetBird holds no policy the provider could not read back.
+// NetBird holds no policy the provider could not read back: the apply makes
+// no POST (listing the policies would see other tests' too).
 func Test_Policy_LocalUsersKeysAtCreate(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
@@ -252,14 +253,5 @@ func Test_Policy_LocalUsersKeysAtCreate(t *testing.T) {
 	code, out := r3Cmd(c, "apply", "-auto-approve")
 	if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") {
 		t.Errorf("expected a refusal before the policy is created\n%s", out)
-	}
-	policies, err := testClient().Policies.List(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range policies {
-		if p.Name == name {
-			t.Error("the policy was created")
-		}
 	}
 }
