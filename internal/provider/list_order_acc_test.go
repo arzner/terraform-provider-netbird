@@ -379,6 +379,11 @@ data "netbird_group" "%[1]s" {
 }
 
 // Test_ListOrder_GuardrailModels covers a list nested in an object attribute.
+// Unlike the lists above, NetBird stores the models in the order it was
+// given, and the resource reads them in exactly that order (#243): a reorder
+// behind Terraform's back is a change, which the next apply puts back, and an
+// import reads the server's order. The data source has no configuration and
+// sorts.
 func Test_ListOrder_GuardrailModels(t *testing.T) {
 	testE2E(t)
 	rName := "lo" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -405,30 +410,51 @@ data "netbird_agent_network_guardrail" "%[1]s" {
 }
 `, rName)
 
-	listOrderCase(t, address, cfg, ds,
-		func(id *string) func(*terraform.State) error {
-			return testCheckGone(testAgentNetworkClient().GetGuardrail, id)
+	var id string
+	reorder := func() {
+		g, err := testAgentNetworkClient().GetGuardrail(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checks := g.Checks
+		checks.ModelAllowlist.Models = asc
+		if _, err := testAgentNetworkClient().UpdateGuardrail(context.Background(), id, api.AgentNetworkGuardrailRequest{
+			Name: g.Name, Description: &g.Description, Checks: checks,
+		}); err != nil {
+			t.Fatalf("could not reorder %s behind Terraform's back: %v", address, err)
+		}
+	}
+	inOrder := resource.TestCheckResourceAttr(address, "model_allowlist.models.0", desc[0])
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testAgentNetworkClient().GetGuardrail, &id),
+		Steps: []resource.TestStep{
+			{Config: cfg, Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), inOrder)},
+			{
+				PreConfig: reorder,
+				Config:    cfg,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)},
+				},
+				Check: inOrder,
+			},
+			{
+				Config: cfg + ds,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					inOrder,
+					resource.TestCheckResourceAttr("data.netbird_agent_network_guardrail."+rName, "model_allowlist.models.0", asc[0]),
+				),
+			},
+			{
+				PreConfig:        reorder,
+				Config:           cfg + ds,
+				ResourceName:     address,
+				ImportState:      true,
+				ImportStateCheck: testImportedAttrs(&id, map[string]string{"model_allowlist.models.0": asc[0]}),
+			},
 		},
-		func(id string) error {
-			g, err := testAgentNetworkClient().GetGuardrail(context.Background(), id)
-			if err != nil {
-				return err
-			}
-			checks := g.Checks
-			checks.ModelAllowlist.Models = asc
-			_, err = testAgentNetworkClient().UpdateGuardrail(context.Background(), id, api.AgentNetworkGuardrailRequest{
-				Name: g.Name, Description: &g.Description, Checks: checks,
-			})
-			return err
-		},
-		[]resource.TestCheckFunc{
-			resource.TestCheckResourceAttr(address, "model_allowlist.models.0", desc[0]),
-		},
-		[]resource.TestCheckFunc{
-			resource.TestCheckResourceAttr("data.netbird_agent_network_guardrail."+rName, "model_allowlist.models.0", asc[0]),
-		},
-		map[string]string{"model_allowlist.models.0": asc[0]},
-	)
+	})
 }
 
 // Test_ListOrder_PostureCheck covers lists of objects: geo locations nested in a block,

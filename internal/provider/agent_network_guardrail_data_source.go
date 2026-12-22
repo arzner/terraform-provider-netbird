@@ -112,7 +112,9 @@ func (d *AgentNetworkGuardrailDataSource) Read(ctx context.Context, req datasour
 			resp.Diagnostics.AddError("No Match", "No Agent Network Guardrail matched the given filters")
 			return
 		}
-		resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraform(ctx, found, &data)...)
+		// The models sorted: a data source has no prior order to keep, and
+		// an index keeps its meaning sorted.
+		resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraformOrdered(ctx, found, &data, sortedList)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -148,7 +150,7 @@ func (d *AgentNetworkGuardrailDataSource) Read(ctx context.Context, req datasour
 		return
 	}
 
-	resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraform(ctx, found, &data)...)
+	resp.Diagnostics.Append(agentNetworkGuardrailAPIToTerraformOrdered(ctx, found, &data, sortedList)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
