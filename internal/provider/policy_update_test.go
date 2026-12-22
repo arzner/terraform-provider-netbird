@@ -338,7 +338,15 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"kept, two keys the CLI merged": {stored: map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}},
 			read: &map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}, "dev\u0379": {"other"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}}),
 			live: map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}, "dev\u0379": {"other"}}, wantGets: 1,
-			wantSent: map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}, "dev\u0379": {"other"}}},
+			wantError: "Ambiguous authorized_groups keys in NetBird"},
+		"configured, new key not in NFC": {stored: map[string][]string{"g1": {"root"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}),
+			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "\u212A": {"ops"}})),
+			live:    map[string][]string{"g1": {"root"}}, wantGets: 1, wantError: "ID not in Unicode normal form C"},
+		"configured, two new keys one in NFC": {stored: map[string][]string{"g1": {"root"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "\u00C5": {"ops"}, "A\u030A": {"dev"}}),
+			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "\u00C5": {"ops"}, "A\u030A": {"dev"}})),
+			live:    map[string][]string{"g1": {"root"}}, wantGets: 1, wantError: "ID not in Unicode normal form C"},
 		"configured, key the CLI composed, name changed": {stored: map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}},
 			read: &map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "dev\u0379": {"ops"}}),
 			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "dev\u0379": {"ops"}})),
@@ -690,6 +698,7 @@ func Test_localUsersNotVouched(t *testing.T) {
 		stored  map[string][]string
 		planned *types.Map // nil: the stored map
 		refused bool
+		summary string // of the refusal; "Local user name not representable" if empty
 	}{
 		"vouched, changed":                {live: root, stored: root, planned: ptr(testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}))},
 		"kelvin, kept":                    {live: map[string][]string{"g1": {kelvin}}, stored: map[string][]string{"g1": {"Kate"}}},
@@ -705,6 +714,16 @@ func Test_localUsersNotVouched(t *testing.T) {
 		"Unicode 16 composition, changed": {live: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, stored: map[string][]string{"g1": {"dev\U000105C9"}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
 		"long run, changed":               {live: map[string][]string{"g1": {longRunRaw}}, stored: map[string][]string{"g1": {longRunOlder}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
 		"long run, kept":                  {live: map[string][]string{"g1": {longRunRaw}}, stored: map[string][]string{"g1": {longRunOlder}}},
+		// The CLI took two of NetBird's keys for one: the state cannot stand
+		// for the map NetBird keeps.
+		"two keys merged, kept": {live: map[string][]string{"g1": {"root"}, "dev\U000105D2\u0307": {"ops"}, "dev\U000105C9": {"dev"}},
+			stored: map[string][]string{"g1": {"root"}, "dev\U000105C9": {"ops"}}, refused: true, summary: "Ambiguous authorized_groups keys in NetBird"},
+		"names per key differ, kept": {live: map[string][]string{"g1": {"root"}, "g2": {"ops", "dev"}},
+			stored: map[string][]string{"g1": {"root"}, "g2": {"ops"}}, refused: true, summary: "Ambiguous authorized_groups keys in NetBird"},
+		"same shape, kept": {live: map[string][]string{"g1": {"root"}, "g2": {"ops", "dev"}},
+			stored: map[string][]string{"g1": {"root"}, "g2": {"ops", "dev"}}},
+		"two keys merged, unknown": {live: map[string][]string{"g1": {"root"}, "dev\U000105D2\u0307": {"ops"}, "dev\U000105C9": {"dev"}},
+			stored: map[string][]string{"g1": {"root"}, "dev\U000105C9": {"ops"}}, planned: &unknown},
 	} {
 		t.Run(name, func(t *testing.T) {
 			liveID := tc.liveID
@@ -724,7 +743,12 @@ func Test_localUsersNotVouched(t *testing.T) {
 				t.Fatalf("expected a refusal %v, found %v", tc.refused, d)
 			}
 			for _, e := range d {
-				if e.Summary() != "Local user name not representable" || !strings.Contains(e.Detail(), "rule[0].authorized_groups") || !strings.Contains(e.Detail(), "authorized_groups = {}") {
+				if tc.summary != "" {
+					if e.Summary() != tc.summary || !strings.Contains(e.Detail(), "rule[0].authorized_groups") || !strings.Contains(e.Detail(), "Nothing was changed") {
+						t.Errorf("unexpected diagnostic %v", e)
+					}
+				} else if e.Summary() != "Local user name not representable" || !strings.Contains(e.Detail(), "rule[0].authorized_groups") ||
+					!strings.Contains(e.Detail(), "authorized_groups = {}") || !strings.Contains(e.Detail(), "enabled = false") {
 					t.Errorf("unexpected diagnostic %v", e)
 				}
 				if _, ok := e.(diag.DiagnosticWithPath); ok {
@@ -979,6 +1003,13 @@ func Test_localUsersInPriorOrder(t *testing.T) {
 		{nil, []string{"root", "\u212Aate", "admin"}, []string{"admin", "root", "\u212Aate"}},
 		{[]string{"root"}, []string{"admin", "root"}, []string{"admin", "root"}},
 		{[]string{"root"}, []string{}, []string{}},
+		{[]string{"\u212Aate", "Kate"}, []string{"Kate", "\u212Aate"}, []string{"\u212Aate", "Kate"}},
+		// Names one in the provider's NFC but not in the CLI's: the order
+		// does not follow NetBird's, which may change between reads.
+		{[]string{"Kate", "zed"}, []string{"zed", "\u212Aate"}, []string{"zed", "\u212Aate"}},
+		{[]string{"Kate", "zed"}, []string{"\u212Aate", "zed"}, []string{"zed", "\u212Aate"}},
+		{[]string{"zed", "Kate", "Kate"}, []string{"\u212Aate", "Kate", "zed"}, []string{"Kate", "zed", "\u212Aate"}},
+		{[]string{"zed", "Kate", "Kate"}, []string{"zed", "Kate", "\u212Aate"}, []string{"Kate", "zed", "\u212Aate"}},
 	} {
 		if got := localUsersInPriorOrder(tc.prior, tc.live); !slices.Equal(got, tc.want) {
 			t.Errorf("localUsersInPriorOrder(%+q, %+q) = %+q, expected %+q", tc.prior, tc.live, got, tc.want)
@@ -1019,6 +1050,37 @@ func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 			record, _ := localUsersReadOf(ctx, private)
 			if tc.wantRecord != (record != nil) || tc.wantRecord && record["r1"] != localUsersDigest(written.Rules[0].AuthorizedGroups) {
 				t.Errorf("expected a record %v, found %v", tc.wantRecord, record)
+			}
+		})
+	}
+}
+
+// Test_plannedKeyProblems (#234): before a write, a planned authorized_groups
+// key not in NFC by the provider's tables is refused, also one of two keys
+// that are one string in NFC; a map sent as NetBird holds it is not checked.
+// The diagnostic names the rule and shows no key.
+func Test_plannedKeyProblems(t *testing.T) {
+	for name, tc := range map[string]struct {
+		groups  *map[string][]string
+		kept    bool
+		refused bool
+	}{
+		"in NFC":            {groups: &map[string][]string{"g1": {"root"}, "\u00C5": {"ops"}}},
+		"no map":            {},
+		"not in NFC":        {groups: &map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}, refused: true},
+		"two keys, one NFC": {groups: &map[string][]string{"\u00C5": {"root"}, "A\u030A": {"ops"}}, refused: true},
+		"not in NFC, kept":  {groups: &map[string][]string{"\u212A": {"ops"}}, kept: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rules := []api.PolicyRuleUpdate{{Name: "ok"}, {Name: "r", AuthorizedGroups: tc.groups}}
+			d := plannedKeyProblems(rules, func(i int) bool { return i == 1 && tc.kept })
+			if d.HasError() != tc.refused {
+				t.Fatalf("expected a refusal %v, found %v", tc.refused, d)
+			}
+			for _, e := range d {
+				if !strings.Contains(e.Detail(), "rule[1].authorized_groups") || strings.ContainsAny(e.Detail(), "\u212A\u030A\u00C5") {
+					t.Errorf("unexpected diagnostic %v", e)
+				}
 			}
 		})
 	}

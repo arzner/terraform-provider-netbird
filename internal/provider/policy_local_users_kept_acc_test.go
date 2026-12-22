@@ -134,6 +134,17 @@ func Test_Policy_LocalUsersKeptKeys(t *testing.T) {
 					next, _ = r3Cmd(c, "plan", "-detailed-exitcode")
 				}
 				t.Logf("record=%t state keys=%d exit=%d writes=%d next=%d %s", record, len(state), code, c.writes.Load(), next, r4Reason(out))
+				if len(state) < len(g) {
+					// The CLI took two keys for one: the state cannot stand
+					// for the map NetBird keeps (#234 round 5).
+					if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "Ambiguous authorized_groups keys in NetBird") {
+						t.Errorf("expected a refusal before any write\n%s", out)
+					}
+					if err := testPolicyServerHas(p.Id, p.Name, g)(nil); err != nil {
+						t.Error(err)
+					}
+					return
+				}
 				if code != 0 || c.writes.Load() != 1 || next != 0 {
 					t.Errorf("expected the description written and an empty plan\n%s", out)
 				}
@@ -183,10 +194,12 @@ func Test_Policy_LocalUsersKeptLongRun(t *testing.T) {
 				plan := c.run(0, "plan", "-out=saved")
 				warning := strings.Contains(imported+plan, "Local user name not in Unicode normal form C")
 				if tc == "remove_then_set" {
-					c.write("main.tf", luPreamble+luConfig(p.Name, "authorized_groups = {}", ""))
+					// The rule is disabled while it has no map, which would
+					// let every user log in as any local user.
+					c.write("main.tf", luPreamble+strings.Replace(luConfig(p.Name, "authorized_groups = {}", ""), "    enabled = true", "    enabled = false", 1))
 					c.run(0, "apply", "-auto-approve")
-					if len(r4Live(t, p)) != 0 {
-						t.Fatal("expected the map removed")
+					if now, err := testClient().Policies.Get(context.Background(), *p.Id); err != nil || len(r4Live(t, p)) != 0 || now.Rules[0].Enabled {
+						t.Fatal("expected the map removed and the rule disabled")
 					}
 					c.write("main.tf", luPreamble+luConfig(p.Name, entry, ""))
 					c.run(0, "plan", "-out=saved")
@@ -207,7 +220,8 @@ func Test_Policy_LocalUsersKeptLongRun(t *testing.T) {
 						t.Error("expected a refusal before any write")
 					}
 				case "remove_then_set":
-					if code != 0 || c.writes.Load() != 2 || next != 0 || !slices.Equal(live[src], []string{"root"}) {
+					now, err := testClient().Policies.Get(context.Background(), *p.Id)
+					if err != nil || code != 0 || c.writes.Load() != 2 || next != 0 || !slices.Equal(live[src], []string{"root"}) || !now.Rules[0].Enabled {
 						t.Error("removing the map, then setting a new one, should work")
 					}
 				default:

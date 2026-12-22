@@ -65,26 +65,88 @@ func localUserNameWarnings(policy *api.Policy) diag.Diagnostics {
 // state may show it with other bytes, and the planned map, which holds it as
 // the state shows it, would rewrite it. A plan that removes the whole map
 // sends no name and is not refused. A rule whose map the plan keeps is sent
-// as NetBird holds it (sendLiveAuthorizedGroups), and one the plan leaves
-// unknown is the server's (keepLiveAuthorizedGroups).
+// as NetBird holds it (sendLiveAuthorizedGroups), unless the state holds
+// fewer keys, or other numbers of names per key, than NetBird: the CLI has
+// merged keys its Unicode tables take for one, so the state could not hold
+// what NetBird keeps, and the result of the write would take one of them at
+// random. One the plan leaves unknown is the server's
+// (keepLiveAuthorizedGroups).
 func localUsersNotVouched(prior, planned PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i := range planned.Rules.Elements() {
 		plannedGroups, _ := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
-		if plannedGroups.IsUnknown() || len(plannedGroups.Elements()) == 0 || authorizedGroupsKept(prior, planned, i) {
+		if plannedGroups.IsUnknown() {
 			continue
 		}
 		liveRule := liveRuleByID(live, objectStringAttr(listElementObject(prior.Rules, i), "id"))
-		if liveRule == nil || vouchedAuthorizedGroups(liveRule.AuthorizedGroups) {
+		if authorizedGroupsKept(prior, planned, i) {
+			if liveRule != nil && !sameShape(plannedGroups, liveRule.AuthorizedGroups) {
+				diags.AddError("Ambiguous authorized_groups keys in NetBird",
+					fmt.Sprintf("NetBird holds group keys in rule[%d].authorized_groups that Terraform, by its own Unicode "+
+						"tables, takes for one key, so the state holds fewer of them than NetBird and cannot stand for the map "+
+						"NetBird keeps. Nothing was changed. Rename or remove one of these keys in NetBird, then run plan "+
+						"again.", i))
+			}
+			continue
+		}
+		if len(plannedGroups.Elements()) == 0 || liveRule == nil || vouchedAuthorizedGroups(liveRule.AuthorizedGroups) {
 			continue
 		}
 		diags.AddError("Local user name not representable",
 			fmt.Sprintf("NetBird holds a group key or a local user name in rule[%d].authorized_groups in another Unicode form "+
 				"than NFC (normal form C), or one whose normal form depends on the Unicode version. Terraform keeps every "+
 				"string in NFC by its own Unicode tables, so the state may show it with other bytes, and the planned map "+
-				"would write those. Nothing was changed. Correct the spelling in NetBird and run plan again, or set "+
-				"authorized_groups = {} on the rule in one apply, which removes the whole map, and set the new map in the "+
-				"next.", i))
+				"would write those. Nothing was changed. Correct the spelling in NetBird, then run plan again. "+
+				"authorized_groups = {} removes the whole map, but an enabled rule without a map lets every active NetBird "+
+				"user log in as any local user. To set a new map that way, disable the rule (enabled = false) in the same "+
+				"apply that sets {}, and enable it again in the apply that sets the new map.", i))
+	}
+	return diags
+}
+
+// sameShape reports whether planned, a map the plan keeps as the state holds
+// it, has as many keys as live, NetBird's, and the same numbers of names per
+// key: the CLI's normal form can merge two keys, never split one.
+func sameShape(planned types.Map, live *map[string][]string) bool {
+	var counts, liveCounts []int
+	for _, v := range planned.Elements() {
+		l, ok := v.(types.List)
+		if !ok || l.IsUnknown() {
+			return true // not known, nothing to compare
+		}
+		counts = append(counts, len(l.Elements()))
+	}
+	if live != nil {
+		for _, users := range *live {
+			liveCounts = append(liveCounts, len(users))
+		}
+	}
+	slices.Sort(counts)
+	slices.Sort(liveCounts)
+	return slices.Equal(counts, liveCounts)
+}
+
+// plannedKeyProblems refuses, before a write, a planned authorized_groups
+// key of a rule the request sends from the plan (not one whose map the
+// update sends as NetBird holds it, kept) that is not in NFC by the
+// provider's tables. NetBird would store it, and the check of the result
+// (nfc_ids.go), as every refresh after it, would then fail. Two keys that
+// are one string in NFC are refused with it: only one of them can be in NFC.
+func plannedKeyProblems(rules []api.PolicyRuleUpdate, kept func(i int) bool) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for i, r := range rules {
+		if r.AuthorizedGroups == nil || kept(i) {
+			continue
+		}
+		for k := range *r.AuthorizedGroups {
+			if !norm.NFC.IsNormalString(k) {
+				diags.AddError("ID not in Unicode normal form C",
+					fmt.Sprintf("A planned key of rule[%d].authorized_groups is a group ID that is not in Unicode normal form C "+
+						"(NFC) by the provider's Unicode tables. NetBird would store it, and the provider could not read it "+
+						"back. Nothing was changed. Use the group's ID as NetBird issues it.", i))
+				break
+			}
+		}
 	}
 	return diags
 }
@@ -186,35 +248,22 @@ func vouchedAuthorizedGroups(groups *map[string][]string) bool {
 }
 
 // localUsersInPriorOrder is the local user names NetBird holds, in prior's
-// order when prior holds the same names compared in NFC (a byte-equal one
-// first), and sorted by their bytes otherwise (an import, a data source, a
-// change). The names are always NetBird's bytes, never prior's: Terraform
-// normalizes them with its own tables, so a name changed on the server to
-// another spelling shows wherever the CLI tells the two apart.
+// order when prior holds the same names byte for byte, and sorted by their
+// bytes otherwise (an import, a data source, a change, or a name Terraform
+// holds in another form). Matching in the provider's NFC would take names
+// Terraform tells apart for one, and put them in NetBird's order, which can
+// differ from one read to the next. The names are always NetBird's bytes,
+// never prior's.
 func localUsersInPriorOrder(prior []string, live []string) []string {
+	sorted := append([]string{}, live...)
+	slices.Sort(sorted)
 	if len(prior) == len(live) {
-		used := make([]bool, len(live))
-		ordered := make([]string, len(prior))
-		matched := make([]bool, len(prior))
-		for pass := 0; pass < 2; pass++ {
-			for i, p := range prior {
-				if matched[i] {
-					continue
-				}
-				for j, l := range live {
-					if !used[j] && (p == l || pass == 1 && sameText(p, l)) {
-						ordered[i], used[j], matched[i] = l, true, true
-						break
-					}
-				}
-			}
-		}
-		if !slices.Contains(matched, false) {
-			return ordered
+		p := slices.Clone(prior)
+		slices.Sort(p)
+		if slices.Equal(p, sorted) {
+			return append([]string{}, prior...)
 		}
 	}
-	sorted := slices.Clone(live)
-	slices.Sort(sorted)
 	return sorted
 }
 

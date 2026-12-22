@@ -591,7 +591,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. With `ignore_changes` on `sources`, a forced replacement (`-replace`, `replace_triggered_by`) is planned first as an update that keeps the stored sources, so a non-empty map that omits a stored source is rejected during planning; take `sources` out of `ignore_changes` for that apply. An imported rule without restrictions reads this map as null (the server leaves an empty map out), so a configuration with `{}` plans one update that sends the same permissions. NetBird matches local user names against the peers' accounts by their bytes and keeps names and keys as given, while Terraform keeps every string in Unicode normal form C (NFC) by its own Unicode tables, which can differ from the provider's (each follows the Go version it is built with). A refresh reads the map as NetBird holds it and warns about a name or key not in NFC (such as a K written as U+212A KELVIN SIGN), with characters newer than the provider's tables, or with a run of 30 or more combining characters. An update whose plan keeps the map (left out, ignored, or as the state holds it) sends it as NetBird holds it, byte for byte. An update that changes the map stops before writing anything while NetBird holds such a name or key (\"Local user name not representable\"), as the state may show it with other bytes and NetBird would then match another account: correct the spelling in NetBird, or set `{}` in one apply, which removes the whole map, and the new map in the next. An update also compares the map NetBird holds with the one the refresh its plan was made from read, by its bytes, and stops if it changed (\"Policy changed after the plan\"); for a rule that has or had a map, a state written by an older provider version first needs a refresh (\"Policy not recorded\"). Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. With `ignore_changes` on `sources`, a forced replacement (`-replace`, `replace_triggered_by`) is planned first as an update that keeps the stored sources, so a non-empty map that omits a stored source is rejected during planning; take `sources` out of `ignore_changes` for that apply. An imported rule without restrictions reads this map as null (the server leaves an empty map out), so a configuration with `{}` plans one update that sends the same permissions. NetBird matches local user names against the peers' accounts by their bytes and keeps names and keys as given, while Terraform keeps every string in Unicode normal form C (NFC) by its own Unicode tables, which can differ from the provider's (each follows the Go version it is built with). A refresh reads the map as NetBird holds it and warns about a name or key not in NFC (such as a K written as U+212A KELVIN SIGN), with characters newer than the provider's tables, or with a run of 30 or more combining characters. An update whose plan keeps the map (left out, ignored, or as the state holds it) sends it as NetBird holds it, byte for byte. An update that changes the map stops before writing anything while NetBird holds such a name or key (\"Local user name not representable\"), as the state may show it with other bytes and NetBird would then match another account: correct the spelling in NetBird. Setting `{}`, which removes the whole map, also works, but an enabled rule without a map lets every active NetBird user log in as any local user: set `enabled = false` in the same apply, and `enabled = true` again with the new map in the next. An update whose plan keeps the map also stops when the state holds fewer keys than NetBird, which Terraform took for one (\"Ambiguous authorized_groups keys in NetBird\"), and a create or update stops before writing a planned key not in NFC by the provider's tables. An update also compares the map NetBird holds with the one the refresh its plan was made from read, by its bytes, and stops if it changed (\"Policy changed after the plan\"); for a rule that has or had a map, a state written by an older provider version first needs a refresh (\"Policy not recorded\"). Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
@@ -775,9 +775,10 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				if v == nil {
 					v = []string{} // every local user, as an empty list
 				}
-				// The prior list only decides the order, compared in NFC
-				// (localUsersInPriorOrder); the names are always NetBird's
-				// bytes, which Terraform normalizes with its own tables.
+				// The prior list only decides the order, when it holds the
+				// same names byte for byte (localUsersInPriorOrder); the names
+				// are always NetBird's bytes, which Terraform normalizes with
+				// its own tables.
 				var priorNames []string
 				if !priorList.IsNull() && !priorList.IsUnknown() {
 					ret.Append(priorList.ElementsAs(ctx, &priorNames, false)...)
@@ -1001,6 +1002,10 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 		Rules:               rules,
 	}
 
+	if d := plannedKeyProblems(rules, func(int) bool { return false }); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		return
+	}
 	policy, err := r.client.Policies.Create(ctx, policyReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating policy", err)
@@ -1108,6 +1113,10 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 	var policy *api.Policy
 	var err error
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
+		if d := plannedKeyProblems(rules, func(int) bool { return false }); d.HasError() {
+			resp.Diagnostics.Append(d...)
+			return
+		}
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
 		var prior PolicyModel
@@ -1146,6 +1155,15 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		// local user name the state may show with other bytes; a map the
 		// plan keeps is sent as NetBird holds it, byte for byte.
 		if d := localUsersNotVouched(prior, data, live); d.HasError() {
+			resp.Diagnostics.Append(d...)
+			return
+		}
+		// A planned key is checked as the result will be; a map sent as
+		// NetBird holds it (kept or unknown) is NetBird's.
+		if d := plannedKeyProblems(rules, func(i int) bool {
+			planned, _ := listElementObject(data.Rules, i).Attributes()["authorized_groups"].(types.Map)
+			return planned.IsUnknown() || authorizedGroupsKept(prior, data, i)
+		}); d.HasError() {
 			resp.Diagnostics.Append(d...)
 			return
 		}

@@ -403,13 +403,22 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   NetBird holds a key or a name the provider cannot vouch Terraform holds with the same bytes
   ("Local user name not representable"): one not in NFC, one with characters newer than the
   provider's Unicode tables, or one with a run of 30 or more combining characters, whose normal
-  form depends on the Unicode version. Correct the spelling in NetBird, or remove the whole map
-  with `authorized_groups = {}` in one apply and set the new one in the next. Terraform and the
+  form depends on the Unicode version. Correct the spelling in NetBird. Removing the whole map
+  with `authorized_groups = {}` also works, but an enabled rule without a map lets every active
+  NetBird user log in as any local user, so set `enabled = false` on the rule in the same apply
+  and restore it with the new map in the next. Terraform and the
   provider may normalize with different Unicode tables, as each follows the Go version it is
-  built with. A refresh, also an import's, warns about such a map, and reads the names as
+  built with. An update whose plan keeps the map also stops before writing when the state holds
+  fewer keys than NetBird ("Ambiguous authorized_groups keys in NetBird"): Terraform took two of
+  NetBird's keys for one, so the state cannot stand for the map NetBird keeps. A create or an
+  update stops before writing a planned key not in NFC by the provider's tables ("ID not in
+  Unicode normal form C"), which NetBird stored before, so the result and every refresh after it
+  failed. A refresh, also an import's, warns about such a map, and reads the names as
   NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
-  spellings apart; the stored list only decides their order, and a data source sorts them by
-  their bytes as before. An update compares the map NetBird holds with the one the refresh read,
+  spellings apart; the stored list decides their order only when it holds the same names byte
+  for byte, otherwise they are sorted by their bytes, so NetBird's order, which may change
+  between reads, never moves an unchanged list; a data source sorts them by their bytes as
+  before. An update compares the map NetBird holds with the one the refresh read,
   recorded as digests in the private state, by its bytes, and stops when it changed after the
   plan ("Policy changed after the plan"); for a rule that has or had a map, a state written by an
   older version needs one refresh first ("Policy not recorded"). The provider's diagnostics name
