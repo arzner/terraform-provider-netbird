@@ -495,6 +495,7 @@ func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *res
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, setupKeyIDLists(setupKey.AutoGroups), map[string]*types.List{"auto_groups": &data.AutoGroups})...)
 	resp.Diagnostics.Append(setupKeyAPIToTerraform(ctx, setupKey, &data)...)
 
 	if resp.Diagnostics.HasError() {

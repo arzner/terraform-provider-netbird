@@ -171,7 +171,7 @@ func Test_sourceListedTwice(t *testing.T) {
 				t.Fatalf("expected %v, found %v", tc.want, d)
 			}
 			for i, e := range d {
-				if e.Summary() != sourceListedTwiceSummary || !strings.Contains(e.Detail(), tc.want[i]) || strings.Contains(e.Detail(), "g1") || strings.Contains(e.Detail(), "g2") {
+				if e.Summary() != sourceListedTwiceSummary || !strings.Contains(e.Detail(), tc.want[i]+" in the plan") || strings.Contains(e.Detail(), "g1") || strings.Contains(e.Detail(), "g2") {
 					t.Errorf("unexpected diagnostic %v", e)
 				}
 				if wp, ok := e.(diag.DiagnosticWithPath); ok && len(wp.Path().Steps()) > 0 {

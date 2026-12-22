@@ -337,6 +337,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, groupResourceIDLists(&group.Resources), map[string]*types.List{"resources": &data.Resources})...)
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, group, &data)...)
 
 	if resp.Diagnostics.HasError() {

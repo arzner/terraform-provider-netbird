@@ -113,12 +113,21 @@ func setPolicyPorts(id string, values []string, ranges bool) error {
 func policyPortsReorderCase(t *testing.T, ranges bool, values []string) {
 	testE2E(t)
 	rName := "pol" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_policy." + rName
 	attr := "rule[0].ports"
+	var holds func(key, v string) resource.TestCheckFunc
 	if ranges {
 		attr = "rule[0].port_ranges"
+		holds = func(key, v string) resource.TestCheckFunc {
+			start, end, _ := strings.Cut(v, "-")
+			return resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(address, key+".start", start),
+				resource.TestCheckResourceAttr(address, key+".end", end),
+			)
+		}
 	}
 	reorderCase(t, values, reorderSpec{
-		address: "netbird_policy." + rName, attr: attr,
+		address: address, attr: attr, holds: holds,
 		config: func(list string, ignore bool) string { return testPolicyPortsConfig(rName, list, ranges, ignore) },
 		get:    func(id string) ([]string, error) { return policyPortsOnServer(id, ranges) },
 		set:    func(id string, values []string) error { return setPolicyPorts(id, values, ranges) },

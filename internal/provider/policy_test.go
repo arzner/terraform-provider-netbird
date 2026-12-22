@@ -489,6 +489,12 @@ func Test_policyValidateConfigAuthorizedGroups(t *testing.T) {
 		top["rule"] = tftypes.NewValue(rulesType, []tftypes.Value{tftypes.NewValue(ruleType, rule)})
 		return tftypes.NewValue(typ, top)
 	}
+	sources := func(v, list tftypes.Value) tftypes.Value {
+		return withRule(v, func(r map[string]tftypes.Value) { r["sources"] = list })
+	}
+	unknownSecond := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+		tftypes.NewValue(tftypes.String, "g1"), tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	})
 	withProtocol := func(v, protocol tftypes.Value) tftypes.Value {
 		return withRule(v, func(r map[string]tftypes.Value) { r["protocol"] = protocol })
 	}
@@ -518,12 +524,28 @@ func Test_policyValidateConfigAuthorizedGroups(t *testing.T) {
 		// Checked on the plan instead, which ignore_changes can make differ.
 		"a source left out, in the configuration": {config("netbird-ssh", "g1"), false},
 		"not netbird-ssh, in the configuration":   {config("tcp", "g1", "g2"), false},
+		// A source group listed twice is refused by index (#253).
+		"a source twice":          {sources(config("tcp"), strs("g1", "g2", "g1")), true},
+		"a source twice, unknown": {sources(config("tcp"), unknownSecond), false},
 	} {
 		resp := resource.ValidateConfigResponse{}
 		r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: tc.config}}, &resp)
 		if resp.Diagnostics.HasError() != tc.wantError {
 			t.Errorf("%s: expected error %v, found %v", name, tc.wantError, resp.Diagnostics)
 		}
+	}
+	// The repeat is named by its indexes, not tied to the attribute, whose
+	// configuration line would show the ID, and without the ID.
+	resp := resource.ValidateConfigResponse{}
+	r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: sources(config("tcp"), strs("g1", "g2", "g1"))}}, &resp)
+	if len(resp.Diagnostics) != 1 {
+		t.Fatalf("expected one diagnostic, found %v", resp.Diagnostics)
+	}
+	if d := resp.Diagnostics[0]; d.Summary() != sourceListedTwiceSummary || !strings.Contains(d.Detail(), "rule[0].sources[2] is the group at rule[0].sources[0]:") ||
+		strings.Contains(d.Detail(), "g1") || strings.Contains(d.Detail(), "in the plan") {
+		t.Errorf("unexpected diagnostic %v", d)
+	} else if wp, ok := d.(diag.DiagnosticWithPath); ok && len(wp.Path().Steps()) > 0 {
+		t.Errorf("tied to %s", wp.Path())
 	}
 	// The plan holds what is sent: ignore_changes can keep a protocol or a
 	// source the configuration changed.
@@ -798,8 +820,12 @@ func Test_policyAPIToTerraform_emptyPorts(t *testing.T) {
 	}
 }
 
-// The server answers with each source group once, so duplicate sources are
-// refused at plan time; destinations come back as stored and stay accepted.
+// NetBird reports each source group once, so a repeated source is refused,
+// by ValidateConfig and the final-plan check, which name indexes only
+// (Test_policyValidateConfigAuthorizedGroups, Test_sourceListedTwice). No
+// attribute validator refuses a repeat, as listvalidator.UniqueValues did,
+// whose message holds the value (#253); destinations come back as stored
+// and stay accepted.
 func Test_policyRuleGroupsUnique(t *testing.T) {
 	ctx := context.Background()
 	var sch resource.SchemaResponse
@@ -809,21 +835,21 @@ func Test_policyRuleGroupsUnique(t *testing.T) {
 		t.Fatal("rule is not a list block")
 	}
 	value := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1"), types.StringValue("g1")})
-	for name, refused := range map[string]bool{"sources": true, "destinations": false} {
+	for _, name := range []string{"sources", "destinations"} {
 		la, ok := block.NestedObject.Attributes[name].(schema.ListAttribute)
 		if !ok {
 			t.Fatalf("%s is not a list", name)
 		}
-		found := false
 		for _, v := range la.Validators {
 			var resp validator.ListResponse
 			v.ValidateList(ctx, validator.ListRequest{Path: path.Root(name), ConfigValue: value}, &resp)
+			// ConflictsWith fails here on its path expression, which this
+			// request without a configuration cannot resolve.
 			for _, d := range resp.Diagnostics.Errors() {
-				found = found || strings.Contains(d.Detail(), "duplicate")
+				if strings.Contains(d.Detail(), "duplicate") || strings.Contains(d.Detail(), "g1") {
+					t.Errorf("%s: a validator refuses the repeat: %v", name, d)
+				}
 			}
-		}
-		if found != refused {
-			t.Errorf("%s: duplicate refused = %v, expected %v", name, found, refused)
 		}
 	}
 }

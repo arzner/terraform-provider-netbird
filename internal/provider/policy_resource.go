@@ -61,15 +61,19 @@ func sourcesWithoutAuthorizedUsers(sources *[]string, groups types.Map) []string
 	return missing
 }
 
-// ValidateConfig refuses null local users in authorized_groups. The checks
-// across attributes are made on the plan (ModifyPlan), where ignore_changes
-// has already put back the values from the state.
+// ValidateConfig refuses null local users in authorized_groups and a
+// source group a rule's configured sources list twice (sourceListedTwice,
+// naming indexes only, unlike listvalidator.UniqueValues, which prints the
+// value). The checks across attributes are made on the plan (ModifyPlan),
+// where ignore_changes has already put back the values from the state; so
+// is the source check again, for a repeat that only the plan shows.
 func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var rules types.List
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rule"), &rules)...)
 	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
 		return
 	}
+	resp.Diagnostics.Append(sourceListedTwice(rules, false)...)
 	for i, e := range rules.Elements() {
 		obj, ok := e.(types.Object)
 		if !ok || obj.IsNull() || obj.IsUnknown() {
@@ -242,22 +246,26 @@ func policyPlanProblems(rules types.List) diag.Diagnostics {
 				fmt.Sprintf("%s is null: the request would send it as an empty type, which NetBird stores; set the type of the resource.", at))
 		}
 	})
-	diags.Append(sourceListedTwice(rules)...)
+	diags.Append(sourceListedTwice(rules, true)...)
 	return diags
 }
 
-// sourceListedTwice reports a group a planned rule's sources list more than
-// once, at its later index (#243). NetBird keeps each source group once and
-// answers with it once, so the rule would not read back as planned, and the
-// apply would end with an inconsistent result after writing. The schema
-// refuses a repeated group in the configuration; ignore_changes on one
-// index can still plan one, when the group the state holds there is also
-// configured at another index. A replacement creates the policy from the
-// configuration, where the schema refuses a repeat, so its create passes.
-// Destinations and source_posture_checks are
-// not checked: NetBird keeps them as given, repeats included. The message
-// names indexes, never the group.
-func sourceListedTwice(rules types.List) diag.Diagnostics {
+// sourceListedTwice reports a group the rules' sources list more than once,
+// at its later index (#243): the configured rules (ValidateConfig) or, with
+// planned, the planned ones. NetBird reports each source group once, so the
+// rule would not read back as planned, and the apply would end with an
+// inconsistent result after writing. ignore_changes on one index can plan a
+// repeat the configuration does not have, when the group the state holds
+// there is also configured at another index, and a group whose ID is
+// unknown until the apply can turn out to repeat another; Create and Update
+// then refuse it before the write. A replacement creates the policy from
+// the configuration, so ignore_changes repeats nothing in it, but a repeat
+// that shows only at the apply is refused after the current policy was
+// destroyed, unless create_before_destroy is set. Destinations and
+// source_posture_checks are not checked: NetBird keeps them as given,
+// repeats included. Unknown values pass. The message names indexes, never
+// the group.
+func sourceListedTwice(rules types.List, planned bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if rules.IsNull() || rules.IsUnknown() {
 		return diags
@@ -274,10 +282,14 @@ func sourceListedTwice(rules types.List) diag.Diagnostics {
 				continue
 			}
 			if k, seen := first[g.ValueString()]; seen {
-				diags.AddError(sourceListedTwiceSummary,
-					fmt.Sprintf("rule[%[1]d].sources[%[2]d] is the group at rule[%[1]d].sources[%[3]d]: list each source group once. "+
-						"NetBird keeps each source group once, so the rule would not read back as planned. With ignore_changes on "+
-						"an index, the group the state holds there counts too.", i, j, k))
+				detail := fmt.Sprintf("rule[%[1]d].sources[%[2]d] is the group at rule[%[1]d].sources[%[3]d]: list each source group once. "+
+					"NetBird reports each source group once, so the rule would not read back as configured.", i, j, k)
+				if planned {
+					detail = fmt.Sprintf("rule[%[1]d].sources[%[2]d] is the group at rule[%[1]d].sources[%[3]d] in the plan: list each source group once. "+
+						"NetBird reports each source group once, so the rule would not read back as planned. With ignore_changes on "+
+						"an index, the group the state holds there counts too.", i, j, k)
+				}
+				diags.AddError(sourceListedTwiceSummary, detail)
 				continue
 			}
 			first[g.ValueString()] = j
@@ -695,11 +707,11 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server keeps a source group once however often it is listed. A group listed twice in the plan, which `ignore_changes` on one index can make when the group the state holds there is also configured at another index, is refused before the write (the plan may warn), as the rule would not read back as planned. A replacement (`-replace`, `replace_triggered_by`) creates the policy from the configuration, which lists each group once, so it is not refused, whatever the plan showed. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: NetBird reports a source group once however often it is listed, so the rule would not read back as planned. A group listed twice in the configuration is refused, naming the indexes, not the group. A group listed twice only in the final plan, after `ignore_changes`, is refused before the write (the plan may warn): `ignore_changes` on one index plans that when the group the state holds there is also configured at another index, and a group whose ID is known only at the apply can turn out to be listed twice. A replacement (`-replace`, `replace_triggered_by`, a tainted policy) creates the policy from the configuration, so `ignore_changes` repeats no group in it, whatever the plan of the update showed; but a repeat that shows only at the apply destroys the current policy before the create is refused. Set `lifecycle { create_before_destroy = true }` on a policy whose sources are known only at the apply to keep the current one in that case. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
-							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.UniqueValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{
@@ -1232,6 +1244,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 		return
 	}
 
+	resp.Diagnostics.Append(policyReadInNetBirdOrder(ctx, req.Private, policy, &data)...)
 	resp.Diagnostics.Append(policyAPIToTerraform(ctx, policy, &data)...)
 	resp.Diagnostics.Append(localUserNameWarnings(policy)...)
 	resp.Diagnostics.Append(saveLocalUsersRead(ctx, resp.Private, policy)...)
@@ -1389,6 +1402,47 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 				"or replace the policy.")
 	}
 	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(policyRequestIDLists(policyReq), reordered, storedLists))...)
+}
+
+// policyReadInNetBirdOrder clears, before a refresh maps policy into data,
+// the prior value of each list of policyStoredIDLists the order record does
+// not back (idListsInNetBirdOrder), so that it is read in NetBird's order: a
+// rule's lists by the index of the rule, as the mapping matches prior rules.
+func policyReadInNetBirdOrder(ctx context.Context, private privateGetter, policy *api.Policy, data *PolicyModel) diag.Diagnostics {
+	inOrder, diags := idListsInNetBirdOrder(ctx, private, policyStoredIDLists(policy))
+	if len(inOrder) == 0 {
+		return diags
+	}
+	if inOrder[path.Root("source_posture_checks").String()] {
+		data.SourcePostureChecks = types.ListNull(types.StringType)
+	}
+	if data.Rules.IsNull() || data.Rules.IsUnknown() {
+		return diags
+	}
+	rules := slices.Clone(data.Rules.Elements())
+	for i := range rules {
+		rule := listElementObject(data.Rules, i)
+		attrs := maps.Clone(rule.Attributes())
+		changed := false
+		for _, name := range []string{"sources", "destinations", "ports", "port_ranges"} {
+			l, ok := attrs[name].(types.List)
+			if ok && inOrder[path.Root("rule").AtListIndex(i).AtName(name).String()] {
+				attrs[name], changed = types.ListNull(l.ElementType(ctx)), true
+			}
+		}
+		if !changed {
+			continue
+		}
+		obj, d := types.ObjectValue(rule.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		rules[i] = obj
+	}
+	l, d := types.ListValue(data.Rules.ElementType(ctx), rules)
+	diags.Append(d...)
+	if !d.HasError() {
+		data.Rules = l
+	}
+	return diags
 }
 
 // policyPriorIDLists are policyStoredIDLists as the state holds them.

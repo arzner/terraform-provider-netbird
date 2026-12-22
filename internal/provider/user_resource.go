@@ -381,6 +381,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 	for _, u := range users {
 		if u.Id == data.Id.ValueString() {
 			withCallerPermissions(ctx, r.client, &u)
+			resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, userIDLists(u.AutoGroups), map[string]*types.List{"auto_groups": &data.AutoGroups})...)
 			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, &u, &data)...)
 
 			if resp.Diagnostics.HasError() {
