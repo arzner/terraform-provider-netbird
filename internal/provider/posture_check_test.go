@@ -524,6 +524,12 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 			})},
 			wantErr: "process_check[1] needs a path",
 		},
+		"empty path next to a path": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{
+				process(map[string]tftypes.Value{"linux_path": str("/usr/bin/x"), "mac_path": str("")}),
+			})},
+			wantErr: "process_check[0].mac_path is empty: leave the path out for no path",
+		},
 		"process with a path known at apply": {
 			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{process(map[string]tftypes.Value{"windows_path": unknown})})},
 		},
@@ -689,32 +695,5 @@ func Test_postureCheck_oneOfQuiet(t *testing.T) {
 		if wantErr && (value != "" && strings.Contains(got, value) || !strings.Contains(got, `"allow" "deny"`)) {
 			t.Errorf("%q: expected the allowed values and not the value, found %s", value, got)
 		}
-	}
-}
-
-// Test_postureCheck_processPath: an empty process path is refused without
-// showing the value; a path, null and unknown pass (#227).
-func Test_postureCheck_processPath(t *testing.T) {
-	for name, tc := range map[string]struct {
-		value   types.String
-		wantErr bool
-	}{
-		"empty":   {types.StringValue(""), true},
-		"path":    {types.StringValue("/usr/bin/x"), false},
-		"null":    {types.StringNull(), false},
-		"unknown": {types.StringUnknown(), false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			var resp validator.StringResponse
-			processPath{}.ValidateString(context.Background(), validator.StringRequest{
-				Path: path.Root("process_check").AtListIndex(0).AtName("mac_path"), ConfigValue: tc.value,
-			}, &resp)
-			if resp.Diagnostics.HasError() != tc.wantErr {
-				t.Errorf("expected an error %v, found %v", tc.wantErr, resp.Diagnostics)
-			}
-			if tc.wantErr && !strings.Contains(diagText(resp.Diagnostics), "leave the path out for no path") {
-				t.Errorf("expected the hint, found %v", resp.Diagnostics)
-			}
-		})
 	}
 }

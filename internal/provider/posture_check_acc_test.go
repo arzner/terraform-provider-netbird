@@ -411,8 +411,7 @@ func Test_PostureCheck_RequiredFieldsRefusedBeforeWrite(t *testing.T) {
 		{"  peer_network_range_check {\n    ranges = [\"10.0.0.0/8\"]\n  }", `peer_network_range_check needs action`},
 		{"  peer_network_range_check {\n    action = \"deny\"\n  }", `peer_network_range_check needs ranges`},
 		{"  process_check {}", `process_check\[0\] needs a path`},
-		// "" is refused by the schema (#227), so the plan fails there.
-		{"  process_check {\n    linux_path = \"\"\n  }", `(?s)process_check\[0\]\.linux_path.*leave\s+the\s+path\s+out\s+for\s+no\s+path`},
+		{"  process_check {\n    linux_path = \"\"\n  }", `(?s)process_check\[0\]\.linux_path\s+is\s+empty`},
 		// NetBird's version parsing (go-version) and CIDR parsing
 		// (netip.ParsePrefix) refuse these too.
 		{"  netbird_version_check {\n    min_version = \"bad!1\"\n  }", `(?s)netbird_version_check.min_version.*not a version`},
@@ -809,74 +808,117 @@ resource "netbird_posture_check" %q {
 }
 
 // Test_PostureCheck_EmptyProcessPath: NetBird stores a process path as a
-// string and reports "" for a path left out as well, so "" means no path and
-// would read back as left out. An explicit "" is refused at plan for every
-// path; a path left out works as before, and ignore_changes on a sibling
-// path plans no change (#227).
+// string and reports "" for a path left out too, so a "" sent reads back as
+// left out. A "" in the final plan, after ignore_changes, is refused before
+// the write (the plan only warns, #225); a "" ignore_changes keeps out of the
+// request, a destroy, an import and count = 0 work as before (#227).
 func Test_PostureCheck_EmptyProcessPath(t *testing.T) {
 	testE2E(t)
 	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_posture_check." + rName
-	config := func(body, ignore string) string {
+	config := func(count, description, mac, ignore string) string {
 		lifecycle := ""
 		if ignore != "" {
-			lifecycle = fmt.Sprintf("\n  lifecycle {\n    ignore_changes = [%s]\n  }", ignore)
+			lifecycle = fmt.Sprintf("\n  lifecycle {\n    ignore_changes = %s\n  }", ignore)
 		}
-		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n  process_check {\n%s  }%s\n}", rName, rName, body, lifecycle)
-	}
-	var steps []resource.TestStep
-	for _, attr := range []string{"linux_path", "mac_path", "windows_path"} {
-		other := "linux_path"
-		if attr == "linux_path" {
-			other = "mac_path"
+		if count != "" {
+			count = "\n  count       = " + count
 		}
-		steps = append(steps, resource.TestStep{
-			Config:      config(fmt.Sprintf("    %s = \"/usr/bin/x\"\n    %s = \"\"\n", other, attr), ""),
-			PlanOnly:    true,
-			ExpectError: regexp.MustCompile(`(?s)process_check\[0\]\.` + attr + `.*leave\s+the\s+path\s+out\s+for\s+no\s+path`),
-		})
+		return fmt.Sprintf("resource \"netbird_posture_check\" %q {%s\n  name        = %q\n  description = %q\n  process_check {\n    linux_path = \"/a\"\n%s  }%s\n}", rName, count, rName, description, mac, lifecycle)
 	}
+	empty, set := "    mac_path   = \"\"\n", "    mac_path   = \"/m\"\n"
+	ignoreMac := "[process_check[0].mac_path]"
 	var id string
-	server := func(linux string) resource.TestCheckFunc {
+	var snapshot []byte
+	// The posture checks named rName on the server.
+	named := func() ([]api.PostureCheck, error) {
+		checks, err := testClient().PostureChecks.List(context.Background())
+		var out []api.PostureCheck
+		for _, c := range checks {
+			if c.Name == rName {
+				out = append(out, c)
+			}
+		}
+		return out, err
+	}
+	none := func() {
+		if checks, err := named(); err != nil || len(checks) != 0 {
+			t.Fatalf("expected no posture check named %s, found %+v (%v)", rName, checks, err)
+		}
+	}
+	take := func(*terraform.State) error {
+		pc, err := testClient().PostureChecks.Get(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		snapshot, err = json.Marshal(pc)
+		return err
+	}
+	untouched := func() {
+		pc, err := testClient().PostureChecks.Get(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if now, _ := json.Marshal(pc); string(now) != string(snapshot) {
+			t.Fatalf("the refused update wrote the posture check: before %s, after %s", snapshot, now)
+		}
+	}
+	server := func(description, mac string) resource.TestCheckFunc {
 		return func(*terraform.State) error {
 			pc, err := testClient().PostureChecks.Get(context.Background(), id)
 			if err != nil {
 				return err
 			}
-			if pc.Checks.ProcessCheck == nil || len(pc.Checks.ProcessCheck.Processes) != 1 {
-				return fmt.Errorf("expected one process, found %+v", pc.Checks.ProcessCheck)
+			if pc.Description == nil || *pc.Description != description || pc.Checks.ProcessCheck == nil || len(pc.Checks.ProcessCheck.Processes) != 1 {
+				return fmt.Errorf("expected description %q and one process, found %+v", description, pc)
 			}
 			p := pc.Checks.ProcessCheck.Processes[0]
-			if p.LinuxPath == nil || *p.LinuxPath != linux || p.MacPath == nil || *p.MacPath != "/Applications/x" {
-				return fmt.Errorf("expected linux %q and the mac path, found %+v", linux, p)
+			if p.LinuxPath == nil || *p.LinuxPath != "/a" || p.MacPath == nil || *p.MacPath != mac {
+				return fmt.Errorf("expected linux /a and mac %q, found %+v", mac, p)
 			}
 			return nil
 		}
 	}
-	both := "    linux_path = \"/usr/bin/x\"\n    mac_path   = \"/Applications/x\"\n"
-	steps = append(steps,
-		// Left out, windows_path stays null.
-		resource.TestStep{
-			Config: config(both, ""),
-			Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), server("/usr/bin/x"),
-				resource.TestCheckNoResourceAttr(address, "process_check.0.windows_path")),
-		},
-		resource.TestStep{ResourceName: address, ImportState: true, ImportStateVerify: true},
-		// A sibling path changed in the configuration but ignored: no
-		// change.
-		resource.TestStep{
-			Config:   config("    linux_path = \"/usr/bin/y\"\n    mac_path   = \"/Applications/x\"\n", "process_check[0].linux_path"),
-			PlanOnly: true,
-		},
-		resource.TestStep{
-			Config: config("    linux_path = \"/usr/bin/y\"\n    mac_path   = \"/Applications/x\"\n", "process_check[0].linux_path"),
-			Check:  server("/usr/bin/x"),
-		},
-	)
+	steps := []resource.TestStep{
+		// A disabled resource is not checked.
+		{Config: config("0", "first", empty, ""), PlanOnly: true},
+		// A create with "" is refused before the POST.
+		{PreConfig: none, Config: config("", "first", empty, ""), ExpectError: regexp.MustCompile(`(?s)process_check\[0\]\.mac_path\s+is\s+empty`)},
+		// mac_path null in state, "" ignored: no change, and an update of
+		// another attribute does not send it.
+		{PreConfig: none, Config: config("", "first", "", ""), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), server("first", ""))},
+		{Config: config("", "first", empty, ignoreMac), PlanOnly: true},
+		{Config: config("", "second", empty, ignoreMac), Check: server("second", "")},
+		// mac_path "/m" in state, "" ignored.
+		{Config: config("", "second", set, ""), Check: server("second", "/m")},
+		{Config: config("", "second", empty, ignoreMac), PlanOnly: true},
+		{Config: config("", "third", empty, ignoreMac), Check: resource.ComposeAggregateTestCheckFunc(server("third", "/m"), take)},
+		{Config: config("", "third", empty, "[process_check]"), PlanOnly: true},
+		{Config: config("", "third", empty, "all"), PlanOnly: true},
+		{Config: config("", "third", empty, ignoreMac), PlanOnly: true},
+		{RefreshState: true, Check: server("third", "/m")},
+		// Imports with the "" ignored.
+		{Config: config("", "third", empty, ignoreMac), ResourceName: address, ImportState: true, ImportStateVerify: true,
+			ImportStateIdFunc: func(*terraform.State) (string, error) { return id, nil }},
+		{Config: config("", "third", empty, ignoreMac), ResourceName: address, ImportState: true,
+			ImportStateIdFunc: func(*terraform.State) (string, error) { return id, nil }, ImportStateKind: resource.ImportBlockWithID},
+		// A "" the final plan sends is refused before the PUT.
+		{Config: config("", "fifth", empty, ""), ExpectError: regexp.MustCompile(`(?s)process_check\[0\]\.mac_path\s+is\s+empty`)},
+		// A destroy with "" in the configuration goes through.
+		{PreConfig: untouched, Config: config("", "fifth", empty, ""), Destroy: true},
+		// count 1 -> 0 with "" in the configuration destroys it.
+		{PreConfig: none, Config: config("1", "first", "", ""), Check: testRecordID(address+".0", &id)},
+		{Config: config("0", "first", empty, "")},
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
-		Steps:                    steps,
+		CheckDestroy: func(*terraform.State) error {
+			if checks, err := named(); err != nil || len(checks) != 0 {
+				return fmt.Errorf("expected no posture check named %s, found %+v (%v)", rName, checks, err)
+			}
+			return nil
+		},
+		Steps: steps,
 	})
 }

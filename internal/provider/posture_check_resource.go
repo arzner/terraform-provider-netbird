@@ -172,19 +172,16 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `\"\"` is refused: leave the path out for no path.",
+							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the path out for no path.",
 							Optional:            true,
-							Validators:          []validator.String{processPath{}},
 						},
 						"mac_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `\"\"` is refused: leave the path out for no path.",
+							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the path out for no path.",
 							Optional:            true,
-							Validators:          []validator.String{processPath{}},
 						},
 						"windows_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `\"\"` is refused: leave the path out for no path.",
+							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the path out for no path.",
 							Optional:            true,
-							Validators:          []validator.String{processPath{}},
 						},
 					},
 				},
@@ -823,25 +820,6 @@ func (v oneOfQuiet) ValidateString(_ context.Context, req validator.StringReques
 		fmt.Sprintf("Attribute %s value must be one of: %q.", req.Path, []string(v)))
 }
 
-// processPath refuses an empty process path (#227). NetBird stores a path as
-// a string and reports "" for one left out as well, so "" means no path and
-// would read back as left out. The message does not show the value.
-type processPath struct{}
-
-func (processPath) Description(context.Context) string {
-	return "must not be empty; leave the path out for no path"
-}
-
-func (v processPath) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
-
-func (processPath) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || req.ConfigValue.ValueString() != "" {
-		return
-	}
-	resp.Diagnostics.AddAttributeError(req.Path, "Empty process path",
-		fmt.Sprintf("Attribute %s is empty: leave the path out for no path.", req.Path))
-}
-
 // certificateCheckTypes are the attributes of certificate_check.
 var certificateCheckTypes = map[string]attr.Type{"ca_certificates": types.ListType{ElemType: types.StringType}}
 
@@ -912,7 +890,8 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 // postureCheckPlanProblems lists what NetBird refuses in a planned posture
 // check: no check at all; a present block without a field its check needs
 // (min_version, an OS of os_version_check, action and locations or ranges);
-// a process without a path; a version go-version does not parse
+// a process without a path, and an empty path, which NetBird reads back as
+// left out; a version go-version does not parse
 // (isVersionValid) and a range netip.ParsePrefix does not
 // (toPeerNetworkRangeCheck).
 func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
@@ -984,9 +963,15 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 			continue
 		}
 		hasPath := false
-		for _, v := range p.Attributes() {
-			s, ok := v.(types.String)
+		for _, name := range []string{"linux_path", "mac_path", "windows_path"} {
+			s, ok := p.Attributes()[name].(types.String)
 			hasPath = hasPath || ok && (s.IsUnknown() || !s.IsNull() && s.ValueString() != "")
+			// NetBird stores a path as a string and reports "" for a path
+			// left out too, so a "" sent reads back null (#227).
+			if ok && !s.IsNull() && !s.IsUnknown() && s.ValueString() == "" {
+				diags.AddAttributeError(path.Root("process_check").AtListIndex(i).AtName(name), "Empty process path",
+					fmt.Sprintf("process_check[%d].%s is empty: leave the path out for no path. NetBird reads an empty path back as left out.", i, name))
+			}
 		}
 		if !hasPath {
 			diags.AddAttributeError(path.Root("process_check").AtListIndex(i), "Path required in process_check",
