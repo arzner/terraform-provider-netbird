@@ -31,8 +31,8 @@ type SetupKeyDataSourceModel struct {
 	UpdatedAt           types.String `tfsdk:"updated_at"`
 	LastUsed            types.String `tfsdk:"last_used"`
 	Type                types.String `tfsdk:"type"`
-	UsageLimit          types.Int32  `tfsdk:"usage_limit"`
-	UsedTimes           types.Int32  `tfsdk:"used_times"`
+	UsageLimit          types.Int64  `tfsdk:"usage_limit"`
+	UsedTimes           types.Int64  `tfsdk:"used_times"`
 	State               types.String `tfsdk:"state"`
 	AutoGroups          types.List   `tfsdk:"auto_groups"`
 	Ephemeral           types.Bool   `tfsdk:"ephemeral"`
@@ -83,11 +83,11 @@ This can **not** read the plain SetupKey.`,
 				MarkdownDescription: "Setup Key type (one-off or reusable)",
 				Computed:            true,
 			},
-			"usage_limit": schema.Int32Attribute{
+			"usage_limit": schema.Int64Attribute{
 				MarkdownDescription: "Maximum number of times SetupKey can be used (0 for unlimited)",
 				Computed:            true,
 			},
-			"used_times": schema.Int32Attribute{
+			"used_times": schema.Int64Attribute{
 				MarkdownDescription: "Number of times Setup Key was used",
 				Computed:            true,
 			},
@@ -155,8 +155,8 @@ func setupKeyDataSourceAPIToTerraform(ctx context.Context, setupKey *api.SetupKe
 	data.Revoked = types.BoolValue(setupKey.Revoked)
 	data.State = types.StringValue(setupKey.State)
 	data.Type = types.StringValue(setupKey.Type)
-	data.UsageLimit = types.Int32Value(int32(setupKey.UsageLimit))
-	data.UsedTimes = types.Int32Value(int32(setupKey.UsedTimes))
+	data.UsageLimit = types.Int64Value(int64(setupKey.UsageLimit))
+	data.UsedTimes = types.Int64Value(int64(setupKey.UsedTimes))
 	data.Valid = types.BoolValue(setupKey.Valid)
 	return ret
 }
