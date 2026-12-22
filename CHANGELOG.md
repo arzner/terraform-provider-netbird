@@ -304,6 +304,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
+  `distribution_groups = []` no longer end with "Provider produced inconsistent result after
+  apply" or a plan that never settles. NetBird stores no empty list and answers without them, and
+  the state keeps the configured `[]`. A country code in `allowed_countries` or
+  `blocked_countries` that is not in upper case (`us`) is refused at plan: NetBird stores it
+  upper-cased, so the apply ended with an inconsistent result. Write `US` (#222).
 - `netbird_setup_key`: `usage_limit` and `used_times` hold the full 64-bit value NetBird keeps,
   in the resource and in the `netbird_setup_key` and `netbird_setup_keys` data sources. A limit
   above 2147483647 was refused at plan, and one set outside Terraform was read as a negative

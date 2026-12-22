@@ -78,15 +78,19 @@ func (maskedPrefix) ValidateString(_ context.Context, req validator.StringReques
 
 // countryCode accepts a country code NetBird takes (normalizeCountryList,
 // v0.85.2 and v0.84.1): 2 bytes, and still 2 bytes once upper-cased.
-// NetBird checks the length, upper-cases the code in place and validates the
-// service again before it stores it (Manager.CreateService), so a code whose
-// upper case has another length, such as "ı" (2 bytes) to "I" (1 byte), is
-// refused only then. Not restricted to ASCII: NetBird does not do that
-// either, and a stricter check would refuse what it stores.
+// NetBird checks the length, then upper-cases the code in place. It checks the
+// service again before it stores it only when a target blocks or bypasses
+// (validateTargetAccessControl, HasTargetAccessControl). So a code whose upper
+// case has another length, such as "ı" (2 bytes) to "I" (1 byte), is stored
+// as "I" when every target inherits, and refused (HTTP 422) when one blocks.
+// The provider refuses it either way. Not restricted to ASCII: NetBird does not do that
+// either, and a stricter check would refuse what it stores. A code not in
+// upper case is refused too: NetBird stores and answers with its upper case,
+// so the state would not hold what the configuration says (#222).
 type countryCode struct{}
 
 func (countryCode) Description(context.Context) string {
-	return "must be a 2-byte country code, also in upper case"
+	return "must be a 2-byte country code in upper case"
 }
 
 func (v countryCode) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
@@ -99,6 +103,11 @@ func (countryCode) ValidateString(_ context.Context, req validator.StringRequest
 	if len(value) != 2 || len(strings.ToUpper(value)) != 2 {
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid country code",
 			fmt.Sprintf("%q is not a 2-letter ISO 3166-1 alpha-2 code as NetBird reads it: 2 bytes, also once upper-cased.", value))
+		return
+	}
+	if upper := strings.ToUpper(value); upper != value {
+		resp.Diagnostics.AddAttributeError(req.Path, "Country code not in upper case",
+			fmt.Sprintf("NetBird stores country codes in upper case and answers with %q for %q. Write %q.", upper, value, upper))
 	}
 }
 
