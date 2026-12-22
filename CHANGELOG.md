@@ -203,6 +203,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
   key with one NetBird refuses to create.
 
+- **Behaviour change:** a route's `access_control_groups` and `skip_auto_apply`, a policy's
+  `source_posture_checks` and a posture check's `description` left out of the configuration now
+  keep what NetBird holds on an update (#215). Before, NetBird rebuilt the route or policy from
+  the request and the provider sent nothing, so an unrelated change cleared the access control
+  groups and the posture checks set in the dashboard and reset `skip_auto_apply` to `false`; the
+  posture check description was sent empty. Set `[]`, `false` or `""` to clear them; a route's
+  `access_control_groups = []` no longer fails with "Provider produced inconsistent result after
+  apply", since NetBird reports no groups as none at all (after an import, a configured `[]` takes
+  one apply that leaves the membership unchanged). Removing `client_secret_wo_version` or
+  `api_key_wo_version` from the configuration no longer sends the write-only secret again: left out,
+  it is sent only on create, as documented, so a secret rotated in NetBird is not overwritten. Every
+  Optional attribute's description now says what leaving it out does: the object keeps the
+  value, it is reset to a default, it is cleared, or NetBird refuses it.
 - Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
   `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
   with a warning for one minor release and removed in the next (#209).

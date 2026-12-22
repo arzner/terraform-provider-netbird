@@ -180,7 +180,7 @@ func Test_Adopted_Route(t *testing.T) {
 			_, err = testClient().Routes.Update(context.Background(), id, api.RouteRequest{
 				NetworkId: r.NetworkId, Description: "set elsewhere", Enabled: false, Groups: r.Groups,
 				Masquerade: false, Metric: 100, Domains: r.Domains, PeerGroups: r.PeerGroups,
-				KeepRoute: false, AccessControlGroups: r.AccessControlGroups, SkipAutoApply: r.SkipAutoApply,
+				KeepRoute: false, AccessControlGroups: &[]string{e2eGroupNotAllID()}, SkipAutoApply: ptr(true),
 			})
 			return err
 		},
@@ -189,7 +189,8 @@ func Test_Adopted_Route(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if r.Description != "set elsewhere" || r.Enabled || r.Masquerade || r.Metric != 100 || r.KeepRoute {
+			if r.Description != "set elsewhere" || r.Enabled || r.Masquerade || r.Metric != 100 || r.KeepRoute ||
+				r.AccessControlGroups == nil || len(*r.AccessControlGroups) != 1 || r.SkipAutoApply == nil || !*r.SkipAutoApply {
 				return fmt.Errorf("reset: %+v", r)
 			}
 			return nil
@@ -296,6 +297,13 @@ resource "netbird_dns_record" %[1]q {
 func Test_Adopted_Policy(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	// The posture check attached through the API outlives the policy.
+	var checkID string
+	t.Cleanup(func() {
+		if checkID != "" {
+			_ = testClient().PostureChecks.Delete(context.Background(), checkID)
+		}
+	})
 	adoptedCase(t, adoptedSpec{
 		address: "netbird_policy." + rName,
 		config: func(desc string) string {
@@ -318,8 +326,16 @@ func Test_Adopted_Policy(t *testing.T) {
 					Ports:    r.Ports, Sources: groupIDs(r.Sources), Destinations: groupIDs(r.Destinations),
 				})
 			}
+			check, err := testClient().PostureChecks.Create(context.Background(), api.PostureCheckUpdate{
+				Name: rName, Checks: &api.Checks{NbVersionCheck: &api.MinVersionCheck{MinVersion: "0.40.0"}},
+			})
+			if err != nil {
+				return err
+			}
+			checkID = check.Id
 			_, err = testClient().Policies.Update(context.Background(), id, api.PolicyCreate{
-				Name: p.Name, Description: p.Description, Enabled: false, Rules: rules})
+				Name: p.Name, Description: p.Description, Enabled: false, Rules: rules,
+				SourcePostureChecks: &[]string{checkID}})
 			return err
 		},
 		kept: func(id string) error {
@@ -327,8 +343,46 @@ func Test_Adopted_Policy(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if p.Enabled {
-				return fmt.Errorf("enabled reset to true")
+			if p.Enabled || len(p.SourcePostureChecks) != 1 {
+				return fmt.Errorf("reset: enabled %v, posture checks %v", p.Enabled, p.SourcePostureChecks)
+			}
+			return nil
+		},
+	})
+}
+
+func Test_Adopted_PostureCheckDescription(t *testing.T) {
+	testE2E(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	adoptedCase(t, adoptedSpec{
+		address: "netbird_posture_check." + rName,
+		config: func(name string) string {
+			return fmt.Sprintf(`resource "netbird_posture_check" %q {
+  name = %q
+
+  netbird_version_check {
+    min_version = "0.40.0"
+  }
+}`, rName, name)
+		},
+		a: rName, b: rName + "-b",
+		change: func(id string) error {
+			check, err := testClient().PostureChecks.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			_, err = testClient().PostureChecks.Update(context.Background(), id, api.PostureCheckUpdate{
+				Name: check.Name, Description: "set elsewhere", Checks: &check.Checks,
+			})
+			return err
+		},
+		kept: func(id string) error {
+			check, err := testClient().PostureChecks.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			if check.Description == nil || *check.Description != "set elsewhere" {
+				return fmt.Errorf("description reset to %v", check.Description)
 			}
 			return nil
 		},
