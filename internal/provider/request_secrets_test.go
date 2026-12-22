@@ -16,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -63,7 +65,29 @@ func Test_requestSecretsWithheld(t *testing.T) {
 	}
 	// Marks add up.
 	ctx = withRequestSecrets(withRequestSecrets(context.Background(), "first-secret"), "second-secret")
-	if got := requestSecrets(ctx); !reflect.DeepEqual(got, []string{"first-secret", "second-secret"}) {
+	if got := requestSecrets(ctx); !reflect.DeepEqual(got, []carriedSecret{{value: "first-secret"}, {value: "second-secret"}}) {
+		t.Errorf("unexpected carried secrets %v", got)
+	}
+}
+
+// Test_requestCredentialsWithheld: an auth credential the request carried,
+// such as a reverse proxy password, pin or header auth value, withholds a
+// message that repeats it whatever its length; the same short value marked
+// as an ordinary secret, such as a custom header, does not.
+func Test_requestCredentialsWithheld(t *testing.T) {
+	client := echoingServer(t)
+	for _, credential := range []string{"7", "47", "471"} {
+		_, err := client.Groups.Create(withRequestCredentials(context.Background(), credential), api.GroupRequest{Name: "pin " + credential})
+		if err == nil || strings.Contains(apiErrorDetail(err), "pin "+credential) || !strings.Contains(apiErrorDetail(err), "HTTP 400") {
+			t.Errorf("credential of %d characters: expected the fixed text with the status, found %v", len(credential), err)
+		}
+		_, err = client.Groups.Create(withRequestSecrets(context.Background(), credential), api.GroupRequest{Name: "pin " + credential})
+		if err == nil || !strings.Contains(apiErrorDetail(err), "pin "+credential) {
+			t.Errorf("ordinary value of %d characters: expected the message, found %v", len(credential), err)
+		}
+	}
+	ctx := withRequestCredentials(withRequestSecrets(context.Background(), "value"), "pw")
+	if got := requestSecrets(ctx); !reflect.DeepEqual(got, []carriedSecret{{value: "value"}, {value: "pw", credential: true}}) {
 		t.Errorf("unexpected carried secrets %v", got)
 	}
 }
@@ -205,13 +229,83 @@ func Test_reverseProxyRequestSecrets(t *testing.T) {
 		},
 		Targets: &[]api.ServiceTarget{{Options: &api.ServiceTargetOptions{CustomHeaders: &headers}}, {}},
 	}
-	got := reverseProxyRequestSecrets(req)
-	slices.Sort(got)
-	want := []string{"123456", "Bearer upstream-token", "header-value", "plain", "the-password"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("expected %v, found %v", want, got)
+	// The auth secrets are credentials, protected at any length; custom
+	// header values are ordinary secrets.
+	credentials, values := reverseProxyRequestSecrets(req)
+	slices.Sort(credentials)
+	slices.Sort(values)
+	if want := []string{"123456", "header-value", "the-password"}; !reflect.DeepEqual(credentials, want) {
+		t.Errorf("credentials: expected %v, found %v", want, credentials)
 	}
-	if got := reverseProxyRequestSecrets(api.ServiceRequest{}); len(got) != 0 {
-		t.Errorf("expected none for a request without auth or targets, found %v", got)
+	if want := []string{"Bearer upstream-token", "plain"}; !reflect.DeepEqual(values, want) {
+		t.Errorf("values: expected %v, found %v", want, values)
 	}
+	if credentials, values := reverseProxyRequestSecrets(api.ServiceRequest{}); len(credentials)+len(values) != 0 {
+		t.Errorf("expected none for a request without auth or targets, found %v %v", credentials, values)
+	}
+}
+
+// Test_reverseProxyService_requestCredentialsMarked: Create and Update of a
+// reverse proxy service mark the request's credentials, so a server that
+// echoes the request in its 400 does not put even a two-character password
+// in the diagnostic; the status stays.
+func Test_reverseProxyService_requestCredentialsMarked(t *testing.T) {
+	const credential = "q7"
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http",`+
+				`"targets":[{"target_id":"peer1","target_type":"peer","port":8080,"protocol":"http","enabled":true}],`+
+				`"auth":{"password_auth":{"enabled":true}},"meta":{"created_at":"2026-01-01T00:00:00Z","status":"active"}}`)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "invalid request " + string(raw), "code": 400})
+	}))
+	t.Cleanup(srv.Close)
+	hc, err := newAPIClient(5*time.Second, 0, connection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ReverseProxyService{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"), netbird.WithHttpClient(hc))}
+	objType, _ := p.authType.AttributeTypes["password_auth"].(tftypes.Object)
+	withPassword := func(v tftypes.Value) tftypes.Value {
+		return p.withAuth(v, "password_auth", tftypes.NewValue(objType, map[string]tftypes.Value{
+			"enabled":             tftypes.NewValue(tftypes.Bool, true),
+			"password":            tftypes.NewValue(tftypes.String, credential),
+			"password_wo":         tftypes.NewValue(tftypes.String, nil),
+			"password_wo_version": tftypes.NewValue(tftypes.Number, nil),
+		}))
+	}
+	check := func(t *testing.T, op string, diags diag.Diagnostics) {
+		t.Helper()
+		text := diagText(diags)
+		if !diags.HasError() || !strings.Contains(text, "HTTP 400") {
+			t.Errorf("%s: expected the refusal with its status, found %s", op, text)
+		}
+		if strings.Contains(text, "invalid request") || strings.Contains(text, credential) {
+			t.Errorf("%s: the diagnostic repeats the request: %s", op, text)
+		}
+	}
+	peer := hostTarget{id: "peer1", targetType: "peer"}
+	planned := withPassword(p.public(p.service("http", false, peer)))
+	created := resource.CreateResponse{State: tfsdk.State{Schema: p.schema, Raw: tftypes.NewValue(p.typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{
+		Plan:   tfsdk.Plan{Schema: p.schema, Raw: planned},
+		Config: tfsdk.Config{Schema: p.schema, Raw: planned},
+	}, &created)
+	check(t, "create", created.Diagnostics)
+
+	state := withPassword(p.public(p.service("http", true, peer)))
+	plan := p.set(state, "name", tftypes.NewValue(tftypes.String, "renamed"))
+	updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
+	recordedUpdate(t, r, ctx, resource.UpdateRequest{
+		Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
+		Config: tfsdk.Config{Schema: p.schema, Raw: plan},
+		State:  tfsdk.State{Schema: p.schema, Raw: state},
+	}, &updated)
+	check(t, "update", updated.Diagnostics)
 }

@@ -4,15 +4,41 @@ page_title: "netbird_reverse_proxy_service Resource - netbird"
 subcategory: ""
 description: |-
   Create and manage Reverse Proxy Services for the NetBird reverse proxy.
+  Secrets. NetBird never returns a password, PIN or header auth value, so the provider cannot know which one it holds. Every create and every update sends the configured secret of each enabled password or PIN method and header auth: its stored password, pin or value, or its write-only password_wo, pin_wo or value_wo. A secret rotated outside Terraform is therefore reverted by the next update of the service; until then no plan shows it. An enabled method or header auth needs a secret in the configuration ("Secret required"), and a stored secret must not be empty. A disabled one carries none (NetBird would store it in plaintext). Header auths are matched with the configuration's by header name, as NetBird matches them.
+  Keeping the secrets out of the state. The write-only attributes (Terraform 1.11+, OpenTofu 1.11+) are sent to NetBird but never stored in the plan or the state, unlike password, pin and value, which are stored (sensitive only hides them from the output). Each needs its *_wo_version (any number, for example 1), and a version needs its write-only value. Since Terraform cannot see a changed write-only value, changing it alone plans nothing: change its version to plan the update that sends it. Any other update sends it too. Pass the secrets in variables declared with ephemeral = true (and sensitive = true): a variable that is only sensitive is stored in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version, and remove the stored attribute from ignore_changes if it is listed there: the next apply updates the service in place, sends the secret and removes the stored one from the state. An update that would keep a stored secret in the state through ignore_changes while its write-only variant is set stops before writing anything.
+  ignore_changes on individual header_auths fields (such as auth.header_auths[0].header or a value_wo_version) is not supported: ignore auth.header_auths as a whole or not at all. The update stops before writing anything when the planned list is neither the configuration's nor the state's unchanged, since a value could be sent under another header auth's name. Ignored as a whole, the state's list is kept: each header auth sends its stored value from the state, or the write-only value of the configuration's header auth of the same name. v0.2.0 restored stored values by position on refresh, so a state it wrote or refreshed may pair a value with another header auth's name. So every create and update records in the private state, for each header auth with a stored value (enabled or disabled), its name and a SHA-256 hash of the value, and an update that would keep a stored value the configuration does not set for that name stops before writing anything unless it is the value recorded for that name ("Header auth value not confirmed"); one apply without ignore_changes on auth.header_auths sends the configured values. Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last nonempty value of a name; an update also stops when they repeat on the server, also when they differ only in Unicode form. Terraform keeps header auth names in Unicode normal form C (NFC), while NetBird keeps the bytes it was given: a disabled header auth's name is sent as NetBird answered it, so a name set outside Terraform in another form keeps its bytes, and an update stops with "Header name not representable" when two names on the server share the NFC form of a planned one; an enabled header auth sends its planned name. Refresh matches NetBird's header auths with the state's by the NFC form of the name.
+  An update stops before writing anything when the service changed on the server after the plan in a compared field. A method or header auth enabled outside Terraform with nothing else changed is what the plan applies already: the update goes ahead and replaces the secret set outside with the configured one. The checks that depend on the state run before an update is sent rather than at plan, since a -replace first plans an update that it never applies. An import sets no secret and no version.
 ---
 
 # netbird_reverse_proxy_service (Resource)
 
 Create and manage Reverse Proxy Services for the NetBird reverse proxy.
 
+**Secrets.** NetBird never returns a password, PIN or header auth value, so the provider cannot know which one it holds. Every create and every update sends the configured secret of each enabled password or PIN method and header auth: its stored `password`, `pin` or `value`, or its write-only `password_wo`, `pin_wo` or `value_wo`. A secret rotated outside Terraform is therefore reverted by the next update of the service; until then no plan shows it. An enabled method or header auth needs a secret in the configuration ("Secret required"), and a stored secret must not be empty. A disabled one carries none (NetBird would store it in plaintext). Header auths are matched with the configuration's by header name, as NetBird matches them.
+
+**Keeping the secrets out of the state.** The write-only attributes (Terraform 1.11+, OpenTofu 1.11+) are sent to NetBird but never stored in the plan or the state, unlike `password`, `pin` and `value`, which are stored (sensitive only hides them from the output). Each needs its `*_wo_version` (any number, for example 1), and a version needs its write-only value. Since Terraform cannot see a changed write-only value, changing it alone plans nothing: change its version to plan the update that sends it. Any other update sends it too. Pass the secrets in variables declared with `ephemeral = true` (and `sensitive = true`): a variable that is only sensitive is stored in a saved plan's variables. To move an existing service, replace the stored attribute with its write-only one and set the version, and remove the stored attribute from `ignore_changes` if it is listed there: the next apply updates the service in place, sends the secret and removes the stored one from the state. An update that would keep a stored secret in the state through `ignore_changes` while its write-only variant is set stops before writing anything.
+
+`ignore_changes` on individual `header_auths` fields (such as `auth.header_auths[0].header` or a `value_wo_version`) is not supported: ignore `auth.header_auths` as a whole or not at all. The update stops before writing anything when the planned list is neither the configuration's nor the state's unchanged, since a value could be sent under another header auth's name. Ignored as a whole, the state's list is kept: each header auth sends its stored value from the state, or the write-only value of the configuration's header auth of the same name. v0.2.0 restored stored values by position on refresh, so a state it wrote or refreshed may pair a value with another header auth's name. So every create and update records in the private state, for each header auth with a stored value (enabled or disabled), its name and a SHA-256 hash of the value, and an update that would keep a stored value the configuration does not set for that name stops before writing anything unless it is the value recorded for that name ("Header auth value not confirmed"); one apply without `ignore_changes` on `auth.header_auths` sends the configured values. Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last nonempty value of a name; an update also stops when they repeat on the server, also when they differ only in Unicode form. Terraform keeps header auth names in Unicode normal form C (NFC), while NetBird keeps the bytes it was given: a disabled header auth's name is sent as NetBird answered it, so a name set outside Terraform in another form keeps its bytes, and an update stops with "Header name not representable" when two names on the server share the NFC form of a planned one; an enabled header auth sends its planned name. Refresh matches NetBird's header auths with the state's by the NFC form of the name.
+
+An update stops before writing anything when the service changed on the server after the plan in a compared field. A method or header auth enabled outside Terraform with nothing else changed is what the plan applies already: the update goes ahead and replaces the secret set outside with the configured one. The checks that depend on the state run before an update is sent rather than at plan, since a `-replace` first plans an update that it never applies. An import sets no secret and no version.
+
 ## Example Usage
 
 ```terraform
+# Ephemeral as well as sensitive: a variable that is only sensitive is stored
+# in a saved plan file; an ephemeral one is stored nowhere.
+variable "web_app_password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
+variable "web_app_api_key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
 data "netbird_reverse_proxy_domain" "free" {
   type = "free"
 }
@@ -38,10 +64,21 @@ resource "netbird_reverse_proxy_service" "web_app" {
   }]
 
   auth = {
+    # Write-only: sent to NetBird, never stored in the plan or the state.
+    # The version is required; change it to send a new password, as changing
+    # the password alone plans nothing.
     password_auth = {
-      enabled  = true
-      password = var.web_app_password
+      enabled             = true
+      password_wo         = var.web_app_password
+      password_wo_version = 1
     }
+    # Each header auth has its own version, matched by header name.
+    header_auths = [{
+      enabled          = true
+      header           = "X-API-Key"
+      value_wo         = var.web_app_api_key
+      value_wo_version = 1
+    }]
   }
 }
 
@@ -201,7 +238,12 @@ Required:
 
 - `enabled` (Boolean)
 - `header` (String) HTTP header name to check
-- `value` (String, Sensitive) Expected header value
+
+Optional:
+
+- `value` (String, Sensitive) Expected header value, sent on every create and update while the header auth is enabled. Must not be empty. Stored in the state; to keep it out, set `value_wo` instead. Set this or `value_wo`: left out, `value_wo` supplies the value.
+- `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Expected header value, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). Requires `value_wo_version`. Sent on every create and update while the header auth is enabled; changing it alone plans nothing, so change `value_wo_version` to send a new one. Set this or `value`, not both. Must not be empty or blank. Left out, `value` supplies the value.
+- `value_wo_version` (Number) The version of `value_wo`, required with it: change it to plan an update, which sends `value_wo`. It only plans the update; every update sends the configured value. Left out, `value_wo` must be left out too.
 
 
 <a id="nestedatt--auth--link_auth"></a>
@@ -221,7 +263,9 @@ Required:
 
 Optional:
 
-- `password` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
+- `password` (String, Sensitive) The API does not return it, so an import and the data source read null. Sent on every create and update while the method is enabled, so a password changed outside Terraform is reverted by the next update. Must not be empty. Stored in the state; to keep it out, set `password_wo` instead. Left out, `password_wo` supplies the secret: an enabled method needs one of the two ("Secret required"), a disabled one sends none.
+- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Password, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). Requires `password_wo_version`. Sent on every create and update while the method is enabled; changing it alone plans nothing, so change `password_wo_version` to send a new one. Set this or `password`, not both. Must not be empty or blank. Left out, `password` supplies the secret.
+- `password_wo_version` (Number) The version of `password_wo`, required with it: change it to plan an update, which sends `password_wo`. It only plans the update; every update sends the configured secret. Left out, `password_wo` must be left out too.
 
 
 <a id="nestedatt--auth--pin_auth"></a>
@@ -233,7 +277,9 @@ Required:
 
 Optional:
 
-- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null; after an import, leave it out, as `""` plans an update. Left out, the one stored on the existing service is kept only while the method is enabled before and after the update, and disabling the method with it left out clears it. A service created anew (for example after it was deleted outside Terraform) has none stored, so set it when the method is enabled.
+- `pin` (String, Sensitive) The API does not return it, so an import and the data source read null. Sent on every create and update while the method is enabled, so a PIN changed outside Terraform is reverted by the next update. Must not be empty. Stored in the state; to keep it out, set `pin_wo` instead. Left out, `pin_wo` supplies the secret: an enabled method needs one of the two ("Secret required"), a disabled one sends none.
+- `pin_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) PIN, write-only: sent to NetBird but never stored in the plan or the state (Terraform 1.11+, OpenTofu 1.11+). Requires `pin_wo_version`. Sent on every create and update while the method is enabled; changing it alone plans nothing, so change `pin_wo_version` to send a new one. Set this or `pin`, not both. Must not be empty or blank. Left out, `pin` supplies the secret.
+- `pin_wo_version` (Number) The version of `pin_wo`, required with it: change it to plan an update, which sends `pin_wo`. It only plans the update; every update sends the configured secret. Left out, `pin_wo` must be left out too.
 
 
 
