@@ -1,0 +1,316 @@
+//go:build e2e
+
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/go-plugin"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6/tf6server"
+	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
+	"github.com/hashicorp/terraform-plugin-testing/querycheck"
+	"github.com/hashicorp/terraform-plugin-testing/querycheck/queryfilter"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
+	"github.com/hashicorp/terraform-plugin-testing/tfversion"
+)
+
+// terraformCLI is the CLI the acceptance tests run, as terraform-plugin-testing
+// picks it.
+func terraformCLI(t *testing.T) string {
+	t.Helper()
+	if p := os.Getenv("TF_ACC_TERRAFORM_PATH"); p != "" {
+		return p
+	}
+	p, err := exec.LookPath("terraform")
+	if err != nil {
+		t.Skip("no Terraform CLI on PATH")
+	}
+	return p
+}
+
+// testSkipWithoutListResources skips a test on a CLI without list resources:
+// OpenTofu (opentofu#3787), and Terraform before 1.14.
+func testSkipWithoutListResources(t *testing.T) {
+	t.Helper()
+	out, err := exec.Command(terraformCLI(t), "version").Output()
+	if err != nil {
+		t.Fatalf("terraform version: %v", err)
+	}
+	first, _, _ := strings.Cut(string(out), "\n")
+	if strings.HasPrefix(first, "OpenTofu") {
+		t.Skip("OpenTofu has no list resources (opentofu#3787); the plural data sources cover it")
+	}
+	m := regexp.MustCompile(`^Terraform v(\d+)\.(\d+)\.`).FindStringSubmatch(first)
+	if m == nil {
+		t.Fatalf("unexpected terraform version output %q", first)
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	if major == 1 && minor < 14 {
+		t.Skipf("Terraform %s.%s has no list resources", m[1], m[2])
+	}
+}
+
+// idCheck is a known value check of an ID recorded in an earlier step.
+type idCheck struct{ id *string }
+
+func (c idCheck) CheckValue(v any) error {
+	if s, ok := v.(string); !ok || s != *c.id {
+		return fmt.Errorf("expected %q, found %v", *c.id, v)
+	}
+	return nil
+}
+
+func (c idCheck) String() string { return *c.id }
+
+// Test_ListResources_Query lists what a configuration created with each list
+// resource (#210), and checks that the configuration `terraform query
+// -generate-config-out` writes for the listed objects imports them with no
+// changes planned.
+func Test_ListResources_Query(t *testing.T) {
+	testE2E(t)
+	testSkipWithoutListResources(t)
+	peerID := testPeerID(t, "peer1")
+	rName := "l" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	var groupID, keyID, policyID, userID string
+	config := fmt.Sprintf(`
+resource "netbird_group" "g" {
+  name = %[1]q
+}
+
+resource "netbird_setup_key" "k" {
+  name        = %[1]q
+  type        = "reusable"
+  auto_groups = [netbird_group.g.id]
+}
+
+resource "netbird_policy" "p" {
+  name    = %[1]q
+  enabled = true
+  rule {
+    name          = %[1]q
+    action        = "accept"
+    bidirectional = true
+    enabled       = true
+    protocol      = "tcp"
+    ports         = ["443"]
+    sources       = [netbird_group.g.id]
+    destinations  = [netbird_group.g.id]
+  }
+}
+
+resource "netbird_user" "u" {
+  name            = %[1]q
+  is_service_user = true
+  role            = "user"
+  auto_groups     = [netbird_group.g.id]
+}
+`, rName)
+	query := fmt.Sprintf(`
+list "netbird_group" "g" {
+  provider = netbird
+  config {
+    name = %[1]q
+  }
+}
+
+list "netbird_setup_key" "k" {
+  provider         = netbird
+  include_resource = true
+}
+
+list "netbird_policy" "p" {
+  provider         = netbird
+  include_resource = true
+}
+
+list "netbird_user" "u" {
+  provider         = netbird
+  include_resource = true
+  config {
+    is_service_user = true
+  }
+}
+
+list "netbird_peer" "all" {
+  provider = netbird
+}
+`, rName)
+	byName := queryfilter.ByDisplayName(knownvalue.StringExact(rName))
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		TerraformVersionChecks:   []tfversion.TerraformVersionCheck{tfversion.SkipBelow(tfversion.Version1_14_0)},
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID("netbird_group.g", &groupID),
+					testRecordID("netbird_setup_key.k", &keyID),
+					testRecordID("netbird_policy.p", &policyID),
+					testRecordID("netbird_user.u", &userID),
+					// The objects listed, by the same filters, generate a
+					// configuration that imports them unchanged.
+					func(*terraform.State) error {
+						return testGeneratedConfigPlansClean(t, query, "netbird_group", "netbird_setup_key", "netbird_policy", "netbird_user", "netbird_peer")
+					},
+				),
+			},
+			{
+				Query:  true,
+				Config: `provider "netbird" {}` + query,
+				QueryResultChecks: []querycheck.QueryResultCheck{
+					querycheck.ExpectLength("netbird_group.g", 1),
+					querycheck.ExpectIdentity("netbird_group.g", map[string]knownvalue.Check{"id": idCheck{&groupID}}),
+					querycheck.ExpectResourceDisplayName("netbird_group.g", queryfilter.ByResourceIdentity(map[string]knownvalue.Check{"id": idCheck{&groupID}}), knownvalue.StringExact(rName)),
+					querycheck.ExpectIdentity("netbird_setup_key.k", map[string]knownvalue.Check{"id": idCheck{&keyID}}),
+					querycheck.ExpectResourceKnownValues("netbird_setup_key.k", byName, []querycheck.KnownValueCheck{
+						{Path: tfjsonpath.New("type"), KnownValue: knownvalue.StringExact("reusable")},
+						{Path: tfjsonpath.New("auto_groups"), KnownValue: knownvalue.ListExact([]knownvalue.Check{idCheck{&groupID}})},
+						{Path: tfjsonpath.New("key"), KnownValue: knownvalue.Null()},
+					}),
+					querycheck.ExpectIdentity("netbird_policy.p", map[string]knownvalue.Check{"id": idCheck{&policyID}}),
+					querycheck.ExpectResourceKnownValues("netbird_policy.p", byName, []querycheck.KnownValueCheck{
+						{Path: tfjsonpath.New("enabled"), KnownValue: knownvalue.Bool(true)},
+						{Path: tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("ports"), KnownValue: knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact("443")})},
+					}),
+					querycheck.ExpectIdentity("netbird_user.u", map[string]knownvalue.Check{"id": idCheck{&userID}}),
+					querycheck.ExpectResourceKnownValues("netbird_user.u", byName, []querycheck.KnownValueCheck{
+						{Path: tfjsonpath.New("is_service_user"), KnownValue: knownvalue.Bool(true)},
+						{Path: tfjsonpath.New("role"), KnownValue: knownvalue.StringExact("user")},
+					}),
+					querycheck.ExpectIdentity("netbird_peer.all", map[string]knownvalue.Check{"id": idCheck{&peerID}}),
+				},
+			},
+		},
+	})
+}
+
+// testGeneratedConfigPlansClean runs `terraform query -generate-config-out`
+// with the list blocks of query against the provider served in this
+// process, then plans the generated configuration: every generated import
+// has to plan no change, and each of types has one at least.
+func testGeneratedConfigPlansClean(t *testing.T, query string, types ...string) error {
+	t.Helper()
+	dir := t.TempDir()
+	const addr = "registry.terraform.io/hashicorp/netbird"
+	main := `terraform {
+  required_providers {
+    netbird = { source = "hashicorp/netbird" }
+  }
+}
+
+provider "netbird" {}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.tf"), []byte(main), 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "query.tfquery.hcl"), []byte(query), 0o600); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reattach := make(chan *plugin.ReattachConfig)
+	closed := make(chan struct{})
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- tf6server.Serve(addr, NewProtocol6Server(New("test")),
+			tf6server.WithDebug(ctx, reattach, closed),
+			tf6server.WithGoPluginLogger(hclog.NewNullLogger()),
+			tf6server.WithoutLogStderrOverride())
+	}()
+	var cfg *plugin.ReattachConfig
+	select {
+	case cfg = <-reattach:
+	case err := <-serveErr:
+		return fmt.Errorf("serving the provider: %w", err)
+	}
+	defer func() {
+		cancel()
+		<-closed
+	}()
+	providers, err := json.Marshal(map[string]any{addr: map[string]any{
+		"Protocol": string(cfg.Protocol), "ProtocolVersion": cfg.ProtocolVersion, "Pid": cfg.Pid, "Test": true,
+		"Addr": map[string]string{"Network": cfg.Addr.Network(), "String": cfg.Addr.String()},
+	}})
+	if err != nil {
+		return err
+	}
+	run := func(args ...string) (string, error) {
+		cmd := exec.Command(terraformCLI(t), args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "TF_REATTACH_PROVIDERS="+string(providers), "TF_IN_AUTOMATION=1", "CHECKPOINT_DISABLE=1")
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		if err != nil {
+			return out.String(), fmt.Errorf("terraform %s: %w\n%s", args[0], err, out.String())
+		}
+		return out.String(), nil
+	}
+	if _, err := run("init", "-input=false", "-no-color"); err != nil {
+		return err
+	}
+	if _, err := run("query", "-no-color", "-generate-config-out=generated.tf"); err != nil {
+		return err
+	}
+	generated, err := os.ReadFile(filepath.Join(dir, "generated.tf"))
+	if err != nil {
+		return err
+	}
+	imports := len(regexp.MustCompile(`(?m)^import\s*\{`).FindAll(generated, -1))
+	for _, typ := range types {
+		if !strings.Contains(string(generated), "resource \""+typ+"\"") {
+			return fmt.Errorf("no %s generated:\n%s", typ, generated)
+		}
+	}
+	if _, err := run("plan", "-input=false", "-no-color", "-out=plan.bin"); err != nil {
+		return err
+	}
+	show, err := run("show", "-json", "plan.bin")
+	if err != nil {
+		return err
+	}
+	var plan struct {
+		ResourceChanges []struct {
+			Address string `json:"address"`
+			Change  struct {
+				Actions   []string        `json:"actions"`
+				Importing json.RawMessage `json:"importing"`
+				Before    json.RawMessage `json:"before"`
+				After     json.RawMessage `json:"after"`
+			} `json:"change"`
+		} `json:"resource_changes"`
+	}
+	if err := json.Unmarshal([]byte(show), &plan); err != nil {
+		return fmt.Errorf("reading the plan: %w", err)
+	}
+	if len(plan.ResourceChanges) != imports {
+		return fmt.Errorf("expected %d imports planned, found %d", imports, len(plan.ResourceChanges))
+	}
+	var changed []string
+	for _, rc := range plan.ResourceChanges {
+		if len(rc.Change.Importing) == 0 || len(rc.Change.Actions) != 1 || rc.Change.Actions[0] != "no-op" {
+			changed = append(changed, fmt.Sprintf("%s %v\n  before: %s\n  after:  %s", rc.Address, rc.Change.Actions, rc.Change.Before, rc.Change.After))
+		}
+	}
+	if len(changed) > 0 {
+		return fmt.Errorf("the generated configuration plans changes:\n%s\n\ngenerated:\n%s", strings.Join(changed, "\n"), generated)
+	}
+	return nil
+}

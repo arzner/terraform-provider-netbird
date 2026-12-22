@@ -35,17 +35,8 @@ func (s *nfcIDServer) GetResourceIdentitySchemas(ctx context.Context, req *tfpro
 	if resp.IdentitySchemas == nil {
 		resp.IdentitySchemas = map[string]*tfprotov6.ResourceIdentitySchema{}
 	}
-	for name, parts := range resourceIdentities {
-		sch := &tfprotov6.ResourceIdentitySchema{}
-		for _, p := range parts {
-			sch.IdentityAttributes = append(sch.IdentityAttributes, &tfprotov6.ResourceIdentitySchemaAttribute{
-				Name:              p.name,
-				Type:              tftypes.String,
-				RequiredForImport: true,
-				Description:       "The ID of " + p.what + ".",
-			})
-		}
-		resp.IdentitySchemas[name] = sch
+	for name := range resourceIdentities {
+		resp.IdentitySchemas[name] = identitySchema(name)
 	}
 	return resp, nil
 }

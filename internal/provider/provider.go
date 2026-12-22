@@ -19,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/ephemeral"
 	"github.com/hashicorp/terraform-plugin-framework/function"
+	"github.com/hashicorp/terraform-plugin-framework/list"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -34,6 +35,7 @@ import (
 var _ provider.Provider = &NetBirdProvider{}
 var _ provider.ProviderWithFunctions = &NetBirdProvider{}
 var _ provider.ProviderWithEphemeralResources = &NetBirdProvider{}
+var _ provider.ProviderWithListResources = &NetBirdProvider{}
 
 type NetBirdProvider struct {
 	// version is set to the provider version on release, "dev" when the
@@ -224,6 +226,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 		resp.DataSourceData = pd
 		resp.ResourceData = pd
 		resp.EphemeralResourceData = pd
+		resp.ListResourceData = pd
 		return
 	}
 	auth, secret := credential(data, &resp.Diagnostics)
@@ -273,6 +276,7 @@ func (p *NetBirdProvider) Configure(ctx context.Context, req provider.ConfigureR
 	resp.DataSourceData = pd
 	resp.ResourceData = pd
 	resp.EphemeralResourceData = pd
+	resp.ListResourceData = pd
 }
 
 // The upper bounds only refuse values that are surely mistakes: a day per
@@ -488,6 +492,17 @@ func (p *NetBirdProvider) EphemeralResources(ctx context.Context) []func() ephem
 	return []func() ephemeral.EphemeralResource{
 		NewSetupKeyEphemeral,
 		NewTokenEphemeral,
+	}
+}
+
+// ListResources returns the list resources (#210), Terraform 1.14 and later.
+func (p *NetBirdProvider) ListResources(ctx context.Context) []func() list.ListResource {
+	return []func() list.ListResource{
+		NewGroupListResource,
+		NewPeerListResource,
+		NewPolicyListResource,
+		NewSetupKeyListResource,
+		NewUserListResource,
 	}
 }
 

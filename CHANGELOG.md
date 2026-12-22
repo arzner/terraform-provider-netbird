@@ -16,6 +16,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- List resources `netbird_group`, `netbird_peer`, `netbird_policy`, `netbird_setup_key` and
+  `netbird_user` for `terraform query` (Terraform 1.14 and later) (#210). Each result carries the
+  resource identity, and `terraform query -generate-config-out` writes resource and import blocks
+  that plan no changes: a listed object is mapped as an import of it reads. Filters follow the
+  NetBird API: `name`, `ip` and `mac` (substring matches, by the API) for peers,
+  `is_service_user` for users, and for groups `name` (matched by the provider, as the API answers
+  with one group of a name several have) and `issued`; policies and setup keys are listed whole. OpenTofu has no
+  list resources; the plural data sources with `import` blocks do the same there.
 - Resource identity for every importable resource (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID

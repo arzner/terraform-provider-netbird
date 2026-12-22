@@ -111,13 +111,17 @@ func Test_nonNFCIDs(t *testing.T) {
 }
 
 // Test_NewProtocol6Server_keepsOptionalInterfaces: the wrapper embeds the
-// required interface only. The provider defines no list resources, actions
-// or state stores, whose optional interfaces it would hide; one that does
-// has to extend the wrapper first.
+// required interface only, so it hides every optional one it does not
+// implement itself. It serves list resources (#210); the provider defines
+// no actions or state stores, and one that does has to extend the wrapper
+// first.
 func Test_NewProtocol6Server_keepsOptionalInterfaces(t *testing.T) {
 	p := New("test")()
+	server := NewProtocol6Server(New("test"))()
 	if _, ok := p.(fwprovider.ProviderWithListResources); ok {
-		t.Error("the provider has list resources: forward ProviderServerWithListResource in nfcIDServer")
+		if _, ok := server.(tfprotov6.ListResourceServer); !ok {
+			t.Error("the provider has list resources: forward ListResourceServer in nfcIDServer")
+		}
 	}
 	if _, ok := p.(fwprovider.ProviderWithActions); ok {
 		t.Error("the provider has actions: forward ProviderServerWithActions in nfcIDServer")

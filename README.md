@@ -102,6 +102,16 @@ To look up several objects at once, use the [`netbird_groups`](./docs/data-sourc
 [`netbird_nameserver_groups`](./docs/data-sources/nameserver_groups.md) and
 [`netbird_dns_zones`](./docs/data-sources/dns_zones.md) data sources.
 
+To bring existing objects under Terraform in bulk, Terraform 1.14 and later have list
+resources for [`netbird_group`](./docs/list-resources/group.md),
+[`netbird_peer`](./docs/list-resources/peer.md), [`netbird_policy`](./docs/list-resources/policy.md),
+[`netbird_setup_key`](./docs/list-resources/setup_key.md) and
+[`netbird_user`](./docs/list-resources/user.md): `list` blocks in a `.tfquery.hcl` file find
+the objects with `terraform query`, and `terraform query -generate-config-out=generated.tf`
+writes a resource block and an import block by identity for each, which plan no changes.
+OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
+above and import them with `import` blocks.
+
 ### Where to get it
 
 - **OpenTofu Registry:** `arzner/netbird` (listing in progress, #6).
