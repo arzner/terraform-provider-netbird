@@ -179,32 +179,13 @@ func sortedStringListPointer(ctx context.Context, prior types.List, values *[]st
 // written in, and a configuration in that order plans nothing.
 func apiOrderStringList(ctx context.Context, prior types.List, values []string) (types.List, diag.Diagnostics) {
 	l, d := types.ListValueFrom(ctx, types.StringType, values)
-	if d.HasError() {
+	if d.HasError() || l.IsNull() {
 		return l, d
 	}
-	return apiOrderList(ctx, prior, l)
-}
-
-// apiOrderList is apiOrderStringList for a list of any element type, such
-// as a posture check's processes (#237): prior when it holds the same
-// elements in any order, current, in the server's order, otherwise. An index
-// into the list then names the element the server holds there, so
-// ignore_changes on one index keeps that element.
-func apiOrderList(_ context.Context, prior, current types.List) (types.List, diag.Diagnostics) {
-	if current.IsNull() || current.IsUnknown() {
-		return current, nil
-	}
-	if sameElements(prior, current) {
+	if sameElements(prior, l) {
 		return prior, nil
 	}
-	return current, nil
-}
-
-// serverOrderList is current exactly as the server returns it, for the check
-// for changes after the plan, which compares what the server holds with the
-// plan in order, before any order is kept.
-func serverOrderList(_ context.Context, _, current types.List) (types.List, diag.Diagnostics) {
-	return current, nil
+	return l, nil
 }
 
 // apiOrderStringListPointer is apiOrderStringList for optional API slices; a
@@ -214,6 +195,14 @@ func apiOrderStringListPointer(ctx context.Context, prior types.List, values *[]
 		return types.ListValueFrom(ctx, types.StringType, values)
 	}
 	return apiOrderStringList(ctx, prior, *values)
+}
+
+// serverOrderList is current exactly as the server returns it, for a list
+// the server stores in the order it was given and whose index has to name
+// the element the server holds there, such as a posture check's processes
+// (#237): no prior order is kept, so a reorder on the server is a change.
+func serverOrderList(_ context.Context, _, current types.List) (types.List, diag.Diagnostics) {
+	return current, nil
 }
 
 // keepSorted sorts each list in place against its prior value, as

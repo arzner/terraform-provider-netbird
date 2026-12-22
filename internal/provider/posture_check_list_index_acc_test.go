@@ -5,6 +5,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -140,12 +142,13 @@ resource "terraform_data" "dependent" {
 
 // Test_PostureCheck_ListIndexServerOrder: NetBird stores the processes,
 // locations, ranges and CA certificates of a posture check in the order it
-// was given and returns them in that order, so the read keeps that order
+// was given and returns them in that order, so the read takes that order
 // (#237). ignore_changes on one index then keeps the element the server holds
 // there, also with duplicates, an insert or a removal, and the check for
-// changes after the plan compares the server's list with the plan in order:
+// changes after the plan compares the server's lists with the plan by index:
 // a saved plan the server already holds applies, and one whose ignored index
-// the server changed after the plan stops. The same letter is one process,
+// the server changed after the plan stops. All four lists sit in one
+// resource here; Test_PostureCheck_ListIndexPerList runs each on its own. The same letter is one process,
 // location, range and CA entry in the plan, the state and on the server.
 // Cases from the #241 review.
 func Test_PostureCheck_ListIndexServerOrder(t *testing.T) {
@@ -350,6 +353,312 @@ data "netbird_posture_checks" "all" {
 					resource.TestCheckResourceAttr("data.netbird_posture_checks.all", "posture_checks.0.process_check.0.linux_path", "/a"),
 					resource.TestCheckResourceAttr("data.netbird_posture_checks.all", "posture_checks.0.peer_network_range_check.ranges.0", "10.1.0.0/16"),
 				),
+			},
+		},
+	})
+}
+
+// Test_PostureCheck_ListIndexPerList runs each of the four lists on its own,
+// so one list cannot stop an update another would let through (#241 review
+// round 2). NetBird stores a reorder, so the resource reads the server's
+// order exactly: a reorder on the server is a change, a configuration in the
+// server's order plans nothing and updates, and the check for changes after
+// the plan compares every list in order, strings included. The letters are
+// elements of the list, in the plan, the state and on the server.
+func Test_PostureCheck_ListIndexPerList(t *testing.T) {
+	testE2E(t)
+	ctx := context.Background()
+	cas := []string{testCA, testCA2, testCA + "\n" + testCA2, testCA2 + "\n" + testCA}
+	slices.Sort(cas)
+	const address = "netbird_posture_check.x"
+	for _, kind := range []string{"linux_path", "country_code", "city_name", "ranges", "ca_certificates"} {
+		values := map[string][]string{
+			"linux_path":      {"/a", "/b", "/c", "/d"},
+			"country_code":    {"CA", "DE", "FR", "US"},
+			"city_name":       {"Berlin", "Frankfurt", "Munich", "Stuttgart"},
+			"ranges":          {"10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16"},
+			"ca_certificates": cas,
+		}[kind]
+		ignored := map[string]string{
+			"linux_path":      "process_check[0].linux_path",
+			"country_code":    "geo_location_check.locations[0].country_code",
+			"city_name":       "geo_location_check.locations[0].city_name",
+			"ranges":          "peer_network_range_check.ranges[0]",
+			"ca_certificates": "certificate_check.ca_certificates[0]",
+		}[kind]
+		expand := func(s string) []string {
+			var out []string
+			for _, v := range s {
+				out = append(out, values[v-'a'])
+			}
+			return out
+		}
+		quoted := func(s string) string {
+			var out []string
+			for _, v := range expand(s) {
+				out = append(out, fmt.Sprintf("%q", v))
+			}
+			return "[" + strings.Join(out, ", ") + "]"
+		}
+		for _, tc := range []struct {
+			title, start, config, beforePlan, afterPlan string
+			ignore                                      bool
+			// want is the server's list after the apply; "" when the
+			// apply stops with "changed after the plan" and leaves it.
+			want string
+		}{
+			// Saved plans: the server changes between plan and apply.
+			{"move_edit", "cba", "cad", "", "bcd", true, ""},
+			{"third", "ca", "ba", "", "da", false, ""},
+			{"exact_insert", "ac", "abc", "", "abc", true, "abc"},
+			{"exact_duplicate", "cc", "ac", "", "ac", false, "ac"},
+			{"saved_swap", "ac", "ab", "", "ca", true, ""},
+			{"saved_duplicate_swap", "cc", "cb", "", "bc", true, ""},
+			{"saved_partial", "cab", "cdd", "", "cdb", true, "cdd"},
+			// The server changes before the plan, and the configuration
+			// follows it: no change is planned, and an update of the
+			// description goes through.
+			{"reorder_then_update", "ac", "ca", "ca", "", false, "ca"},
+			{"adopt_swap", "ac", "ca", "ca", "", true, "ca"},
+			{"duplicate_changed", "cc", "cc", "ac", "", true, "ac"},
+		} {
+			t.Run(kind+"/"+tc.title, func(t *testing.T) {
+				name := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+				var id string
+				config := func(s, description string) string {
+					var body string
+					switch kind {
+					case "ranges":
+						body = "  peer_network_range_check {\n    action = \"allow\"\n    ranges = " + quoted(s) + "\n  }\n"
+					case "ca_certificates":
+						body = "  certificate_check {\n    ca_certificates = " + quoted(s) + "\n  }\n"
+					case "country_code", "city_name":
+						var ls []string
+						for _, v := range expand(s) {
+							l := fmt.Sprintf("{ country_code = %q }", v)
+							if kind == "city_name" {
+								l = fmt.Sprintf("{ country_code = \"DE\", city_name = %q }", v)
+							}
+							ls = append(ls, l)
+						}
+						body = "  geo_location_check {\n    action    = \"allow\"\n    locations = [" + strings.Join(ls, ", ") + "]\n  }\n"
+					default:
+						for _, v := range expand(s) {
+							body += fmt.Sprintf("  process_check {\n    linux_path = %q\n  }\n", v)
+						}
+					}
+					lifecycle := ""
+					if tc.ignore {
+						lifecycle = "  lifecycle {\n    ignore_changes = [" + ignored + "]\n  }\n"
+					}
+					return fmt.Sprintf("resource \"netbird_posture_check\" \"x\" {\n  name        = %q\n  description = %q\n%s%s}\n", name, description, body, lifecycle)
+				}
+				// server returns the list and the description NetBird holds.
+				server := func() ([]string, string, error) {
+					pc, err := testClient().PostureChecks.Get(ctx, id)
+					if err != nil {
+						return nil, "", err
+					}
+					c := pc.Checks
+					var list []string
+					switch kind {
+					case "ranges":
+						list = c.PeerNetworkRangeCheck.Ranges
+					case "ca_certificates":
+						list = c.CertificateCheck.CaCertificates
+					case "country_code", "city_name":
+						for _, l := range c.GeoLocationCheck.Locations {
+							if kind == "country_code" {
+								list = append(list, l.CountryCode)
+							} else {
+								list = append(list, valOr(l.CityName, ""))
+							}
+						}
+					default:
+						for _, p := range c.ProcessCheck.Processes {
+							list = append(list, valOr(p.LinuxPath, ""))
+						}
+					}
+					return list, valOr(pc.Description, ""), nil
+				}
+				put := func(s string) error {
+					pc, err := testClient().PostureChecks.Get(ctx, id)
+					if err != nil {
+						return err
+					}
+					c := pc.Checks
+					switch kind {
+					case "ranges":
+						c.PeerNetworkRangeCheck.Ranges = expand(s)
+					case "ca_certificates":
+						c.CertificateCheck.CaCertificates = expand(s)
+					case "country_code", "city_name":
+						c.GeoLocationCheck.Locations = nil
+						for _, v := range expand(s) {
+							l := api.Location{CountryCode: v}
+							if kind == "city_name" {
+								l = api.Location{CountryCode: "DE", CityName: &v}
+							}
+							c.GeoLocationCheck.Locations = append(c.GeoLocationCheck.Locations, l)
+						}
+					default:
+						c.ProcessCheck.Processes = nil
+						for _, v := range expand(s) {
+							c.ProcessCheck.Processes = append(c.ProcessCheck.Processes, api.Process{LinuxPath: &v})
+						}
+					}
+					_, err = testClient().PostureChecks.Update(ctx, id, api.PostureCheckUpdate{Name: name, Description: valOr(pc.Description, ""), Checks: &c})
+					return err
+				}
+				holds := func(s, description string) resource.TestCheckFunc {
+					return func(*terraform.State) error {
+						list, desc, err := server()
+						if err != nil {
+							return err
+						}
+						if !slices.Equal(list, expand(s)) || desc != description {
+							return fmt.Errorf("expected %q with description %q on the server, found %.30q with %q", s, description, list, desc)
+						}
+						return nil
+					}
+				}
+				steps := []resource.TestStep{{Config: config(tc.start, "first"), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), holds(tc.start, "first"))}}
+				if tc.beforePlan != "" {
+					steps = append(steps,
+						resource.TestStep{
+							PreConfig: func() {
+								if err := put(tc.beforePlan); err != nil {
+									t.Fatal(err)
+								}
+							},
+							Config:           config(tc.config, "first"),
+							ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+						},
+						resource.TestStep{Config: config(tc.config, "second"), Check: holds(tc.want, "second")})
+				} else {
+					step := resource.TestStep{
+						Config: config(tc.config, "second"),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							testExpectUpdateInPlace(address), afterPlan(func() error { return put(tc.afterPlan) }),
+						}},
+					}
+					if tc.want == "" {
+						step.ExpectError = regexp.MustCompile(`changed after the plan`)
+						steps = append(steps, step)
+						steps = append(steps, resource.TestStep{
+							// Nothing was written: the server keeps its
+							// list and the first description.
+							RefreshState:       true,
+							ExpectNonEmptyPlan: true,
+							Check:              holds(tc.afterPlan, "first"),
+						})
+					} else {
+						step.Check = holds(tc.want, "second")
+						steps = append(steps, step)
+					}
+				}
+				resource.Test(t, resource.TestCase{
+					PreCheck:                 func() { testEnsureManagementRunning(t) },
+					ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+					CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
+					Steps:                    steps,
+				})
+			})
+		}
+	}
+}
+
+// Test_PostureCheck_ListOrderOldState: v0.2.0 sorted the four lists on import,
+// so its state can hold them sorted while NetBird holds them in the
+// configuration's order. The refresh reads the server's order, so the same
+// configuration then plans nothing (#241 review round 2).
+//
+// It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
+// of its binary, which a dev_overrides block serves for arzner/netbird (the
+// registry has no such provider).
+func Test_PostureCheck_ListOrderOldState(t *testing.T) {
+	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
+	if dir == "" {
+		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
+	}
+	rc := filepath.Join(t.TempDir(), "v020.tfrc")
+	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	testE2E(t)
+	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_posture_check." + rName
+	cas := []string{testCA, testCA2}
+	slices.Sort(cas)
+	cfg := fmt.Sprintf(`resource "netbird_posture_check" %[1]q {
+  name = %[1]q
+  geo_location_check {
+    action    = "allow"
+    locations = [{ country_code = "US" }, { country_code = "DE" }]
+  }
+  peer_network_range_check {
+    action = "deny"
+    ranges = ["10.2.0.0/16", "10.1.0.0/16"]
+  }
+  certificate_check {
+    ca_certificates = [%[2]q, %[3]q]
+  }
+  process_check {
+    linux_path = "/z"
+  }
+  process_check {
+    linux_path = "/a"
+  }
+}`, rName, cas[1], cas[0])
+	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
+	var id string
+	serverOrder := resource.ComposeAggregateTestCheckFunc(
+		resource.TestCheckResourceAttr(address, "process_check.0.linux_path", "/z"),
+		resource.TestCheckResourceAttr(address, "geo_location_check.locations.0.country_code", "US"),
+		resource.TestCheckResourceAttr(address, "peer_network_range_check.ranges.0", "10.2.0.0/16"),
+		resource.TestCheckResourceAttr(address, "certificate_check.ca_certificates.0", cas[1]),
+	)
+	resource.Test(t, resource.TestCase{
+		PreCheck:     func() { testEnsureManagementRunning(t) },
+		CheckDestroy: testCheckGone(testClient().PostureChecks.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				// NetBird holds the configuration's order; v0.2.0
+				// imports it sorted.
+				PreConfig: func() {
+					z, a := "/z", "/a"
+					check, err := testClient().PostureChecks.Create(context.Background(), api.PostureCheckUpdate{Name: rName, Checks: &api.Checks{
+						GeoLocationCheck:      &api.GeoLocationCheck{Action: api.GeoLocationCheckActionAllow, Locations: []api.Location{{CountryCode: "US"}, {CountryCode: "DE"}}},
+						PeerNetworkRangeCheck: &api.PeerNetworkRangeCheck{Action: api.PeerNetworkRangeCheckActionDeny, Ranges: []string{"10.2.0.0/16", "10.1.0.0/16"}},
+						CertificateCheck:      &api.CertificateCheck{CaCertificates: []string{cas[1], cas[0]}},
+						ProcessCheck:          &api.ProcessCheck{Processes: []api.Process{{LinuxPath: &z}, {LinuxPath: &a}}},
+					}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					id = check.Id
+				},
+				ExternalProviders: legacy,
+				// An import as the first step gets no required_providers
+				// block from the harness.
+				Config:             "terraform {\n  required_providers {\n    netbird = { source = \"arzner/netbird\" }\n  }\n}\n" + cfg,
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStatePersist: true,
+				ImportStateIdFunc:  func(*terraform.State) (string, error) { return id, nil },
+				ImportStateCheck: testImportedAttrs(&id, map[string]string{
+					"process_check.0.linux_path":                  "/a",
+					"geo_location_check.locations.0.country_code": "DE",
+					"peer_network_range_check.ranges.0":           "10.1.0.0/16",
+					"certificate_check.ca_certificates.0":         cas[0],
+				}),
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Config:                   cfg,
+				ConfigPlanChecks:         resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Check:                    serverOrder,
 			},
 		},
 	})

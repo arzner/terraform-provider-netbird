@@ -231,17 +231,26 @@ func (r *PostureCheck) Configure(ctx context.Context, req resource.ConfigureRequ
 	r.client = client
 }
 
+// postureCheckGuardOptions compares the ranges and CA certificates by index,
+// as the guard compares the processes and locations, lists of objects without
+// ids, already: NetBird keeps their order, and an index names an element
+// (#237).
+var postureCheckGuardOptions = changedAfterPlanOptions{orderedStrings: []string{
+	"peer_network_range_check.ranges", "certificate_check.ca_certificates",
+}}
+
 // postureCheckListOrder orders a list read from the server against its prior
-// value: apiOrderList for the resource, sortedList for the data sources,
-// serverOrderList for the check for changes after the plan.
+// value: serverOrderList for the resource, sortedList for the data sources.
 type postureCheckListOrder func(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics)
 
 // postureCheckAPIToTerraform maps a posture check as the resource reads it.
 // NetBird stores the processes, locations, ranges and CA certificates in the
-// order it was given and returns them in that order, so they keep it
-// (apiOrderList, #237).
+// order it was given, also a reorder only, and returns them in that order, so
+// they are read in that order exactly (#237): an index names the element the
+// server holds there, which ignore_changes on that index keeps, and a reorder
+// on the server is a change.
 func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCheck, data *PostureCheckModel) diag.Diagnostics {
-	return postureCheckAPIToTerraformOrdered(ctx, postureCheck, data, apiOrderList)
+	return postureCheckAPIToTerraformOrdered(ctx, postureCheck, data, serverOrderList)
 }
 
 func postureCheckAPIToTerraformOrdered(ctx context.Context, postureCheck *api.PostureCheck, data *PostureCheckModel, order postureCheckListOrder) diag.Diagnostics {
@@ -723,13 +732,12 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
-	if guardFromRead(ctx, "netbird_posture_check", "posture check", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *PostureCheckModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_posture_check", "posture check", req, &resp.Diagnostics, postureCheckGuardOptions, func(live *PostureCheckModel) (diag.Diagnostics, error) {
 		check, err := r.client.PostureChecks.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
 		}
-		// The server's order as it is: the plan is compared in order.
-		return postureCheckAPIToTerraformOrdered(ctx, check, live, serverOrderList), nil
+		return postureCheckAPIToTerraform(ctx, check, live), nil
 	}) {
 		return
 	}

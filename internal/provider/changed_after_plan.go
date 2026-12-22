@@ -50,6 +50,11 @@ type changedAfterPlanOptions struct {
 	// and uses (an agent network provider's models: the first model per id
 	// wins): they are compared by index, every element, ids or not.
 	ordered []string
+	// orderedStrings names lists of strings, by their attribute names
+	// (attributeKey), whose order the server keeps and an index names:
+	// they are compared position by position (isStaleInOrder) instead of
+	// in any order.
+	orderedStrings []string
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -84,7 +89,7 @@ func changedAfterPlan(ctx context.Context, typeName string, prior tfsdk.State, p
 			names = append(names, name)
 		}
 	}
-	w := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered}
+	w := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered, orderedStrings: opts.orderedStrings}
 	for _, name := range names {
 		p := path.Root(name)
 		var before, planned, configured, now attr.Value
@@ -120,10 +125,11 @@ func changedAfterPlan(ctx context.Context, typeName string, prior tfsdk.State, p
 }
 
 type leafWalker struct {
-	ctx     context.Context
-	schema  tfsdk.State
-	stale   []staleAttribute
-	ordered []string
+	ctx            context.Context
+	schema         tfsdk.State
+	stale          []staleAttribute
+	ordered        []string
+	orderedStrings []string
 }
 
 // walk compares the values at p; a nil value stands for a missing element.
@@ -162,7 +168,11 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 	if !w.settable(p) {
 		return
 	}
-	if isStale(w.ctx, before, planned, configured, now) {
+	stale := isStale(w.ctx, before, planned, configured, now)
+	if slices.Contains(w.orderedStrings, attributeKey(p)) {
+		stale = isStaleInOrder(w.ctx, before, planned, now)
+	}
+	if stale {
 		w.stale = append(w.stale, staleAttribute{path: p.String()})
 	}
 }
@@ -415,6 +425,46 @@ func isStale(ctx context.Context, before, planned, configured, now attr.Value) b
 		return false
 	}
 	return !sameValue(ctx, now, before) && !sameValue(ctx, now, planned)
+}
+
+// isStaleInOrder is isStale for a list of strings compared position by
+// position, as walkObjectList compares a list of objects without ids: each
+// index, a missing element counting as null, must hold the value the plan was
+// made from or the planned one. A list that is null on any side is one leaf.
+func isStaleInOrder(ctx context.Context, before, planned, now attr.Value) bool {
+	if planned != nil && planned.IsUnknown() || before != nil && before.IsUnknown() {
+		return false
+	}
+	lb, okB := before.(types.List)
+	lp, okP := planned.(types.List)
+	ln, okN := now.(types.List)
+	if !okB || !okP || !okN || lb.IsNull() || lp.IsNull() || ln.IsNull() || ln.IsUnknown() {
+		return !sameInOrderValue(ctx, now, before) && !sameInOrderValue(ctx, now, planned)
+	}
+	b, pl, n := lb.Elements(), lp.Elements(), ln.Elements()
+	at := func(l []attr.Value, i int) attr.Value {
+		if i < len(l) {
+			return l[i]
+		}
+		return nil
+	}
+	for i := range max(len(b), len(pl), len(n)) {
+		if isStale(ctx, at(b, i), at(pl, i), nil, at(n, i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameInOrderValue is sameValue with lists compared element by element in
+// order.
+func sameInOrderValue(ctx context.Context, a, b attr.Value) bool {
+	la, okA := a.(types.List)
+	lb, okB := b.(types.List)
+	if !okA || !okB || la.IsNull() || lb.IsNull() || la.IsUnknown() || lb.IsUnknown() {
+		return sameValue(ctx, a, b)
+	}
+	return sameInOrder(ctx, la.Elements(), lb.Elements())
 }
 
 // sameValue reports whether two canonical values (canonical) are equal:

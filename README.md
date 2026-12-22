@@ -225,7 +225,8 @@ plan, instead of discarding that change without having shown it or ending
 with a result that contradicts the plan. That holds for values the plan
 keeps and for ones it changes: a plan from A to B applies when the server
 holds A or B, and stops when it holds C. Nested values are compared one by
-one (a map key by key, list elements by their ID where it is unique), names
+one (a map key by key, list elements by their ID where it is unique, and the
+lists of a posture check, which NetBird keeps in the order given, by index), names
 in any Unicode normalization form are the same name, and the error names
 the changed attributes, never their values or map keys. The change can come
 from another resource in the same apply: a new network range moves the
