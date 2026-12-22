@@ -352,8 +352,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   two of one type, with a clean plan afterwards. When `resources` lists such an ID as many times as
   NetBird holds it, or is not configured, the update sends the typed entries NetBird holds; a
   `resources` without the ID removes it. Any other count is refused before anything is written,
-  without the ID shown. List resources (#210) list such a group's ID as many times as NetBird
-  holds it, so a generated configuration keeps the types too.
+  without the ID shown. List resources (#210) list such a network resource ID in the group's
+  `resources` as many times as NetBird holds it, so a generated configuration keeps the types too.
+  Looking up the type of a newly listed network resource no longer replaces the type of an entry
+  the group holds already, duplicated or not.
 - `netbird_posture_check`: the apply stops before writing what NetBird's validation refuses,
   instead of NetBird refusing the request, and the plan may warn about it (#218): a posture check
   without any check, a present `netbird_version_check` without `min_version`, an

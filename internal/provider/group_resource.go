@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
@@ -175,7 +174,9 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 	}
 	for id, entries := range ambiguous {
 		if n := countOf(ids, id); n != 0 && n != len(entries) {
-			ret.AddAttributeError(path.Root("resources"), "Ambiguous network resource type",
+			// Not on the attribute: Terraform would print its configuration
+			// line, the IDs with it.
+			ret.AddError("Ambiguous network resource type",
 				fmt.Sprintf("NetBird holds a network resource ID of this group %d times with different types (such as host and "+
 					"domain), and resources lists it %d times, so the provider would have to choose a type for it. The ID is "+
 					"not shown. List it as many times as NetBird holds it, which keeps the types NetBird holds, or leave it out "+
@@ -221,7 +222,8 @@ func countOf(values []string, value string) int {
 }
 
 // addNetworkResourceTypes scans networks until every ID has a type, so an error on a
-// network listed after that point can't fail the request.
+// network listed after that point can't fail the request. It adds types only: an ID
+// the group holds keeps the type it is held with.
 func (r *Group) addNetworkResourceTypes(ctx context.Context, ids []string, resourceTypes map[string]api.ResourceType) error {
 	networks, err := r.client.Networks.List(ctx)
 	if err != nil {
@@ -233,7 +235,10 @@ func (r *Group) addNetworkResourceTypes(ctx context.Context, ids []string, resou
 			return withPrefix("list network resources", err)
 		}
 		for _, res := range networkResources {
-			resourceTypes[res.Id] = api.ResourceType(res.Type)
+			// A type the group holds already is NetBird's for that entry.
+			if _, ok := resourceTypes[res.Id]; !ok {
+				resourceTypes[res.Id] = api.ResourceType(res.Type)
+			}
 		}
 		if allResourceTypesKnown(ids, resourceTypes) {
 			return nil

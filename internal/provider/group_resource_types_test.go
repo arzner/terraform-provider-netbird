@@ -6,8 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -50,6 +52,9 @@ func Test_groupRequestResources_ambiguousTypes(t *testing.T) {
 			var found string
 			if diags.HasError() {
 				found = "error: " + diags.Errors()[0].Summary()
+				if _, ok := diags.Errors()[0].(diag.DiagnosticWithPath); ok {
+					t.Error("the refusal points at resources, whose configuration line Terraform prints with the IDs")
+				}
 				if strings.Contains(diags.Errors()[0].Detail(), `"R"`) || strings.Contains(fmt.Sprint(diags), "R:") {
 					t.Errorf("the refusal shows the ID: %s", diags.Errors()[0].Detail())
 				}
@@ -86,5 +91,32 @@ func Test_listResources_groupResourceTypes(t *testing.T) {
 	got, _, err := tftypes.WalkAttributePath(v, tftypes.NewAttributePath().WithAttributeName("resources"))
 	if err != nil || !want.Equal(got.(tftypes.Value)) { //nolint:forcetypeassert // an attribute is a value
 		t.Errorf("expected resources [R, R], found %v (%v)", got, err)
+	}
+}
+
+// Test_groupRequestResources_keepsHeldTypes: a new resource ID is looked up
+// in the networks, and a type found there does not replace the type an ID
+// the group holds already is held with, duplicated or not.
+func Test_groupRequestResources_keepsHeldTypes(t *testing.T) {
+	ctx := context.Background()
+	srv := listStub(t, map[string]any{
+		"/api/networks":              []api.Network{{Id: "n1", Name: "n"}},
+		"/api/networks/n1/resources": []api.NetworkResource{{Id: "T", Type: api.NetworkResourceTypeDomain}, {Id: "N", Type: api.NetworkResourceTypeSubnet}},
+	})
+	current := []api.Resource{{Id: "T", Type: api.ResourceTypeHost}, {Id: "T", Type: api.ResourceTypeHost}}
+	planned, d := types.ListValueFrom(ctx, types.StringType, []string{"T", "T", "N"})
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	got, diags := (&Group{client: netbird.New(srv.URL, "token")}).groupRequestResources(ctx, planned, current)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	var out []string
+	for _, r := range *got {
+		out = append(out, r.Id+":"+string(r.Type))
+	}
+	if s := strings.Join(out, ","); s != "T:host,T:host,N:subnet" {
+		t.Errorf("expected T:host,T:host,N:subnet, found %s", s)
 	}
 }
