@@ -183,7 +183,7 @@ func groupsAPIToTerraform(ctx context.Context, groups []api.Group, data *GroupsM
 	data.Groups = make([]GroupModel, len(groups))
 	for i := range groups {
 		ids[i] = groups[i].Id
-		ret.Append(groupAPIToTerraform(ctx, &groups[i], &data.Groups[i])...)
+		ret.Append(groupDataSourceAPIToTerraform(ctx, &groups[i], &data.Groups[i])...)
 	}
 	l, diag := types.ListValueFrom(ctx, types.StringType, ids)
 	ret.Append(diag...)

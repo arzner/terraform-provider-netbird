@@ -214,7 +214,7 @@ func (d *PolicyDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 
-	resp.Diagnostics.Append(policyAPIToTerraform(ctx, policy, &data)...)
+	resp.Diagnostics.Append(policyDataSourceAPIToTerraform(ctx, policy, &data)...)
 
 	if resp.Diagnostics.HasError() {
 		return

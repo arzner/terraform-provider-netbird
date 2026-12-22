@@ -650,7 +650,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed.",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
@@ -669,7 +669,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"destinations": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.",
+							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
@@ -732,7 +732,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true), boolplanmodifier.UseStateForUnknown()},
 			},
 			"source_posture_checks": schema.ListAttribute{
-				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.",
+				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -763,6 +763,22 @@ func (r *Policy) Configure(ctx context.Context, req resource.ConfigureRequest, r
 	r.client = client
 }
 
+// policyDataSourceAPIToTerraform is policyAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func policyDataSourceAPIToTerraform(ctx context.Context, v *api.Policy, data *PolicyModel) diag.Diagnostics {
+	ret := policyAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.SourcePostureChecks: types.ListNull(types.StringType),
+	})...)
+	var d diag.Diagnostics
+	data.Rules, d = keepSortedIn(ctx, data.Rules, "sources")
+	ret.Append(d...)
+	data.Rules, d = keepSortedIn(ctx, data.Rules, "destinations")
+	ret.Append(d...)
+	return ret
+}
+
 func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var diag diag.Diagnostics
@@ -776,7 +792,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 	if policy.SourcePostureChecks == nil {
 		data.SourcePostureChecks = emptyListAsPrior(data.SourcePostureChecks, types.StringType)
 	} else {
-		data.SourcePostureChecks, diag = sortedSubsetList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
+		data.SourcePostureChecks, diag = apiOrderSubsetList(ctx, data.SourcePostureChecks, policy.SourcePostureChecks)
 		ret.Append(diag...)
 	}
 	var rulesList []PolicyRuleModel
@@ -796,7 +812,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			for _, v := range *r.Sources {
 				sources = append(sources, v.Id)
 			}
-			ruleModel.Sources, diag = sortedSubsetList(ctx, objectListAttr(prior, "sources"), sources)
+			ruleModel.Sources, diag = apiOrderSubsetList(ctx, objectListAttr(prior, "sources"), sources)
 			ret.Append(diag...)
 		} else {
 			// The server reports no groups as null. Each side needs groups or a
@@ -812,7 +828,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			for _, v := range *r.Destinations {
 				destinations = append(destinations, v.Id)
 			}
-			ruleModel.Destinations, diag = sortedSubsetList(ctx, objectListAttr(prior, "destinations"), destinations)
+			ruleModel.Destinations, diag = apiOrderSubsetList(ctx, objectListAttr(prior, "destinations"), destinations)
 			ret.Append(diag...)
 		} else {
 			ruleModel.Destinations = types.ListNull(types.StringType)
@@ -1122,6 +1138,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	resp.Diagnostics.Append(r.recordLocalUsersWritten(ctx, resp.Private, policy)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy))...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
 }
 
@@ -1176,6 +1193,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy))...)
 }
 
 func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -1219,6 +1237,7 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 	var err error
 	var priorModel, plannedModel PolicyModel // of an update
 	updated := false
+	var reordered []idListOrder
 	if data.Id.IsNull() || data.Id.IsUnknown() || data.Id.ValueString() == "" {
 		if d := plannedKeyProblems(rules, func(int) bool { return false }); d.HasError() {
 			resp.Diagnostics.Append(d...)
@@ -1255,7 +1274,8 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		guardReq := req
 		guardReq.Plan, d = policyPlanAsSent(ctx, req.Plan, data)
 		resp.Diagnostics.Append(d...)
-		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_policy", "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
+		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_policy", "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) ||
+			idListsChangedAfterPlan(ctx, private, "policy", policyStoredIDLists(live), policyPriorIDLists(ctx, prior), &resp.Diagnostics) {
 			return
 		}
 		// A changed map is refused while the live one holds a key or a
@@ -1280,6 +1300,7 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 			return
 		}
 		priorModel, plannedModel, updated = prior, data, true
+		reordered = reorderedIDLists(policyRequestIDLists(policyReq), policyStoredIDLists(live))
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
 	}
 	if err != nil {
@@ -1303,6 +1324,72 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	resp.Diagnostics.Append(r.recordLocalUsersWritten(ctx, resp.Private, policy)...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
+	// The answer is the request; only a read shows a new order NetBird did
+	// not store. A failed read warns about nothing, as the update itself
+	// succeeded, and removes the record of the order.
+	if len(reordered) == 0 {
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy))...)
+		return
+	}
+	stored, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
+	var storedLists []idListOrder
+	if getErr == nil {
+		storedLists = policyStoredIDLists(stored)
+		orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, storedLists), "netbird_policy", "policy",
+			"To store the new order, change another attribute of the policy, such as its description, in the same apply, "+
+				"or replace the policy.")
+	}
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(policyRequestIDLists(policyReq), reordered, storedLists))...)
+}
+
+// policyPriorIDLists are policyStoredIDLists as the state holds them.
+func policyPriorIDLists(ctx context.Context, m PolicyModel) []idListOrder {
+	lists := []idListOrder{{path.Root("source_posture_checks"), listIDs(ctx, m.SourcePostureChecks)}}
+	for i := range m.Rules.Elements() {
+		rule := listElementObject(m.Rules, i)
+		at := path.Root("rule").AtListIndex(i)
+		lists = append(lists, idListOrder{at.AtName("sources"), listIDs(ctx, objectListAttr(rule, "sources"))},
+			idListOrder{at.AtName("destinations"), listIDs(ctx, objectListAttr(rule, "destinations"))})
+	}
+	return lists
+}
+
+// policyRequestIDLists are the posture check and rule group IDs an update
+// sends, at the attributes they map to.
+func policyRequestIDLists(req api.PolicyUpdate) []idListOrder {
+	var lists []idListOrder
+	if req.SourcePostureChecks != nil {
+		lists = append(lists, idListOrder{path.Root("source_posture_checks"), *req.SourcePostureChecks})
+	}
+	for i, rule := range req.Rules {
+		at := path.Root("rule").AtListIndex(i)
+		if rule.Sources != nil {
+			lists = append(lists, idListOrder{at.AtName("sources"), *rule.Sources})
+		}
+		if rule.Destinations != nil {
+			lists = append(lists, idListOrder{at.AtName("destinations"), *rule.Destinations})
+		}
+	}
+	return lists
+}
+
+// policyStoredIDLists are policyRequestIDLists for a policy NetBird holds.
+func policyStoredIDLists(p *api.Policy) []idListOrder {
+	groupIDs := func(groups *[]api.GroupMinimum) []string {
+		var ids []string
+		if groups != nil {
+			for _, g := range *groups {
+				ids = append(ids, g.Id)
+			}
+		}
+		return ids
+	}
+	lists := []idListOrder{{path.Root("source_posture_checks"), p.SourcePostureChecks}}
+	for i, rule := range p.Rules {
+		at := path.Root("rule").AtListIndex(i)
+		lists = append(lists, idListOrder{at.AtName("sources"), groupIDs(rule.Sources)}, idListOrder{at.AtName("destinations"), groupIDs(rule.Destinations)})
+	}
+	return lists
 }
 
 // withStoredAuthorizedGroups is the live rules with each rule's

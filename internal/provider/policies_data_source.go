@@ -109,7 +109,7 @@ func (d *PoliciesDataSource) Read(ctx context.Context, req datasource.ReadReques
 		},
 		func(p *api.Policy) string { return stringOrEmpty(p.Id) },
 		func(ctx context.Context, p *api.Policy, m *PolicyModel) diag.Diagnostics {
-			return policyAPIToTerraform(ctx, p, m)
+			return policyDataSourceAPIToTerraform(ctx, p, m)
 		})
 	resp.Diagnostics.Append(d2...)
 	if resp.Diagnostics.HasError() {

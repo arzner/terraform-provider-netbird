@@ -940,7 +940,7 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 			Enabled: types.BoolValue(svc.Auth.BearerAuth.Enabled),
 		}
 		if svc.Auth.BearerAuth.DistributionGroups != nil {
-			bearerModel.DistributionGroups, d = sortedStringList(ctx, objectListAttr(data.Auth, "bearer_auth", "distribution_groups"), *svc.Auth.BearerAuth.DistributionGroups)
+			bearerModel.DistributionGroups, d = apiOrderStringList(ctx, objectListAttr(data.Auth, "bearer_auth", "distribution_groups"), *svc.Auth.BearerAuth.DistributionGroups)
 			ret.Append(d...)
 		} else {
 			// NetBird stores no empty list and reads [] back as null (the

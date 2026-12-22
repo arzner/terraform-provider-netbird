@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
@@ -70,7 +71,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"peers": schema.ListAttribute{
-				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
+				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird returns the peers in an order of its own, so an import reads them sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -78,7 +79,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -109,6 +110,17 @@ func (r *Group) Configure(ctx context.Context, req resource.ConfigureRequest, re
 	r.client = client
 }
 
+// groupDataSourceAPIToTerraform is groupAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func groupDataSourceAPIToTerraform(ctx context.Context, v *api.Group, data *GroupModel) diag.Diagnostics {
+	ret := groupAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.Resources: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	data.Id = types.StringValue(group.Id)
@@ -118,6 +130,9 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 	for i, v := range group.Peers {
 		peers[i] = v.Id
 	}
+	// NetBird stores a group's peers in a join table and returns them in an
+	// order of its own (v0.85.2), so they stay sorted; its resources it keeps
+	// in the order given.
 	l, diag := sortedStringList(ctx, data.Peers, peers)
 	ret.Append(diag...)
 	data.Peers = l
@@ -125,7 +140,7 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 	for i, j := range group.Resources {
 		resources[i] = j.Id
 	}
-	l, diag = sortedStringList(ctx, data.Resources, resources)
+	l, diag = apiOrderStringList(ctx, data.Resources, resources)
 	ret.Append(diag...)
 	data.Resources = l
 	return ret
@@ -178,8 +193,8 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 			// line, the IDs with it.
 			ret.AddError("Ambiguous network resource type",
 				fmt.Sprintf("NetBird holds a network resource ID of this group %d times with different types (such as host and "+
-					"domain), and resources lists it %d times, so the provider would have to choose a type for it. The ID is "+
-					"not shown. List it as many times as NetBird holds it, which keeps the types NetBird holds, or leave it out "+
+					"domain), and resources lists it %d times, so the provider would have to choose a type for it. The provider "+
+					"omits the ID from this diagnostic. List it as many times as NetBird holds it, which keeps the types NetBird holds, or leave it out "+
 					"to remove it; or correct the group in NetBird. Nothing was written.", len(entries), n))
 			return nil, ret
 		}
@@ -292,6 +307,7 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
 }
 
 func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -323,6 +339,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
 }
 
 func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -349,8 +366,10 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	}
 	var live GroupModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &live)...)
+	priorResources := []idListOrder{{path.Root("resources"), listIDs(ctx, live.Resources)}}
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, currentGroup, &live)...)
-	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) {
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) ||
+		idListsChangedAfterPlan(ctx, req.Private, "group", groupResourceIDLists(&currentGroup.Resources), priorResources, &resp.Diagnostics) {
 		return
 	}
 
@@ -366,6 +385,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		Resources: resources,
 	}
 
+	reordered := reorderedIDLists(groupResourceIDLists(groupReq.Resources), groupResourceIDLists(&currentGroup.Resources))
 	group, err := r.client.Groups.Update(ctx, data.Id.ValueString(), groupReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Group", err)
@@ -379,6 +399,34 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	// The answer is the request; only a read shows a new order NetBird did
+	// not store. A failed read warns about nothing, as the update itself
+	// succeeded, and removes the record of the order.
+	if len(reordered) == 0 {
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
+		return
+	}
+	stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString())
+	var storedLists []idListOrder
+	if getErr == nil {
+		storedLists = groupResourceIDLists(&stored.Resources)
+		orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, storedLists), "netbird_group", "group",
+			"To store the new order, change another attribute of the group, such as its name, in the same apply.")
+	}
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists))...)
+}
+
+// groupResourceIDLists are the IDs of a group's resources, at resources. The
+// peers are left out: they stay sorted.
+func groupResourceIDLists(resources *[]api.Resource) []idListOrder {
+	if resources == nil {
+		return nil
+	}
+	ids := make([]string, len(*resources))
+	for i, res := range *resources {
+		ids[i] = res.Id
+	}
+	return []idListOrder{{path.Root("resources"), ids}}
 }
 
 func (r *Group) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

@@ -402,8 +402,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   update sent one type per ID, so changing only the name turned a `host` and a `domain` entry into
   two of one type, with a clean plan afterwards. When `resources` lists such an ID as many times as
   NetBird holds it, or is not configured, the update sends the typed entries NetBird holds; a
-  `resources` without the ID removes it. Any other count is refused before anything is written,
-  without the ID shown. List resources (#210) list such a network resource ID in the group's
+  `resources` without the ID removes it. Any other count is refused before anything is written;
+  the provider omits the ID from this diagnostic. List resources (#210) list such a network resource ID in the group's
   `resources` as many times as NetBird holds it, so a generated configuration keeps the types too.
   Looking up the type of a newly listed network resource no longer replaces the type of an entry
   the group holds already, duplicated or not.
@@ -691,6 +691,37 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   groups ignoring their order and skips the write; the state holds the new order, an import
   afterwards shows the server's, and the apply reads the router back and warns when this happened
   (#76).
+- The other ID lists NetBird keeps in the order it was given plan nothing after an import of a
+  configuration that lists them in an order that does not sort, as the lists above:
+  `netbird_setup_key` and `netbird_user` (`auto_groups`), `netbird_nameserver_group` (`groups`,
+  `domains`), `netbird_policy` (`source_posture_checks`, a rule's `sources` and `destinations`),
+  `netbird_group` (`resources`), `netbird_agent_network_policy` (`source_groups`,
+  `destination_provider_ids`, `guardrail_ids`) and `netbird_reverse_proxy_service` (a bearer
+  auth's `distribution_groups`). `netbird_dns_settings` cannot be imported; its
+  `disabled_management_groups` are read in NetBird's order as well when the state holds no list
+  with the same elements, such as after a change made in NetBird. A state with the same elements
+  in any order is kept as it is, and the data sources still return these lists sorted. Matching a
+  stored or planned list compares strings in Unicode normal form C and keeps the server's
+  spelling, also for the lists that stay sorted. NetBird stores no change of order alone of a
+  policy's or a group's lists, as for a router: the apply reads the object back and, when NetBird
+  still holds the previous order of a list the update reordered, warns once per resource
+  ("Order not stored: <resource type> <attributes>", naming the attributes without their IDs).
+  Changing another attribute in the same apply stores the new order. Since the state keeps its
+  order of a list NetBird holds with the same elements, a refresh, a create and a write record
+  NetBird's order of each of these lists as digests in the private state, and an update compares
+  NetBird's order with the record by position before it writes: a reorder made after the plan,
+  which the state cannot show, stops the update ("... changed after the plan") instead of being
+  overwritten, as with `ignore_changes` on one index of the list. Unlike other values, such a
+  list stops the update also when NetBird already holds the planned list by then (a plan from A
+  to B with B on the server), writing nothing. The next plan shows no change, or, when the state holds the
+  same IDs in another order than NetBird, one update of the order. A key created with
+  `revoked = true` records the order the revoking update answered, or the read back when its
+  answer is lost, so a later update without a refresh is not refused. A state written by an older
+  version has no record; with `-refresh=false` the update compares NetBird's order with the state
+  and asks for a refresh when they differ ("... not recorded"). The reverse proxy service's record
+  of the whole service (#205) does this already. A group's `peers` stay sorted: NetBird returns
+  them in an order of its own, so a configuration that lists them in another order plans one
+  update after an import, which changes nothing in NetBird (#76).
 - `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
   same update after every apply. The server takes an update that only changes the list from none
   to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now
