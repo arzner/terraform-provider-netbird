@@ -74,11 +74,14 @@ func Test_reverseProxyService_nullElementsRefusedAtPlan(t *testing.T) {
 }
 
 // Test_countryCode follows NetBird's normalizeCountryList: 2 bytes before
-// and after upper-casing, without an ASCII restriction NetBird does not have.
+// and after upper-casing, without an ASCII restriction NetBird does not have,
+// and in upper case, which NetBird stores the code in (#222).
 func Test_countryCode(t *testing.T) {
 	for code, refused := range map[string]bool{
-		"DE": false, "de": false,
-		"é":   false, // 2 bytes, "É" too: NetBird stores it
+		"DE": false, "12": false,
+		"de": true, "De": true, // NetBird answers with "DE"
+		"É":   false, // 2 bytes, stored as it is
+		"é":   true,  // NetBird answers with "É"
 		"ı":   true,  // 2 bytes, but "I" is 1
 		"DEU": true, "D": true, "": true,
 	} {

@@ -181,9 +181,6 @@ func Test_ReverseProxyService_WrittenAsRead(t *testing.T) {
 	}
 	type matrixCase struct {
 		name, auth, extra string
-		// nonEmpty: the refreshed plan after a write is not empty, a
-		// mismatch of state and refresh this guard does not cover.
-		nonEmpty bool
 		// full replaces the whole configuration (a service name %[1]s and
 		// domain %[2]s), for the targets and modes the template does not have.
 		full string
@@ -193,10 +190,10 @@ func Test_ReverseProxyService_WrittenAsRead(t *testing.T) {
 		{name: "auth link", auth: `{ link_auth = { enabled = true } }`},
 		{name: "auth link disabled", auth: `{ link_auth = { enabled = false } }`},
 		{name: "auth bearer groups left out", auth: `{ bearer_auth = { enabled = true } }`},
-		// NetBird reads [] back as null, which the refreshed plan shows.
-		{name: "auth bearer groups empty", auth: `{ bearer_auth = { enabled = true, distribution_groups = [] } }`, nonEmpty: true},
+		{name: "auth bearer groups empty", auth: `{ bearer_auth = { enabled = true, distribution_groups = [] } }`},
 		{name: "auth bearer groups", auth: fmt.Sprintf(`{ bearer_auth = { enabled = true, distribution_groups = [%q] } }`, group)},
 		{name: "auth bearer disabled", auth: `{ bearer_auth = { enabled = false } }`},
+		{name: "auth header auths empty", auth: `{ header_auths = [] }`},
 		{name: "auth header", auth: `{ header_auths = [{ enabled = true, header = "X-Api-Key", value = "s3cret" }] }`},
 		{name: "auth password", auth: `{ password_auth = { enabled = true, password = "s3cret-password" } }`},
 		{name: "auth pin", auth: `{ pin_auth = { enabled = true, pin = "123456" } }`},
@@ -288,8 +285,8 @@ func Test_ReverseProxyService_WrittenAsRead(t *testing.T) {
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
 				Steps: []resource.TestStep{
-					{Config: config("v0"), ExpectNonEmptyPlan: tc.nonEmpty, Check: resource.ComposeTestCheckFunc(testRecordID(addr, &id), relay.writtenAsRead(&id))},
-					{Config: config("v1"), ExpectNonEmptyPlan: tc.nonEmpty, Check: relay.writtenAsRead(&id)},
+					{Config: config("v0"), Check: resource.ComposeTestCheckFunc(testRecordID(addr, &id), relay.writtenAsRead(&id))},
+					{Config: config("v1"), Check: relay.writtenAsRead(&id)},
 				},
 			})
 		})

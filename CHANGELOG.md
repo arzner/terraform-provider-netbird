@@ -329,6 +329,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   checked on the configuration, so `certificate_check {}` fails every plan, also with
   `ignore_changes` or `count = 0`.
 
+- `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
+  `distribution_groups = []` no longer end with "Provider produced inconsistent result after
+  apply" or a plan that never settles. NetBird stores no empty list and answers without them, and
+  the state keeps the configured `[]`. A country code in `allowed_countries` or
+  `blocked_countries` that is not in upper case (`us`) is refused at plan: NetBird stores it
+  upper-cased, so the apply ended with an inconsistent result. Write `US` (#222).
 - `netbird_reverse_proxy_service`: the last spurious diffs from reading targets back are gone.
   Targets that share a peer, port, protocol and path keep their configured duration spelling
   (`2m` for NetBird's `2m0s`) where they mean what the server has, so a plan no longer shows a
