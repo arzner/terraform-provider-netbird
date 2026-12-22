@@ -54,6 +54,30 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   close warns with its ID and the HTTP status only, a create that may have succeeded without a
   readable answer is cleaned up, or reported for a lookup by its configured name, and the setup
   key is reusable with `usage_limit` uses (default 1) (#67).
+- Write-only secrets on `netbird_reverse_proxy_service`: `auth.password_auth.password_wo`,
+  `auth.pin_auth.pin_wo` and `auth.header_auths[*].value_wo`, each with its required
+  `*_wo_version`, send the secret to NetBird without storing it in the plan or the state
+  (Terraform 1.11+, OpenTofu 1.11+). NetBird never returns a secret, so every create and every
+  update sends the configured secret of each enabled method and header auth, stored or write-only
+  (header auths matched by name): a secret rotated outside Terraform is reverted by the next update
+  of the service. A version only plans an update: changing a write-only value alone plans nothing,
+  so change its version. A replacement sends every secret from the configuration.
+  `header_auths[*].value` is now optional: set it or `value_wo`. A blank write-only secret, or one
+  without its version, is refused at plan. `ignore_changes` on individual `header_auths` fields is
+  not supported: ignore `auth.header_auths` as a whole or not at all. The apply refuses, before
+  writing anything, an update whose planned header auths are neither the configuration's nor the
+  state's unchanged, one that would keep a stored secret through `ignore_changes` while its
+  write-only variant is set, and one whose service changed on the server after the plan in any
+  compared field (#198). A method or header auth enabled outside Terraform with nothing else
+  changed is already what the plan applies, so the update goes ahead and replaces the secret set
+  outside with the configured one; an outside change that also touches a compared field stops the
+  update. v0.2.0 restored stored header values by position on refresh, so a state it wrote or
+  refreshed (also after this version) may pair a value with another name. Each create and update
+  records in the private state, for every header auth with a stored value (enabled or disabled),
+  its name and a SHA-256 hash of the value; with `auth.header_auths` ignored, an update that
+  would keep a stored value the configuration does not set for that name stops before writing
+  anything unless the value is the one recorded for the name. One apply without that
+  `ignore_changes` sends the configured values.
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
@@ -223,7 +247,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   value known only at apply; any other is recorded as configured, which the provider cannot
   verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
   key with one NetBird refuses to create.
-
 - **Behaviour change:** a route's `access_control_groups` and `skip_auto_apply`, a policy's
   `source_posture_checks` and a posture check's `description` left out of the configuration now
   keep what NetBird holds on an update (#215). Before, NetBird rebuilt the route or policy from
@@ -237,6 +260,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   it is sent only on create, as documented, so a secret rotated in NetBird is not overwritten. Every
   Optional attribute's description now says what leaving it out does: the object keeps the
   value, it is reset to a default, it is cleared, or NetBird refuses it.
+- `netbird_reverse_proxy_service`: header auths whose names repeat (without regard to letter case)
+  are refused, whether their values are stored or write-only: NetBird keeps only the last nonempty
+  value of a name, so a repeated name has no meaning. An enabled password or PIN method needs its
+  secret in the configuration, as an enabled header auth already did: every write sends it, and
+  one without is refused at plan ("Secret required"); an update that `ignore_changes` leaves
+  without one stops before writing. An empty stored `password`, `pin` or header `value` is refused
+  at plan: NetBird reads `""` as "keep the one stored", and the state never matched it (#198).
 - Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
   `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
   with a warning for one minor release and removed in the next (#209).
@@ -282,6 +312,23 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   no options compares as one with only defaults) or in brackets around the `host` (`fd00::1` and
   `[fd00::1]`, `backend` and `[backend]`), so no spurious reorder appears. Another spelling of
   one IPv6 address is a change: NetBird keeps it and the proxy sends it as the Host header (#137).
+- `netbird_reverse_proxy_service`: a disabled header auth, password or PIN method carries no
+  secret, which NetBird would store in plaintext. A header auth with attributes not known until
+  apply, `value_wo` included, no longer fails validation with a value conversion error. A header
+  auth element unknown as a whole (such as `header_auths = [terraform_data.x.output]`) still
+  fails with "Missing Configuration for Required Attribute"
+  ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
+  set the element attribute by attribute. Before writing, the apply refuses an update when
+  header auth names repeat on the server, also when they differ only in Unicode form. An update
+  sends the name of each disabled header auth as NetBird answered it (the state holds it in NFC),
+  so one set outside Terraform in another Unicode form, such as with U+212A KELVIN SIGN, is no
+  longer renamed; when two names on the server share the NFC form of a planned one, the update
+  stops with "Header name not representable". An enabled header auth sends its planned name, as
+  NetBird refuses an enabled name that is not an HTTP token. Refresh and the state after an update
+  match NetBird's rows with the state's by that NFC form, so such a header auth keeps its value
+  and version.
+  `header_auths = []` stays `[]` once NetBird holds none, instead of failing the apply with an
+  inconsistent result (#198).
 - The check for changes after the plan compares whether a nested object, map or list of objects
   is there at all before it compares its members. An account's `dashboard_features` left out and
   set to `{}` on the server after the plan (an object whose only member is null) passed the

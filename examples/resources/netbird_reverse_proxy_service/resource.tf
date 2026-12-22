@@ -1,3 +1,17 @@
+# Ephemeral as well as sensitive: a variable that is only sensitive is stored
+# in a saved plan file; an ephemeral one is stored nowhere.
+variable "web_app_password" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
+variable "web_app_api_key" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+}
+
 data "netbird_reverse_proxy_domain" "free" {
   type = "free"
 }
@@ -23,10 +37,21 @@ resource "netbird_reverse_proxy_service" "web_app" {
   }]
 
   auth = {
+    # Write-only: sent to NetBird, never stored in the plan or the state.
+    # The version is required; change it to send a new password, as changing
+    # the password alone plans nothing.
     password_auth = {
-      enabled  = true
-      password = var.web_app_password
+      enabled             = true
+      password_wo         = var.web_app_password
+      password_wo_version = 1
     }
+    # Each header auth has its own version, matched by header name.
+    header_auths = [{
+      enabled          = true
+      header           = "X-API-Key"
+      value_wo         = var.web_app_api_key
+      value_wo_version = 1
+    }]
   }
 }
 

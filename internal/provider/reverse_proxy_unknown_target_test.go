@@ -33,6 +33,8 @@ func (p hostPlanner) validate(config tftypes.Value) []*tfprotov6.Diagnostic {
 	}
 	resp, err := p.server.ValidateResourceConfig(context.Background(), &tfprotov6.ValidateResourceConfigRequest{
 		TypeName: "netbird_reverse_proxy_service", Config: &d,
+		// Terraform 1.11+ and OpenTofu 1.11+, which write-only attributes need.
+		ClientCapabilities: &tfprotov6.ValidateResourceConfigClientCapabilities{WriteOnlyAttributesAllowed: true},
 	})
 	if err != nil {
 		p.t.Fatal(err)
