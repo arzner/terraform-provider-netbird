@@ -77,6 +77,7 @@ type hostTarget struct {
 	direct         *bool
 	port           int
 	unknownType    bool
+	unknownID      bool
 	unknownHost    bool
 	path           *string
 	action         string
@@ -111,6 +112,9 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 	values["target_type"] = tftypes.NewValue(tftypes.String, tg.targetType)
 	if tg.unknownType {
 		values["target_type"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	}
+	if tg.unknownID {
+		values["target_id"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	}
 	values["port"] = tftypes.NewValue(tftypes.Number, port)
 	values["protocol"] = tftypes.NewValue(tftypes.String, "http")
@@ -506,26 +510,29 @@ func Test_ReverseProxyService_hostProblemOfConfigurationStaysError(t *testing.T)
 			config: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)}},
 			want:   map[int]int{0: warning},
 		},
-		// The plain update that cannot be told from the first plan of a
-		// -replace: the stored subnet type, the host taken out. The update
-		// refuses it (Test_reverseProxyService_updateRefusesHostBeforeWrite).
+		// The host taken out of the same subnet target: the plan keeps the
+		// one it has (adoptOmittedHosts), so there is no host problem.
 		"stored subnet type, host left out": {
 			mode: "http", state: []hostTarget{subnet},
-			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}}, want: map[int]int{0: warning},
+			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}},
 		},
 		"tcp, stored subnet type, host left out": {
 			mode: "tcp", state: []hostTarget{subnet},
-			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}}, want: map[int]int{0: warning},
+			config: []hostTarget{{id: "res1", targetType: "subnet", port: 8081}},
 		},
-		// An imported cluster target, a type the configuration does not
-		// take, so the plan holds it only through ignore_changes or a
-		// left-out change. The server validates no host for it on an L4
-		// service; the update refuses this one itself.
+		// Another target in that place: its host is not adopted, and a
+		// subnet target needs one. A warning, as the stored type may be one
+		// ignore_changes keeps (#145); the update refuses it before the PUT.
+		"another subnet target, host left out": {
+			mode: "http", state: []hostTarget{subnet},
+			config: []hostTarget{{id: "res9", targetType: "subnet", port: 8081}}, want: map[int]int{0: warning},
+		},
+		// A cluster target of an L4 service: NetBird checks no host for it
+		// (validateL4Target), so the host is no problem at all (#144).
 		"tcp, stored cluster type, host with a port": {
 			mode:   "tcp",
 			state:  []hostTarget{{id: "cluster.example", targetType: "cluster", host: hostOf("10.0.0.5"), direct: directOf(true)}},
 			config: []hostTarget{{id: "cluster.example", targetType: "cluster", host: hostOf("10.0.0.5:8443"), direct: directOf(true)}},
-			want:   map[int]int{0: warning},
 		},
 		// The stored type with a new host only a subnet target is refused.
 		"stored subnet type, new zoned host": {
@@ -621,10 +628,11 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			target:  hostTarget{id: "peer1", targetType: "peer", host: hostOf("127.0.0.1"), direct: directOf(true)},
 			refused: true, summary: "Host kept from another target",
 		},
+		// NetBird takes any host for a cluster target of an L4 service
+		// (validateL4Target), so the update sends it (#144).
 		"tcp cluster, host with a port": {
-			mode:    "tcp",
-			target:  hostTarget{id: "cluster.example", targetType: "cluster", host: hostOf(secret + ".example:8443"), direct: directOf(true)},
-			refused: true,
+			mode:   "tcp",
+			target: hostTarget{id: "cluster.example", targetType: "cluster", host: hostOf(secret + ".example:8443"), direct: directOf(true)},
 		},
 		// What the server takes is sent.
 		"http subnet, host": {

@@ -101,13 +101,13 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 							Required:            true,
 						},
 						"ns_type": schema.StringAttribute{
-							MarkdownDescription: "Nameserver Type",
+							MarkdownDescription: "Nameserver Type. Left out of the configuration, it is `udp`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("udp"),
 						},
 						"port": schema.Int32Attribute{
-							MarkdownDescription: "Nameserver Port",
+							MarkdownDescription: "Nameserver Port. Left out of the configuration, it is `53`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             int32default.StaticInt32(53),
@@ -124,7 +124,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"primary": schema.BoolAttribute{
-				MarkdownDescription: "Defines if a nameserver group is primary that resolves all domains. It should be true only if domains list is empty.",
+				MarkdownDescription: "Defines if a nameserver group is primary that resolves all domains. It should be true only if domains list is empty. Left out of the configuration, it follows `domains`: true when `domains` is empty.",
 				Optional:            true,
 				Computed:            true,
 			},

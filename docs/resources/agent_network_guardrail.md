@@ -40,7 +40,7 @@ resource "netbird_agent_network_guardrail" "strict" {
 
 ### Optional
 
-- `description` (String) Optional human-readable description
+- `description` (String) Optional human-readable description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
 
 ### Read-Only
 

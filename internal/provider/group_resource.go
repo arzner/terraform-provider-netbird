@@ -70,7 +70,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"peers": schema.ListAttribute{
-				MarkdownDescription: "List of peers ids",
+				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -78,7 +78,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,

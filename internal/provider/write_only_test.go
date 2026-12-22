@@ -207,7 +207,7 @@ func writeOnlyCases() map[string]writeOnlyCase {
 		"update, version unchanged":          {wo: ptr("w2"), version: ptr(int64(1)), priorVersion: ptr(int64(1))},
 		"update without a version":           {wo: ptr("w2")},
 		"update, version bumped":             {wo: ptr("w2"), version: ptr(int64(2)), priorVersion: ptr(int64(1)), sent: ptr("w2")},
-		"update, version removed":            {wo: ptr("w2"), priorVersion: ptr(int64(1)), sent: ptr("w2")},
+		"update, version removed":            {wo: ptr("w2"), priorVersion: ptr(int64(1))},
 		"migration with a version":           {wo: ptr("w1"), version: ptr(int64(1)), priorStored: ptr("s1"), sent: ptr("w1")},
 		"migration without a version":        {wo: ptr("w1"), priorStored: ptr("s1")},
 		"back to the stored secret":          {stored: ptr("s1"), priorVersion: ptr(int64(1)), sent: ptr("s1")},
@@ -555,5 +555,26 @@ func Test_writeOnlyNotGuarded_nested(t *testing.T) {
 	stale, _ = changedAfterPlan(ctx, "netbird_test", prior, plan, config, state(value("changed", "", "")), changedAfterPlanOptions{})
 	if names := staleNames(stale); len(names) != 1 || names[0] != "auth.name" {
 		t.Errorf("expected auth.name stale, found %v", names)
+	}
+}
+
+// Test_writeOnlyVersionChanged: a version set and changed sends the secret
+// again, also when it is added; a version removed from the configuration
+// does not, so a secret rotated in NetBird is not overwritten.
+func Test_writeOnlyVersionChanged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		plan, state types.Int64
+		want        bool
+	}{
+		"bumped":    {types.Int64Value(2), types.Int64Value(1), true},
+		"added":     {types.Int64Value(1), types.Int64Null(), true},
+		"unknown":   {types.Int64Unknown(), types.Int64Value(1), true},
+		"unchanged": {types.Int64Value(1), types.Int64Value(1), false},
+		"removed":   {types.Int64Null(), types.Int64Value(1), false},
+		"never set": {types.Int64Null(), types.Int64Null(), false},
+	} {
+		if got := writeOnlyVersionChanged(tc.plan, tc.state); got != tc.want {
+			t.Errorf("%s: expected %v, found %v", name, tc.want, got)
+		}
 	}
 }

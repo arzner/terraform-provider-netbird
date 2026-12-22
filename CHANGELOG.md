@@ -16,6 +16,27 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
+- `netbird_reverse_proxy_service`: `target_type = "cluster"`, a target that points at a proxy
+  cluster: `target_id` is the cluster's address, NetBird keeps the configured `host`, and serves
+  the target only on a cluster whose every active proxy supports private mode. NetBird does not
+  check that the cluster exists, and it does not dial `target_id`: the destination is `host` and
+  `port`. The plan applies NetBird's rules: `options.direct_upstream` must be true in every mode
+  (NetBird's refusal would quote the host), and an HTTP service needs a `host` that passes the
+  direct upstream rules, while TCP, UDP and TLS services check none (the proxy still dials an L4
+  target through its embedded client; the plan does not warn about `direct_upstream` there, since
+  NetBird requires it). An imported
+  cluster target of an L4 service is no longer held to the rules of a peer target. A `host` left
+  out of a cluster or subnet target keeps the stored one when the target at that index has the
+  same `target_type` and `target_id` and that pair occurs once among the current and once among
+  the configured targets, so an imported service plans no change and a rename or a port change
+  does not drop the host. Where several targets share the pair, a position does not tell them
+  apart, and leaving the host out of one stops an in-place update before it writes ("Host
+  needed") instead of moving a backend to another path; the plan only warns, as it may be the
+  first plan of a replacement. An `ignore_changes` on `targets[N].host` keeps hosts by index, as
+  Terraform defines it, so that check does not apply there. Any other target plans `""`, as NetBird stores, and never takes
+  another target's host; with a `target_id` or `target_type` not known yet the host is known
+  after apply, also on a target next to one whose pair is not known yet and may turn out the
+  same. A host the plan knows, configured or kept by `ignore_changes`, is never ambiguous. The type exists in every supported NetBird version (#144).
 - Resource identity for every importable resource (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID
@@ -224,6 +245,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   value known only at apply; any other is recorded as configured, which the provider cannot
   verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
   key with one NetBird refuses to create.
+- **Behaviour change:** a route's `access_control_groups` and `skip_auto_apply`, a policy's
+  `source_posture_checks` and a posture check's `description` left out of the configuration now
+  keep what NetBird holds on an update (#215). Before, NetBird rebuilt the route or policy from
+  the request and the provider sent nothing, so an unrelated change cleared the access control
+  groups and the posture checks set in the dashboard and reset `skip_auto_apply` to `false`; the
+  posture check description was sent empty. Set `[]`, `false` or `""` to clear them; a route's
+  `access_control_groups = []` no longer fails with "Provider produced inconsistent result after
+  apply", since NetBird reports no groups as none at all (after an import, a configured `[]` takes
+  one apply that leaves the membership unchanged). Removing `client_secret_wo_version` or
+  `api_key_wo_version` from the configuration no longer sends the write-only secret again: left out,
+  it is sent only on create, as documented, so a secret rotated in NetBird is not overwritten. Every
+  Optional attribute's description now says what leaving it out does: the object keeps the
+  value, it is reset to a default, it is cleared, or NetBird refuses it.
 - `netbird_reverse_proxy_service`: header auths whose names repeat (without regard to letter case)
   are refused, whether their values are stored or write-only: NetBird keeps only the last nonempty
   value of a name, so a repeated name has no meaning. An enabled password or PIN method needs its
@@ -239,8 +273,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   with the address it looks up (the peer's NetBird IP, the network resource's address or domain)
   in every mode and also with `direct_upstream`, so a configured one was never used, but the
   state showed it as if it were. The request leaves it out. `subnet` targets keep their `host`.
-  With `target_type` not known at plan time, a host no type takes (`""`, or one a subnet target
-  refuses in every mode the service may have) fails the plan too. A host that `ignore_changes`
+  With `target_type` not known at plan time, a host no type takes fails the plan too: one a
+  subnet target refuses in every mode the service may have, and `""` unless a cluster target
+  could take it (an L4 service with `direct_upstream = true`). A host that `ignore_changes`
   keeps while the target changes gets a plan warning, and an in-place update looks up the address
   NetBird will use for the new target and stops before sending the update when it differs, or
   when the lookup fails (#51).

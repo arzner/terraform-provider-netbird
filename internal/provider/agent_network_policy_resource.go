@@ -96,7 +96,7 @@ func (r *AgentNetworkPolicy) Schema(_ context.Context, _ resource.SchemaRequest,
 				Required:            true,
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "Optional human-readable description",
+				MarkdownDescription: "Optional human-readable description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
