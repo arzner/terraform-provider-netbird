@@ -304,12 +304,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- `netbird_posture_check`: a `process_check` path set to `""` next to another path no longer ends
-  with "Provider produced inconsistent result after apply". NetBird stores a path as a string and
-  reports `""` both for `""` and for a path left out; the state keeps the configured `""`, and an
-  import reads it as left out. A location in `geo_location_check.locations` that is a whole
-  object not known yet (`locations = [terraform_data.x.output]`) still fails validation with
-  "Missing Configuration for Required Attribute" for `country_code`
+- `netbird_posture_check`: a `process_check` path set to `""` is refused at plan; leave the path
+  out for no path. NetBird stores a path as a string and reports `""` for a path left out as
+  well, so `""` next to another path ended with "Provider produced inconsistent result after
+  apply". A location in `geo_location_check.locations` that is a whole object not known yet
+  (`locations = [terraform_data.x.output]`) still fails validation with "Missing Configuration
+  for Required Attribute" for `country_code`
   ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
   the `locations` docs name it, and setting the location attribute by attribute works (#227).
 

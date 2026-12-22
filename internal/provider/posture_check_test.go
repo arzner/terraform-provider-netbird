@@ -692,43 +692,28 @@ func Test_postureCheck_oneOfQuiet(t *testing.T) {
 	}
 }
 
-// Test_postureCheck_emptyProcessPath: NetBird reports "" for a path set to ""
-// and for one left out (#227). A read keeps a prior "" when the processes
-// are otherwise the same, reads null without a prior "", and follows a
-// change on the server.
-func Test_postureCheck_emptyProcessPath(t *testing.T) {
-	ctx := context.Background()
-	procType := map[string]attr.Type{"linux_path": types.StringType, "mac_path": types.StringType, "windows_path": types.StringType}
-	proc := func(linux, mac attr.Value) attr.Value {
-		return types.ObjectValueMust(procType, map[string]attr.Value{"linux_path": linux, "mac_path": mac, "windows_path": types.StringNull()})
-	}
-	list := func(elems ...attr.Value) types.List {
-		return types.ListValueMust(types.ObjectType{AttrTypes: procType}, elems)
-	}
-	ptr := func(s string) *string { return &s }
-	server := func(linux string) *api.PostureCheck {
-		return &api.PostureCheck{Id: "pc", Name: "n", Checks: api.Checks{ProcessCheck: &api.ProcessCheck{Processes: []api.Process{
-			{LinuxPath: ptr(linux), MacPath: ptr(""), WindowsPath: ptr("")},
-		}}}}
-	}
-	empty := proc(types.StringValue("/usr/bin/x"), types.StringValue(""))
+// Test_postureCheck_processPath: an empty process path is refused without
+// showing the value; a path, null and unknown pass (#227).
+func Test_postureCheck_processPath(t *testing.T) {
 	for name, tc := range map[string]struct {
-		prior  types.List
-		server *api.PostureCheck
-		want   types.List
+		value   types.String
+		wantErr bool
 	}{
-		"prior empty path kept": {list(empty), server("/usr/bin/x"), list(empty)},
-		"no prior reads null":   {types.ListNull(types.ObjectType{AttrTypes: procType}), server("/usr/bin/x"), list(proc(types.StringValue("/usr/bin/x"), types.StringNull()))},
-		"prior null stays null": {list(proc(types.StringValue("/usr/bin/x"), types.StringNull())), server("/usr/bin/x"), list(proc(types.StringValue("/usr/bin/x"), types.StringNull()))},
-		"changed on the server": {list(empty), server("/usr/bin/y"), list(proc(types.StringValue("/usr/bin/y"), types.StringNull()))},
+		"empty":   {types.StringValue(""), true},
+		"path":    {types.StringValue("/usr/bin/x"), false},
+		"null":    {types.StringNull(), false},
+		"unknown": {types.StringUnknown(), false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			data := PostureCheckModel{ProcessCheck: tc.prior}
-			if d := postureCheckAPIToTerraform(ctx, tc.server, &data); d.HasError() {
-				t.Fatal(d)
+			var resp validator.StringResponse
+			processPath{}.ValidateString(context.Background(), validator.StringRequest{
+				Path: path.Root("process_check").AtListIndex(0).AtName("mac_path"), ConfigValue: tc.value,
+			}, &resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Errorf("expected an error %v, found %v", tc.wantErr, resp.Diagnostics)
 			}
-			if !data.ProcessCheck.Equal(tc.want) {
-				t.Errorf("expected %v, found %v", tc.want, data.ProcessCheck)
+			if tc.wantErr && !strings.Contains(diagText(resp.Diagnostics), "leave the path out for no path") {
+				t.Errorf("expected the hint, found %v", resp.Diagnostics)
 			}
 		})
 	}

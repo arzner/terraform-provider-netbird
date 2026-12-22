@@ -145,9 +145,9 @@ Optional:
 
 Optional:
 
-- `linux_path` (String) Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `""` is the same to NetBird as left out; it stays `""` in state, and an import reads it as left out.
-- `mac_path` (String) Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `""` is the same to NetBird as left out; it stays `""` in state, and an import reads it as left out.
-- `windows_path` (String) Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `""` is the same to NetBird as left out; it stays `""` in state, and an import reads it as left out.
+- `linux_path` (String) Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `""` is refused: leave the path out for no path.
+- `mac_path` (String) Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `""` is refused: leave the path out for no path.
+- `windows_path` (String) Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `""` is refused: leave the path out for no path.
 
 ## Import
 

@@ -410,7 +410,9 @@ func Test_PostureCheck_RequiredFieldsRefusedBeforeWrite(t *testing.T) {
 		{"  geo_location_check {\n    action = \"allow\"\n  }", `geo_location_check needs locations`},
 		{"  peer_network_range_check {\n    ranges = [\"10.0.0.0/8\"]\n  }", `peer_network_range_check needs action`},
 		{"  peer_network_range_check {\n    action = \"deny\"\n  }", `peer_network_range_check needs ranges`},
-		{"  process_check {\n    linux_path = \"\"\n  }", `process_check\[0\] needs a path`},
+		{"  process_check {}", `process_check\[0\] needs a path`},
+		// "" is refused by the schema (#227), so the plan fails there.
+		{"  process_check {\n    linux_path = \"\"\n  }", `(?s)process_check\[0\]\.linux_path.*leave\s+the\s+path\s+out\s+for\s+no\s+path`},
 		// NetBird's version parsing (go-version) and CIDR parsing
 		// (netip.ParsePrefix) refuse these too.
 		{"  netbird_version_check {\n    min_version = \"bad!1\"\n  }", `(?s)netbird_version_check.min_version.*not a version`},
@@ -807,57 +809,74 @@ resource "netbird_posture_check" %q {
 }
 
 // Test_PostureCheck_EmptyProcessPath: NetBird stores a process path as a
-// string, so "" and a path left out are the same to it and it reports ""
-// for both. A configured "" next to a path stays "" in state, left out stays
-// null, and switching between them plans an update that is consistent after
-// apply (#227).
+// string and reports "" for a path left out as well, so "" means no path and
+// would read back as left out. An explicit "" is refused at plan for every
+// path; a path left out works as before, and ignore_changes on a sibling
+// path plans no change (#227).
 func Test_PostureCheck_EmptyProcessPath(t *testing.T) {
 	testE2E(t)
 	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_posture_check." + rName
-	config := func(mac string) string {
-		// In the order an import reads them.
-		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n  process_check {\n    windows_path = \"C:\\\\x.exe\"\n    mac_path     = \"\"\n  }\n  process_check {\n    linux_path = \"/usr/bin/x\"\n%s  }\n}", rName, rName, mac)
+	config := func(body, ignore string) string {
+		lifecycle := ""
+		if ignore != "" {
+			lifecycle = fmt.Sprintf("\n  lifecycle {\n    ignore_changes = [%s]\n  }", ignore)
+		}
+		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n  process_check {\n%s  }%s\n}", rName, rName, body, lifecycle)
+	}
+	var steps []resource.TestStep
+	for _, attr := range []string{"linux_path", "mac_path", "windows_path"} {
+		other := "linux_path"
+		if attr == "linux_path" {
+			other = "mac_path"
+		}
+		steps = append(steps, resource.TestStep{
+			Config:      config(fmt.Sprintf("    %s = \"/usr/bin/x\"\n    %s = \"\"\n", other, attr), ""),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile(`(?s)process_check\[0\]\.` + attr + `.*leave\s+the\s+path\s+out\s+for\s+no\s+path`),
+		})
 	}
 	var id string
-	server := func(*terraform.State) error {
-		pc, err := testClient().PostureChecks.Get(context.Background(), id)
-		if err != nil {
-			return err
+	server := func(linux string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			pc, err := testClient().PostureChecks.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			if pc.Checks.ProcessCheck == nil || len(pc.Checks.ProcessCheck.Processes) != 1 {
+				return fmt.Errorf("expected one process, found %+v", pc.Checks.ProcessCheck)
+			}
+			p := pc.Checks.ProcessCheck.Processes[0]
+			if p.LinuxPath == nil || *p.LinuxPath != linux || p.MacPath == nil || *p.MacPath != "/Applications/x" {
+				return fmt.Errorf("expected linux %q and the mac path, found %+v", linux, p)
+			}
+			return nil
 		}
-		if pc.Checks.ProcessCheck == nil || len(pc.Checks.ProcessCheck.Processes) != 2 {
-			return fmt.Errorf("expected two processes, found %+v", pc.Checks.ProcessCheck)
-		}
-		return nil
 	}
+	both := "    linux_path = \"/usr/bin/x\"\n    mac_path   = \"/Applications/x\"\n"
+	steps = append(steps,
+		// Left out, windows_path stays null.
+		resource.TestStep{
+			Config: config(both, ""),
+			Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), server("/usr/bin/x"),
+				resource.TestCheckNoResourceAttr(address, "process_check.0.windows_path")),
+		},
+		resource.TestStep{ResourceName: address, ImportState: true, ImportStateVerify: true},
+		// A sibling path changed in the configuration but ignored: no
+		// change.
+		resource.TestStep{
+			Config:   config("    linux_path = \"/usr/bin/y\"\n    mac_path   = \"/Applications/x\"\n", "process_check[0].linux_path"),
+			PlanOnly: true,
+		},
+		resource.TestStep{
+			Config: config("    linux_path = \"/usr/bin/y\"\n    mac_path   = \"/Applications/x\"\n", "process_check[0].linux_path"),
+			Check:  server("/usr/bin/x"),
+		},
+	)
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
-		Steps: []resource.TestStep{
-			{
-				Config: config("    mac_path   = \"\"\n"),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					testRecordID(address, &id), server,
-					resource.TestCheckResourceAttr(address, "process_check.1.linux_path", "/usr/bin/x"),
-					resource.TestCheckResourceAttr(address, "process_check.1.mac_path", ""),
-					resource.TestCheckNoResourceAttr(address, "process_check.1.windows_path"),
-					resource.TestCheckResourceAttr(address, "process_check.0.mac_path", ""),
-				),
-			},
-			// "" is left out to NetBird, so an import reads null.
-			{ResourceName: address, ImportState: true, ImportStateVerify: true,
-				ImportStateVerifyIgnore: []string{"process_check.1.mac_path", "process_check.0.mac_path"}},
-			{
-				Config: config(""),
-				Check: resource.ComposeAggregateTestCheckFunc(server,
-					resource.TestCheckNoResourceAttr(address, "process_check.1.mac_path"),
-					resource.TestCheckResourceAttr(address, "process_check.0.mac_path", "")),
-			},
-			{
-				Config: config("    mac_path   = \"\"\n"),
-				Check:  resource.ComposeAggregateTestCheckFunc(server, resource.TestCheckResourceAttr(address, "process_check.1.mac_path", "")),
-			},
-		},
+		Steps:                    steps,
 	})
 }

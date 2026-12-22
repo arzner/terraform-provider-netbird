@@ -172,16 +172,19 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `\"\"` is the same to NetBird as left out; it stays `\"\"` in state, and an import reads it as left out.",
+							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `\"\"` is refused: leave the path out for no path.",
 							Optional:            true,
+							Validators:          []validator.String{processPath{}},
 						},
 						"mac_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `\"\"` is the same to NetBird as left out; it stays `\"\"` in state, and an import reads it as left out.",
+							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `\"\"` is refused: leave the path out for no path.",
 							Optional:            true,
+							Validators:          []validator.String{processPath{}},
 						},
 						"windows_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `\"\"` is the same to NetBird as left out; it stays `\"\"` in state, and an import reads it as left out.",
+							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `\"\"` is refused: leave the path out for no path.",
 							Optional:            true,
+							Validators:          []validator.String{processPath{}},
 						},
 					},
 				},
@@ -429,16 +432,8 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 			processData,
 		)
 		ret.Append(d...)
-		// NetBird stores a path as a string, so a path left out and ""
-		// both come back as "", read as null. Processes the same as the
-		// prior ones with "" read as null keep the prior value, so a
-		// configured "" stays (#227).
-		if sameElements(emptyPathsNull(prior), data.ProcessCheck) {
-			data.ProcessCheck = prior
-		} else {
-			data.ProcessCheck, d = sortedList(ctx, prior, data.ProcessCheck)
-			ret.Append(d...)
-		}
+		data.ProcessCheck, d = sortedList(ctx, prior, data.ProcessCheck)
+		ret.Append(d...)
 	} else {
 		data.ProcessCheck = types.ListNull(types.ObjectType{
 			AttrTypes: map[string]attr.Type{
@@ -828,6 +823,25 @@ func (v oneOfQuiet) ValidateString(_ context.Context, req validator.StringReques
 		fmt.Sprintf("Attribute %s value must be one of: %q.", req.Path, []string(v)))
 }
 
+// processPath refuses an empty process path (#227). NetBird stores a path as
+// a string and reports "" for one left out as well, so "" means no path and
+// would read back as left out. The message does not show the value.
+type processPath struct{}
+
+func (processPath) Description(context.Context) string {
+	return "must not be empty; leave the path out for no path"
+}
+
+func (v processPath) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (processPath) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || req.ConfigValue.ValueString() != "" {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Empty process path",
+		fmt.Sprintf("Attribute %s is empty: leave the path out for no path.", req.Path))
+}
+
 // certificateCheckTypes are the attributes of certificate_check.
 var certificateCheckTypes = map[string]attr.Type{"ca_certificates": types.ListType{ElemType: types.StringType}}
 
@@ -980,39 +994,6 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 		}
 	}
 	return diags
-}
-
-// emptyPathsNull is a process_check list with every "" path null, the way a
-// read reports it; an unknown or null list is returned as it is.
-func emptyPathsNull(processes types.List) types.List {
-	if processes.IsNull() || processes.IsUnknown() {
-		return processes
-	}
-	elems := make([]attr.Value, 0, len(processes.Elements()))
-	for _, e := range processes.Elements() {
-		p, ok := e.(types.Object)
-		if !ok || p.IsNull() || p.IsUnknown() {
-			elems = append(elems, e)
-			continue
-		}
-		attrs := map[string]attr.Value{}
-		for n, v := range p.Attributes() {
-			if s, ok := v.(types.String); ok && !s.IsNull() && !s.IsUnknown() && s.ValueString() == "" {
-				v = types.StringNull()
-			}
-			attrs[n] = v
-		}
-		obj, d := types.ObjectValue(p.AttributeTypes(context.Background()), attrs)
-		if d.HasError() {
-			return processes
-		}
-		elems = append(elems, obj)
-	}
-	list, d := types.ListValue(processes.ElementType(context.Background()), elems)
-	if d.HasError() {
-		return processes
-	}
-	return list
 }
 
 // allNull reports whether every value is null; an unknown one is not.
