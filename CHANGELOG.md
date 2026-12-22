@@ -364,22 +364,26 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   that case. `destinations` and `source_posture_checks` may repeat an ID, which NetBird keeps as
   given (#243).
 - The ID lists NetBird keeps in the order given, and a policy rule's `ports` and `port_ranges`,
-  are read in NetBird's order unless the record of the last refresh or verified write (#242)
-  backs the state's order (#243). The read kept the state's order whenever NetBird held the same
-  elements, also after another client had reordered them, so an index under `ignore_changes`
-  could name a foreign ID: with the state at `[A, B]`, NetBird reordered to `[B, A]` and a
-  configuration `[A, C]` that ignores index 0, the apply wrote `[A, C]` and dropped B; with a
-  state an earlier version wrote sorted, a configuration `[C, A]` ignoring index 0 planned
-  `[A, A]`. Now the state keeps its order only while NetBird's order is the recorded one, as
-  after an update that only reordered a list, which NetBird does not store ("Order not stored");
-  otherwise, as after a reorder in NetBird or with a state that has no record, the refresh reads
-  NetBird's order, so the ignored index keeps the ID NetBird holds there. A reorder outside
-  Terraform is therefore a change the next plan shows, and the apply writes the configuration's
-  order. A state an earlier version wrote sorted refreshes to NetBird's order, and a
-  configuration in that order plans nothing. This covers `netbird_setup_key` and `netbird_user` (`auto_groups`),
+  are read in NetBird's order unless the record of the last refresh or verified write (#242) backs
+  the state's order (#243). The read kept the state's order whenever NetBird held the same
+  elements, also after another client had reordered them, so an index under `ignore_changes` could
+  name a foreign ID: with the state at `[A, B]`, NetBird reordered to `[B, A]` and a configuration
+  `[A, C]` that ignores index 0, the apply wrote `[A, C]` and dropped B; with a state an earlier
+  version wrote sorted, a configuration `[C, A]` ignoring index 0 planned `[A, A]`. Now the state
+  keeps its order only while NetBird's order is the recorded one, as after an update that only
+  reordered a list, which NetBird does not store ("Order not stored"); otherwise, as after a
+  reorder in NetBird or with a state that has no record, the refresh reads NetBird's order, so the
+  ignored index keeps the ID NetBird holds there. A reorder outside Terraform is therefore a
+  change the next plan shows, and the apply writes the configuration's order. A state an earlier
+  version wrote sorted refreshes to NetBird's order, and a configuration in that order plans
+  nothing. This covers `netbird_setup_key` and `netbird_user` (`auto_groups`),
   `netbird_nameserver_group` (`groups`, `domains`), `netbird_dns_settings`
   (`disabled_management_groups`), `netbird_policy`, `netbird_group` (`resources`) and
   `netbird_agent_network_policy` (`source_groups`, `destination_provider_ids`, `guardrail_ids`).
+  After "Order not stored" the state keeps the new order, as the record backs it, so
+  `ignore_changes` added later on an index where the state and NetBird differ keeps the state's ID
+  there, not NetBird's; apply a configuration in NetBird's order first, or the reorder together
+  with another change. `netbird_reverse_proxy_service` is not covered.
 - `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
   after a change outside Terraform, instead of planning the peer at another index twice (#243).
   NetBird keeps a group's peers as memberships and returns them in an order of its own, so the
@@ -797,14 +801,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   auth's `distribution_groups`). `netbird_dns_settings` cannot be imported; its
   `disabled_management_groups` are read in NetBird's order as well when the state holds no list
   with the same elements, such as after a change made in NetBird. A state with the same elements
-  in another order keeps it only while the record below backs it (#243), and the data sources
-  still return these lists sorted. Matching a stored or planned list compares strings in Unicode
-  normal form C and keeps the server's spelling, also for the lists that stay sorted. NetBird
-  stores no change of order alone of a policy's or a group's lists, as for a router: the apply
-  reads the object back and, when NetBird still holds the previous order of a list the update
-  reordered, warns once per resource ("Order not stored: <resource type> <attributes>", naming the
-  attributes without their IDs). Changing another attribute in the same apply stores the new
-  order. Since the state keeps its order of a list NetBird holds with the same elements, a
+  in another order keeps it only while the record below backs it (#243); a bearer auth's
+  `distribution_groups` keep the state's order whenever NetBird holds the same elements. The data
+  sources still return these lists sorted. Matching a stored or planned list compares strings in
+  Unicode normal form C and keeps the server's spelling, also for the lists that stay sorted.
+  NetBird stores no change of order alone of a policy's or a group's lists, as for a router: the
+  apply reads the object back and, when NetBird still holds the previous order of a list the
+  update reordered, warns once per resource ("Order not stored: <resource type> <attributes>",
+  naming the attributes without their IDs). Changing another attribute in the same apply stores
+  the new order. Since the state keeps its order of a list NetBird holds with the same elements, a
   refresh, a create and a write record NetBird's order of each of these lists as digests in the
   private state, and an update compares NetBird's order with the record by position before it
   writes: a reorder made after the plan, which the state cannot show, stops the update ("...
