@@ -369,20 +369,23 @@ func Test_ReverseProxyService_UnnormalizedHeaderName(t *testing.T) {
 // auth named with a Kelvin sign (U+212A, NFC-normalized to ASCII K) is set
 // through the API and refreshed; the plan removes it. A change on the server
 // after the plan stops the update: an enabled ASCII X-Key added next to it,
-// which normalized would collide with the state's name, or the name replaced
-// with its NFC form. The comparison takes the names byte for byte as NetBird
-// answered them.
+// which normalized collides with the state's name and is refused as a
+// repeated name, or the name replaced with its NFC form, which the comparison
+// sees because it takes the names byte for byte as NetBird answered them.
 func Test_ReverseProxyService_RawHeaderNameChangedAfterPlan(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	peerID := testPeerID(t, "peer1")
 	const kelvin = "X-\u212Aey"
-	for name, change := range map[string]func(*api.ServiceRequest){
-		"ASCII name added": func(req *api.ServiceRequest) {
+	for name, tc := range map[string]struct {
+		change  func(*api.ServiceRequest)
+		refused string
+	}{
+		"ASCII name added": {func(req *api.ServiceRequest) {
 			*req.Auth.HeaderAuths = append(*req.Auth.HeaderAuths, api.HeaderAuthConfig{Enabled: true, Header: "X-Key", Value: "outside-" + acctest.RandString(12)})
-		},
-		"renamed to its NFC form": func(req *api.ServiceRequest) {
+		}, `Header auth names repeat`},
+		"renamed to its NFC form": {func(req *api.ServiceRequest) {
 			(*req.Auth.HeaderAuths)[0].Header = "X-Key"
-		},
+		}, `changed after the plan`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -411,9 +414,9 @@ func Test_ReverseProxyService_RawHeaderNameChangedAfterPlan(t *testing.T) {
 						Config:          rpWrittenService(rName, rName+"-renamed", domain, peerID, false, true, true, ""),
 						ConfigVariables: vars,
 						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-							testExpectUpdateInPlace(address), serviceChangedOutside{id: &id, change: change},
+							testExpectUpdateInPlace(address), serviceChangedOutside{id: &id, change: tc.change},
 						}},
-						ExpectError: regexp.MustCompile(`changed after the plan`),
+						ExpectError: regexp.MustCompile(tc.refused),
 					},
 				},
 			})

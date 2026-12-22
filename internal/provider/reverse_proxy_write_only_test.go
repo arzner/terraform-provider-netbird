@@ -262,8 +262,20 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			want:    sentSecrets{headers: []string{"a-value", "b-value"}},
 		},
 		"legacy state, disabled row differs": {
-			// Not sent: a disabled header auth carries no value.
+			// Not sent now, but the marker would trust the state's value
+			// after the header auth is enabled outside Terraform.
+			legacy:    true,
+			config:    auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			planned:   &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("b-value")}}},
+			wantError: "Header auth value not confirmed",
+		},
+		"legacy state, disabled row as configured": {
 			legacy:  true,
+			config:  auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			planned: &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"marked state, disabled row differs": {
 			config:  auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
 			planned: &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("b-value")}}},
 			want:    sentSecrets{headers: []string{""}},
@@ -497,6 +509,32 @@ func Test_preserveAuthSecrets_headersByName(t *testing.T) {
 	}
 }
 
+// Test_preserveAuthSecrets_headersByNFC: NetBird answers a header auth
+// name in the bytes it was given, the state holds it in NFC: a name with a
+// Kelvin sign (U+212A, NFC: ASCII K) keeps the state's value and version on
+// refresh. A server row in each form of one name is a repeated name and gets
+// nothing.
+func Test_preserveAuthSecrets_headersByNFC(t *testing.T) {
+	v := types.Int64Value
+	s := types.StringValue
+	const kelvin = "X-\u212Aey"
+	prior := woAuth(t, nil, nil, []woHeader{{enabled: false, header: "X-Key", version: v(1)}})
+	read := woAuth(t, nil, nil, []woHeader{{enabled: false, header: kelvin, value: s("")}})
+	got, d := preserveAuthSecrets(prior, read)
+	if d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	want := woAuth(t, nil, nil, []woHeader{{enabled: false, header: kelvin, version: v(1)}})
+	if !got.Equal(want) {
+		t.Errorf("expected\n%v\nfound\n%v", want, got)
+	}
+	both := woAuth(t, nil, nil, []woHeader{{enabled: false, header: kelvin, value: s("")}, {enabled: true, header: "X-Key", value: s("")}})
+	got, _ = preserveAuthSecrets(prior, both)
+	if !got.Equal(both) {
+		t.Errorf("expected nothing assigned to a name the server holds in two forms, found\n%v", got)
+	}
+}
+
 // Test_methodSecretMissing: an enabled password or pin method needs a
 // secret in the configuration, stored or write-only (also one not known
 // yet), since every write sends it.
@@ -569,5 +607,31 @@ func Test_preserveAuthSecrets_emptyHeaderList(t *testing.T) {
 	// Left out, it stays null.
 	if got, _ := preserveAuthSecrets(none, none); !got.Equal(none) {
 		t.Errorf("expected null kept, found %v", got)
+	}
+}
+
+// Test_headerValuesConfirmed: a write may mark the header values as sent only
+// when every planned stored value, of an enabled or a disabled header auth,
+// is the configuration's for the same header name.
+func Test_headerValuesConfirmed(t *testing.T) {
+	s := types.StringValue
+	v := types.Int64Value
+	for name, tc := range map[string]struct {
+		config, planned []woHeader
+		want            bool
+	}{
+		"as configured":        {config: []woHeader{{enabled: true, header: "X-A", value: s("a")}}, planned: []woHeader{{enabled: true, header: "x-a", value: s("a")}}, want: true},
+		"enabled differs":      {config: []woHeader{{enabled: true, header: "X-A", value: s("a")}}, planned: []woHeader{{enabled: true, header: "X-A", value: s("b")}}},
+		"disabled differs":     {config: []woHeader{{header: "X-A", value: s("a")}}, planned: []woHeader{{header: "X-A", value: s("b")}}},
+		"not configured":       {config: []woHeader{{header: "X-B", value: s("a")}}, planned: []woHeader{{header: "X-A", value: s("a")}}},
+		"write-only in config": {config: []woHeader{{header: "X-A", wo: s("a"), version: v(1)}}, planned: []woHeader{{header: "X-A", value: s("a")}}},
+		"no stored value":      {config: []woHeader{{header: "X-B", wo: s("a"), version: v(1)}}, planned: []woHeader{{header: "X-A", version: v(1)}}, want: true},
+		"no header auths":      {want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := headerValuesConfirmed(context.Background(), woAuth(t, nil, nil, tc.config), woAuth(t, nil, nil, tc.planned)); got != tc.want {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
 	}
 }

@@ -46,11 +46,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   not supported: ignore `auth.header_auths` as a whole or not at all. The apply refuses, before
   writing anything, an update whose planned header auths are neither the configuration's nor the
   state's unchanged, one that would keep a stored secret through `ignore_changes` while its
-  write-only variant is set, and one whose header auths changed on the server after the plan
-  (#198). With `auth.header_auths` ignored, a state written by v0.2.0 (which restored stored
+  write-only variant is set, and one whose service changed on the server after the plan in any
+  compared field (#198). A method or header auth enabled outside Terraform with nothing else
+  changed is already what the plan applies, so the update goes ahead and replaces the secret set
+  outside with the configured one; an outside change that also touches a compared field stops the
+  update. With `auth.header_auths` ignored, a state written by v0.2.0 (which restored stored
   header values by position on refresh) is not trusted: until one apply without that
-  `ignore_changes` has sent the configured values, an update that would send a stored value the
-  configuration does not set for that header name stops before writing anything.
+  `ignore_changes` has sent the configured value of every header auth that keeps a stored value,
+  enabled or disabled, an update that would keep a stored value the configuration does not set
+  for that header name stops before writing anything.
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
@@ -266,10 +270,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_reverse_proxy_service`: a disabled header auth, password or PIN method carries no
   secret, which NetBird would store in plaintext. A header auth not known until apply no longer
   fails validation with a value conversion error. Before writing, the apply refuses an update when
-  header auth names repeat on the server. An update sends each header auth name as NetBird
-  answered it (the state holds it in NFC), so one set outside Terraform in another Unicode form,
-  such as with U+212A KELVIN SIGN, is no longer renamed; when two names on the server share the
-  NFC form of a planned one, the update stops with "Header name not representable".
+  header auth names repeat on the server, also when they differ only in Unicode form. An update
+  sends the name of each disabled header auth as NetBird answered it (the state holds it in NFC),
+  so one set outside Terraform in another Unicode form, such as with U+212A KELVIN SIGN, is no
+  longer renamed; when two names on the server share the NFC form of a planned one, the update
+  stops with "Header name not representable". An enabled header auth sends its planned name, as
+  NetBird refuses an enabled name that is not an HTTP token. Refresh and the state after an update
+  match NetBird's rows with the state's by that NFC form, so such a header auth keeps its value
+  and version.
   `header_auths = []` stays `[]` once NetBird holds none, instead of failing the apply with an
   inconsistent result (#198).
 - The check for changes after the plan compares whether a nested object, map or list of objects

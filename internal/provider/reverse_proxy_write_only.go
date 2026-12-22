@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // reverseProxyWriteOnlySecrets puts the configured secret of every enabled
@@ -36,8 +37,10 @@ import (
 // while the configuration sets its write-only variant, which would stay in
 // the state; and, in a state without the marker that this provider version
 // sent the header values (valuesSent false: written by v0.2.0, which restored
-// stored values by position on refresh), a planned stored value of an enabled
-// header auth that the configuration does not hold for the same name. These
+// stored values by position on refresh), a planned stored value of a header
+// auth, enabled or disabled, that the configuration does not hold for the
+// same name. An update that passes has confirmed every planned stored value,
+// so it may set the marker. These
 // depend on the state (prior; null on create) and the live service (live, the
 // service as read just before an update; nil on create), so they run here and
 // not at plan: the first plan of a -replace is an update plan that the
@@ -75,7 +78,7 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 		if len(repeatedHeaderNames(liveHeaders)) > 0 {
 			diags.AddAttributeError(auth.AtName("header_auths"), "Header auth names repeat",
 				"The service on the server has more than one header auth of the same name (set outside Terraform; names are matched "+
-					"without regard to letter case). Remove the repeated header auths on the server, then run plan again. Nothing was changed.")
+					"without regard to letter case and in Unicode NFC, the form Terraform keeps them in). Remove the repeated header auths on the server, then run plan again. Nothing was changed.")
 			return diags
 		}
 	}
@@ -115,18 +118,20 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 					"ignore_changes. Nothing was changed.", i))
 			continue
 		}
-		if !h.Enabled {
-			// NetBird stores a disabled header's value in plaintext: it
-			// carries none.
-			h.Value = ""
-			continue
-		}
+		// Disabled rows too: once marked, a value is trusted by name, also
+		// after the header auth is enabled outside Terraform.
 		if !valuesSent && storedSecret(p.Value) && (!inConfig || !cfg.Value.Equal(p.Value)) {
 			diags.AddAttributeError(at.AtName("value"), "Header auth value not confirmed",
 				fmt.Sprintf("The plan keeps a stored value for auth.header_auths[%d] that the configuration does not set for this header "+
 					"name, which ignore_changes on auth.header_auths or an attribute in it does. The state comes from an earlier provider "+
 					"version, which restored stored values by position on refresh, so the value may be another header auth's. Remove "+
 					"auth.header_auths from ignore_changes for one apply, which sends the configured values. Nothing was changed.", i))
+			continue
+		}
+		if !h.Enabled {
+			// NetBird stores a disabled header's value in plaintext: it
+			// carries none.
+			h.Value = ""
 			continue
 		}
 		switch {
@@ -178,7 +183,7 @@ func repeatedHeaderNames(headers []ReverseProxyHeaderAuthModel) []string {
 		if h.Header.IsNull() || h.Header.IsUnknown() {
 			continue
 		}
-		count[http.CanonicalHeaderKey(h.Header.ValueString())]++
+		count[headerKey(h.Header.ValueString())]++
 	}
 	var out []string
 	for name, n := range count {
@@ -202,7 +207,7 @@ func headerRepeatProblems(headers []ReverseProxyHeaderAuthModel, where string) d
 	}
 	var indices []string
 	for i, h := range headers {
-		if !h.Header.IsNull() && !h.Header.IsUnknown() && slices.Contains(repeated, http.CanonicalHeaderKey(h.Header.ValueString())) {
+		if !h.Header.IsNull() && !h.Header.IsUnknown() && slices.Contains(repeated, headerKey(h.Header.ValueString())) {
 			indices = append(indices, fmt.Sprint(i))
 		}
 	}
@@ -304,7 +309,16 @@ func headerAuthModels(ctx context.Context, auth types.Object, out *[]ReverseProx
 
 func sameHeaderName(a, b types.String) bool {
 	return !a.IsNull() && !a.IsUnknown() && !b.IsNull() && !b.IsUnknown() &&
-		http.CanonicalHeaderKey(a.ValueString()) == http.CanonicalHeaderKey(b.ValueString())
+		headerKey(a.ValueString()) == headerKey(b.ValueString())
+}
+
+// headerKey is the name by which header auths are matched: its canonical
+// form (NetBird matches names without regard to letter case) in NFC,
+// which is how Terraform keeps it, so a name NetBird holds in another form
+// (U+212A KELVIN SIGN for a K) is matched with the state's. Two names on the
+// server with one key cannot be told apart and count as repeated.
+func headerKey(name string) string {
+	return http.CanonicalHeaderKey(norm.NFC.String(name))
 }
 
 func headerByName(headers []ReverseProxyHeaderAuthModel, name types.String) (ReverseProxyHeaderAuthModel, bool) {

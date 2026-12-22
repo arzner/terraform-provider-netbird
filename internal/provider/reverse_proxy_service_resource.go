@@ -298,12 +298,16 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"whole, the state's list is kept: each header auth sends its stored value from the state, or the write-only value of the " +
 			"configuration's header auth of the same name. A state written by v0.2.0, which restored stored values by position on refresh, " +
 			"is not trusted for this: until one apply without `ignore_changes` on `auth.header_auths` has sent the configured values, an " +
-			"update that would send a stored value the configuration does not set for that name stops before writing anything. " +
-			"Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last nonempty value of " +
-			"a name; an update also stops when they repeat on the server. Header auth names are sent as NetBird answered them: Terraform " +
-			"keeps them in Unicode normal form C (NFC), while NetBird keeps the bytes it was given, so a name set outside Terraform in " +
-			"another form keeps its bytes; an update stops with \"Header name not representable\" when two names on the server share the " +
-			"NFC form of a planned one. The checks that depend on the state run before an update is sent " +
+			"update that would keep a stored value, enabled or disabled, that the configuration does not set for that name stops before " +
+			"writing anything. Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last " +
+			"nonempty value of a name; an update also stops when they repeat on the server, also when they differ only in Unicode form. " +
+			"Terraform keeps header auth names in Unicode normal form C (NFC), while NetBird keeps the bytes it was given: a disabled header " +
+			"auth's name is sent as NetBird answered it, so a name set outside Terraform in another form keeps its bytes, and an update " +
+			"stops with \"Header name not representable\" when two names on the server share the NFC form of a planned one; an enabled " +
+			"header auth sends its planned name. Refresh matches NetBird's header auths with the state's by the NFC form of the name.\n\n" +
+			"An update stops before writing anything when the service changed on the server after the plan in a compared field. A method " +
+			"or header auth enabled outside Terraform with nothing else changed is what the plan applies already: the update goes ahead and " +
+			"replaces the secret set outside with the configured one. The checks that depend on the state run before an update is sent " +
 			"rather than at plan, since a `-replace` first plans an update that it never applies. An import sets no secret and no version.",
 
 		Attributes: map[string]schema.Attribute{
@@ -1095,8 +1099,8 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			var priorModels, curModels []ReverseProxyHeaderAuthModel
 			ret.Append(priorHeaders.ElementsAs(context.Background(), &priorModels, false)...)
 			ret.Append(curHeaders.ElementsAs(context.Background(), &curModels, false)...)
-			// Restore the redacted values and the versions by canonical
-			// header name, as NetBird keeps the values: the server may list
+			// Restore the redacted values and the versions by header name
+			// (headerKey: canonical, in NFC), as NetBird keeps the values: the server may list
 			// the header auths in another order than the state. A name that
 			// repeats, in the state or on the server, gets nothing: which
 			// entry is which cannot be told, and the next apply has to
@@ -1110,11 +1114,11 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 			}
 			for _, h := range priorModels {
 				if !h.Header.IsNull() && !h.Header.IsUnknown() {
-					byName[http.CanonicalHeaderKey(h.Header.ValueString())] = h
+					byName[headerKey(h.Header.ValueString())] = h
 				}
 			}
 			for i := range curModels {
-				name := http.CanonicalHeaderKey(curModels[i].Header.ValueString())
+				name := headerKey(curModels[i].Header.ValueString())
 				p, ok := byName[name]
 				if !ok || ambiguous[name] {
 					continue
@@ -2065,7 +2069,8 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, priorAuth, live, headerValuesWereSent(ctx, private), &serviceReq)...)
+	valuesSent := headerValuesWereSent(ctx, private)
+	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, priorAuth, live, valuesSent, &serviceReq)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -2089,7 +2094,8 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 	}
 	// The state holds header names in NFC; NetBird keeps the bytes it was
 	// given, so a name it answered is sent as it answered it.
-	resp.Diagnostics.Append(answeredHeaderNames(read, &serviceReq)...)
+	plannedNames, d := answeredHeaderNames(read, &serviceReq)
+	resp.Diagnostics.Append(d...)
 	resp.Diagnostics.Append(requestHeaderAuthProblems(serviceReq)...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -2113,14 +2119,18 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
 		return
 	}
-	resp.Diagnostics.Append(markHeaderValuesSent(ctx, resp.Private)...)
+	if valuesSent || headerValuesConfirmed(ctx, configAuth, data.Auth) {
+		resp.Diagnostics.Append(markHeaderValuesSent(ctx, resp.Private)...)
+	}
 
 	// Save plan values to preserve fields the API may override
 	planAuth := data.Auth
 	planTargets := data.Targets
 	planMode := data.Mode
 
-	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, svc, &data)...)
+	// The state keeps the planned header names, not the bytes the request
+	// sent for them, so the answer is matched with the plan row by row.
+	resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, restorePlannedHeaderNames(svc, plannedNames), &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
