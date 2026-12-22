@@ -534,10 +534,27 @@ func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Polic
 // an update without a refresh refuses ("Policy not recorded").
 const policyLocalUsersStateKey = "policy_local_users_state"
 
-// localUsersStateRecord is localUsersStateDigest of each rule of rules with
-// an ID, by rule ID.
-func localUsersStateRecord(ctx context.Context, rules types.List) map[string]string {
-	record := map[string]string{}
+// localUsersTables names the Unicode tables the provider normalizes with,
+// which localUsersStateString depends on.
+var localUsersTables = norm.Version + "/" + unicode.Version
+
+// localUsersStateBinding is the record of policyLocalUsersStateKey: by rule
+// ID, the digest of the map in the state by the provider's tables (NFC) and
+// one that does not depend on them (Skeleton), which a provider build with
+// other tables compares instead.
+type localUsersStateBinding struct {
+	Tables string                         `json:"tables"`
+	Rules  map[string]localUsersStateRule `json:"rules"`
+}
+
+type localUsersStateRule struct {
+	NFC      string `json:"nfc"`
+	Skeleton string `json:"skeleton"`
+}
+
+// localUsersStateRecord is the binding of each rule of rules with an ID.
+func localUsersStateRecord(ctx context.Context, rules types.List) localUsersStateBinding {
+	record := localUsersStateBinding{Tables: localUsersTables, Rules: map[string]localUsersStateRule{}}
 	if rules.IsNull() || rules.IsUnknown() {
 		return record
 	}
@@ -547,22 +564,22 @@ func localUsersStateRecord(ctx context.Context, rules types.List) map[string]str
 		if id.IsNull() || id.IsUnknown() {
 			continue
 		}
-		if digest, ok := localUsersStateDigest(ctx, rule.Attributes()["authorized_groups"]); ok {
-			record[id.ValueString()] = digest
+		groups := rule.Attributes()["authorized_groups"]
+		nfc, ok := localUsersStateDigest(ctx, groups, localUsersStateString)
+		skeleton, okSkeleton := localUsersStateDigest(ctx, groups, localUsersSkeleton)
+		if ok && okSkeleton {
+			record.Rules[id.ValueString()] = localUsersStateRule{NFC: nfc, Skeleton: skeleton}
 		}
 	}
 	return record
 }
 
 // localUsersStateDigest is a digest of a rule's authorized_groups in the
-// state, keys and names in order. Terraform keeps each string in NFC by its
-// own tables, so the state the next call gets may hold another form of the
-// bytes written: each string is taken in NFC by the provider's, which
-// canonically equivalent forms share, and one the CLI may change otherwise
-// (characters the provider's tables do not assign, a run of non-starters the
-// stream-safe format breaks up) counts only as such a string, by its
-// position. It reports false for a value not known.
-func localUsersStateDigest(ctx context.Context, v attr.Value) (string, bool) {
+// state, each key with its names in order, every string as canon takes it:
+// Terraform keeps each string in NFC by its own tables, so the state the
+// next call gets may hold another form of the bytes written. It reports
+// false for a value not known.
+func localUsersStateDigest(ctx context.Context, v attr.Value, canon func(string) string) (string, bool) {
 	groups, ok := v.(types.Map)
 	if !ok || groups.IsUnknown() {
 		return "", false
@@ -570,25 +587,31 @@ func localUsersStateDigest(ctx context.Context, v attr.Value) (string, bool) {
 	if groups.IsNull() {
 		return "null", true
 	}
-	canonical := map[string][]string{}
+	// Two keys may take one form, so the pairs are sorted, not mapped.
+	var pairs [][]string
 	for key, value := range groups.Elements() {
 		list, ok := value.(types.List)
 		var names []string
 		if !ok || list.IsUnknown() || list.ElementsAs(ctx, &names, false).HasError() {
 			return "", false
 		}
-		out := make([]string, len(names))
-		for i, name := range names {
-			out[i] = localUsersStateString(name)
+		pair := []string{canon(key)}
+		for _, name := range names {
+			pair = append(pair, canon(name))
 		}
-		canonical[localUsersStateString(key)] = out
+		pairs = append(pairs, pair)
 	}
-	raw, _ := json.Marshal(canonical) // map keys marshal sorted
+	slices.SortFunc(pairs, slices.Compare)
+	raw, _ := json.Marshal(pairs)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), true
 }
 
-// localUsersStateString is s as localUsersStateDigest compares it.
+// localUsersStateString is s in NFC by the provider's tables, which the
+// forms Terraform may hold share; a string the CLI may change otherwise
+// (characters the provider's tables do not assign, a run of non-starters
+// the stream-safe format breaks up) counts only as such a string, by its
+// position.
 func localUsersStateString(s string) string {
 	if unknownToTables(s) || longNonStarterRun(s) {
 		return "\x00"
@@ -596,18 +619,39 @@ func localUsersStateString(s string) string {
 	return norm.NFC.String(s)
 }
 
+// localUsersSkeleton is s decomposed with each run of characters outside
+// ASCII as one mark: canonical decompositions of assigned characters do not
+// change between Unicode versions, and those of characters that differ
+// between two tables lie outside ASCII, so two provider builds agree on it.
+// It still tells a KELVIN SIGN, which decomposes to K, from another letter.
+func localUsersSkeleton(s string) string {
+	out := []rune{}
+	for _, r := range norm.NFD.String(s) {
+		if r >= 0x80 {
+			if len(out) > 0 && out[len(out)-1] == 0 {
+				continue
+			}
+			r = 0
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}
+
 // localUsersBound is the IDs of the rules whose map in prior is the one the
-// records were written with (policyLocalUsersStateKey); none without that
-// record, as a build before it wrote.
+// records were written with (policyLocalUsersStateKey), compared by the
+// provider's tables when they wrote the record and by the skeleton
+// otherwise; none without that record, as a build before it wrote.
 func localUsersBound(ctx context.Context, private privateGetter, prior types.List) (map[string]bool, diag.Diagnostics) {
 	raw, diags := private.GetKey(ctx, policyLocalUsersStateKey)
-	var record map[string]string
+	var record localUsersStateBinding
 	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &record) != nil {
 		return nil, diags
 	}
 	bound := map[string]bool{}
-	for id, digest := range localUsersStateRecord(ctx, prior) {
-		if recorded, ok := record[id]; ok && recorded == digest {
+	for id, now := range localUsersStateRecord(ctx, prior).Rules {
+		recorded, ok := record.Rules[id]
+		if ok && (record.Tables == localUsersTables && recorded.NFC == now.NFC || record.Tables != localUsersTables && recorded.Skeleton == now.Skeleton) {
 			bound[id] = true
 		}
 	}

@@ -1360,7 +1360,7 @@ func Test_localUsersStateDigest(t *testing.T) {
 	ctx := context.Background()
 	digest := func(groups map[string][]string) string {
 		t.Helper()
-		d, ok := localUsersStateDigest(ctx, testAuthorizedGroups(groups))
+		d, ok := localUsersStateDigest(ctx, testAuthorizedGroups(groups), localUsersStateString)
 		if !ok {
 			t.Fatal("expected a digest")
 		}
@@ -1374,6 +1374,9 @@ func Test_localUsersStateDigest(t *testing.T) {
 		{{"g1": {"dev\u0378", "root"}}, {"g1": {"dev\u0379", "root"}}},
 		{{"g1": {long}}, {"g1": {"x\u0379"}}},
 		{{"\u212Aey": {"root"}}, {"Key": {"root"}}},
+		// Two keys that take one form: the digest does not depend on
+		// which one a map visits first.
+		{{"dev\u0378": {"a"}, "dev\u0379": {"b"}}, {"dev\u0379": {"a"}, "dev\u0378": {"b"}}},
 	}
 	for _, c := range same {
 		if digest(c[0]) != digest(c[1]) {
@@ -1392,7 +1395,95 @@ func Test_localUsersStateDigest(t *testing.T) {
 			t.Errorf("expected other digests for %+q and %+q", c[0], c[1])
 		}
 	}
-	if _, ok := localUsersStateDigest(ctx, types.MapUnknown(types.ListType{ElemType: types.StringType})); ok {
+	colliding := map[string][]string{"dev\u0378": {"a"}, "dev\u0379": {"b"}}
+	first := digest(colliding)
+	for range 20 {
+		if digest(colliding) != first {
+			t.Fatal("expected a stable digest")
+		}
+	}
+	if _, ok := localUsersStateDigest(ctx, types.MapUnknown(types.ListType{ElemType: types.StringType}), localUsersStateString); ok {
 		t.Error("expected no digest of an unknown map")
+	}
+}
+
+// Test_localUsersSkeleton (#243): the skeleton two provider builds with
+// other Unicode tables agree on: the forms Terraform may hold of one string
+// share it, another order or another ASCII letter does not.
+func Test_localUsersSkeleton(t *testing.T) {
+	for _, c := range [][2]string{
+		{"\u212Aate", "Kate"},
+		{"e\u0301", "\u00e9"},
+		{"dev\U000105d2\u0307", "dev\U000105c9"},
+		{"e" + strings.Repeat("\u0301", 31), "e" + strings.Repeat("\u0301", 30) + "\u034f\u0301"},
+		// A character the provider's tables do not assign, which newer ones
+		// may decompose into two.
+		{"dev\u0378", "dev\u0378\u0307"},
+	} {
+		if localUsersSkeleton(c[0]) != localUsersSkeleton(c[1]) {
+			t.Errorf("expected one skeleton for %+q and %+q", c[0], c[1])
+		}
+	}
+	for _, c := range [][2]string{{"alice", "bob"}, {"Kate", "Mate"}, {"ab", "ba"}} {
+		if localUsersSkeleton(c[0]) == localUsersSkeleton(c[1]) {
+			t.Errorf("expected other skeletons for %+q and %+q", c[0], c[1])
+		}
+	}
+}
+
+// Test_localUsersBound_otherTables (#243): a record written by a provider
+// build with other Unicode tables is compared by the skeleton, so switching
+// builds keeps it, while a reorder still does not.
+func Test_localUsersBound_otherTables(t *testing.T) {
+	ctx := context.Background()
+	rules := func(users ...string) types.List {
+		return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": users})
+		})).Rules
+	}
+	written := localUsersStateRecord(ctx, rules("dev\U000105d2\u0307", "root"))
+	written.Tables = "other"
+	for name, tc := range map[string]struct {
+		prior types.List
+		want  bool
+	}{
+		"same map, other form":  {prior: rules("dev\U000105c9", "root"), want: true},
+		"same map, other order": {prior: rules("root", "dev\U000105c9")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := json.Marshal(written)
+			if err != nil {
+				t.Fatal(err)
+			}
+			private := fakePrivate{policyLocalUsersStateKey: raw}
+			bound, d := localUsersBound(ctx, private, tc.prior)
+			if d.HasError() || bound["r1"] != tc.want {
+				t.Errorf("expected bound %v, found %v (%v)", tc.want, bound, d)
+			}
+		})
+	}
+}
+
+// Test_localUsersBound_sameTables: a record the provider's tables wrote is
+// compared in NFC, which tells apart names the skeleton does not.
+func Test_localUsersBound_sameTables(t *testing.T) {
+	ctx := context.Background()
+	rules := func(users ...string) types.List {
+		return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": users})
+		})).Rules
+	}
+	raw, err := json.Marshal(localUsersStateRecord(ctx, rules("\u0438\u0432\u0430\u043d", "\u043f\u0435\u0442\u0440")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := fakePrivate{policyLocalUsersStateKey: raw}
+	for prior, want := range map[*types.List]bool{
+		ptr(rules("\u0438\u0432\u0430\u043d", "\u043f\u0435\u0442\u0440")): true,
+		ptr(rules("\u043f\u0435\u0442\u0440", "\u0438\u0432\u0430\u043d")): false,
+	} {
+		if bound, d := localUsersBound(ctx, private, *prior); d.HasError() || bound["r1"] != want {
+			t.Errorf("expected bound %v, found %v (%v)", want, bound, d)
+		}
 	}
 }

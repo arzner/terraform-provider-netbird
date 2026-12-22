@@ -385,9 +385,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   too, so a reorder made after the plan, also with `-refresh=false`, stops it ("Policy changed
   after the plan") without writing anything. Terraform keeps these records across a provider
   version that does not know them, such as v0.2.0, which may change the state meanwhile, so a
-  third record holds a digest of each rule's map as written to the state (in NFC, as Terraform
-  may hold other bytes), and the records of a rule count only while the prior state holds that
-  map: otherwise a refresh reads NetBird's order, and an update without a refresh stops ("Policy
+  third record holds a digest of each rule's map as written to the state (in NFC by the
+  provider's Unicode tables, as Terraform may hold other bytes, and decomposed with each run of
+  characters outside ASCII as one, which a provider build with other tables compares), and the
+  records of a rule count only while the prior state holds that map: otherwise a refresh reads NetBird's order, and an update without a refresh stops ("Policy
   not recorded"). Records an unreleased build wrote without it count as absent. The refusals for
   names NetBird holds in another form than the state (#234) stay; the data sources still sort the
   names by their bytes.
