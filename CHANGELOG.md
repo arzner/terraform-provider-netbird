@@ -297,13 +297,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   not the resource's state: the live service must still be the one recorded when the plan's
   state was written, exactly (every field byte by byte, every list in NetBird's order, the real
   listen port, durations as NetBird spells them), or it must already be what the update sends,
-  in which case it writes nothing new. A field the update leaves to NetBird (an `access_action`
-  left out) or sends in another spelling than NetBird answers with (`2m` for `2m0s`) does not
-  count as already sent. Anything else, a change that matches the plan only in part included,
+  in which case it writes nothing new. What the update sends is compared in the shape NetBird
+  stores and answers with (empty lists, `link_auth` and option defaults left out). A field the
+  update leaves to NetBird (an `access_action` left out) or sends in another spelling than
+  NetBird answers with (`2m` for `2m0s`) does not count as already sent. Anything else, a change that matches the plan only in part included,
   refuses the update with "Reverse proxy service changed after the plan", which lists the changed
   fields by path and never their values; a new plan starts from the service as it is. The
   provider records the service in its private state on every refresh, create and update (one
-  more read of the service after each write); a refresh also warns about a value NetBird holds in
+  more read of the service after each write). After a write it records the service only when
+  the read back is what the write stores; otherwise someone else changed it in the meantime, and
+  the apply warns with "Reverse proxy service changed while it was written" and keeps no record,
+  so the next update needs a plan with refresh, which shows the change; a refresh also warns about a value NetBird holds in
   another Unicode form ("Value not in Unicode normal form C"), which the next update writes in
   the configured form. A state without the record (written by an older provider version) and a
   plan made with `-refresh=false` refuse with "Reverse proxy service not recorded": plan again

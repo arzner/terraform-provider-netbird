@@ -278,7 +278,7 @@ func Test_ReverseProxyService_legacyStateApply(t *testing.T) {
 		_, _ = io.WriteString(w, `{"id":"s1","name":"`+name+`","domain":"svc.example","enabled":true,"mode":"http","terminated":false,`+
 			`"pass_host_header":false,"rewrite_redirects":false,"private":false,"listen_port":0,"port_auto_assigned":false,"proxy_cluster":"example",`+
 			`"targets":[{"target_id":"peer1","target_type":"peer","port":8080,"protocol":"http","enabled":true,"access_action":"inherit",`+
-			`"host":"100.64.0.5","path":"/"}],"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
+			`"host":"100.64.0.5","path":"/","options":{}}],"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
 	}))
 	defer srv.Close()
 	server, _ := configuredServer(t, srv.URL)

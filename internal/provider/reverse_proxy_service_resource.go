@@ -1721,7 +1721,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		data.Meta = meta
 	}
 
-	resp.Diagnostics.Append(saveServiceRead(ctx, resp.Private, stored)...)
+	resp.Diagnostics.Append(recordWritten(ctx, resp.Private, serviceReq, svc, stored)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -1979,14 +1979,14 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 		data.Mode = planMode
 	}
 
-	resp.Diagnostics.Append(r.recordServiceRead(ctx, resp.Private, data.Id.ValueString())...)
+	resp.Diagnostics.Append(r.recordServiceRead(ctx, resp.Private, data.Id.ValueString(), serviceReq, svc)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// recordServiceRead reads the service back after a write and records it
-// (saveServiceRead): the answer to the write is the request's service, not
+// recordServiceRead reads the service back after an update and records it
+// (recordWritten): the answer to the write is the request's service, not
 // the stored one, which the next update without a refresh compares with.
-func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private privateSetter, id string) diag.Diagnostics {
+func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private privateSetter, id string, sent api.ServiceRequest, written *api.Service) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
@@ -1998,8 +1998,54 @@ func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private pri
 				"with refresh.\n\n"+apiErrorDetail(err))
 		stored = nil
 	}
-	diags.Append(saveServiceRead(ctx, private, stored)...)
+	diags.Append(recordWritten(ctx, private, sent, written, stored)...)
 	return diags
+}
+
+// recordWritten records stored, the service as a GET answered it after a
+// write, only when it is what the write stores: sent, the request written,
+// as answeredAs puts it, with what NetBird kept or assigned (an omitted port
+// or access_action) taken from written, NetBird's answer to the write.
+// Anything else is a change made by someone else between the write and the
+// read, which the record must not take for the provider's: it warns and
+// removes the record, and the next update needs a plan with refresh, which
+// shows the change. Without stored (a read back that failed) it removes the
+// record.
+func recordWritten(ctx context.Context, private privateSetter, sent api.ServiceRequest, written, stored *api.Service) diag.Diagnostics {
+	if isNilPrivate(private) {
+		return nil
+	}
+	if stored == nil || written == nil {
+		return saveServiceRead(ctx, private, nil)
+	}
+	var diags diag.Diagnostics
+	now, err := comparedService(stored)
+	var want, kept map[string]any
+	if err == nil {
+		want, err = comparedService(sent)
+	}
+	if err == nil {
+		kept, err = comparedService(written)
+	}
+	if err != nil {
+		addAPIError(&diags, "Provider error", providerError("cannot compare the service read back with the request"))
+		return append(diags, saveServiceRead(ctx, private, nil)...)
+	}
+	answeredAs(want, kept, true)
+	var changed []string
+	readChanges("", want, now, &changed)
+	if len(changed) > 0 {
+		lines := make([]string, len(changed))
+		for i, c := range changed {
+			lines[i] = "- " + c
+		}
+		diags.AddWarning("Reverse proxy service changed while it was written",
+			"NetBird answered the read after the write with a service that differs from what the provider wrote, at:\n"+
+				strings.Join(lines, "\n")+"\n\nSomeone else may have changed it in the meantime, so it is not "+
+				"recorded: the next update needs a plan with refresh, which shows the change.")
+		stored = nil
+	}
+	return append(diags, saveServiceRead(ctx, private, stored)...)
 }
 
 // Delete removes a reverse proxy service.
@@ -3653,8 +3699,9 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 //   - the service as recorded when the plan's state was written (by a
 //     refresh, a create or an update: serviceReadKey), exactly: every field
 //     byte by byte and every list in NetBird's order; or
-//   - the request the update is about to send, projected the same way: the
-//     update is then already done. A field the request leaves out, or sends
+//   - the request the update is about to send, projected the same way and
+//     put in the shape NetBird stores it in (answeredAs): the update is then
+//     already done. A field the request leaves out, or sends
 //     in another spelling than NetBird answers with (2m for 2m0s, a default
 //     NetBird leaves out), does not match, which refuses: a safe refusal in a
 //     rare case.
@@ -3671,8 +3718,9 @@ func reverseProxyRequestSecrets(req api.ServiceRequest) []string {
 // NetBird looks up, #51).
 
 // serviceReadKey is the private state key of the service as NetBird last
-// answered a GET for it (comparedService), recorded by Read, Create and
-// Update: the service the next plan is made from. Terraform keeps every
+// answered a GET for it (comparedService), recorded by Read, and by Create
+// and Update when the read back is what the write stores (recordWritten):
+// the service the next plan is made from. Terraform keeps every
 // string of a state in NFC and 0 for an auto-assigned port, so the state
 // alone cannot stand for it.
 const serviceReadKey = "service_read"
@@ -3786,14 +3834,10 @@ func serviceChangedAfterPlan(read map[string]any, req api.ServiceRequest, live *
 	if err != nil {
 		return nil, err
 	}
-	answeredAs(sent)
-	// port_auto_assigned is the server's; a port left out or 0 keeps the
-	// current port and its assignment, which the record holds.
-	if p, ok := sent["listen_port"].(json.Number); ok && p.String() != "0" {
-		sent["port_auto_assigned"] = false
-	} else {
-		sent["listen_port"], sent["port_auto_assigned"] = read["listen_port"], read["port_auto_assigned"]
-	}
+	// A port left out or 0 keeps the current port and its assignment, which
+	// the record holds; an omitted access_action is not filled in, so it
+	// never counts as applied, and values are compared as sent.
+	answeredAs(sent, map[string]any{"listen_port": read["listen_port"], "port_auto_assigned": read["port_auto_assigned"]}, false)
 	var rest []string
 	readChanges("", sent, now, &rest)
 	if len(rest) == 0 {
@@ -3802,43 +3846,170 @@ func serviceChangedAfterPlan(read map[string]any, req api.ServiceRequest, live *
 	return changed, nil
 }
 
-// answeredAs puts the projected request sent in the shape NetBird answers
-// with for what it stores (Service.ToAPIResponse, targetOptionsToAPI,
-// v0.85.2): no access_groups when there are none, and each target's options
-// as an object holding only the options set (true, a non-empty string or
-// map). Values themselves are left as sent: a duration NetBird answers with
-// in another spelling (2m as 2m0s) does not match.
-func answeredAs(sent map[string]any) {
-	if groups, ok := sent["access_groups"].([]any); ok && len(groups) == 0 {
+// answeredAs puts sent, a request projected as comparedService, in the shape
+// NetBird v0.85.2 stores it in and answers a GET with, line by line after:
+//   - the handler (manager/api.go createService, updateService):
+//     Service.FromAPIRequest with targetsFromAPI, targetOptionsFromAPI,
+//     authFromAPI and restrictionsFromAPI, then Service.Validate (the mode
+//     defaults to http, an L4 target is always enabled,
+//     normalizeCountryList upper-cases the countries);
+//   - the manager (manager/manager.go): preserveTargetAccessActions and
+//     preserveListenPort on an update, ensureL4Port on both;
+//   - the store, which keeps the auth and the access restrictions as JSON
+//     with omitempty lists, so an empty bearer distribution_groups is read
+//     back as null;
+//   - Service.ToAPIResponse with targetOptionsToAPI and restrictionsToAPI
+//     (service/service.go).
+//
+// What NetBird keeps or assigns comes from kept, a projected service: the
+// listen port and its assignment when sent leaves the port out or sends 0,
+// and the access_action of a target that leaves it out (by index). A value
+// kept does not hold is left out, so it does not match.
+//
+// respell writes the values NetBird parses in the spelling it stores them in
+// (a duration as time.Duration.String, a country in upper case); without it
+// they stay as sent, so a value in another spelling does not match.
+func answeredAs(sent, kept map[string]any, respell bool) {
+	str := func(v any) string { s, _ := v.(string); return s }
+	list := func(v any) []any { l, _ := v.([]any); return l }
+	boolean := func(v any) bool { b, _ := v.(bool); return b }
+
+	// FromAPIRequest: a nil mode, pass_host_header, rewrite_redirects or
+	// private keeps the zero value; Validate defaults the mode to http.
+	if str(sent["mode"]) == "" {
+		sent["mode"] = "http"
+	}
+	mode := str(sent["mode"])
+	for _, k := range []string{"pass_host_header", "rewrite_redirects", "private"} {
+		sent[k] = boolean(sent[k])
+	}
+	// ToAPIResponse: access_groups only when there are any.
+	if len(list(sent["access_groups"])) == 0 {
 		delete(sent, "access_groups")
 	}
-	targets, _ := sent["targets"].([]any)
-	for _, t := range targets {
-		target, ok := t.(map[string]any)
-		if !ok {
-			continue
+
+	// ensureL4Port and preserveListenPort: a port sent is stored as it is
+	// and not auto-assigned; without one the current or an assigned port.
+	if p, ok := sent["listen_port"].(json.Number); ok && p.String() != "0" {
+		sent["port_auto_assigned"] = false
+	} else {
+		sent["listen_port"], sent["port_auto_assigned"] = kept["listen_port"], kept["port_auto_assigned"]
+	}
+
+	// authFromAPI and ToAPIResponse: auth is always an object; link_auth is
+	// not stored; password and PIN answer with enabled only (the secrets are
+	// not compared); a bearer with its groups only when there are any (null
+	// otherwise, read back from the store); header auths only when there are
+	// any, with enabled and header.
+	in, _ := sent["auth"].(map[string]any)
+	auth := map[string]any{}
+	for _, k := range []string{"password_auth", "pin_auth"} {
+		if a, ok := in[k].(map[string]any); ok {
+			auth[k] = map[string]any{"enabled": boolean(a["enabled"])}
 		}
-		opts, _ := target["options"].(map[string]any)
-		if opts == nil {
-			opts = map[string]any{}
+	}
+	if b, ok := in["bearer_auth"].(map[string]any); ok {
+		bearer := map[string]any{"enabled": boolean(b["enabled"])}
+		if groups := list(b["distribution_groups"]); len(groups) > 0 {
+			bearer["distribution_groups"] = groups
 		}
-		for k, v := range opts {
-			switch v := v.(type) {
-			case bool:
-				if !v {
-					delete(opts, k)
+		auth["bearer_auth"] = bearer
+	}
+	if headers := list(in["header_auths"]); len(headers) > 0 {
+		out := make([]any, 0, len(headers))
+		for _, h := range headers {
+			h, _ := h.(map[string]any)
+			out = append(out, map[string]any{"enabled": boolean(h["enabled"]), "header": str(h["header"])})
+		}
+		auth["header_auths"] = out
+	}
+	sent["auth"] = auth
+
+	// restrictionsFromAPI and restrictionsToAPI: only the lists that hold
+	// entries and a mode that is set, and nothing when none is.
+	if r, ok := sent["access_restrictions"].(map[string]any); ok {
+		out := map[string]any{}
+		for _, k := range []string{"allowed_cidrs", "blocked_cidrs", "allowed_countries", "blocked_countries"} {
+			entries := list(r[k])
+			if len(entries) == 0 {
+				continue
+			}
+			if respell && strings.HasSuffix(k, "_countries") {
+				upper := make([]any, len(entries))
+				for i, e := range entries {
+					upper[i] = strings.ToUpper(str(e))
 				}
-			case string:
-				if v == "" {
-					delete(opts, k)
-				}
-			case map[string]any:
-				if len(v) == 0 {
-					delete(opts, k)
-				}
+				entries = upper
+			}
+			out[k] = entries
+		}
+		if m := str(r["crowdsec_mode"]); m != "" {
+			out["crowdsec_mode"] = m
+		}
+		if len(out) > 0 {
+			sent["access_restrictions"] = out
+		} else {
+			delete(sent, "access_restrictions")
+		}
+	}
+
+	keptTargets := list(kept["targets"])
+	targets := list(sent["targets"])
+	for i, t := range targets {
+		in, _ := t.(map[string]any)
+		target := map[string]any{
+			"port":        in["port"],
+			"protocol":    str(in["protocol"]),
+			"target_id":   str(in["target_id"]),
+			"target_type": str(in["target_type"]),
+			// validateL4Target: an L4 target is always enabled.
+			"enabled": boolean(in["enabled"]) || mode == "tcp" || mode == "udp" || mode == "tls",
+		}
+		if p, ok := in["path"]; ok {
+			target["path"] = p
+		}
+		// comparedService leaves out the host NetBird looks up; any other
+		// host is stored as sent, "" when there is none.
+		if !serverResolvesHost(str(in["target_type"])) {
+			target["host"] = str(in["host"])
+		}
+		// targetsFromAPI and preserveTargetAccessActions: an action sent is
+		// stored; one left out is what NetBird keeps.
+		if a, ok := in["access_action"]; ok {
+			target["access_action"] = a
+		} else if i < len(keptTargets) {
+			if k, ok := keptTargets[i].(map[string]any)["access_action"]; ok {
+				target["access_action"] = k
 			}
 		}
+		// targetOptionsToAPI, with proxy_protocol from ToAPIResponse: only
+		// the options set, always as an object.
+		o, _ := in["options"].(map[string]any)
+		opts := map[string]any{}
+		for _, k := range []string{"skip_tls_verify", "direct_upstream", "proxy_protocol"} {
+			if boolean(o[k]) {
+				opts[k] = true
+			}
+		}
+		for _, k := range []string{"request_timeout", "session_idle_timeout"} {
+			v := str(o[k])
+			d, err := time.ParseDuration(v)
+			switch {
+			case v == "" || (err == nil && d == 0):
+			case respell && err == nil:
+				opts[k] = d.String()
+			default:
+				opts[k] = v
+			}
+		}
+		if v := str(o["path_rewrite"]); v != "" {
+			opts["path_rewrite"] = v
+		}
+		if h, ok := o["custom_headers"].(map[string]any); ok && len(h) > 0 {
+			opts["custom_headers"] = h
+		}
 		target["options"] = opts
+		targets[i] = target
 	}
 }
 
