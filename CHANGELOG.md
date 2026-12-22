@@ -304,9 +304,21 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: the last spurious diffs from reading targets back are gone.
+  Targets that share a peer, port, protocol and path keep their configured duration spelling
+  (`2m` for NetBird's `2m0s`) where they mean what the server has, so a plan no longer shows a
+  diff on every run. A stored target order is also kept when two HTTP targets differ only in
+  `options.session_idle_timeout` (NetBird does not send it to the proxy for HTTP; a target with
+  no options compares as one with only defaults) or in brackets around the `host` (`fd00::1` and
+  `[fd00::1]`, `backend` and `[backend]`), so no spurious reorder appears. Another spelling of
+  one IPv6 address is a change: NetBird keeps it and the proxy sends it as the Host header (#137).
 - `netbird_reverse_proxy_service`: a disabled header auth, password or PIN method carries no
-  secret, which NetBird would store in plaintext. A header auth not known until apply no longer
-  fails validation with a value conversion error. Before writing, the apply refuses an update when
+  secret, which NetBird would store in plaintext. A header auth with attributes not known until
+  apply, `value_wo` included, no longer fails validation with a value conversion error. A header
+  auth element unknown as a whole (such as `header_auths = [terraform_data.x.output]`) still
+  fails with "Missing Configuration for Required Attribute"
+  ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
+  set the element attribute by attribute. Before writing, the apply refuses an update when
   header auth names repeat on the server, also when they differ only in Unicode form. An update
   sends the name of each disabled header auth as NetBird answered it (the state holds it in NFC),
   so one set outside Terraform in another Unicode form, such as with U+212A KELVIN SIGN, is no

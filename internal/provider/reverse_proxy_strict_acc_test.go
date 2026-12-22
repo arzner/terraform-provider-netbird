@@ -353,16 +353,14 @@ func Test_ReverseProxyService_StrictDuplicateOptions(t *testing.T) {
   auth = {}
 }`, n, name, n+"."+cluster.Address, peer, option)
 				}
-				// A refresh of targets sharing an endpoint shows an option
-				// NetBird answers with in another way as a change, as before
-				// this PR. A default it leaves out matches the request; a
-				// duration in another spelling does not.
-				spelled := option != `request_timeout = "2m0s"`
+				// A refresh of targets sharing an endpoint keeps the
+				// configured spelling where it means what NetBird has (#137),
+				// so its plan is empty. A default NetBird leaves out matches
+				// the request; a duration in another spelling does not.
 				update := resource.TestStep{Config: config(n + "-next"), Check: resource.TestCheckResourceAttr(addr, "name", n+"-next")}
 				checks := []plancheck.PlanCheck{testExpectUpdateInPlace(addr)}
 				if renamedOutside {
 					checks = append(checks, serviceChangedOutside{id: &id, change: func(r *api.ServiceRequest) { r.Name += "-next" }})
-					update.ExpectNonEmptyPlan = spelled
 					if option == `request_timeout = "2m"` {
 						update = resource.TestStep{Config: config(n + "-next"), ExpectError: regexp.MustCompile(`Reverse proxy service changed after the plan`)}
 					}
@@ -374,7 +372,7 @@ func Test_ReverseProxyService_StrictDuplicateOptions(t *testing.T) {
 					CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
 					AdditionalCLIOptions:     &resource.AdditionalCLIOptions{Plan: resource.PlanOptions{NoRefresh: !renamedOutside}},
 					Steps: []resource.TestStep{
-						{Config: config(n), Check: testRecordID(addr, &id), ExpectNonEmptyPlan: renamedOutside && spelled},
+						{Config: config(n), Check: testRecordID(addr, &id)},
 						update,
 					},
 				})
