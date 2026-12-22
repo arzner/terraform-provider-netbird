@@ -14,6 +14,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -294,6 +295,20 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "g4": {"admin"}}),
 			config:  ptr(testAuthorizedGroups(map[string][]string{"g1": {"other"}, "g4": {"admin"}})),
 			live:    map[string][]string{"g1": {"ops"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed after this plan"},
+		// #232: NetBird holds a local user name in another Unicode form
+		// (U+212A KELVIN SIGN for the K), which the state keeps in NFC. An
+		// update that keeps the name sends NetBird's bytes; one whose
+		// configuration adds or replaces a name sends the configured one.
+		"kept, live name in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate"}}),
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"\u212Aate"}}},
+		"configured, name added next to one in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}})),
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"\u212Aate", "root"}}},
+		"configured, name in another Unicode form replaced": {stored: map[string][]string{"g1": {"Kate"}},
+			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: root},
+		"kept, two live spellings of one name": {stored: map[string][]string{"g1": {"Kate", "Kate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "Kate"}}),
+			live: map[string][]string{"g1": {"Kate", "\u212Aate"}}, wantGets: 1, wantError: "Local user name not representable"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
@@ -529,6 +544,117 @@ func Test_Policy_planRuleSides(t *testing.T) {
 				t.Fatalf("plan: %v", errs)
 			case tc.wantError != "" && (len(errs) != 1 || !strings.HasPrefix(errs[0], tc.wantError)):
 				t.Fatalf("expected %q, found %v", tc.wantError, errs)
+			}
+		})
+	}
+}
+
+// Test_localUserNameWarnings (#232): a Read warns, at the rule's
+// authorized_groups and without the name, about each rule whose local user
+// names NetBird holds in another Unicode form than NFC.
+func Test_localUserNameWarnings(t *testing.T) {
+	rule := func(groups map[string][]string) api.PolicyRule {
+		r := api.PolicyRule{Protocol: api.PolicyRuleProtocolNetbirdSsh}
+		if groups != nil {
+			r.AuthorizedGroups = &groups
+		}
+		return r
+	}
+	policy := &api.Policy{Rules: []api.PolicyRule{
+		rule(map[string][]string{"g1": {"Kate", "root"}}),
+		rule(map[string][]string{"g1": {"root"}, "g2": {"\u212Aate", "Ka\u0301te"}}),
+		rule(nil),
+		rule(map[string][]string{"g1": {"Ka\u0301te"}}),
+	}}
+	diags := localUserNameWarnings(policy)
+	if diags.HasError() || diags.WarningsCount() != 2 {
+		t.Fatalf("expected two warnings, found %v", diags)
+	}
+	for i, want := range []int{1, 3} {
+		d, ok := diags[i].(diag.DiagnosticWithPath)
+		if !ok || !d.Path().Equal(path.Root("rule").AtListIndex(want).AtName("authorized_groups")) {
+			t.Errorf("warning %d: expected it at rule[%d].authorized_groups, found %v", i, want, diags[i])
+		}
+		if strings.Contains(diags[i].Detail(), "\u212A") || strings.Contains(diags[i].Detail(), "Kate") || strings.Contains(diags[i].Detail(), "\u0301") {
+			t.Errorf("warning %d shows the name: %s", i, diags[i].Detail())
+		}
+	}
+}
+
+// Test_keepLiveLocalUserNames (#232): a requested local user name takes
+// NetBird's spelling only when the state had the name under the same group
+// (the configuration kept it): one the state did not have is sent as
+// configured, also when the server holds it in another form (set outside
+// Terraform after the plan, which the changed-after-plan guard stops before).
+// A rule without the stored rule ID on the server, or a new rule, is sent as
+// planned.
+func Test_keepLiveLocalUserNames(t *testing.T) {
+	const kelvin = "\u212Aate"
+	for name, tc := range map[string]struct {
+		stored   map[string][]string
+		liveID   string
+		request  map[string][]string
+		wantSent map[string][]string
+	}{
+		"kept":                    {stored: map[string][]string{"g1": {"Kate"}}, request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {kelvin}}},
+		"not in the state":        {stored: map[string][]string{"g1": {"root"}}, request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {"Kate"}}},
+		"in the state, other key": {stored: map[string][]string{"g2": {"Kate"}}, request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {"Kate"}}},
+		"stored rule gone":        {stored: map[string][]string{"g1": {"Kate"}}, liveID: "other", request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {"Kate"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			liveID := tc.liveID
+			if liveID == "" {
+				liveID = "r1"
+			}
+			liveGroups := map[string][]string{"g1": {kelvin}}
+			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr(liveID), AuthorizedGroups: &liveGroups}}}
+			prior := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.stored) }))
+			request := tc.request
+			rules := []api.PolicyRuleUpdate{{AuthorizedGroups: &request}}
+			if d := keepLiveLocalUserNames(rules, prior, live); d.HasError() {
+				t.Fatal(d)
+			}
+			if got := *rules[0].AuthorizedGroups; !reflect.DeepEqual(got, tc.wantSent) {
+				t.Errorf("sent %q, expected %q", got, tc.wantSent)
+			}
+		})
+	}
+}
+
+// Test_Policy_Read_warnsLocalUserNotNFC (#232): a refresh, also the one of
+// an import, warns about a local user name NetBird holds in another Unicode
+// form than NFC.
+func Test_Policy_Read_warnsLocalUserNotNFC(t *testing.T) {
+	ctx := context.Background()
+	for name, user := range map[string]string{"in NFC": "Kate", "Kelvin sign": "\u212Aate"} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				groups := map[string][]string{"g1": {user}}
+				_ = json.NewEncoder(w).Encode(api.Policy{Id: ptr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
+					Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolNetbirdSsh,
+					Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g2"}}, AuthorizedGroups: &groups,
+				}}})
+			}))
+			defer srv.Close()
+			r := &Policy{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			var sch resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			state := tfsdk.State{Schema: sch.Schema}
+			if err := diagErr(state.Set(ctx, testPolicyModel("p", testPolicyRule(t, func(*PolicyRuleModel) {})))); err != nil {
+				t.Fatal(err)
+			}
+			resp := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			want := 0
+			if user != "Kate" {
+				want = 1
+			}
+			if got := resp.Diagnostics.WarningsCount(); got != want {
+				t.Errorf("expected %d warnings, found %v", want, resp.Diagnostics)
 			}
 		})
 	}
