@@ -274,6 +274,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_reverse_proxy_service`: the last spurious diffs from reading targets back are gone.
+  Targets that share a peer, port, protocol and path keep their configured duration spelling
+  (`2m` for NetBird's `2m0s`) where they mean what the server has, so a plan no longer shows a
+  diff on every run. A stored target order is also kept when two HTTP targets differ only in
+  `options.session_idle_timeout` (NetBird does not send it to the proxy for HTTP; a target with
+  no options compares as one with only defaults) or in brackets around the `host` (`fd00::1` and
+  `[fd00::1]`, `backend` and `[backend]`), so no spurious reorder appears. Another spelling of
+  one IPv6 address is a change: NetBird keeps it and the proxy sends it as the Host header (#137).
 - The check for changes after the plan compares whether a nested object, map or list of objects
   is there at all before it compares its members. An account's `dashboard_features` left out and
   set to `{}` on the server after the plan (an object whose only member is null) passed the
