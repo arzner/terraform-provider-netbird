@@ -14,6 +14,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -169,6 +170,12 @@ func stateAccount(accounts []api.Account, id string) *api.Account {
 // included) and the configuration.
 type settingsBaseline struct {
 	prior, planned, config AccountSettingsModel
+	// jwtRecord is the record of the prior state's jwt_allow_groups
+	// (jwtGroupsRecord), nil without one.
+	jwtRecord *jwtGroupsRecord
+	// sentJWT is the jwt_allow_groups the request sent in place of the
+	// planned list (jwtGroupsRequest), nil when it sent the planned one.
+	sentJWT []string
 }
 
 // settingsChangedError names the settings that changed on the server after
@@ -208,7 +215,14 @@ func settingsChangedSincePlan(ctx context.Context, base settingsBaseline, live *
 	if diags.HasError() {
 		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}
-	stale, diags := changedAfterPlan(ctx, "netbird_account_settings", prior, plan, config, liveState, changedAfterPlanOptions{})
+	// With a record, jwt_allow_groups is compared with it by their bytes
+	// (jwtGroupsRequest): the state holds them as the CLI normalized them,
+	// which may not be the provider's NFC.
+	opts := changedAfterPlanOptions{}
+	if base.jwtRecord != nil {
+		opts.skip = []string{"jwt_allow_groups"}
+	}
+	stale, diags := changedAfterPlan(ctx, "netbird_account_settings", prior, plan, config, liveState, opts)
 	if diags.HasError() {
 		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}
@@ -235,6 +249,22 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 		}
 		if len(names) > 0 {
 			return nil, &settingsChangedError{names: names}
+		}
+	}
+	if base != nil {
+		// Left out of the configuration (null here), the request keeps
+		// NetBird's list (accountTerraformToAPI).
+		sent, err := jwtGroupsRequest(base.planned.JwtAllowGroups, base.prior.JwtAllowGroups, base.jwtRecord, liveJWTGroups(&current.account), data.JwtAllowGroups.IsNull())
+		if err != nil {
+			return nil, err
+		}
+		if sent != nil {
+			l, d := types.ListValueFrom(ctx, types.StringType, sent)
+			if d.HasError() {
+				return nil, providerError("build jwt_allow_groups: " + diagSummaries(d))
+			}
+			data.JwtAllowGroups = l
+			base.sentJWT = sent
 		}
 	}
 	if err := checkSettingsKnown(current.settings, data); err != nil {

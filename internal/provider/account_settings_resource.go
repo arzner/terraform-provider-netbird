@@ -114,7 +114,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"jwt_allow_groups": schema.ListAttribute{
-				MarkdownDescription: "List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has.",
+				MarkdownDescription: "List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has. NetBird matches these names against a user's JWT group claim by their bytes, and Terraform shows every string in Unicode normal form C (NFC), so a name NetBird holds in another form shows in another spelling. A name the configuration keeps, also through `ignore_changes`, is sent as NetBird holds it. An update stops before writing when a name the plan keeps stands for more than one name NetBird holds, or when NetBird holds a name in another form and the state has no record of the list from a refresh by this provider version: run plan again with refresh.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -506,6 +506,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, types.ListNull(types.StringType), nil, account, &data)...)
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -532,11 +533,15 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	prior := data.JwtAllowGroups
+	record, d := jwtGroupsReadOf(ctx, req.Private)
+	resp.Diagnostics.Append(d...)
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, prior, record, account, &data)...)
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -569,7 +574,15 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config})
+	record, d := jwtGroupsReadOf(ctx, req.Private)
+	resp.Diagnostics.Append(d...)
+	base := &settingsBaseline{prior: prior, planned: data, config: config, jwtRecord: record}
+	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), base)
+	var refused *jwtGroupsRefusal
+	if errors.As(err, &refused) {
+		resp.Diagnostics.AddError(refused.summary, refused.detail)
+		return
+	}
 	var changed *settingsChangedError
 	if errors.As(err, &changed) {
 		for _, name := range changed.names {
@@ -583,9 +596,18 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	planned := data.JwtAllowGroups
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// A request that kept NetBird's list reads as a refresh does; after one
+	// that sent a list, which the request sends in the plan's order, the
+	// read takes NetBird's answer and records it.
+	if base.sentJWT == nil && planned.Equal(prior.JwtAllowGroups) {
+		resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, planned, record, account, &data)...)
+	} else {
+		resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, types.ListNull(types.StringType), nil, account, &data)...)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
