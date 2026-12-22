@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -400,5 +401,293 @@ func Test_postureCheck_certificateCheckRequiresCAs(t *testing.T) {
 				t.Fatalf("expected error %v, found %v", tc.wantError, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+// Test_postureCheck_requiredFields: the fields NetBird's validation requires
+// (management/server/posture, v0.84.1 and v0.85.2) are found in the final plan
+// when a present block of the final plan leaves them out, and so are versions
+// and ranges NetBird does not parse, without showing the value. The plan
+// only warns, and Create and Update refuse before writing; a value known
+// only at apply passes, and a destroy is not checked.
+func Test_postureCheck_requiredFields(t *testing.T) {
+	ctx := context.Background()
+	r := &PostureCheck{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	// block is a check block with the given attributes, the others null.
+	block := func(name string, set map[string]tftypes.Value) tftypes.Value {
+		bt, ok := typ.AttributeTypes[name].(tftypes.Object)
+		if !ok {
+			t.Fatalf("%s is not an object", name)
+		}
+		values := map[string]tftypes.Value{}
+		for n, at := range bt.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		for n, v := range set {
+			values[n] = v
+		}
+		return tftypes.NewValue(bt, values)
+	}
+	processType, ok := typ.AttributeTypes["process_check"].(tftypes.List)
+	if !ok {
+		t.Fatal("process_check is not a list")
+	}
+	processObj, ok := processType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a process is not an object")
+	}
+	process := func(set map[string]tftypes.Value) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range processObj.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		for n, v := range set {
+			values[n] = v
+		}
+		return tftypes.NewValue(processObj, values)
+	}
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	ranges := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("10.0.0.0/8")})
+	geoType, _ := typ.AttributeTypes["geo_location_check"].(tftypes.Object)
+	locType, _ := geoType.AttributeTypes["locations"].(tftypes.List)
+	locObj, _ := locType.ElementType.(tftypes.Object)
+	locations := tftypes.NewValue(locType, []tftypes.Value{tftypes.NewValue(locObj, map[string]tftypes.Value{
+		"country_code": str("DE"), "city_name": tftypes.NewValue(tftypes.String, nil),
+	})})
+	version := block("netbird_version_check", map[string]tftypes.Value{"min_version": str("0.40.0")})
+	for name, tc := range map[string]struct {
+		blocks  map[string]tftypes.Value
+		wantErr string // a part of the error, empty for none
+		leak    string // a value the diagnostics must not show
+	}{
+		"no check at all": {wantErr: "at least one check"},
+		"version check":   {blocks: map[string]tftypes.Value{"netbird_version_check": version}},
+		"version check without min_version": {
+			blocks:  map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", nil)},
+			wantErr: "min_version",
+		},
+		"version check with min_version known at apply": {
+			blocks: map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", map[string]tftypes.Value{"min_version": unknown})},
+		},
+		"os check with one OS": {
+			blocks: map[string]tftypes.Value{"os_version_check": block("os_version_check", map[string]tftypes.Value{"linux_min_kernel_version": str("5.10")})},
+		},
+		"os check without an OS": {
+			blocks:  map[string]tftypes.Value{"os_version_check": block("os_version_check", nil)},
+			wantErr: "at least one OS",
+		},
+		"os check with an OS known at apply": {
+			blocks: map[string]tftypes.Value{"os_version_check": block("os_version_check", map[string]tftypes.Value{"ios_min_version": unknown})},
+		},
+		"geo check": {
+			blocks: map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{"action": str("allow"), "locations": locations})},
+		},
+		"geo check without action": {
+			blocks:  map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{"locations": locations})},
+			wantErr: "geo_location_check needs action",
+		},
+		"geo check without locations": {
+			blocks:  map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{"action": str("deny")})},
+			wantErr: "geo_location_check needs locations",
+		},
+		"geo check with locations known at apply": {
+			blocks: map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{
+				"action": str("deny"), "locations": tftypes.NewValue(locType, tftypes.UnknownValue)})},
+		},
+		"network check": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"action": str("allow"), "ranges": ranges})},
+		},
+		"network check without action": {
+			blocks:  map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"ranges": ranges})},
+			wantErr: "peer_network_range_check needs action",
+		},
+		"network check without ranges": {
+			blocks:  map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"action": str("allow")})},
+			wantErr: "peer_network_range_check needs ranges",
+		},
+		"network check with action known at apply": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"action": unknown, "ranges": ranges})},
+		},
+		"process with a path": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{process(map[string]tftypes.Value{"linux_path": str("/usr/bin/x")})})},
+		},
+		"process without a path": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{
+				process(map[string]tftypes.Value{"linux_path": str("/usr/bin/x")}), process(map[string]tftypes.Value{"mac_path": str("")}),
+			})},
+			wantErr: "process_check[1] needs a path",
+		},
+		"process with a path known at apply": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{process(map[string]tftypes.Value{"windows_path": unknown})})},
+		},
+		"checks known at apply": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, tftypes.UnknownValue)},
+		},
+		"version NetBird does not parse": {
+			blocks:  map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", map[string]tftypes.Value{"min_version": str("bad!1")})},
+			wantErr: "netbird_version_check.min_version is not a version", leak: "bad!1",
+		},
+		"version with a prefix and a prerelease": {
+			blocks: map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", map[string]tftypes.Value{"min_version": str("v0.40.0-rc.1")})},
+		},
+		"OS version NetBird does not parse": {
+			blocks:  map[string]tftypes.Value{"os_version_check": block("os_version_check", map[string]tftypes.Value{"windows_min_kernel_version": str("10.0 ")})},
+			wantErr: "os_version_check.windows_min_kernel_version is not a version", leak: "10.0 ",
+		},
+		"range NetBird does not parse": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{
+				"action": str("allow"), "ranges": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("10.0.0.0/8"), str("10.0.0.300/8")})})},
+			wantErr: "peer_network_range_check.ranges[1] is not a CIDR", leak: "10.0.0.300",
+		},
+		"range with host bits": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{
+				"action": str("allow"), "ranges": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("10.0.0.1/8"), str("fd00::/8")})})},
+		},
+		"range known at apply": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{
+				"action": str("allow"), "ranges": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{unknown})})},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			values := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				values[n] = tftypes.NewValue(at, nil)
+			}
+			values["name"] = str("pc")
+			for n, v := range tc.blocks {
+				values[n] = v
+			}
+			planned := tftypes.NewValue(typ, values)
+			var resp resource.ModifyPlanResponse
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+			}, &resp)
+			// The plan never fails on these rules, also for a create: the
+			// refresh before a destroy may plan one for a replaced posture
+			// check.
+			got := diagText(resp.Diagnostics)
+			if resp.Diagnostics.HasError() || tc.wantErr != "" && (resp.Diagnostics.WarningsCount() == 0 || !strings.Contains(got, tc.wantErr)) {
+				t.Errorf("create plan: expected only a warning %q, found %v", tc.wantErr, resp.Diagnostics)
+			}
+			if tc.wantErr == "" && len(resp.Diagnostics) > 0 {
+				t.Errorf("create plan: expected no diagnostics, found %v", resp.Diagnostics)
+			}
+			// The message names the attribute, not its value, which may be
+			// sensitive.
+			if tc.leak != "" && strings.Contains(got, tc.leak) {
+				t.Errorf("the diagnostics show the value %q: %q", tc.leak, got)
+			}
+			existing := tftypes.NewValue(typ, values)
+			var uresp resource.ModifyPlanResponse
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: existing},
+			}, &uresp)
+			if uresp.Diagnostics.HasError() {
+				t.Errorf("update plan: expected no error, found %v", uresp.Diagnostics)
+			}
+			if tc.wantErr != "" && (uresp.Diagnostics.WarningsCount() == 0 || !strings.Contains(diagText(uresp.Diagnostics), tc.wantErr)) {
+				t.Errorf("update plan: expected a warning %q, found %v", tc.wantErr, uresp.Diagnostics)
+			}
+			// Create refuses it before writing: the resource has no client,
+			// so reaching the API would panic.
+			if tc.wantErr != "" {
+				var cresp resource.CreateResponse
+				r.Create(ctx, resource.CreateRequest{
+					Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+					Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+				}, &cresp)
+				if !cresp.Diagnostics.HasError() || !strings.Contains(diagText(cresp.Diagnostics), tc.wantErr) {
+					t.Errorf("create: expected error %q, found %v", tc.wantErr, cresp.Diagnostics)
+				}
+			}
+			// And Update refuses it before writing: the resource has no
+			// client, so reaching the API would panic.
+			if tc.wantErr != "" {
+				var aresp resource.UpdateResponse
+				r.Update(ctx, resource.UpdateRequest{
+					Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+					Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+					State:  tfsdk.State{Schema: sch.Schema, Raw: existing},
+				}, &aresp)
+				if !aresp.Diagnostics.HasError() || !strings.Contains(diagText(aresp.Diagnostics), tc.wantErr) {
+					t.Errorf("update: expected error %q, found %v", tc.wantErr, aresp.Diagnostics)
+				}
+			}
+			// A destroy is not checked, whatever the configuration says.
+			var dresp resource.ModifyPlanResponse
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: planned},
+			}, &dresp)
+			if dresp.Diagnostics.HasError() {
+				t.Errorf("destroy: expected no error, found %v", dresp.Diagnostics)
+			}
+		})
+	}
+}
+
+// Test_postureCheck_versionLike: a value without a version in it is refused
+// without showing the value, which may be sensitive; one with a version in it
+// passes, as with the regexp validator it replaces.
+func Test_postureCheck_versionLike(t *testing.T) {
+	for value, wantErr := range map[string]bool{"0.40.0": false, "v1.2.3-rc.1": false, "x1.2y": false, "secret§": true, "": true} {
+		var resp validator.StringResponse
+		versionLike{}.ValidateString(context.Background(), validator.StringRequest{
+			Path: path.Root("netbird_version_check").AtName("min_version"), ConfigValue: types.StringValue(value),
+		}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
+		if got := diagText(resp.Diagnostics); wantErr && value != "" && strings.Contains(got, value) {
+			t.Errorf("%q: the message shows the value: %s", value, got)
+		}
+	}
+}
+
+// Test_postureCheck_postureCountryCode: a country code that is not two letters is
+// refused without showing the value, which may be sensitive.
+func Test_postureCheck_postureCountryCode(t *testing.T) {
+	for value, wantErr := range map[string]bool{"DE": false, "de": false, "D§": true, "DEU§": true, "": true} {
+		var resp validator.StringResponse
+		postureCountryCode{}.ValidateString(context.Background(), validator.StringRequest{
+			Path: path.Root("geo_location_check").AtName("locations").AtListIndex(0).AtName("country_code"), ConfigValue: types.StringValue(value),
+		}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
+		if got := diagText(resp.Diagnostics); wantErr && value != "" && strings.Contains(got, value) {
+			t.Errorf("%q: the message shows the value: %s", value, got)
+		}
+	}
+}
+
+// Test_postureCheck_oneOfQuiet: a value that is not allowed is refused, and
+// the message names the allowed values but not the given one, which may be
+// sensitive.
+func Test_postureCheck_oneOfQuiet(t *testing.T) {
+	for value, wantErr := range map[string]bool{"allow": false, "deny": false, "secret§": true, "Allow": true, "": true} {
+		var resp validator.StringResponse
+		oneOfQuiet{"allow", "deny"}.ValidateString(context.Background(), validator.StringRequest{
+			Path: path.Root("geo_location_check").AtName("action"), ConfigValue: types.StringValue(value),
+		}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
+		got := diagText(resp.Diagnostics)
+		if wantErr && (value != "" && strings.Contains(got, value) || !strings.Contains(got, `"allow" "deny"`)) {
+			t.Errorf("%q: expected the allowed values and not the value, found %s", value, got)
+		}
 	}
 }

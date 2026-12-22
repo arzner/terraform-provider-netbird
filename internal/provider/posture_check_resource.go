@@ -7,7 +7,9 @@ import (
 	"context"
 	"fmt"
 	"github.com/netbirdio/netbird/shared/management/certposture"
+	"net/netip"
 	"regexp"
+	"slices"
 
 	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -31,6 +33,7 @@ var _ resource.Resource = &PostureCheck{}
 var _ resource.ResourceWithImportState = &PostureCheck{}
 
 var _ resource.ResourceWithValidateConfig = &PostureCheck{}
+var _ resource.ResourceWithModifyPlan = &PostureCheck{}
 
 func NewPostureCheck() resource.Resource {
 	return &PostureCheck{}
@@ -60,57 +63,64 @@ func (r *PostureCheck) Metadata(ctx context.Context, req resource.MetadataReques
 
 func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description:         "Create and Manage Posture Checks",
-		MarkdownDescription: "Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.",
+		Description: "Create and Manage Posture Checks",
+		MarkdownDescription: "Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. " +
+			"A posture check needs at least one check block, and each block the fields NetBird requires in it. " +
+			"These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working. " +
+			"A plan that breaks them may warn, and the apply stops before writing such a posture check; they never fail the plan, so a replacement or a destroy is not blocked by them. " +
+			"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new posture check NetBird would refuse destroys the current one before the create is refused. " +
+			"Set `lifecycle { create_before_destroy = true }` on a posture check whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two posture checks with one name, so with it a replacement also needs a new `name`. " +
+			"`ca_certificates` in `certificate_check` is checked on the configuration as before, so `certificate_check {}` fails every plan, also with `ignore_changes`.",
 
 		Blocks: map[string]schema.Block{
 			"netbird_version_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"min_version": schema.StringAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "Minimum NetBird version, a version NetBird parses (`0.40.0`, `v0.40.0-rc.1`). Required when the block is present: left out, the plan may warn and the apply stops before writing.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						Validators:          []validator.String{versionLike{}},
 					},
 				},
 			},
 			"os_version_check": schema.SingleNestedBlock{
+				MarkdownDescription: "Minimum OS versions. Needs at least one OS: without one, the plan may warn and the apply stops before writing.",
 				Attributes: map[string]schema.Attribute{
 					"android_min_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on Android. Left out of the configuration, peers on Android fail the check.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						Validators:          []validator.String{versionLike{}},
 					},
 					"ios_min_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on iOS. Left out of the configuration, peers on iOS fail the check.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						Validators:          []validator.String{versionLike{}},
 					},
 					"darwin_min_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on macOS. Left out of the configuration, peers on macOS fail the check.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						Validators:          []validator.String{versionLike{}},
 					},
 					"linux_min_kernel_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on Linux. Left out of the configuration, peers on Linux fail the check.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						Validators:          []validator.String{versionLike{}},
 					},
 					"windows_min_kernel_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on Windows. Left out of the configuration, peers on Windows fail the check.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
+						Validators:          []validator.String{versionLike{}},
 					},
 				},
 			},
 			"geo_location_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"locations": schema.ListNestedAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
 									Required:   true,
-									Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile("^[a-zA-Z]{2}$"), "country code must be 2 letters (ISO 3166-1 alpha-2 format)")},
+									Validators: []validator.String{postureCountryCode{}},
 								},
 								"city_name": schema.StringAttribute{
 									MarkdownDescription: "Left out of the configuration, the location covers the whole country.",
@@ -122,24 +132,24 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 						Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
+						Validators:          []validator.String{oneOfQuiet{"allow", "deny"}},
 					},
 				},
 			},
 			"peer_network_range_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"ranges": schema.ListAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
+						Validators:          []validator.String{oneOfQuiet{"allow", "deny"}},
 					},
 				},
 			},
@@ -147,7 +157,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				MarkdownDescription: "Requires a certificate held by the peer that chains to one of the given CA certificates. Not supported on iOS and Android, which always fail this check and are denied access.",
 				Attributes: map[string]schema.Attribute{
 					"ca_certificates": schema.ListAttribute{
-						MarkdownDescription: "PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one). Left out, the configuration is refused.",
+						MarkdownDescription: "PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one): left out, the plan fails.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.SizeAtLeast(1), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(pemCertificate{})},
@@ -155,6 +165,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				},
 			},
 			"process_check": schema.ListNestedBlock{
+				MarkdownDescription: "Processes that must run on the peer. Each needs at least one path: without one, the plan may warn and the apply stops before writing.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
@@ -612,6 +623,11 @@ func (r *PostureCheck) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 
+	// The plan only warned about these (ModifyPlan); nothing is created.
+	if resp.Diagnostics.Append(postureCheckPlanProblems(data)...); resp.Diagnostics.HasError() {
+		return
+	}
+
 	postureCheckReq, d := postureCheckTerraformToAPI(ctx, data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
@@ -675,6 +691,12 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
+	// The plan only warned about these (ModifyPlan); an in-place update
+	// stops before writing anything.
+	if resp.Diagnostics.Append(postureCheckPlanProblems(data)...); resp.Diagnostics.HasError() {
+		return
+	}
+
 	if data.Id.ValueString() == "" {
 		r.Create(ctx, resource.CreateRequest{Config: req.Config, Plan: req.Plan, ProviderMeta: req.ProviderMeta}, (*resource.CreateResponse)(resp))
 		return
@@ -731,6 +753,70 @@ func (r *PostureCheck) ImportState(ctx context.Context, req resource.ImportState
 	importPassthrough(ctx, req, resp)
 }
 
+// versionRegexp is go-version's pattern, unanchored: a value with a version
+// in it passes, and the plan checks what NetBird parses.
+var versionRegexp = regexp.MustCompile(version.VersionRegexpRaw)
+
+// versionLike refuses a value without a version in it. Its message, unlike
+// stringvalidator.RegexMatches, does not show the value, which may be
+// sensitive.
+type versionLike struct{}
+
+func (versionLike) Description(context.Context) string { return "must contain a version" }
+
+func (v versionLike) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (versionLike) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || versionRegexp.MatchString(req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid NetBird Version",
+		fmt.Sprintf("Attribute %s must contain a version.", req.Path))
+}
+
+// countryCodeRegexp is two letters, ISO 3166-1 alpha-2.
+var countryCodeRegexp = regexp.MustCompile("^[a-zA-Z]{2}$")
+
+// postureCountryCode refuses a country code that is not two letters, like the
+// stringvalidator.RegexMatches it replaces, without showing the value, which
+// may be sensitive.
+type postureCountryCode struct{}
+
+func (postureCountryCode) Description(context.Context) string {
+	return "country code must be 2 letters (ISO 3166-1 alpha-2 format)"
+}
+
+func (v postureCountryCode) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (postureCountryCode) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || countryCodeRegexp.MatchString(req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid country code",
+		fmt.Sprintf("Attribute %s must be 2 letters (ISO 3166-1 alpha-2 format).", req.Path))
+}
+
+// oneOfQuiet accepts one of the given values, like stringvalidator.OneOf,
+// whose message shows the value given; this one names only the attribute
+// and the allowed values, as the value may be sensitive.
+type oneOfQuiet []string
+
+func (v oneOfQuiet) Description(context.Context) string {
+	return fmt.Sprintf("value must be one of: %q", []string(v))
+}
+
+func (v oneOfQuiet) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (v oneOfQuiet) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || slices.Contains(v, req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid Attribute Value Match",
+		fmt.Sprintf("Attribute %s value must be one of: %q.", req.Path, []string(v)))
+}
+
 // certificateCheckTypes are the attributes of certificate_check.
 var certificateCheckTypes = map[string]attr.Type{"ca_certificates": types.ListType{ElemType: types.StringType}}
 
@@ -767,4 +853,130 @@ func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.Validate
 		resp.Diagnostics.AddAttributeError(path.Root("certificate_check").AtName("ca_certificates"), "CA certificates required",
 			"A certificate_check block needs at least one CA certificate in ca_certificates.")
 	}
+}
+
+// ModifyPlan warns at plan time about what NetBird's validation refuses
+// (management/server/posture, Checks.Validate and each check's Validate,
+// v0.84.1 and v0.85.2), and Create and Update refuse it before writing
+// (#218). It checks the final plan, after ignore_changes, which is what the
+// request sends. The plan never fails on these rules: Terraform plans a
+// -replace or replace_triggered_by first as an update, and the refresh
+// before a destroy may plan a create for a replaced, tainted, missing or
+// not yet imported posture check, and the provider cannot tell either from
+// a real update or create. A destroy is not checked, and a value known only
+// at apply passes; NetBird remains the backstop.
+func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var data PostureCheckModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, d := range postureCheckPlanProblems(data) {
+		detail := d.Detail() + " The apply stops before writing a posture check NetBird would refuse. A replacement that creates such a posture check destroys the current one first unless create_before_destroy is set."
+		if wp, ok := d.(diag.DiagnosticWithPath); ok {
+			resp.Diagnostics.AddAttributeWarning(wp.Path(), d.Summary(), detail)
+		} else {
+			resp.Diagnostics.AddWarning(d.Summary(), detail)
+		}
+	}
+}
+
+// postureCheckPlanProblems lists what NetBird refuses in a planned posture
+// check: no check at all; a present block without a field its check needs
+// (min_version, an OS of os_version_check, action and locations or ranges);
+// a process without a path; a version go-version does not parse
+// (isVersionValid) and a range netip.ParsePrefix does not
+// (toPeerNetworkRangeCheck).
+func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	blocks := []types.Object{data.NetbirdVersionCheck, data.OSVersionCheck, data.GeoLocationCheck, data.PeerNetworkRangeCheck, data.CertificateCheck}
+	anyCheck := data.ProcessCheck.IsUnknown() || len(data.ProcessCheck.Elements()) > 0
+	for _, b := range blocks {
+		anyCheck = anyCheck || !b.IsNull()
+	}
+	if !anyCheck {
+		diags.AddError("Posture check without checks",
+			"A posture check needs at least one check: netbird_version_check, os_version_check, geo_location_check, peer_network_range_check, certificate_check or process_check.")
+	}
+	required := func(block types.Object, name string, attrs ...string) {
+		if block.IsNull() || block.IsUnknown() {
+			return
+		}
+		for _, a := range attrs {
+			if v, ok := block.Attributes()[a]; ok && v.IsNull() {
+				diags.AddAttributeError(path.Root(name).AtName(a), "Required in "+name,
+					fmt.Sprintf("%s needs %s: NetBird refuses the posture check without it.", name, a))
+			}
+		}
+	}
+	required(data.NetbirdVersionCheck, "netbird_version_check", "min_version")
+	required(data.GeoLocationCheck, "geo_location_check", "action", "locations")
+	required(data.PeerNetworkRangeCheck, "peer_network_range_check", "action", "ranges")
+	if os := data.OSVersionCheck; !os.IsNull() && !os.IsUnknown() && allNull(os.Attributes()) {
+		diags.AddAttributeError(path.Root("os_version_check"), "OS required in os_version_check",
+			"os_version_check needs at least one OS: android_min_version, ios_min_version, darwin_min_version, linux_min_kernel_version or windows_min_kernel_version.")
+	}
+	versions := func(block types.Object, name string) {
+		if block.IsNull() || block.IsUnknown() {
+			return
+		}
+		for a, v := range block.Attributes() {
+			s, ok := v.(types.String)
+			if !ok || s.IsNull() || s.IsUnknown() {
+				continue
+			}
+			if _, err := version.NewVersion(s.ValueString()); err != nil {
+				diags.AddAttributeError(path.Root(name).AtName(a), "Invalid version",
+					fmt.Sprintf("%s.%s is not a version NetBird accepts.", name, a))
+			}
+		}
+	}
+	versions(data.NetbirdVersionCheck, "netbird_version_check")
+	versions(data.OSVersionCheck, "os_version_check")
+	if nr := data.PeerNetworkRangeCheck; !nr.IsNull() && !nr.IsUnknown() {
+		if ranges, ok := nr.Attributes()["ranges"].(types.List); ok && !ranges.IsNull() && !ranges.IsUnknown() {
+			for i, e := range ranges.Elements() {
+				s, ok := e.(types.String)
+				if !ok || s.IsNull() || s.IsUnknown() {
+					continue
+				}
+				if _, err := netip.ParsePrefix(s.ValueString()); err != nil {
+					diags.AddAttributeError(path.Root("peer_network_range_check").AtName("ranges").AtListIndex(i), "Invalid range",
+						fmt.Sprintf("peer_network_range_check.ranges[%d] is not a CIDR range NetBird accepts.", i))
+				}
+			}
+		}
+	}
+	if data.ProcessCheck.IsUnknown() {
+		return diags
+	}
+	for i, e := range data.ProcessCheck.Elements() {
+		p, ok := e.(types.Object)
+		if !ok || p.IsNull() || p.IsUnknown() {
+			continue
+		}
+		hasPath := false
+		for _, v := range p.Attributes() {
+			s, ok := v.(types.String)
+			hasPath = hasPath || ok && (s.IsUnknown() || !s.IsNull() && s.ValueString() != "")
+		}
+		if !hasPath {
+			diags.AddAttributeError(path.Root("process_check").AtListIndex(i), "Path required in process_check",
+				fmt.Sprintf("process_check[%d] needs a path: linux_path, mac_path or windows_path. NetBird refuses a process without one.", i))
+		}
+	}
+	return diags
+}
+
+// allNull reports whether every value is null; an unknown one is not.
+func allNull(values map[string]attr.Value) bool {
+	for _, v := range values {
+		if !v.IsNull() {
+			return false
+		}
+	}
+	return true
 }

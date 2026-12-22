@@ -3,12 +3,12 @@
 page_title: "netbird_posture_check Resource - netbird"
 subcategory: ""
 description: |-
-  Create and Manage Posture Checks, see NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information.
+  Create and Manage Posture Checks, see NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it. These rules check the final plan, after ignore_changes, so a check or a field left to the state keeps working. A plan that breaks them may warn, and the apply stops before writing such a posture check; they never fail the plan, so a replacement or a destroy is not blocked by them. For a -replace or replace_triggered_by, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new posture check NetBird would refuse destroys the current one before the create is refused. Set lifecycle { create_before_destroy = true } on a posture check whose configuration relies on ignore_changes: the current one then stays when the create is refused. NetBird refuses two posture checks with one name, so with it a replacement also needs a new name. ca_certificates in certificate_check is checked on the configuration as before, so certificate_check {} fails every plan, also with ignore_changes.
 ---
 
 # netbird_posture_check (Resource)
 
-Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.
+Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it. These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working. A plan that breaks them may warn, and the apply stops before writing such a posture check; they never fail the plan, so a replacement or a destroy is not blocked by them. For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new posture check NetBird would refuse destroys the current one before the create is refused. Set `lifecycle { create_before_destroy = true }` on a posture check whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two posture checks with one name, so with it a replacement also needs a new `name`. `ca_certificates` in `certificate_check` is checked on the configuration as before, so `certificate_check {}` fails every plan, also with `ignore_changes`.
 
 ## Example Usage
 
@@ -74,9 +74,9 @@ resource "netbird_posture_check" "example" {
 - `description` (String) PostureCheck description. Left out of the configuration, a new posture check gets none and an existing one keeps the description it has.
 - `geo_location_check` (Block, Optional) (see [below for nested schema](#nestedblock--geo_location_check))
 - `netbird_version_check` (Block, Optional) (see [below for nested schema](#nestedblock--netbird_version_check))
-- `os_version_check` (Block, Optional) (see [below for nested schema](#nestedblock--os_version_check))
+- `os_version_check` (Block, Optional) Minimum OS versions. Needs at least one OS: without one, the plan may warn and the apply stops before writing. (see [below for nested schema](#nestedblock--os_version_check))
 - `peer_network_range_check` (Block, Optional) (see [below for nested schema](#nestedblock--peer_network_range_check))
-- `process_check` (Block List) (see [below for nested schema](#nestedblock--process_check))
+- `process_check` (Block List) Processes that must run on the peer. Each needs at least one path: without one, the plan may warn and the apply stops before writing. (see [below for nested schema](#nestedblock--process_check))
 
 ### Read-Only
 
@@ -87,7 +87,7 @@ resource "netbird_posture_check" "example" {
 
 Optional:
 
-- `ca_certificates` (List of String) PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one). Left out, the configuration is refused.
+- `ca_certificates` (List of String) PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one): left out, the plan fails.
 
 
 <a id="nestedblock--geo_location_check"></a>
@@ -95,8 +95,8 @@ Optional:
 
 Optional:
 
-- `action` (String) NetBird requires it in this block: left out, NetBird refuses the posture check.
-- `locations` (Attributes List) NetBird requires it in this block: left out, NetBird refuses the posture check. (see [below for nested schema](#nestedatt--geo_location_check--locations))
+- `action` (String) `allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.
+- `locations` (Attributes List) Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing. (see [below for nested schema](#nestedatt--geo_location_check--locations))
 
 <a id="nestedatt--geo_location_check--locations"></a>
 ### Nested Schema for `geo_location_check.locations`
@@ -116,7 +116,7 @@ Optional:
 
 Optional:
 
-- `min_version` (String) NetBird requires it in this block: left out, NetBird refuses the posture check.
+- `min_version` (String) Minimum NetBird version, a version NetBird parses (`0.40.0`, `v0.40.0-rc.1`). Required when the block is present: left out, the plan may warn and the apply stops before writing.
 
 
 <a id="nestedblock--os_version_check"></a>
@@ -136,8 +136,8 @@ Optional:
 
 Optional:
 
-- `action` (String) NetBird requires it in this block: left out, NetBird refuses the posture check.
-- `ranges` (List of String) NetBird requires it in this block: left out, NetBird refuses the posture check.
+- `action` (String) `allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.
+- `ranges` (List of String) Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.
 
 
 <a id="nestedblock--process_check"></a>
