@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -33,9 +34,16 @@ func Test_reverseProxyService_emptyAuthLists(t *testing.T) {
 	}
 	headerType := ReverseProxyHeaderAuthModel{}.TFType()
 	emptyHeaders, nullHeaders := types.ListValueMust(headerType, nil), types.ListNull(headerType)
-	oneHeader := types.ListValueMust(headerType, []attr.Value{types.ObjectValueMust(headerType.AttrTypes, map[string]attr.Value{
-		"enabled": types.BoolValue(true), "header": types.StringValue("X-Key"), "value": types.StringValue("v"),
-	})})
+	header := map[string]attr.Value{}
+	for name, typ := range headerType.AttrTypes {
+		v, err := typ.ValueFromTerraform(ctx, tftypes.NewValue(typ.TerraformType(ctx), nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		header[name] = v
+	}
+	header["enabled"], header["header"], header["value"] = types.BoolValue(true), types.StringValue("X-Key"), types.StringValue("v")
+	oneHeader := types.ListValueMust(headerType, []attr.Value{types.ObjectValueMust(headerType.AttrTypes, header)})
 	emptyGroups, nullGroups := types.ListValueMust(types.StringType, nil), types.ListNull(types.StringType)
 	oneGroup := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1")})
 
