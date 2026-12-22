@@ -17,9 +17,7 @@ import (
 
 // identityPending lists importable resources without an identity yet, with
 // the reason.
-var identityPending = map[string]string{
-	"netbird_reverse_proxy_service": "after its changed-after-plan guard (#204, #205) lands",
-}
+var identityPending = map[string]string{}
 
 // Test_identity_everyImportableResource: every resource that can be imported
 // has an identity in resourceIdentities, and every part of it is a string

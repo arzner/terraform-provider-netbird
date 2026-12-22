@@ -16,7 +16,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Added
 
-- Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).
+- Resource identity for every importable resource (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID
   too (`zone_id` of `netbird_dns_record`, `network_id` of `netbird_network_resource` and
