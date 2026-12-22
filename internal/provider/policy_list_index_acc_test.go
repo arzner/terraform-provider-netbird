@@ -209,6 +209,28 @@ func Test_Policy_SourcesListedTwice(t *testing.T) {
 			},
 		)
 	})
+	// A replacement creates the policy from the configuration, where the
+	// schema refuses a repeated group, so the create goes through.
+	t.Run("sources, replaced", func(t *testing.T) {
+		c := newPolicyListCase(t, "sources")
+		a, b, cc := c.ids[0], c.ids[1], c.ids[2]
+		var old string
+		c.run(
+			resource.TestStep{Config: c.config(true, cc, b), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(c.addr, &c.id), c.holds(cc, b))},
+			resource.TestStep{PreConfig: c.set(b, a), RefreshState: true, Check: c.holds(b, a), ExpectNonEmptyPlan: true},
+			resource.TestStep{
+				PreConfig: func() { old = c.id },
+				Taint:     []string{c.addr},
+				Config:    c.config(true, cc, b),
+				Check: resource.ComposeAggregateTestCheckFunc(testRecordID(c.addr, &c.id), c.holds(cc, b), func(*terraform.State) error {
+					if c.id == old {
+						return fmt.Errorf("the policy was not replaced")
+					}
+					return testCheckGone(testClient().Policies.Get, &old)(nil)
+				}),
+			},
+		)
+	})
 	t.Run("destinations repeated", func(t *testing.T) {
 		c := newPolicyListCase(t, "destinations")
 		a := c.ids[0]

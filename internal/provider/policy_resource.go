@@ -252,7 +252,9 @@ func policyPlanProblems(rules types.List) diag.Diagnostics {
 // apply would end with an inconsistent result after writing. The schema
 // refuses a repeated group in the configuration; ignore_changes on one
 // index can still plan one, when the group the state holds there is also
-// configured at another index. Destinations and source_posture_checks are
+// configured at another index. A replacement creates the policy from the
+// configuration, where the schema refuses a repeat, so its create passes.
+// Destinations and source_posture_checks are
 // not checked: NetBird keeps them as given, repeats included. The message
 // names indexes, never the group.
 func sourceListedTwice(rules types.List) diag.Diagnostics {
@@ -693,7 +695,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server keeps a source group once however often it is listed. A group listed twice in the plan, which `ignore_changes` on one index can make when the group the state holds there is also configured at another index, is refused before the write (the plan warns), as the rule would not read back as planned. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server keeps a source group once however often it is listed. A group listed twice in the plan, which `ignore_changes` on one index can make when the group the state holds there is also configured at another index, is refused before the write (the plan may warn), as the rule would not read back as planned. A replacement (`-replace`, `replace_triggered_by`) creates the policy from the configuration, which lists each group once, so it is not refused, whatever the plan showed. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,

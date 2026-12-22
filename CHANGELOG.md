@@ -351,7 +351,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 ### Fixed
 
 - `netbird_policy`: a rule's `sources` that list a group twice in the plan are refused before the
-  write ("Source group listed twice", naming the indexes, not the group); the plan warns.
+  write ("Source group listed twice", naming the indexes, not the group); the plan may warn. A
+  replacement (`-replace`, `replace_triggered_by`) creates the policy from the configuration,
+  which lists each group once, so it is not refused.
   `ignore_changes` on one index of `sources` plans that when the group NetBird holds there after
   a change outside Terraform is also configured at another index. NetBird keeps a source group
   once, so such an apply wrote the policy and then ended with "Provider produced inconsistent
