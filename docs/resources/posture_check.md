@@ -3,12 +3,12 @@
 page_title: "netbird_posture_check Resource - netbird"
 subcategory: ""
 description: |-
-  Create and Manage Posture Checks, see NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information.
+  Create and Manage Posture Checks, see NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. These rules check the final plan, after ignore_changes, so a check or a field left to the state keeps working.
 ---
 
 # netbird_posture_check (Resource)
 
-Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.
+Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working.
 
 ## Example Usage
 
@@ -116,7 +116,7 @@ Optional:
 
 Optional:
 
-- `min_version` (String) Minimum NetBird version. Required when the block is present: left out, the plan fails.
+- `min_version` (String) Minimum NetBird version, a version NetBird parses (`0.40.0`, `v0.40.0-rc.1`). Required when the block is present: left out, the plan fails.
 
 
 <a id="nestedblock--os_version_check"></a>
@@ -137,7 +137,7 @@ Optional:
 Optional:
 
 - `action` (String) `allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan fails.
-- `ranges` (List of String) Network ranges in CIDR format the check matches. Required when the block is present (at least one): left out, the plan fails.
+- `ranges` (List of String) Network ranges in CIDR format the check matches; an entry that is not a CIDR range fails the plan. Required when the block is present (at least one): left out, the plan fails.
 
 
 <a id="nestedblock--process_check"></a>

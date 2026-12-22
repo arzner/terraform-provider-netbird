@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/netbirdio/netbird/shared/management/certposture"
+	"net/netip"
 	"regexp"
 
 	"github.com/hashicorp/go-version"
@@ -31,6 +32,7 @@ var _ resource.Resource = &PostureCheck{}
 var _ resource.ResourceWithImportState = &PostureCheck{}
 
 var _ resource.ResourceWithValidateConfig = &PostureCheck{}
+var _ resource.ResourceWithModifyPlan = &PostureCheck{}
 
 func NewPostureCheck() resource.Resource {
 	return &PostureCheck{}
@@ -60,14 +62,16 @@ func (r *PostureCheck) Metadata(ctx context.Context, req resource.MetadataReques
 
 func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description:         "Create and Manage Posture Checks",
-		MarkdownDescription: "Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information.",
+		Description: "Create and Manage Posture Checks",
+		MarkdownDescription: "Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. " +
+			"A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. " +
+			"These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working.",
 
 		Blocks: map[string]schema.Block{
 			"netbird_version_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"min_version": schema.StringAttribute{
-						MarkdownDescription: "Minimum NetBird version. Required when the block is present: left out, the plan fails.",
+						MarkdownDescription: "Minimum NetBird version, a version NetBird parses (`0.40.0`, `v0.40.0-rc.1`). Required when the block is present: left out, the plan fails.",
 						Optional:            true,
 						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
@@ -132,7 +136,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"peer_network_range_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"ranges": schema.ListAttribute{
-						MarkdownDescription: "Network ranges in CIDR format the check matches. Required when the block is present (at least one): left out, the plan fails.",
+						MarkdownDescription: "Network ranges in CIDR format the check matches; an entry that is not a CIDR range fails the plan. Required when the block is present (at least one): left out, the plan fails.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
@@ -757,26 +761,54 @@ func (pemCertificate) ValidateString(_ context.Context, req validator.StringRequ
 	}
 }
 
-// ValidateConfig refuses at plan time what NetBird's validation refuses
-// (management/server/posture, Checks.Validate and each check's Validate,
-// v0.84.1 and v0.85.2), so the plan fails instead of the apply (#218): a
-// posture check without any check; a present block that leaves out a field
-// its check needs (min_version, an OS of os_version_check, action and
-// locations or ranges, ca_certificates); and a process without a path. A
-// value known only at apply passes; NetBird remains the backstop.
+// ValidateConfig requires ca_certificates in a present certificate_check block;
+// the server refuses a certificate check without CAs.
 func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data PostureCheckModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() || data.CertificateCheck.IsNull() || data.CertificateCheck.IsUnknown() {
+		return
+	}
+	if cas, ok := data.CertificateCheck.Attributes()["ca_certificates"].(types.List); ok && cas.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("certificate_check").AtName("ca_certificates"), "CA certificates required",
+			"A certificate_check block needs at least one CA certificate in ca_certificates.")
+	}
+}
+
+// ModifyPlan refuses at plan time what NetBird's validation refuses
+// (management/server/posture, Checks.Validate and each check's Validate,
+// v0.84.1 and v0.85.2), so the plan fails instead of the apply (#218). It
+// checks the final plan, after ignore_changes, which is what the request
+// sends: a check left to the state passes, and one ignore_changes empties
+// fails. A destroy is not checked, and a value known only at apply passes;
+// NetBird remains the backstop.
+func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var data PostureCheckModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(postureCheckPlanProblems(data)...)
+}
+
+// postureCheckPlanProblems lists what NetBird refuses in a planned posture
+// check: no check at all; a present block without a field its check needs
+// (min_version, an OS of os_version_check, action and locations or ranges);
+// a process without a path; a version go-version does not parse
+// (isVersionValid) and a range netip.ParsePrefix does not
+// (toPeerNetworkRangeCheck).
+func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
+	var diags diag.Diagnostics
 	blocks := []types.Object{data.NetbirdVersionCheck, data.OSVersionCheck, data.GeoLocationCheck, data.PeerNetworkRangeCheck, data.CertificateCheck}
 	anyCheck := data.ProcessCheck.IsUnknown() || len(data.ProcessCheck.Elements()) > 0
 	for _, b := range blocks {
 		anyCheck = anyCheck || !b.IsNull()
 	}
 	if !anyCheck {
-		resp.Diagnostics.AddError("Posture check without checks",
+		diags.AddError("Posture check without checks",
 			"A posture check needs at least one check: netbird_version_check, os_version_check, geo_location_check, peer_network_range_check, certificate_check or process_check.")
 	}
 	required := func(block types.Object, name string, attrs ...string) {
@@ -785,7 +817,7 @@ func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.Validate
 		}
 		for _, a := range attrs {
 			if v, ok := block.Attributes()[a]; ok && v.IsNull() {
-				resp.Diagnostics.AddAttributeError(path.Root(name).AtName(a), "Required in "+name,
+				diags.AddAttributeError(path.Root(name).AtName(a), "Required in "+name,
 					fmt.Sprintf("%s needs %s: NetBird refuses the posture check without it.", name, a))
 			}
 		}
@@ -793,13 +825,43 @@ func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.Validate
 	required(data.NetbirdVersionCheck, "netbird_version_check", "min_version")
 	required(data.GeoLocationCheck, "geo_location_check", "action", "locations")
 	required(data.PeerNetworkRangeCheck, "peer_network_range_check", "action", "ranges")
-	required(data.CertificateCheck, "certificate_check", "ca_certificates")
 	if os := data.OSVersionCheck; !os.IsNull() && !os.IsUnknown() && allNull(os.Attributes()) {
-		resp.Diagnostics.AddAttributeError(path.Root("os_version_check"), "OS required in os_version_check",
+		diags.AddAttributeError(path.Root("os_version_check"), "OS required in os_version_check",
 			"os_version_check needs at least one OS: android_min_version, ios_min_version, darwin_min_version, linux_min_kernel_version or windows_min_kernel_version.")
 	}
+	versions := func(block types.Object, name string) {
+		if block.IsNull() || block.IsUnknown() {
+			return
+		}
+		for a, v := range block.Attributes() {
+			s, ok := v.(types.String)
+			if !ok || s.IsNull() || s.IsUnknown() {
+				continue
+			}
+			if _, err := version.NewVersion(s.ValueString()); err != nil {
+				diags.AddAttributeError(path.Root(name).AtName(a), "Invalid version",
+					fmt.Sprintf("%s.%s is not a version NetBird accepts: %q.", name, a, s.ValueString()))
+			}
+		}
+	}
+	versions(data.NetbirdVersionCheck, "netbird_version_check")
+	versions(data.OSVersionCheck, "os_version_check")
+	if nr := data.PeerNetworkRangeCheck; !nr.IsNull() && !nr.IsUnknown() {
+		if ranges, ok := nr.Attributes()["ranges"].(types.List); ok && !ranges.IsNull() && !ranges.IsUnknown() {
+			for i, e := range ranges.Elements() {
+				s, ok := e.(types.String)
+				if !ok || s.IsNull() || s.IsUnknown() {
+					continue
+				}
+				if _, err := netip.ParsePrefix(s.ValueString()); err != nil {
+					diags.AddAttributeError(path.Root("peer_network_range_check").AtName("ranges").AtListIndex(i), "Invalid range",
+						fmt.Sprintf("peer_network_range_check.ranges[%d] is not a CIDR range NetBird accepts: %q.", i, s.ValueString()))
+				}
+			}
+		}
+	}
 	if data.ProcessCheck.IsUnknown() {
-		return
+		return diags
 	}
 	for i, e := range data.ProcessCheck.Elements() {
 		p, ok := e.(types.Object)
@@ -812,10 +874,11 @@ func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.Validate
 			hasPath = hasPath || ok && (s.IsUnknown() || !s.IsNull() && s.ValueString() != "")
 		}
 		if !hasPath {
-			resp.Diagnostics.AddAttributeError(path.Root("process_check").AtListIndex(i), "Path required in process_check",
+			diags.AddAttributeError(path.Root("process_check").AtListIndex(i), "Path required in process_check",
 				fmt.Sprintf("process_check[%d] needs a path: linux_path, mac_path or windows_path. NetBird refuses a process without one.", i))
 		}
 	}
+	return diags
 }
 
 // allNull reports whether every value is null; an unknown one is not.

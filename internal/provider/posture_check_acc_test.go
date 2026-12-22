@@ -388,6 +388,12 @@ func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
 		{"  peer_network_range_check {\n    ranges = [\"10.0.0.0/8\"]\n  }", `peer_network_range_check needs action`},
 		{"  peer_network_range_check {\n    action = \"deny\"\n  }", `peer_network_range_check needs ranges`},
 		{"  process_check {\n    linux_path = \"\"\n  }", `process_check\[0\] needs a path`},
+		// NetBird's version parsing (go-version) and CIDR parsing
+		// (netip.ParsePrefix) refuse these too.
+		{"  netbird_version_check {\n    min_version = \"bad!1\"\n  }", `(?s)netbird_version_check.min_version.*not a version`},
+		{"  os_version_check {\n    linux_min_kernel_version = \"5.10 \"\n  }", `(?s)os_version_check.linux_min_kernel_version.*not a version`},
+		{"  peer_network_range_check {\n    action = \"deny\"\n    ranges = [\"\"]\n  }", `(?s)peer_network_range_check.ranges\[0\].*not a CIDR`},
+		{"  peer_network_range_check {\n    action = \"deny\"\n    ranges = [\"10.0.0.0\"]\n  }", `(?s)peer_network_range_check.ranges\[0\].*not a CIDR`},
 	} {
 		steps = append(steps, resource.TestStep{Config: config(tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)})
 	}
@@ -396,4 +402,98 @@ func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps:                    steps,
 	})
+}
+
+// Test_PostureCheck_RequiredFieldsIgnoreChanges: the rules check the final
+// plan, after ignore_changes, so a configuration that leaves a check to the
+// state keeps working, including import and destroy; and one whose final
+// plan NetBird would refuse fails the plan (#218).
+func Test_PostureCheck_RequiredFieldsIgnoreChanges(t *testing.T) {
+	testE2E(t)
+	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_posture_check." + rName
+	config := func(description, body, ignore string) string {
+		lifecycle := ""
+		if ignore != "" {
+			lifecycle = fmt.Sprintf("\n  lifecycle {\n    ignore_changes = [%s]\n  }", ignore)
+		}
+		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name        = %q\n  description = %q\n%s%s\n}", rName, rName, description, body, lifecycle)
+	}
+	version := "  netbird_version_check {\n    min_version = \"0.40.0\"\n  }"
+	var id string
+	kept := func(*terraform.State) error {
+		pc, err := testClient().PostureChecks.Get(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		if pc.Checks.NbVersionCheck == nil || pc.Checks.NbVersionCheck.MinVersion != "0.40.0" {
+			return fmt.Errorf("the version check was not kept: %+v", pc.Checks)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
+		Steps: []resource.TestStep{
+			{Config: config("first", version, ""), Check: testRecordID(address, &id)},
+			// The block left to the state: the update keeps it.
+			{Config: config("second", "", "netbird_version_check"), Check: kept},
+			// min_version left to the state.
+			{Config: config("third", "  netbird_version_check {}", "netbird_version_check.min_version"), Check: kept},
+			// Imports with the block left to the state.
+			{Config: config("third", "", "netbird_version_check"), ResourceName: address, ImportState: true,
+				ImportStateIdFunc: func(*terraform.State) (string, error) { return id, nil }},
+			{Config: config("third", "", "netbird_version_check"), ResourceName: address, ImportState: true,
+				ImportStateIdFunc: func(*terraform.State) (string, error) { return id, nil }, ImportStateKind: resource.ImportBlockWithID},
+			// A disabled resource needs no checks, and its removal destroys
+			// the posture check.
+			{Config: fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  count = 0\n  name  = %q\n}", rName, rName)},
+		},
+	})
+}
+
+// Test_PostureCheck_RequiredFieldsFinalPlan: ignore_changes that leaves a
+// final plan NetBird refuses (no check, an OS check without an OS, a process
+// without a path) fails the plan, and nothing is written.
+func Test_PostureCheck_RequiredFieldsFinalPlan(t *testing.T) {
+	testE2E(t)
+	for name, tc := range map[string]struct{ created, body, ignore, want string }{
+		"no check left": {
+			created: "  geo_location_check {\n    action    = \"allow\"\n    locations = [{ country_code = \"DE\" }]\n  }",
+			body:    "  netbird_version_check {\n    min_version = \"0.40.0\"\n  }",
+			ignore:  "netbird_version_check", want: `at least one check`,
+		},
+		// The ignored attribute is null in the state, and the one the
+		// state has is no longer configured.
+		"os check without an OS": {
+			created: "  os_version_check {\n    darwin_min_version = \"13.0\"\n  }",
+			body:    "  os_version_check {\n    linux_min_kernel_version = \"5.10\"\n  }",
+			ignore:  "os_version_check.linux_min_kernel_version", want: `os_version_check needs at least one OS`,
+		},
+		"process without a path": {
+			created: "  process_check {\n    mac_path = \"/Applications/x\"\n  }",
+			body:    "  process_check {\n    linux_path = \"/usr/bin/x\"\n  }",
+			ignore:  "process_check[0].linux_path", want: `process_check\[0\] needs a path`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			config := func(body, ignore string) string {
+				lifecycle := ""
+				if ignore != "" {
+					lifecycle = fmt.Sprintf("\n  lifecycle {\n    ignore_changes = [%s]\n  }", ignore)
+				}
+				return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n%s%s\n}", rName, rName, body, lifecycle)
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{Config: config(tc.created, "")},
+					{Config: config(tc.body, tc.ignore), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)},
+				},
+			})
+		})
+	}
 }
