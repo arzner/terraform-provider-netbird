@@ -261,7 +261,7 @@ func Test_ReverseProxyService_LegacyReentry(t *testing.T) {
 		write("override.tfrc", fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", bin))
 	}
 	terraformRun := func(args ...string) (string, error) {
-		cmd := exec.Command("terraform", args...)
+		cmd := exec.Command(testCLI(), args...)
 		cmd.Dir = dir
 		out, err := cmd.CombinedOutput()
 		return string(out), err

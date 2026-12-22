@@ -97,7 +97,7 @@ func Test_Policy_AuthorizedGroupsLocalUserNotNFC(t *testing.T) {
 			defer observer.Close()
 			run := func(command string, args ...string) (string, int) {
 				t.Helper()
-				cmd := exec.Command("terraform", append([]string{command, "-input=false", "-no-color"}, args...)...)
+				cmd := exec.Command(testCLI(), append([]string{command, "-input=false", "-no-color"}, args...)...)
 				cmd.Dir = dir
 				cmd.Env = append(os.Environ(), "CHECKPOINT_DISABLE=1", "TF_CLI_CONFIG_FILE="+filepath.Join(dir, "override.tfrc"), "NB_MANAGEMENT_URL="+observer.URL)
 				out, err := cmd.CombinedOutput()
@@ -205,4 +205,14 @@ resource "netbird_policy" "test" {
 			}
 		})
 	}
+}
+
+// testCLI is the CLI the acceptance tests run, as terraform-plugin-testing
+// picks it: TF_ACC_TERRAFORM_PATH (set to tofu for the OpenTofu runs), or
+// terraform on the PATH.
+func testCLI() string {
+	if p := os.Getenv("TF_ACC_TERRAFORM_PATH"); p != "" {
+		return p
+	}
+	return "terraform"
 }
