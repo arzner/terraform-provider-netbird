@@ -1055,10 +1055,11 @@ func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 	}
 }
 
-// Test_plannedKeyProblems (#234): before a write, a planned authorized_groups
-// key not in NFC by the provider's tables is refused, also one of two keys
-// that are one string in NFC; a map sent as NetBird holds it is not checked.
-// The diagnostic names the rule and shows no key.
+// Test_plannedKeyProblems (#234): before a write, a key of the request's
+// authorized_groups not in NFC by the provider's tables is refused, also one
+// of two keys that are one string in NFC, and one of a map sent as NetBird
+// holds it, which the diagnostic tells to correct in NetBird. The diagnostic
+// names the rule and shows no key.
 func Test_plannedKeyProblems(t *testing.T) {
 	for name, tc := range map[string]struct {
 		groups  *map[string][]string
@@ -1069,7 +1070,7 @@ func Test_plannedKeyProblems(t *testing.T) {
 		"no map":            {},
 		"not in NFC":        {groups: &map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}, refused: true},
 		"two keys, one NFC": {groups: &map[string][]string{"\u00C5": {"root"}, "A\u030A": {"ops"}}, refused: true},
-		"not in NFC, kept":  {groups: &map[string][]string{"\u212A": {"ops"}}, kept: true},
+		"not in NFC, kept":  {groups: &map[string][]string{"\u212A": {"ops"}}, kept: true, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rules := []api.PolicyRuleUpdate{{Name: "ok"}, {Name: "r", AuthorizedGroups: tc.groups}}
@@ -1078,10 +1079,70 @@ func Test_plannedKeyProblems(t *testing.T) {
 				t.Fatalf("expected a refusal %v, found %v", tc.refused, d)
 			}
 			for _, e := range d {
-				if !strings.Contains(e.Detail(), "rule[1].authorized_groups") || strings.ContainsAny(e.Detail(), "\u212A\u030A\u00C5") {
+				if !strings.Contains(e.Detail(), "rule[1].authorized_groups") || strings.ContainsAny(e.Detail(), "\u212A\u030A\u00C5") ||
+					strings.Contains(e.Detail(), "Correct the key in NetBird") != tc.kept {
 					t.Errorf("unexpected diagnostic %v", e)
 				}
 			}
 		})
+	}
+}
+
+// Test_keepPlannedAuthorizedGroups (#234): after an update that kept a rule's
+// map and sent NetBird's bytes, the result takes the planned map when
+// NetBird answered with what was sent, so a CLI with other Unicode tables
+// than the one that wrote the state gets the planned value back; a map the
+// plan changed, an answer with another map, or another rule ID keeps the
+// answer.
+func Test_keepPlannedAuthorizedGroups(t *testing.T) {
+	ctx := context.Background()
+	stored := map[string][]string{"g1": {"Kate", "a"}}
+	sentGroups := map[string][]string{"g1": {"\u212Aate", "a"}}
+	answerGroups := map[string][]string{"g1": {"a", "\u212Aate"}}
+	for name, tc := range map[string]struct {
+		planned  map[string][]string
+		answer   map[string][]string
+		answerID string
+		want     map[string][]string
+	}{
+		"kept, answered as sent":   {planned: stored, answer: answerGroups, answerID: "r1", want: stored},
+		"kept, answered otherwise": {planned: stored, answer: map[string][]string{"g1": {"a"}}, answerID: "r1", want: map[string][]string{"g1": {"a"}}},
+		"kept, other rule ID":      {planned: stored, answer: answerGroups, answerID: "r2", want: map[string][]string{"g1": {"a", "\u212Aate"}}},
+		"changed":                  {planned: map[string][]string{"g1": {"a", "root"}}, answer: answerGroups, answerID: "r1", want: map[string][]string{"g1": {"a", "\u212Aate"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(stored) }))
+			planned := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.Id = types.StringUnknown() // as a plan may leave it
+				r.AuthorizedGroups = testAuthorizedGroups(tc.planned)
+			}))
+			result := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.Id = types.StringValue(tc.answerID)
+				r.AuthorizedGroups = testAuthorizedGroups(tc.answer)
+			}))
+			sent := []api.PolicyRuleUpdate{{Name: "ssh", AuthorizedGroups: &sentGroups}}
+			answer := &api.Policy{Rules: []api.PolicyRule{{Id: &tc.answerID, AuthorizedGroups: &tc.answer}}}
+			got, d := keepPlannedAuthorizedGroups(ctx, result.Rules, sent, prior, planned, answer)
+			if d.HasError() {
+				t.Fatal(d)
+			}
+			if groups := listElementObject(got, 0).Attributes()["authorized_groups"]; !groups.Equal(testAuthorizedGroups(tc.want)) {
+				t.Errorf("authorized_groups %v, expected %v", groups, tc.want)
+			}
+		})
+	}
+}
+
+// Test_keyNotNFCWarning (#234): the plan warns, without failing, about a
+// known key not in NFC by the provider's tables, naming the rule and the
+// create_before_destroy remedy for a replacement, never the key.
+func Test_keyNotNFCWarning(t *testing.T) {
+	if d := keyNotNFCWarning(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "\u00C5": nil}), 0); len(d) != 0 {
+		t.Errorf("expected no warning, found %v", d)
+	}
+	d := keyNotNFCWarning(testAuthorizedGroups(map[string][]string{"g1": {"root"}, "\u212A": {"ops"}, "A\u030A": nil}), 2)
+	if len(d) != 1 || d.HasError() || !strings.Contains(d[0].Detail(), "rule[2].authorized_groups") ||
+		!strings.Contains(d[0].Detail(), "create_before_destroy") || strings.ContainsAny(d[0].Detail(), "\u212A\u030A") {
+		t.Errorf("unexpected diagnostics %v", d)
 	}
 }

@@ -423,9 +423,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   built with. An update whose plan keeps the map also stops before writing when the state holds
   fewer keys than NetBird ("Ambiguous authorized_groups keys in NetBird"): Terraform took two of
   NetBird's keys for one, so the state cannot stand for the map NetBird keeps. A create or an
-  update stops before writing a planned key not in NFC by the provider's tables ("ID not in
-  Unicode normal form C"), which NetBird stored before, so the result and every refresh after it
-  failed. A refresh, also an import's, warns about such a map, and reads the names as
+  update stops before writing a key not in NFC by the provider's tables ("ID not in Unicode
+  normal form C"), which NetBird stored before, so the result and every refresh after it failed;
+  that includes a key NetBird holds that the update would send as it is, which has to be
+  corrected in NetBird. The plan warns about a planned key of that kind without failing, as
+  Terraform also plans the create of a replacement and the refresh before a destroy with it: a
+  replacement (`-replace`, `replace_triggered_by`) whose new policy has such a key deletes the
+  current policy before its create is refused, unless `lifecycle { create_before_destroy = true }`
+  is set. An update that keeps the map, and that NetBird answers with the map it sent, returns
+  the planned map, so a plan made by a CLI with other Unicode tables than the one that wrote the
+  state, without a refresh, no longer ends with "Provider produced inconsistent result after
+  apply". A refresh, also an import's, warns about such a map, and reads the names as
   NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
   spellings apart; the stored list decides their order only when it holds the same names byte
   for byte, otherwise they are sorted by their bytes, so NetBird's order, which may change

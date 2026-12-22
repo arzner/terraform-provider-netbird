@@ -12,6 +12,7 @@ import (
 	"slices"
 	"unicode"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -126,29 +127,85 @@ func sameShape(planned types.Map, live *map[string][]string) bool {
 	return slices.Equal(counts, liveCounts)
 }
 
-// plannedKeyProblems refuses, before a write, a planned authorized_groups
-// key of a rule the request sends from the plan (not one whose map the
-// update sends as NetBird holds it, kept) that is not in NFC by the
-// provider's tables. NetBird would store it, and the check of the result
-// (nfc_ids.go), as every refresh after it, would then fail. Two keys that
-// are one string in NFC are refused with it: only one of them can be in NFC.
-func plannedKeyProblems(rules []api.PolicyRuleUpdate, kept func(i int) bool) diag.Diagnostics {
+// plannedKeyProblems refuses, before a write, a key of a rule's
+// authorized_groups in the request that is not in NFC by the provider's
+// tables. NetBird would store it, and the check of the result (nfc_ids.go),
+// as every refresh after it, would then fail. Two keys that are one string
+// in NFC are refused with it: only one of them can be in NFC. fromNetBird
+// tells the rules whose map the request sends as NetBird holds it (kept, or
+// unknown in the plan), for which the key must be corrected in NetBird.
+func plannedKeyProblems(rules []api.PolicyRuleUpdate, fromNetBird func(i int) bool) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i, r := range rules {
-		if r.AuthorizedGroups == nil || kept(i) {
+		if r.AuthorizedGroups == nil {
 			continue
 		}
 		for k := range *r.AuthorizedGroups {
-			if !norm.NFC.IsNormalString(k) {
+			if norm.NFC.IsNormalString(k) {
+				continue
+			}
+			if fromNetBird(i) {
+				diags.AddError("ID not in Unicode normal form C",
+					fmt.Sprintf("NetBird holds a key of rule[%d].authorized_groups, which this update sends as NetBird holds it, "+
+						"that is a group ID not in Unicode normal form C (NFC) by the provider's Unicode tables, so the provider "+
+						"could not read the result back. Nothing was changed. Correct the key in NetBird, or set the map in the "+
+						"configuration, then run plan again.", i))
+			} else {
 				diags.AddError("ID not in Unicode normal form C",
 					fmt.Sprintf("A planned key of rule[%d].authorized_groups is a group ID that is not in Unicode normal form C "+
 						"(NFC) by the provider's Unicode tables. NetBird would store it, and the provider could not read it "+
 						"back. Nothing was changed. Use the group's ID as NetBird issues it.", i))
-				break
 			}
+			break
 		}
 	}
 	return diags
+}
+
+// keyNotNFCWarning warns, at plan time, about a known key of rule i's
+// planned authorized_groups that is not in NFC by the provider's tables:
+// create and update stop before writing it (plannedKeyProblems), so a
+// replacement deletes the current policy first unless create_before_destroy
+// is set. It names the rule, not the key.
+func keyNotNFCWarning(groups types.Map, i int) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for k := range groups.Elements() {
+		if !norm.NFC.IsNormalString(k) {
+			diags.AddWarning("ID not in Unicode normal form C",
+				fmt.Sprintf("A planned key of rule[%d].authorized_groups is a group ID that is not in Unicode normal form C "+
+					"(NFC) by the provider's Unicode tables. NetBird would store it, and the provider could not read it back, "+
+					"so the apply stops before writing it. A replacement (-replace, replace_triggered_by) deletes the current "+
+					"policy before the create of the new one is refused, unless lifecycle { create_before_destroy = true } is "+
+					"set. Use the group's ID as NetBird issues it.", i))
+			break
+		}
+	}
+	return diags
+}
+
+// keepPlannedAuthorizedGroups is result, the rules NetBird answered an
+// update with, with the planned authorized_groups of each rule whose map the
+// plan kept, when NetBird answered with the map the request sent (by rule ID
+// and bytes). The request sent NetBird's bytes, which Terraform may hold in
+// another form: a CLI with other Unicode tables than the one that wrote the
+// state can plan a name the provider sorts elsewhere, and only the planned
+// value is consistent with the plan. A refresh reads NetBird's bytes again.
+// The rules are matched by the prior state's rule ID: the plan may leave it
+// unknown.
+func keepPlannedAuthorizedGroups(ctx context.Context, result types.List, sent []api.PolicyRuleUpdate, prior, planned PolicyModel, answer *api.Policy) (types.List, diag.Diagnostics) {
+	byID := map[string]attr.Value{}
+	for i := range sent {
+		if !authorizedGroupsKept(prior, planned, i) {
+			continue
+		}
+		id := objectStringAttr(listElementObject(prior.Rules, i), "id")
+		rule := liveRuleByID(answer, id)
+		if rule == nil || localUsersDigest(rule.AuthorizedGroups) != localUsersDigest(sent[i].AuthorizedGroups) {
+			continue
+		}
+		byID[id.ValueString()] = listElementObject(planned.Rules, i).Attributes()["authorized_groups"]
+	}
+	return withAuthorizedGroupsByID(ctx, result, byID)
 }
 
 // authorizedGroupsKept reports whether the plan holds the stored
