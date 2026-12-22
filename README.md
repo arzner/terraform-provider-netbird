@@ -226,8 +226,9 @@ with a result that contradicts the plan. That holds for values the plan
 keeps and for ones it changes: a plan from A to B applies when the server
 holds A or B, and stops when it holds C. Nested values are compared one by
 one (a map key by key, list elements by their ID where it is unique, and the
-lists of a posture check, a guardrail's models and a service's access
-restrictions, which NetBird keeps in the order given, by index), names
+lists of a posture check and a guardrail's models, which NetBird keeps in
+the order given, by index, so each index may hold its prior or its planned
+value), names
 in any Unicode normalization form are the same name, and the error names
 the changed attributes, never their values or map keys. The change can come
 from another resource in the same apply: a new network range moves the
@@ -245,10 +246,12 @@ provider records the service as NetBird last returned it, on every refresh
 and after each of its own writes. An update goes ahead only when the live
 service is still exactly that record, or is already exactly what the update
 sends. The comparison covers every field byte by byte, every list in
-NetBird's order, the real listen port, and durations as NetBird spells them.
+NetBird's order (the access restrictions' CIDRs and countries index by
+index), the real listen port, and durations as NetBird spells them.
 Anything else stops the update, including a change that matches the plan
-only in part, and the error names the changed fields by path, never their
-values. Only the auth secrets, which NetBird does not return, and what the
+only in part, such as a list that holds the planned value at one index and
+the prior one at another, and the error names the changed fields by path,
+never their values. Only the auth secrets, which NetBird does not return, and what the
 server computes (`id`, `meta`, `proxy_cluster`, `terminated`, the address it
 looks up for a `peer`, `host` or `domain` target) are left out. A state
 without that record stops the update with "Reverse proxy service not

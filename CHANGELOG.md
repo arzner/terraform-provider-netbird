@@ -382,19 +382,22 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_agent_network_guardrail` and `netbird_reverse_proxy_service`: `model_allowlist.models`
   and the `access_restrictions` lists (`allowed_cidrs`, `blocked_cidrs`, `allowed_countries`,
   `blocked_countries`) are read in exactly the order NetBird holds them (#243). NetBird stores
-  these lists in the order it was given, also a reorder only. The read sorted them whenever they
-  differed from the state, so with `ignore_changes` on one index an entry changed outside
-  Terraform moved to another index. The next plan then wrote a neighbour's value over it.
-  - Now an index names the entry NetBird holds there, after a refresh, an import and a write
-    alike.
-  - A reorder outside Terraform is a change the next plan shows; the apply writes the
-    configuration's order.
-  - A state sorted by an earlier version refreshes to NetBird's order, which is the order the
-    configuration was written in, so it plans nothing.
-  - The data sources still report these lists sorted.
-  - The check for changes after the plan compares the models position by position, as the
-    service's check already did for the access restrictions. A saved plan stops when another
-    client has reordered them.
+  these lists in the order it was given, also a reorder only, but the read sorted them whenever
+  they differed from the state, so with `ignore_changes` on one index an entry changed outside
+  Terraform moved to another index, and the next plan wrote a neighbour's value over it. Now an
+  index names the entry NetBird holds there, after a refresh, an import and a write alike. A
+  reorder outside Terraform is therefore a change the next plan shows, and the apply writes the
+  configuration's order. With `ignore_changes` on an index, Terraform keeps the position, not the
+  entry: a configuration `[A, C]` with index 0 ignored plans `[C, C]` after the server reordered
+  the list to `[C, A]`, and a configuration changed to `[C, A]` plans nothing. A state sorted by
+  an earlier version refreshes to the server's order, so a configuration in that order plans
+  nothing, and one in another order plans the reorder. The data sources still report the lists
+  sorted. The check for changes after the plan compares the models with the plan position by
+  position: a saved plan applies when every index holds the value the plan was made from or the
+  planned one, so also when another client has already made the planned reorder, and stops when
+  an index holds neither, as after another reorder or a third value. The service's access
+  restrictions stay under its stricter check, which applies only when the whole service is still
+  as last read or already as planned.
 
 - `netbird_group`: an update no longer rewrites the type of a network resource that NetBird holds
   in the group more than once with different types (#239). NetBird accepts such a group, and the
