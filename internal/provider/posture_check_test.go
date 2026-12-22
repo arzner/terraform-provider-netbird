@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -404,11 +405,11 @@ func Test_postureCheck_certificateCheckRequiresCAs(t *testing.T) {
 }
 
 // Test_postureCheck_requiredFields: the fields NetBird's validation requires
-// (management/server/posture, v0.84.1 and v0.85.2) are refused at plan time
+// (management/server/posture, v0.84.1 and v0.85.2) are found in the final plan
 // when a present block of the final plan leaves them out, and so are versions
-// and ranges NetBird does not parse, without showing the value. On an
-// existing posture check the plan only warns and Update refuses before
-// writing; a value known only at apply passes, and a destroy is not checked.
+// and ranges NetBird does not parse, without showing the value. The plan
+// only warns, and Create and Update refuse before writing; a value known
+// only at apply passes, and a destroy is not checked.
 func Test_postureCheck_requiredFields(t *testing.T) {
 	ctx := context.Background()
 	r := &PostureCheck{}
@@ -570,17 +571,21 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
 				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
 			}, &resp)
+			// The plan never fails on these rules, also for a create: the
+			// refresh before a destroy may plan one for a replaced posture
+			// check.
 			got := diagText(resp.Diagnostics)
-			if tc.wantErr == "" && resp.Diagnostics.HasError() || tc.wantErr != "" && (!resp.Diagnostics.HasError() || !strings.Contains(got, tc.wantErr)) {
-				t.Errorf("create: expected error %q, found %q", tc.wantErr, got)
+			if resp.Diagnostics.HasError() || tc.wantErr != "" && (resp.Diagnostics.WarningsCount() == 0 || !strings.Contains(got, tc.wantErr)) {
+				t.Errorf("create plan: expected only a warning %q, found %v", tc.wantErr, resp.Diagnostics)
+			}
+			if tc.wantErr == "" && len(resp.Diagnostics) > 0 {
+				t.Errorf("create plan: expected no diagnostics, found %v", resp.Diagnostics)
 			}
 			// The message names the attribute, not its value, which may be
 			// sensitive.
 			if tc.leak != "" && strings.Contains(got, tc.leak) {
 				t.Errorf("the diagnostics show the value %q: %q", tc.leak, got)
 			}
-			// On an existing posture check the plan only warns: a -replace
-			// is planned as this update first.
 			existing := tftypes.NewValue(typ, values)
 			var uresp resource.ModifyPlanResponse
 			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
@@ -593,6 +598,18 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 			}
 			if tc.wantErr != "" && (uresp.Diagnostics.WarningsCount() == 0 || !strings.Contains(diagText(uresp.Diagnostics), tc.wantErr)) {
 				t.Errorf("update plan: expected a warning %q, found %v", tc.wantErr, uresp.Diagnostics)
+			}
+			// Create refuses it before writing: the resource has no client,
+			// so reaching the API would panic.
+			if tc.wantErr != "" {
+				var cresp resource.CreateResponse
+				r.Create(ctx, resource.CreateRequest{
+					Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+					Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+				}, &cresp)
+				if !cresp.Diagnostics.HasError() || !strings.Contains(diagText(cresp.Diagnostics), tc.wantErr) {
+					t.Errorf("create: expected error %q, found %v", tc.wantErr, cresp.Diagnostics)
+				}
 			}
 			// And Update refuses it before writing: the resource has no
 			// client, so reaching the API would panic.
@@ -618,5 +635,23 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 				t.Errorf("destroy: expected no error, found %v", dresp.Diagnostics)
 			}
 		})
+	}
+}
+
+// Test_postureCheck_versionLike: a value without a version in it is refused
+// without showing the value, which may be sensitive; one with a version in it
+// passes, as with the regexp validator it replaces.
+func Test_postureCheck_versionLike(t *testing.T) {
+	for value, wantErr := range map[string]bool{"0.40.0": false, "v1.2.3-rc.1": false, "x1.2y": false, "secret§": true, "": true} {
+		var resp validator.StringResponse
+		versionLike{}.ValidateString(context.Background(), validator.StringRequest{
+			Path: path.Root("netbird_version_check").AtName("min_version"), ConfigValue: types.StringValue(value),
+		}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
+		if got := diagText(resp.Diagnostics); wantErr && value != "" && strings.Contains(got, value) {
+			t.Errorf("%q: the message shows the value: %s", value, got)
+		}
 	}
 }

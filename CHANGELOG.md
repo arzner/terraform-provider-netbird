@@ -252,22 +252,23 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- `netbird_posture_check`: the plan fails for what NetBird's validation refuses, instead of the
-  apply (#218): a posture check without any check, a present `netbird_version_check` without
-  `min_version`, an `os_version_check` without an OS, a `geo_location_check` without `action` or
-  `locations`, a `peer_network_range_check` without `action` or `ranges`, a `process_check`
-  without a path (`""` counts as none), a version NetBird does not parse (such as `"bad!1"`) and a
-  range that is not a CIDR range (such as `""`). The messages name the attribute, not its value,
-  which may be sensitive. The rules check the final plan, after `ignore_changes`: a check or a
-  field left to the state with `ignore_changes` keeps working, also for import and `count = 0`.
-  A new posture check fails the plan. On an existing one the rules only warn at plan, because
-  Terraform plans a `-replace` or `replace_triggered_by` first as an update with `ignore_changes`
-  applied, which the provider cannot tell from a plain update; the replacement goes through, and
-  a plain update that `ignore_changes` leaves invalid stops at apply before writing anything. For
-  the same reason the refresh that `terraform destroy` runs first only warns, so destroy is not
-  blocked. A value known only at apply passes. The attributes stay optional in the schema. As
-  before, `ca_certificates` in `certificate_check` is checked on the configuration, so
-  `certificate_check {}` fails every plan, also with `ignore_changes` or `count = 0`.
+- `netbird_posture_check`: the plan warns about what NetBird's validation refuses, and the apply
+  stops before writing it, instead of NetBird refusing the request (#218): a posture check
+  without any check, a present `netbird_version_check` without `min_version`, an
+  `os_version_check` without an OS, a `geo_location_check` without `action` or `locations`, a
+  `peer_network_range_check` without `action` or `ranges`, a `process_check` without a path
+  (`""` counts as none), a version NetBird does not parse (such as `"bad!1"`) and a range that is
+  not a CIDR range (such as `""`). The rules check the final plan, after `ignore_changes`: a check
+  or a field left to the state with `ignore_changes` keeps working, also for import and
+  `count = 0`. They never fail the plan, because Terraform plans a `-replace` or
+  `replace_triggered_by` first as an update, and the refresh before `terraform destroy` may plan
+  a create for a replaced, tainted, deleted or not yet imported posture check; the provider cannot
+  tell either from a real update or create. So a replacement and a destroy are never blocked by
+  them. A value known only at apply passes. The attributes stay optional in the schema. The
+  messages, and the existing version check of the schema, name the attribute, not its value,
+  which may be sensitive. As before, `ca_certificates` in `certificate_check` is checked on the
+  configuration, so `certificate_check {}` fails every plan, also with `ignore_changes` or
+  `count = 0`.
 
 - The check for changes after the plan compares whether a nested object, map or list of objects
   is there at all before it compares its members. An account's `dashboard_features` left out and

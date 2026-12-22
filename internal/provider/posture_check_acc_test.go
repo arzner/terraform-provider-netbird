@@ -372,14 +372,33 @@ data "netbird_posture_check" "lookup" {
 	})
 }
 
-// Test_PostureCheck_RequiredFieldsRefusedAtPlan: a present check block that
-// leaves out a field NetBird requires fails the plan, instead of the apply
-// (#218). Nothing is created.
-func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
+// Test_PostureCheck_RequiredFieldsRefusedBeforeWrite: a present check block
+// that leaves out a field NetBird requires, or a version or range NetBird
+// does not parse, warns at plan, and the apply stops before creating
+// anything (#218). A sensitive value is not shown.
+func Test_PostureCheck_RequiredFieldsRefusedBeforeWrite(t *testing.T) {
 	testE2E(t)
 	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	config := func(body string) string {
 		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n%s\n}", rName, rName, body)
+	}
+	// Nothing was created: NetBird got no POST.
+	created := func() error {
+		checks, err := testClient().PostureChecks.List(context.Background())
+		if err != nil {
+			return err
+		}
+		for _, c := range checks {
+			if c.Name == rName {
+				return fmt.Errorf("the refused apply created posture check %s", c.Id)
+			}
+		}
+		return nil
+	}
+	noneNamed := func() {
+		if err := created(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var steps []resource.TestStep
 	for _, tc := range []struct{ body, want string }{
@@ -398,7 +417,7 @@ func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
 		{"  peer_network_range_check {\n    action = \"deny\"\n    ranges = [\"\"]\n  }", `(?s)peer_network_range_check.ranges\[0\].*not a CIDR`},
 		{"  peer_network_range_check {\n    action = \"deny\"\n    ranges = [\"10.0.0.0\"]\n  }", `(?s)peer_network_range_check.ranges\[0\].*not a CIDR`},
 	} {
-		steps = append(steps, resource.TestStep{Config: config(tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)})
+		steps = append(steps, resource.TestStep{PreConfig: noneNamed, Config: config(tc.body), ExpectError: regexp.MustCompile(tc.want)})
 	}
 	// A sensitive value is not shown: the error must not contain "§",
 	// which only the value has.
@@ -409,21 +428,24 @@ func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
 		{"1.§", "  netbird_version_check {\n    min_version = var.secret\n  }", `netbird_version_check.min_version`},
 		{"10.§", "  os_version_check {\n    windows_min_kernel_version = var.secret\n  }", `os_version_check.windows_min_kernel_version`},
 		{"10.0.0.§/8", "  peer_network_range_check {\n    action = \"deny\"\n    ranges = [var.secret]\n  }", `peer_network_range_check.ranges\[0\]`},
+		// No version in it at all: the schema validator, which fails the
+		// plan, does not show it either.
+		{"§", "  netbird_version_check {\n    min_version = var.secret\n  }", `Invalid NetBird Version`},
 	} {
-		steps = append(steps, resource.TestStep{Config: sensitive(tc.value, tc.body), PlanOnly: true,
+		steps = append(steps, resource.TestStep{PreConfig: noneNamed, Config: sensitive(tc.value, tc.body),
 			ExpectError: regexp.MustCompile(`(?s)^[^§]*` + tc.want + `[^§]*$`)})
 	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             func(*terraform.State) error { return created() },
 		Steps:                    steps,
 	})
 }
 
 // Test_PostureCheck_RequiredFieldsIgnoreChanges: the rules check the final
 // plan, after ignore_changes, so a configuration that leaves a check to the
-// state keeps working, including import and destroy; and one whose final
-// plan NetBird would refuse fails the plan (#218).
+// state keeps working, including import and destroy (#218).
 func Test_PostureCheck_RequiredFieldsIgnoreChanges(t *testing.T) {
 	testE2E(t)
 	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -471,7 +493,7 @@ func Test_PostureCheck_RequiredFieldsIgnoreChanges(t *testing.T) {
 
 // Test_PostureCheck_RequiredFieldsFinalPlan: ignore_changes that leaves a
 // final plan NetBird refuses (no check, an OS check without an OS, a process
-// without a path) on an existing posture check only warns at plan, because a
+// without a path) only warns at plan, like every rule here; a
 // -replace or replace_triggered_by is planned as that update first. A plain
 // update stops at apply before writing anything, a destroy goes through, and
 // both kinds of replacement create the posture check the configuration
@@ -608,6 +630,64 @@ resource "netbird_posture_check" %q {
 						Check: resource.ComposeAggregateTestCheckFunc(testIDChanged(address, &firstID), testRecordID(address, &id), record, replaced),
 					},
 				},
+			})
+		})
+	}
+}
+
+// Test_PostureCheck_RequiredFieldsDestroy: the refresh before a destroy may
+// plan a create (null prior state) for a posture check Terraform replaces,
+// whose final plan ignore_changes leaves without a check. The rules only
+// warn, so the destroy goes through: after a replace_triggered_by change, a
+// taint, and with the posture check gone from NetBird.
+func Test_PostureCheck_RequiredFieldsDestroy(t *testing.T) {
+	testE2E(t)
+	for _, name := range []string{"replace_triggered_by", "taint", "deleted outside"} {
+		t.Run(name, func(t *testing.T) {
+			rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			address := "netbird_posture_check." + rName
+			config := func(trigger, body string) string {
+				return fmt.Sprintf(`resource "terraform_data" "trigger" {
+  input = %q
+}
+
+resource "netbird_posture_check" %q {
+  name = %q
+%s
+  lifecycle {
+    ignore_changes       = [netbird_version_check]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, trigger, rName, rName, body)
+			}
+			var id string
+			steps := []resource.TestStep{
+				{Config: config("1", "  netbird_version_check {\n    min_version = \"0.40.0\"\n  }"), Check: testRecordID(address, &id)},
+				// The block left to the state: nothing to change.
+				{Config: config("1", ""), PlanOnly: true},
+			}
+			switch name {
+			case "replace_triggered_by":
+				steps = append(steps, resource.TestStep{Config: config("2", ""), Destroy: true})
+			case "taint":
+				steps = append(steps,
+					resource.TestStep{Config: config("1", ""), Taint: []string{address}, PlanOnly: true, ExpectNonEmptyPlan: true},
+					resource.TestStep{Config: config("1", ""), Destroy: true})
+			default:
+				steps = append(steps, resource.TestStep{
+					PreConfig: func() {
+						if err := testClient().PostureChecks.Delete(context.Background(), id); err != nil {
+							t.Fatal(err)
+						}
+					},
+					Config: config("1", ""), Destroy: true,
+				})
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
+				Steps:                    steps,
 			})
 		})
 	}
