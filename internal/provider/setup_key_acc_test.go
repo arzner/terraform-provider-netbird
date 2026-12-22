@@ -499,15 +499,16 @@ func (p *setupKeyFaultProxy) checkKey(address string) resource.TestCheckFunc {
 	}
 }
 
-// checkServer checks the key the create made, as NetBird holds it.
-func checkSetupKeyOnServer(id *string, revoked bool, groups ...string) resource.TestCheckFunc {
+// checkSetupKeyRevokedOnServer checks that NetBird holds the key the create
+// made revoked, with groups in this order.
+func checkSetupKeyRevokedOnServer(id *string, groups ...string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		key, err := testClient().SetupKeys.Get(context.Background(), *id)
 		if err != nil {
 			return err
 		}
-		if key.Revoked != revoked || !slices.Equal(key.AutoGroups, groups) && len(key.AutoGroups)+len(groups) > 0 {
-			return fmt.Errorf("the server holds key %s revoked %t with auto groups %v, want revoked %t with %v", *id, key.Revoked, key.AutoGroups, revoked, groups)
+		if !key.Revoked || !slices.Equal(key.AutoGroups, groups) && len(key.AutoGroups)+len(groups) > 0 {
+			return fmt.Errorf("the server holds key %s revoked %t with auto groups %v, want it revoked with %v", *id, key.Revoked, key.AutoGroups, groups)
 		}
 		return nil
 	}
@@ -553,7 +554,7 @@ resource "netbird_setup_key" %[2]q {
 				resource.TestCheckResourceAttr(address, "revoked", "true"),
 				resource.TestCheckResourceAttr(address, "auto_groups.#", "1"),
 				resource.TestCheckResourceAttr(address, "auto_groups.0", e2eGroupNotAllID()),
-				checkSetupKeyOnServer(&proxy.createID, true, e2eGroupNotAllID()),
+				checkSetupKeyRevokedOnServer(&proxy.createID, e2eGroupNotAllID()),
 			),
 		})
 	})
@@ -564,7 +565,7 @@ resource "netbird_setup_key" %[2]q {
 			Check: resource.ComposeAggregateTestCheckFunc(
 				proxy.checkKey(address),
 				resource.TestCheckResourceAttr(address, "revoked", "true"),
-				checkSetupKeyOnServer(&proxy.createID, true),
+				checkSetupKeyRevokedOnServer(&proxy.createID),
 			),
 		})
 	})
@@ -589,7 +590,7 @@ resource "netbird_setup_key" %[2]q {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					proxy.checkKey(address),
 					resource.TestCheckResourceAttr(address, "revoked", "true"),
-					checkSetupKeyOnServer(&proxy.createID, true),
+					checkSetupKeyRevokedOnServer(&proxy.createID),
 					func(*terraform.State) error {
 						if proxy.createID == refusedID {
 							return fmt.Errorf("the refused key %s was not replaced", refusedID)
@@ -661,14 +662,14 @@ resource "netbird_setup_key" %[2]q {
 						Config: config(tc.create...),
 						Check: resource.ComposeAggregateTestCheckFunc(
 							resource.TestCheckResourceAttr(address, "revoked", "true"),
-							checkSetupKeyOnServer(&proxy.createID, true, tc.held...),
+							checkSetupKeyRevokedOnServer(&proxy.createID, tc.held...),
 						),
 					},
 					{
 						Config: config(tc.then...),
 						Check: resource.ComposeAggregateTestCheckFunc(
 							resource.TestCheckResourceAttr(address, "revoked", "true"),
-							checkSetupKeyOnServer(&proxy.createID, true, tc.then...),
+							checkSetupKeyRevokedOnServer(&proxy.createID, tc.then...),
 						),
 					},
 				},
