@@ -343,6 +343,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   setting the target attribute by attribute works. Passing a list as a whole
   (`targets = var.targets`) only helps while the list itself is unknown, not when it holds a
   target that is an unknown object (#143).
+- The acceptance suite runs its tests in parallel, four at a time, which takes an acceptance job in
+  CI from 14–18 minutes to 8–11 (#21). Tests that set an environment variable, write account-wide settings,
+  change the fixture peers or check every object of a kind still run one at a time, before the
+  others. `NB_E2E_SERIAL=1` runs every test serially.
 
 ### Fixed
 
