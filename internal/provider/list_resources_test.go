@@ -755,7 +755,8 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 // field. Two objects of one name get warnings of their own, and the values
 // under a key not in NFC are checked too, the key named by its place. An
 // object whose read fails too (an ID not in NFC) is not to be imported by
-// hand, for any of its fields.
+// hand, for any of its fields, and the read's refusal of such an ID adds no
+// second warning for the field.
 func Test_listResources_nonNFC(t *testing.T) {
 	str := func(s string) *string { return &s }
 	policy := func(id, name string, groups map[string][]string, src, dst *api.Resource) api.Policy {
@@ -814,9 +815,6 @@ func Test_listResources_nonNFC(t *testing.T) {
 					continue
 				}
 				for _, d := range r.Diagnostics {
-					if !strings.Contains(d.Summary, "string not in Unicode normal form C") {
-						continue // the read's own refusal of an ID
-					}
 					summaries = append(summaries, d.Summary)
 					// An object whose read fails gets no advice to import it.
 					readable := !strings.Contains(d.Summary, `"same"`) && !strings.Contains(d.Summary, `"keys"`)
@@ -973,5 +971,90 @@ func Test_listResources_peerAsRead(t *testing.T) {
 		if gets != tc.want {
 			t.Errorf("include_resource %v, limit %d: expected %d fetches, found %d", tc.include, tc.limit, tc.want, gets)
 		}
+	}
+}
+
+// Test_listResources_peerRefetched: a peer fetched for its resource object
+// is matched again, as it can have changed since NetBird listed it: one that
+// no longer matches, or is gone, is not listed and does not count toward
+// the limit, so two list blocks with disjoint filters cannot list one peer
+// twice. The name shown is the fetched one.
+func Test_listResources_peerRefetched(t *testing.T) {
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	peer := func(id, name, ip string) api.Peer {
+		return api.Peer{Id: id, Name: name, Ip: ip, DnsLabel: id + ".netbird.cloud", Groups: []api.GroupMinimum{}, ExtraDnsLabels: []string{},
+			CreatedAt: when, LastLogin: when, LastSeen: when}
+	}
+	fixtures := map[string]any{
+		"/api/peers": []api.Peer{peer("p1", "office-1", "100.64.0.1"), peer("p2", "office_1", "100.64.0.2"), peer("p3", "office-3", "100.64.0.3")},
+		// Since listed: p1 renamed and moved, p2 renamed within the
+		// filter, p3 deleted.
+		"/api/peers/p1": peer("p1", "warehouse", "100.64.0.9"),
+		"/api/peers/p2": peer("p2", "office_2", "100.64.0.2"),
+	}
+	stub := listStub(t, fixtures)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/peers/p3" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found","code":404}`)
+			return
+		}
+		stub.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	server, schema := configuredServer(t, srv.URL)
+	for name, tc := range map[string]struct {
+		config  map[string]tftypes.Value
+		include bool
+		limit   int64
+		wantIDs string
+		display string
+	}{
+		"name, at limit 1":      {map[string]tftypes.Value{"name": str("office")}, true, 1, "p2", "office_2"},
+		"name, a peer gone":     {map[string]tftypes.Value{"name": str("office")}, true, 100, "p2", "office_2"},
+		"old ip":                {map[string]tftypes.Value{"ip": str("100.64.0.1")}, true, 100, "", ""},
+		"identities, as listed": {map[string]tftypes.Value{"name": str("office")}, false, 100, "p1,p2,p3", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			results := listLimited(t, server, schema, "netbird_peer", tc.config, tc.include, tc.limit)
+			ids, errs, left := resultIDs(t, "netbird_peer", results)
+			if ids != tc.wantIDs || errs != "" || left != "" {
+				t.Errorf("expected %q, found %q (%s) (%s)", tc.wantIDs, ids, errs, left)
+			}
+			if tc.display != "" && (len(results) != 1 || results[0].DisplayName != tc.display) {
+				t.Errorf("expected the fetched name %q shown", tc.display)
+			}
+		})
+	}
+}
+
+// Test_listResources_peerFetchFails: a peer the provider could not fetch,
+// a busy server or a timeout, is left out with a warning that says to run
+// the query again, not to correct the peer in NetBird; the others are
+// listed.
+func Test_listResources_peerFetchFails(t *testing.T) {
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	peer := func(id string) api.Peer {
+		return api.Peer{Id: id, Name: id, Ip: "100.64.0." + id[1:], DnsLabel: id + ".netbird.cloud", Groups: []api.GroupMinimum{}, ExtraDnsLabels: []string{},
+			CreatedAt: when, LastLogin: when, LastSeen: when}
+	}
+	stub := listStub(t, map[string]any{"/api/peers": []api.Peer{peer("p1"), peer("p2")}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/peers/p1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"message":"busy","code":503}`)
+			return
+		}
+		stub.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	server, schema := configuredServerWith(t, srv.URL, map[string]tftypes.Value{"max_retries": tftypes.NewValue(tftypes.Number, 0)})
+	ids, errs, left := resultIDs(t, "netbird_peer", listAll(t, server, schema, "netbird_peer", nil, true))
+	if ids != "p2" || errs != "" || !strings.Contains(left, `Listed netbird_peer "p1" (p1) left out`) || !strings.Contains(left, "run the query again") ||
+		strings.Contains(left, correctInNetBird) {
+		t.Errorf("expected p1 left out to retry and p2 listed, found %q (%s) (%s)", ids, errs, left)
 	}
 }

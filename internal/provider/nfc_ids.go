@@ -260,7 +260,7 @@ func nonNFCDiagnostic(kind, typeName string, path *tftypes.AttributePath, create
 	}
 	return &tfprotov6.Diagnostic{
 		Severity:  tfprotov6.DiagnosticSeverityError,
-		Summary:   "ID not in Unicode normal form C",
+		Summary:   nfcIDSummary,
 		Attribute: path,
 		Detail:    detail,
 	}
@@ -353,6 +353,9 @@ func idPath(steps []tftypes.AttributePathStep) *tftypes.AttributePath {
 	}
 	return tftypes.NewAttributePathWithSteps(kept)
 }
+
+// nfcIDSummary is the summary of the refusal of an ID not in NFC.
+const nfcIDSummary = "ID not in Unicode normal form C"
 
 // attributePathText writes a path the way a configuration names it, for
 // example rule[0].sources.

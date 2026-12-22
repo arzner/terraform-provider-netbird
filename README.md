@@ -152,7 +152,9 @@ Another string that is valid JSON, which `jsonencode(...)` would write as a diff
 listed with a warning that gives the assignment to write in the generated block. If you leave the
 expression as generated, the plan proposes a change, or fails where the resource does not let the
 value change: a user's name cannot be changed. Two list blocks that find the same object import
-it under two addresses, so write list blocks whose filters do not overlap.
+it under two addresses, so write list blocks whose filters do not overlap. Each list block reads
+NetBird on its own, so an object that changes during a query can still be found by two of them:
+check the generated import blocks for a repeated ID before applying.
 
 OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
 above, which need at least one filter each, and import them with `import` blocks. The list

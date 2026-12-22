@@ -62,8 +62,11 @@ type listed struct {
 	model       func() (any, diag.Diagnostics)
 	// resolve, when set, fetches the object as a read of it does, into
 	// what raw points at, before it is checked and mapped: the list
-	// response can differ from it.
-	resolve func() diag.Diagnostics
+	// response can differ from it. It returns the name to show for the
+	// object as fetched, and false when the object is gone or no longer
+	// matches the filters: it is then not listed, and does not count
+	// toward the limit.
+	resolve func() (display string, keep bool, d diag.Diagnostics)
 }
 
 // listResource lists the objects of one resource type.
@@ -179,6 +182,19 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 			return
 		}
 		for _, f := range found {
+			if req.IncludeResource && f.resolve != nil {
+				display, keep, d := f.resolve()
+				if d.HasError() {
+					if !push(list.ListResult{Diagnostics: fetchFailed(typeName, f.id, f.display, d)}) {
+						return
+					}
+					continue
+				}
+				if !keep {
+					continue
+				}
+				f.display = display
+			}
 			result := list.ListResult{DisplayName: f.display}
 			result.Identity = &tfsdk.ResourceIdentity{
 				Schema: req.ResourceIdentitySchema,
@@ -200,11 +216,6 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 // tells whether the resource can read it, and leaves it out (see
 // nfcIDServer.checkListResult).
 func (l *listResource) resource(ctx context.Context, typeName string, sch resourceschema.Schema, stateType tftypes.Type, f listed, result list.ListResult) list.ListResult {
-	if f.resolve != nil {
-		if d := f.resolve(); d.HasError() {
-			return list.ListResult{Diagnostics: skippedResult(typeName, f.id, f.display, d)}
-		}
-	}
 	paths := nonNFCStrings(f.raw)
 	model, mapped := f.model()
 	res := &tfsdk.Resource{Schema: sch, Raw: tftypes.NewValue(stateType, nil)}
@@ -229,6 +240,27 @@ func (l *listResource) resource(ctx context.Context, typeName string, sch resour
 	}
 	result.Diagnostics.Append(mapped...)
 	return result
+}
+
+// fetchFailed leaves out an object the provider could not fetch, with the
+// API's error as a warning that names the object. Nothing is known to be
+// wrong with the object: a timeout, a network error or a busy server
+// (5xx, 429) is to be retried; another refusal is NetBird's, as its error
+// says.
+func fetchFailed(typeName, id, display string, diags diag.Diagnostics) diag.Diagnostics {
+	var out diag.Diagnostics
+	label := objectLabel(typeName, id, display)
+	for _, d := range diags {
+		if d.Severity() != diag.SeverityError {
+			out.Append(d)
+			continue
+		}
+		out.AddWarning("Listed "+label+" left out: "+d.Summary(),
+			d.Detail()+" The object is left out of the results. Nothing is known to be wrong with it: if the error is "+
+				"a timeout, a network error or a busy server, run the query again; otherwise the error says what NetBird "+
+				"refused.")
+	}
+	return out
 }
 
 // pendingNonNFC is the summary of a warning that hands the path of a
@@ -553,18 +585,25 @@ func NewPeerListResource() list.ListResource {
 					d := imported(p.Id, &data)
 					d.Append(peerAPIToTerraform(ctx, &p, &data)...)
 					return &data, d
-				}, resolve: func() diag.Diagnostics {
+				}, resolve: func() (string, bool, diag.Diagnostics) {
 					// The list response holds a group in groups that refers
 					// to the peer as a resource only; a read of the peer
-					// does not (#210).
+					// does not (#210). The peer can also have changed
+					// since it was listed, and is matched again.
 					var d diag.Diagnostics
 					got, err := client.Peers.Get(ctx, p.Id)
+					if netbird.IsNotFound(err) {
+						return "", false, d // gone since it was listed
+					}
 					if err != nil {
 						addAPIError(&d, "Error reading the listed peer", err)
-						return d
+						return "", false, d
+					}
+					if got.Id != p.Id || !filter.matches(got) {
+						return "", false, d
 					}
 					p = *got
-					return d
+					return p.Name, true, d
 				}})
 			}
 			return out, diags

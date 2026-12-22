@@ -134,8 +134,15 @@ func (s *nfcIDServer) checkListResult(ctx context.Context, typeName string, resu
 			summary, detail := nonNFCWarning(label, p, len(unreadable) == 0)
 			diags = append(diags, &tfprotov6.Diagnostic{Severity: tfprotov6.DiagnosticSeverityWarning, Summary: summary, Detail: detail})
 		}
+		for _, d := range unreadable {
+			// An ID not in NFC is a string not in NFC the warnings above
+			// name already, by its API field: one warning per field.
+			if d.Summary != nfcIDSummary {
+				diags = append(diags, d)
+			}
+		}
 		result.Resource = nil
-		return leftOut(result, label, append(diags, unreadable...), correctInNetBird)
+		return leftOut(result, label, diags, correctInNetBird)
 	}
 	if len(unreadable) > 0 {
 		// The identity's ID is in NFC: the label names it.
