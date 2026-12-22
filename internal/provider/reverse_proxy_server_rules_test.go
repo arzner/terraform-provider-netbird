@@ -39,17 +39,34 @@ func (p hostPlanner) headerAuth(header, value string) tftypes.Value {
 	listType, _ := p.authType.AttributeTypes["header_auths"].(tftypes.List)
 	objType, _ := listType.ElementType.(tftypes.Object)
 	return tftypes.NewValue(listType, []tftypes.Value{tftypes.NewValue(objType, map[string]tftypes.Value{
-		"enabled": tftypes.NewValue(tftypes.Bool, true),
-		"header":  tftypes.NewValue(tftypes.String, header),
-		"value":   tftypes.NewValue(tftypes.String, value),
+		"enabled":          tftypes.NewValue(tftypes.Bool, true),
+		"header":           tftypes.NewValue(tftypes.String, header),
+		"value":            tftypes.NewValue(tftypes.String, value),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
+	})})
+}
+
+// headerAuthWo is headerAuth with a write-only value.
+func (p hostPlanner) headerAuthWo(header, value string) tftypes.Value {
+	listType, _ := p.authType.AttributeTypes["header_auths"].(tftypes.List)
+	objType, _ := listType.ElementType.(tftypes.Object)
+	return tftypes.NewValue(listType, []tftypes.Value{tftypes.NewValue(objType, map[string]tftypes.Value{
+		"enabled":          tftypes.NewValue(tftypes.Bool, true),
+		"header":           tftypes.NewValue(tftypes.String, header),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, value),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
 	})})
 }
 
 func (p hostPlanner) passwordAuth() tftypes.Value {
 	objType, _ := p.authType.AttributeTypes["password_auth"].(tftypes.Object)
 	return tftypes.NewValue(objType, map[string]tftypes.Value{
-		"enabled":  tftypes.NewValue(tftypes.Bool, true),
-		"password": tftypes.NewValue(tftypes.String, "s3cr3t-pass"),
+		"enabled":             tftypes.NewValue(tftypes.Bool, true),
+		"password":            tftypes.NewValue(tftypes.String, "s3cr3t-pass"),
+		"password_wo":         tftypes.NewValue(tftypes.String, nil),
+		"password_wo_version": tftypes.NewValue(tftypes.Number, nil),
 	})
 }
 
@@ -114,7 +131,11 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuth("X-Token", strings.Repeat("v", 4097)))
 			}},
-		{rule: "header auth value required on create", source: "manager/manager.go:311", check: "ModifyPlan: headerAuthValueMissing",
+		{rule: "header auth value_wo at most 4096 bytes", source: "service.go:1316", check: "ValidateConfig: headerAuthProblems",
+			probe: func(p hostPlanner) tftypes.Value {
+				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuthWo("X-Token", strings.Repeat("v", 4097)))
+			}},
+		{rule: "header auth value required on create", source: "manager/manager.go:311", check: "schema: value LengthAtLeast(1)",
 			probe: func(p hostPlanner) tftypes.Value {
 				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuth("X-Token", ""))
 			}},
@@ -366,5 +387,58 @@ func Test_reverseProxyService_serverRulesRefusedAtPlan(t *testing.T) {
 				t.Errorf("%s (%s, covered by %s): the plan of a new service that breaks it passes", r.rule, r.source, r.check)
 			}
 		})
+	}
+}
+
+// checkWriteOnlyNull fails when a planned value holds a write-only
+// attribute (a name ending in _wo) that is not null: Terraform refuses such a
+// plan.
+func checkWriteOnlyNull(t *testing.T, v tftypes.Value) {
+	t.Helper()
+	for _, p := range writeOnlyHeld(v) {
+		t.Errorf("the plan holds the write-only %s", p)
+	}
+}
+
+// writeOnlyHeld returns the paths of the write-only attributes (names
+// ending in _wo) of v that are not null.
+func writeOnlyHeld(v tftypes.Value) []string {
+	var held []string
+	_ = tftypes.Walk(v, func(p *tftypes.AttributePath, v tftypes.Value) (bool, error) {
+		steps := p.Steps()
+		if len(steps) == 0 {
+			return true, nil
+		}
+		if name, ok := steps[len(steps)-1].(tftypes.AttributeName); ok && strings.HasSuffix(string(name), "_wo") && !v.IsNull() {
+			held = append(held, p.String())
+		}
+		return true, nil
+	})
+	return held
+}
+
+// Test_reverseProxyService_planNullsWriteOnly plans a new service whose
+// password and header auth value are write-only, with the proposal holding
+// them as Terraform sends it: the plan passes and returns them as null
+// (checkWriteOnlyNull, which plan runs on every planned state).
+func Test_reverseProxyService_planNullsWriteOnly(t *testing.T) {
+	p := newHostPlanner(t)
+	config := p.public(p.service("http", false, hostTarget{id: "peer1", targetType: "peer"}))
+	config = p.withAuth(config, "header_auths", p.headerAuthWo("X-Token", "a-header-value"))
+	objType, _ := p.authType.AttributeTypes["password_auth"].(tftypes.Object)
+	config = p.withAuth(config, "password_auth", tftypes.NewValue(objType, map[string]tftypes.Value{
+		"enabled":             tftypes.NewValue(tftypes.Bool, true),
+		"password":            tftypes.NewValue(tftypes.String, nil),
+		"password_wo":         tftypes.NewValue(tftypes.String, "a-password"),
+		"password_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	}))
+	for _, d := range p.validatedPlan(tftypes.NewValue(p.typ, nil), config, config) {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Errorf("unexpected error %s: %s (%s)", d.Summary, d.Detail, d.Attribute)
+		}
+	}
+	// The check itself finds the write-only values of the proposal.
+	if held := writeOnlyHeld(config); len(held) != 2 {
+		t.Errorf("expected the two write-only values of the proposal, found %v", held)
 	}
 }
