@@ -26,6 +26,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 	"github.com/hashicorp/terraform-plugin-testing/tfversion"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 // terraformCLI is the CLI the acceptance tests run, as terraform-plugin-testing
@@ -85,6 +86,27 @@ func Test_ListResources_Query(t *testing.T) {
 	testE2E(t)
 	testSkipWithoutListResources(t)
 	peerID := testPeerID(t, "peer1")
+	ctx := context.Background()
+	peer, err := testClient().Peers.Get(ctx, peerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := testClient().Groups.GetByName(ctx, "All")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A setup key whose name is JSON, which Terraform's generator writes as
+	// jsonencode(...) of another string: the list warns, and the literal it
+	// gives plans the import unchanged.
+	jsonName := `["api", "prod"]`
+	jsonKey, err := testClient().SetupKeys.Create(ctx, api.CreateSetupKeyRequest{Name: jsonName, Type: "reusable", ExpiresIn: 86400, UsageLimit: 10, AutoGroups: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testClient().SetupKeys.Delete(context.Background(), jsonKey.Id) })
+	literal := func(generated string) string {
+		return regexp.MustCompile(`jsonencode\(\[\s*"api",\s*"prod"\s*\]\)`).ReplaceAllLiteralString(generated, `"[\"api\", \"prod\"]"`)
+	}
 	rName := "l" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	var groupID, keyID, policyID, userID string
 	config := fmt.Sprintf(`
@@ -149,7 +171,31 @@ list "netbird_user" "u" {
 list "netbird_peer" "all" {
   provider = netbird
 }
-`, rName)
+
+list "netbird_peer" "ip" {
+  provider = netbird
+  config {
+    ip = %[2]q
+  }
+}
+
+list "netbird_group" "api" {
+  provider = netbird
+  config {
+    issued = "api"
+  }
+}
+`, rName, peer.Ip)
+	// NetBird matches a MAC filter in each interface's whole record, address
+	// included; the provider matches the MAC exactly.
+	macQuery := `
+list "netbird_peer" "mac" {
+  provider = netbird
+  config {
+    mac = "20"
+  }
+}
+`
 	byName := queryfilter.ByDisplayName(knownvalue.StringExact(rName))
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -166,13 +212,14 @@ list "netbird_peer" "all" {
 					// The objects listed, by the same filters, generate a
 					// configuration that imports them unchanged.
 					func(*terraform.State) error {
-						return testGeneratedConfigPlansClean(t, query, "netbird_group", "netbird_setup_key", "netbird_policy", "netbird_user", "netbird_peer")
+						return testGeneratedConfigPlansClean(t, query, literal, []string{"Generated configuration changes name"},
+							"netbird_group", "netbird_setup_key", "netbird_policy", "netbird_user", "netbird_peer")
 					},
 				),
 			},
 			{
 				Query:  true,
-				Config: `provider "netbird" {}` + query,
+				Config: `provider "netbird" {}` + query + macQuery,
 				QueryResultChecks: []querycheck.QueryResultCheck{
 					querycheck.ExpectLength("netbird_group.g", 1),
 					querycheck.ExpectIdentity("netbird_group.g", map[string]knownvalue.Check{"id": idCheck{&groupID}}),
@@ -194,6 +241,12 @@ list "netbird_peer" "all" {
 						{Path: tfjsonpath.New("role"), KnownValue: knownvalue.StringExact("user")},
 					}),
 					querycheck.ExpectIdentity("netbird_peer.all", map[string]knownvalue.Check{"id": idCheck{&peerID}}),
+					querycheck.ExpectLength("netbird_peer.ip", 1),
+					querycheck.ExpectIdentity("netbird_peer.ip", map[string]knownvalue.Check{"id": idCheck{&peerID}}),
+					querycheck.ExpectLength("netbird_peer.mac", 0),
+					querycheck.ExpectNoIdentity("netbird_group.api", map[string]knownvalue.Check{"id": knownvalue.StringExact(all.Id)}),
+					querycheck.ExpectIdentity("netbird_group.api", map[string]knownvalue.Check{"id": idCheck{&groupID}}),
+					querycheck.ExpectIdentity("netbird_setup_key.k", map[string]knownvalue.Check{"id": knownvalue.StringExact(jsonKey.Id)}),
 				},
 			},
 		},
@@ -202,9 +255,10 @@ list "netbird_peer" "all" {
 
 // testGeneratedConfigPlansClean runs `terraform query -generate-config-out`
 // with the list blocks of query against the provider served in this
-// process, then plans the generated configuration: every generated import
-// has to plan no change, and each of types has one at least.
-func testGeneratedConfigPlansClean(t *testing.T, query string, types ...string) error {
+// process, then plans the generated configuration, after fix: every
+// generated import has to plan no change, and each of types has one at
+// least. The query has to warn with each of warnings.
+func testGeneratedConfigPlansClean(t *testing.T, query string, fix func(string) string, warnings []string, types ...string) error {
 	t.Helper()
 	dir := t.TempDir()
 	const addr = "registry.terraform.io/hashicorp/netbird"
@@ -266,11 +320,22 @@ provider "netbird" {}
 	if _, err := run("init", "-input=false", "-no-color"); err != nil {
 		return err
 	}
-	if _, err := run("query", "-no-color", "-generate-config-out=generated.tf"); err != nil {
+	queried, err := run("query", "-no-color", "-generate-config-out=generated.tf")
+	if err != nil {
 		return err
+	}
+	for _, w := range warnings {
+		if !strings.Contains(queried, w) {
+			return fmt.Errorf("expected the query to warn %q:\n%s", w, queried)
+		}
 	}
 	generated, err := os.ReadFile(filepath.Join(dir, "generated.tf"))
 	if err != nil {
+		return err
+	}
+	if fixed := fix(string(generated)); fixed == string(generated) {
+		return fmt.Errorf("nothing to fix in the generated configuration:\n%s", generated)
+	} else if err := os.WriteFile(filepath.Join(dir, "generated.tf"), []byte(fixed), 0o600); err != nil {
 		return err
 	}
 	imports := len(regexp.MustCompile(`(?m)^import\s*\{`).FindAll(generated, -1))

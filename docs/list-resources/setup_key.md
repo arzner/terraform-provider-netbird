@@ -3,18 +3,20 @@
 page_title: "netbird_setup_key List Resource - netbird"
 subcategory: ""
 description: |-
-  Find all setup keys, as netbird_setup_key resources. The NetBird API filters setup keys by nothing. A listed key has no key value, which NetBird shows only when it creates a key. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_setup_key resource and an import block by identity for each object found, which an import plans no changes against. OpenTofu has no list resources: find the objects with the netbird_setup_keys ../data-sources/setup_keys.md data source and import them with import blocks.
+  Find setup keys, as netbird_setup_key resources. The NetBird API filters setup keys by nothing, so there are no filters. A listed key has no key value, which NetBird shows only when it creates a key. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_setup_key resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as jsonencode(...) of a different value, which would change the object or replace it. A list block returns 100 objects unless its limit says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the netbird_setup_keys ../data-sources/setup_keys.md data source, which needs at least one filter, and import them with import blocks.
 ---
 
 # netbird_setup_key (List Resource)
 
-Find all setup keys, as netbird_setup_key resources. The NetBird API filters setup keys by nothing. A listed key has no `key` value, which NetBird shows only when it creates a key. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_setup_key` resource and an import block by identity for each object found, which an import plans no changes against. OpenTofu has no list resources: find the objects with the [`netbird_setup_keys`](../data-sources/setup_keys.md) data source and import them with import blocks.
+Find setup keys, as netbird_setup_key resources. The NetBird API filters setup keys by nothing, so there are no filters. A listed key has no `key` value, which NetBird shows only when it creates a key. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_setup_key` resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as `jsonencode(...)` of a different value, which would change the object or replace it. A list block returns 100 objects unless its `limit` says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the [`netbird_setup_keys`](../data-sources/setup_keys.md) data source, which needs at least one filter, and import them with import blocks.
 
 ## Example Usage
 
 ```terraform
-# Every setup key (Terraform 1.14 and later). A listed key has no `key`
-# value: NetBird shows it only when it creates the key.
+# Setup keys (Terraform 1.14 and later). The NetBird API filters setup keys
+# by nothing; a list block returns the first 100 by ID unless `limit` says
+# otherwise, as here. A listed key has no `key` value: NetBird shows it only
+# when it creates the key.
 list "netbird_setup_key" "all" {
   provider = netbird
   limit    = 500

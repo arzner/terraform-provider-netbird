@@ -19,11 +19,18 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - List resources `netbird_group`, `netbird_peer`, `netbird_policy`, `netbird_setup_key` and
   `netbird_user` for `terraform query` (Terraform 1.14 and later) (#210). Each result carries the
   resource identity, and `terraform query -generate-config-out` writes resource and import blocks
-  that plan no changes: a listed object is mapped as an import of it reads. Filters follow the
-  NetBird API: `name`, `ip` and `mac` (substring matches, by the API) for peers,
-  `is_service_user` for users, and for groups `name` (matched by the provider, as the API answers
-  with one group of a name several have) and `issued`; policies and setup keys are listed whole. OpenTofu has no
-  list resources; the plural data sources with `import` blocks do the same there.
+  as an import of the object reads it. The provider warns where that file would not import the
+  object unchanged: a string holding JSON, which Terraform writes as `jsonencode(...)` of another
+  string (replace it with the literal the warning gives), and an attribute it leaves out because
+  NetBird holds a value the resource's validation refuses (left out, it keeps NetBird's value). An
+  object that cannot be listed (an ID outside Unicode normal form C, a value refused in an
+  attribute that cannot be left out) is left out with a warning, and the query goes on. Filters:
+  `name` (a literal substring), `ip` and `mac` (exact) for peers, sent to the NetBird API as far
+  as it matches them and checked by the provider; `is_service_user` for users; `name` and
+  `issued` for groups. The group `All`, which NetBird refuses to change, is not listed. Policies
+  and setup keys have no filters. A list block returns the first 100 objects by ID unless its
+  `limit` says otherwise. OpenTofu has no list resources; the plural data sources with `import`
+  blocks do the same there.
 - Resource identity for every importable resource (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID

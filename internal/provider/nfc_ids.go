@@ -44,8 +44,9 @@ func NewProtocol6Server(p func() provider.Provider) func() tfprotov6.ProviderSer
 type nfcIDServer struct {
 	tfprotov6.ProviderServer
 
-	mu      sync.Mutex
-	schemas map[string]tftypes.Type // by kind and type name, once read whole
+	mu        sync.Mutex
+	schemas   map[string]tftypes.Type      // by kind and type name, once read whole
+	resources map[string]*tfprotov6.Schema // resource schemas, read with them
 }
 
 // errNoSchema is the failure to learn a type to check a result against. The
@@ -71,6 +72,7 @@ func (s *nfcIDServer) typeOf(ctx context.Context, kind, typeName string) (tftype
 		for name, sch := range resp.ResourceSchemas {
 			schemas["resource "+name] = sch.ValueType()
 		}
+		s.resources = resp.ResourceSchemas
 		for name, sch := range resp.DataSourceSchemas {
 			schemas["data source "+name] = sch.ValueType()
 		}

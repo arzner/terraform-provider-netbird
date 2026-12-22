@@ -5,7 +5,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -20,6 +23,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // List resources (#210): `list` blocks and `terraform query` find the objects
@@ -30,8 +34,15 @@ import (
 //
 // A listed object is mapped as an import maps it: a state that holds only
 // its ID, read through the resource's own mapping from what the API lists.
-// So the configuration generated from a listed object is the one an import
-// of it plans without changes against.
+// So the configuration generated from a listed object is what an import of
+// it reads, except where Terraform's generator does not write a value back
+// as it is, or the resource's validation refuses what NetBird holds: the
+// protocol server warns of those (see list_server.go).
+//
+// The objects are matched and sorted first, then mapped one at a time as
+// Terraform reads the results, and only when it asks for the resource
+// objects. An object that cannot be mapped is left out with a warning, and
+// the others are listed.
 //
 // Each result names its object by the resource's identity (#209). The
 // framework requires one and looks its schema up on the resource, which
@@ -41,10 +52,10 @@ import (
 // (nfcIDServer.ListResource).
 
 // listed is one object a list resource found: its ID, the name to show for
-// it, and its resource model, mapped as an import maps it.
+// it, and the mapping of its resource model, as an import maps it.
 type listed struct {
 	id, display string
-	model       any
+	model       func() (any, diag.Diagnostics)
 }
 
 // listResource lists the objects of one resource type.
@@ -81,8 +92,12 @@ func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListRe
 	resp.Schema = listschema.Schema{
 		MarkdownDescription: l.description + " Available in Terraform 1.14 and later: `terraform query " +
 			"-generate-config-out` writes a `netbird_" + l.typeName + "` resource and an import block by identity for each " +
-			"object found, which an import plans no changes against. OpenTofu has no list resources: find the objects " +
-			"with the [`netbird_" + l.plural + "`](../data-sources/" + l.plural + ".md) data source and import them with import blocks.",
+			"object found, as an import of it reads it. Review the generated configuration and the plan before applying: " +
+			"the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, " +
+			"it keeps that value), and of a string Terraform writes as `jsonencode(...)` of a different value, which would " +
+			"change the object or replace it. A list block returns 100 objects unless its `limit` says otherwise, the " +
+			"first by ID. OpenTofu has no list resources: find the objects with the [`netbird_" + l.plural + "`](../data-sources/" +
+			l.plural + ".md) data source, which needs at least one filter, and import them with import blocks.",
 		Attributes: l.filters,
 	}
 }
@@ -111,9 +126,15 @@ func (l *listResource) Configure(_ context.Context, req resource.ConfigureReques
 }
 
 // List finds the matching objects, sorted by ID, and streams them, each with
-// its identity and, when asked for, its resource object.
+// its identity and, when asked for, its resource object. Terraform's limit
+// is applied by the protocol server, which may leave results out (see
+// nfcIDServer.ListResource); a limit of 0 lists nothing.
 func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *list.ListResultsStream) {
 	typeName := "netbird_" + l.typeName
+	if req.Limit == 0 {
+		stream.Results = list.NoListResults
+		return
+	}
 	var sch resource.SchemaResponse
 	l.newResource().Schema(ctx, resource.SchemaRequest{}, &sch)
 	if sch.Diagnostics.HasError() {
@@ -131,34 +152,56 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 		return importedModel(ctx, sch.Schema, stateType, id, model)
 	}
 	found, diags := l.find(ctx, l.client, req.Config, imported)
-	if diags.HasError() || len(found) == 0 && len(diags) > 0 {
+	if diags.HasError() {
 		stream.Results = list.ListResultsStreamDiagnostics(diags)
 		return
 	}
 	slices.SortFunc(found, func(a, b listed) int { return compareIDs(a.id, b.id) })
-	if req.Limit > 0 && int64(len(found)) > req.Limit {
-		found = found[:req.Limit]
-	}
 	idType := identityType(typeName)
 	stream.Results = func(push func(list.ListResult) bool) {
-		for i, f := range found {
+		if len(diags) > 0 && !push(list.ListResult{Diagnostics: diags}) { // warnings of the listing
+			return
+		}
+		for _, f := range found {
 			result := list.ListResult{DisplayName: f.display}
-			if i == 0 {
-				result.Diagnostics.Append(diags...) // warnings of the listing
-			}
 			result.Identity = &tfsdk.ResourceIdentity{
 				Schema: req.ResourceIdentitySchema,
 				Raw:    tftypes.NewValue(idType, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, f.id)}),
 			}
 			if req.IncludeResource {
-				result.Resource = &tfsdk.Resource{Schema: sch.Schema, Raw: tftypes.NewValue(stateType, nil)}
-				result.Diagnostics.Append(result.Resource.Set(ctx, f.model)...)
+				model, mapped := f.model()
+				res := &tfsdk.Resource{Schema: sch.Schema, Raw: tftypes.NewValue(stateType, nil)}
+				if !mapped.HasError() {
+					mapped.Append(res.Set(ctx, model)...)
+				}
+				if mapped.HasError() {
+					result = list.ListResult{Diagnostics: skippedResult(typeName, f.display, mapped)}
+				} else {
+					result.Resource = res
+					result.Diagnostics.Append(mapped...)
+				}
 			}
 			if !push(result) {
 				return
 			}
 		}
 	}
+}
+
+// skippedResult turns the errors of an object that cannot be listed into
+// warnings: Terraform stops a query at the first error, and the other
+// objects are still listed. A result of warnings only is skipped.
+func skippedResult(typeName, display string, diags diag.Diagnostics) diag.Diagnostics {
+	var out diag.Diagnostics
+	for _, d := range diags {
+		if d.Severity() != diag.SeverityError {
+			out.Append(d)
+			continue
+		}
+		out.AddWarning("Listed "+typeName+" left out: "+d.Summary(),
+			fmt.Sprintf("The %s named %q is left out of the results. %s", typeName, display, d.Detail()))
+	}
+	return out
 }
 
 // importedModel reads into model the state an import by ID starts the
@@ -202,12 +245,16 @@ func listConfig(ctx context.Context, config tfsdk.Config, model any) diag.Diagno
 	return config.Get(ctx, model)
 }
 
+// groupAllName is the name of the group of all peers, which NetBird creates
+// and names so (types.GroupAllName) and refuses to update.
+const groupAllName = "All"
+
 // NewGroupListResource lists groups.
 func NewGroupListResource() list.ListResource {
 	return &listResource{
 		typeName:    "group",
 		plural:      "groups",
-		description: "Find groups, as netbird_group resources.",
+		description: "Find groups, as netbird_group resources. The group `All`, which holds every peer and which NetBird refuses to change, is never listed.",
 		newResource: NewGroup,
 		filters: map[string]listschema.Attribute{
 			"name": listschema.StringAttribute{
@@ -238,10 +285,15 @@ func NewGroupListResource() list.ListResource {
 			}
 			var out []listed
 			for _, g := range filterGroups(groups, GroupsModel{Name: filter.Name, Issued: filter.Issued}) {
-				var data GroupModel
-				diags.Append(imported(g.Id, &data)...)
-				diags.Append(groupAPIToTerraform(ctx, &g, &data)...)
-				out = append(out, listed{id: g.Id, display: g.Name, model: &data})
+				if g.Name == groupAllName {
+					continue // NetBird refuses every change of it
+				}
+				out = append(out, listed{id: g.Id, display: g.Name, model: func() (any, diag.Diagnostics) {
+					var data GroupModel
+					d := imported(g.Id, &data)
+					d.Append(groupAPIToTerraform(ctx, &g, &data)...)
+					return &data, d
+				}})
 			}
 			return out, diags
 		},
@@ -254,61 +306,121 @@ func peerMACFilter(mac string) netbird.PeersListOption {
 	return func() (string, string) { return "mac", mac }
 }
 
+// peerFilter is the config of netbird_peer's list block.
+type peerFilter struct {
+	Name types.String `tfsdk:"name"`
+	IP   types.String `tfsdk:"ip"`
+	MAC  types.String `tfsdk:"mac"`
+}
+
+// canonicalIP is an address as NetBird writes it, or the text as given.
+func canonicalIP(s string) string {
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.String()
+	}
+	return s
+}
+
+// canonicalMAC is a MAC address as NetBird writes it (lower case, colons),
+// or the text as given.
+func canonicalMAC(s string) string {
+	if hw, err := net.ParseMAC(s); err == nil {
+		return hw.String()
+	}
+	return strings.ToLower(s)
+}
+
+// apiOptions are the API filters for the peers that can match: a superset,
+// as NetBird matches each with SQL LIKE in what it stores, so "_" and "%"
+// match any text and an interface's address can match a MAC. A name is not
+// sent: NetBird compares the name as stored, which can be in another
+// Unicode form than the configured one.
+func (f peerFilter) apiOptions() []netbird.PeersListOption {
+	var opts []netbird.PeersListOption
+	if v := f.IP.ValueString(); v != "" {
+		opts = append(opts, netbird.PeerIPFilter(canonicalIP(v)))
+	}
+	if v := f.MAC.ValueString(); v != "" {
+		opts = append(opts, peerMACFilter(canonicalMAC(v)))
+	}
+	return opts
+}
+
+// matches reports whether a peer matches every filter exactly: the name
+// holds the text (both in NFC, as Terraform keeps strings), the IPv4 or IPv6
+// address is the one given, and so is an interface's MAC address.
+func (f peerFilter) matches(p *api.Peer) bool {
+	if v := f.Name.ValueString(); v != "" && !strings.Contains(norm.NFC.String(p.Name), v) {
+		return false
+	}
+	if v := f.IP.ValueString(); v != "" {
+		ip := canonicalIP(v)
+		if canonicalIP(p.Ip) != ip && (p.Ipv6 == nil || canonicalIP(*p.Ipv6) != ip) {
+			return false
+		}
+	}
+	if v := f.MAC.ValueString(); v != "" {
+		found := false
+		if p.NetworkAddresses != nil {
+			for _, a := range *p.NetworkAddresses {
+				if canonicalMAC(a.Mac) == canonicalMAC(v) {
+					found = true
+				}
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 // NewPeerListResource lists peers.
 func NewPeerListResource() list.ListResource {
 	return &listResource{
 		typeName:    "peer",
 		plural:      "peers",
-		description: "Find peers, as netbird_peer resources. The filters are NetBird's: each matches the peers whose value contains the given text.",
+		description: "Find peers, as netbird_peer resources.",
 		newResource: NewPeer,
 		filters: map[string]listschema.Attribute{
 			"name": listschema.StringAttribute{
-				MarkdownDescription: "Only list peers whose name contains this text",
+				MarkdownDescription: "Only list peers whose name holds this text, as it is (no wildcards) and with case",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"ip": listschema.StringAttribute{
-				MarkdownDescription: "Only list peers whose NetBird IPv4 or IPv6 address contains this text",
+				MarkdownDescription: "Only list the peer with this NetBird IPv4 or IPv6 address, such as `100.64.0.1`",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"mac": listschema.StringAttribute{
-				MarkdownDescription: "Only list peers with a network interface whose MAC address contains this text",
+				MarkdownDescription: "Only list peers with a network interface of this MAC address, such as `5a:ff:ef:37:42:e9` (any case)",
 				Optional:            true,
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 		},
 		find: func(ctx context.Context, client *netbird.Client, config tfsdk.Config, imported func(string, any) diag.Diagnostics) ([]listed, diag.Diagnostics) {
-			var filter struct {
-				Name types.String `tfsdk:"name"`
-				IP   types.String `tfsdk:"ip"`
-				MAC  types.String `tfsdk:"mac"`
-			}
+			var filter peerFilter
 			diags := listConfig(ctx, config, &filter)
 			if diags.HasError() {
 				return nil, diags
 			}
-			var opts []netbird.PeersListOption
-			if v := filter.Name.ValueString(); v != "" {
-				opts = append(opts, netbird.PeerNameFilter(v))
-			}
-			if v := filter.IP.ValueString(); v != "" {
-				opts = append(opts, netbird.PeerIPFilter(v))
-			}
-			if v := filter.MAC.ValueString(); v != "" {
-				opts = append(opts, peerMACFilter(v))
-			}
-			peers, err := client.Peers.List(ctx, opts...)
+			peers, err := client.Peers.List(ctx, filter.apiOptions()...)
 			if err != nil {
 				addAPIError(&diags, "Error listing Peers", err)
 				return nil, diags
 			}
 			var out []listed
 			for _, p := range peers {
-				var data PeerModel
-				diags.Append(imported(p.Id, &data)...)
-				diags.Append(peerAPIToTerraform(ctx, &p, &data)...)
-				out = append(out, listed{id: p.Id, display: p.Name, model: &data})
+				if !filter.matches(&p) {
+					continue
+				}
+				out = append(out, listed{id: p.Id, display: p.Name, model: func() (any, diag.Diagnostics) {
+					var data PeerModel
+					d := imported(p.Id, &data)
+					d.Append(peerAPIToTerraform(ctx, &p, &data)...)
+					return &data, d
+				}})
 			}
 			return out, diags
 		},
@@ -348,11 +460,13 @@ func NewUserListResource() list.ListResource {
 				if !filter.IsServiceUser.IsNull() && (u.IsServiceUser == nil || *u.IsServiceUser != filter.IsServiceUser.ValueBool()) {
 					continue
 				}
-				withCallerPermissions(ctx, client, &u)
-				var data UserModel
-				diags.Append(imported(u.Id, &data)...)
-				diags.Append(userResourceAPIToTerraform(ctx, &u, &data)...)
-				out = append(out, listed{id: u.Id, display: userDisplayName(&u), model: &data})
+				out = append(out, listed{id: u.Id, display: userDisplayName(&u), model: func() (any, diag.Diagnostics) {
+					withCallerPermissions(ctx, client, &u)
+					var data UserModel
+					d := imported(u.Id, &data)
+					d.Append(userResourceAPIToTerraform(ctx, &u, &data)...)
+					return &data, d
+				}})
 			}
 			return out, diags
 		},
@@ -372,7 +486,7 @@ func NewPolicyListResource() list.ListResource {
 	return &listResource{
 		typeName:    "policy",
 		plural:      "policies",
-		description: "Find all policies, as netbird_policy resources. The NetBird API filters policies by nothing.",
+		description: "Find policies, as netbird_policy resources. The NetBird API filters policies by nothing, so there are no filters.",
 		newResource: NewPolicy,
 		filters:     map[string]listschema.Attribute{},
 		find: func(ctx context.Context, client *netbird.Client, _ tfsdk.Config, imported func(string, any) diag.Diagnostics) ([]listed, diag.Diagnostics) {
@@ -388,10 +502,12 @@ func NewPolicyListResource() list.ListResource {
 					continue // never so: NetBird names every policy
 				}
 				id := *p.Id
-				var data PolicyModel
-				diags.Append(imported(id, &data)...)
-				diags.Append(policyAPIToTerraform(ctx, &p, &data)...)
-				out = append(out, listed{id: id, display: p.Name, model: &data})
+				out = append(out, listed{id: id, display: p.Name, model: func() (any, diag.Diagnostics) {
+					var data PolicyModel
+					d := imported(id, &data)
+					d.Append(policyAPIToTerraform(ctx, &p, &data)...)
+					return &data, d
+				}})
 			}
 			return out, diags
 		},
@@ -403,7 +519,7 @@ func NewSetupKeyListResource() list.ListResource {
 	return &listResource{
 		typeName:    "setup_key",
 		plural:      "setup_keys",
-		description: "Find all setup keys, as netbird_setup_key resources. The NetBird API filters setup keys by nothing. A listed key has no `key` value, which NetBird shows only when it creates a key.",
+		description: "Find setup keys, as netbird_setup_key resources. The NetBird API filters setup keys by nothing, so there are no filters. A listed key has no `key` value, which NetBird shows only when it creates a key.",
 		newResource: NewSetupKey,
 		filters:     map[string]listschema.Attribute{},
 		find: func(ctx context.Context, client *netbird.Client, _ tfsdk.Config, imported func(string, any) diag.Diagnostics) ([]listed, diag.Diagnostics) {
@@ -415,10 +531,12 @@ func NewSetupKeyListResource() list.ListResource {
 			}
 			var out []listed
 			for _, k := range keys {
-				var data SetupKeyModel
-				diags.Append(imported(k.Id, &data)...)
-				diags.Append(setupKeyAPIToTerraform(ctx, &k, &data)...)
-				out = append(out, listed{id: k.Id, display: k.Name, model: &data})
+				out = append(out, listed{id: k.Id, display: k.Name, model: func() (any, diag.Diagnostics) {
+					var data SetupKeyModel
+					d := imported(k.Id, &data)
+					d.Append(setupKeyAPIToTerraform(ctx, &k, &data)...)
+					return &data, d
+				}})
 			}
 			return out, diags
 		},

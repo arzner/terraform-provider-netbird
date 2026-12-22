@@ -3,21 +3,23 @@
 page_title: "netbird_policy List Resource - netbird"
 subcategory: ""
 description: |-
-  Find all policies, as netbird_policy resources. The NetBird API filters policies by nothing. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_policy resource and an import block by identity for each object found, which an import plans no changes against. OpenTofu has no list resources: find the objects with the netbird_policies ../data-sources/policies.md data source and import them with import blocks.
+  Find policies, as netbird_policy resources. The NetBird API filters policies by nothing, so there are no filters. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_policy resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as jsonencode(...) of a different value, which would change the object or replace it. A list block returns 100 objects unless its limit says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the netbird_policies ../data-sources/policies.md data source, which needs at least one filter, and import them with import blocks.
 ---
 
 # netbird_policy (List Resource)
 
-Find all policies, as netbird_policy resources. The NetBird API filters policies by nothing. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_policy` resource and an import block by identity for each object found, which an import plans no changes against. OpenTofu has no list resources: find the objects with the [`netbird_policies`](../data-sources/policies.md) data source and import them with import blocks.
+Find policies, as netbird_policy resources. The NetBird API filters policies by nothing, so there are no filters. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_policy` resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as `jsonencode(...)` of a different value, which would change the object or replace it. A list block returns 100 objects unless its `limit` says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the [`netbird_policies`](../data-sources/policies.md) data source, which needs at least one filter, and import them with import blocks.
 
 ## Example Usage
 
 ```terraform
-# Every policy, with its rules (Terraform 1.14 and later). The NetBird API
-# filters policies by nothing.
+# Policies with their rules (Terraform 1.14 and later). The NetBird API
+# filters policies by nothing; a list block returns the first 100 by ID
+# unless `limit` says otherwise.
 list "netbird_policy" "all" {
   provider         = netbird
   include_resource = true
+  limit            = 1000
 }
 ```
 

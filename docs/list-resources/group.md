@@ -3,20 +3,22 @@
 page_title: "netbird_group List Resource - netbird"
 subcategory: ""
 description: |-
-  Find groups, as netbird_group resources. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_group resource and an import block by identity for each object found, which an import plans no changes against. OpenTofu has no list resources: find the objects with the netbird_groups ../data-sources/groups.md data source and import them with import blocks.
+  Find groups, as netbird_group resources. The group All, which holds every peer and which NetBird refuses to change, is never listed. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_group resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as jsonencode(...) of a different value, which would change the object or replace it. A list block returns 100 objects unless its limit says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the netbird_groups ../data-sources/groups.md data source, which needs at least one filter, and import them with import blocks.
 ---
 
 # netbird_group (List Resource)
 
-Find groups, as netbird_group resources. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_group` resource and an import block by identity for each object found, which an import plans no changes against. OpenTofu has no list resources: find the objects with the [`netbird_groups`](../data-sources/groups.md) data source and import them with import blocks.
+Find groups, as netbird_group resources. The group `All`, which holds every peer and which NetBird refuses to change, is never listed. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_group` resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as `jsonencode(...)` of a different value, which would change the object or replace it. A list block returns 100 objects unless its `limit` says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the [`netbird_groups`](../data-sources/groups.md) data source, which needs at least one filter, and import them with import blocks.
 
 ## Example Usage
 
 ```terraform
 # Groups created through the API, the ones to manage with Terraform: groups
-# that an integration or JWT group sync issues are kept by that source.
+# that an integration or JWT group sync issues are kept by that source, and
+# the group All, which NetBird does not let change, is never listed.
 # `terraform query -generate-config-out=groups.tf` writes a resource and an
-# import block for each (Terraform 1.14 and later).
+# import block for each (Terraform 1.14 and later); review them, and the
+# provider's warnings, before applying.
 list "netbird_group" "api" {
   provider = netbird
 

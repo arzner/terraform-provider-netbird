@@ -93,6 +93,7 @@ Moving from `netbirdio/netbird` needs no change to resources or state beyond
 the address: `terraform state replace-provider netbirdio/netbird arzner/netbird`.
 Check usage in [docs](./docs/index.md).
 To look up several objects at once, use the [`netbird_groups`](./docs/data-sources/groups.md),
+[`netbird_peers`](./docs/data-sources/peers.md),
 [`netbird_users`](./docs/data-sources/users.md), [`netbird_policies`](./docs/data-sources/policies.md),
 [`netbird_networks`](./docs/data-sources/networks.md),
 [`netbird_network_resources`](./docs/data-sources/network_resources.md),
@@ -108,9 +109,21 @@ resources for [`netbird_group`](./docs/list-resources/group.md),
 [`netbird_setup_key`](./docs/list-resources/setup_key.md) and
 [`netbird_user`](./docs/list-resources/user.md): `list` blocks in a `.tfquery.hcl` file find
 the objects with `terraform query`, and `terraform query -generate-config-out=generated.tf`
-writes a resource block and an import block by identity for each, which plan no changes.
+writes a resource block and an import block by identity for each, as an import of the object
+reads it. A list block returns the first 100 objects by ID unless its `limit` says otherwise.
+Review the generated file and the plan before applying, and do not apply a plan that replaces
+an imported object. The provider warns of what the file would not import unchanged:
+
+- a string that holds JSON, which Terraform writes as `jsonencode(...)` of another string
+  (a setup key named `["api", "prod"]` would be replaced): write the string itself instead, as
+  the warning shows;
+- an attribute left out because NetBird holds a value the resource refuses, such as a role it
+  does not know or a port written `00080`; left out, the attribute keeps NetBird's value;
+- an object left out of the results, because it holds an ID outside Unicode normal form C or a
+  value the resource refuses in an attribute it cannot leave out.
+
 OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
-above and import them with `import` blocks.
+above, which need at least one filter each, and import them with `import` blocks.
 
 ### Where to get it
 
