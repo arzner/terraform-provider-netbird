@@ -44,8 +44,9 @@ func NewProtocol6Server(p func() provider.Provider) func() tfprotov6.ProviderSer
 type nfcIDServer struct {
 	tfprotov6.ProviderServer
 
-	mu      sync.Mutex
-	schemas map[string]tftypes.Type // by kind and type name, once read whole
+	mu        sync.Mutex
+	schemas   map[string]tftypes.Type      // by kind and type name, once read whole
+	resources map[string]*tfprotov6.Schema // resource schemas, read with them
 }
 
 // errNoSchema is the failure to learn a type to check a result against. The
@@ -71,6 +72,7 @@ func (s *nfcIDServer) typeOf(ctx context.Context, kind, typeName string) (tftype
 		for name, sch := range resp.ResourceSchemas {
 			schemas["resource "+name] = sch.ValueType()
 		}
+		s.resources = resp.ResourceSchemas
 		for name, sch := range resp.DataSourceSchemas {
 			schemas["data source "+name] = sch.ValueType()
 		}
@@ -258,7 +260,7 @@ func nonNFCDiagnostic(kind, typeName string, path *tftypes.AttributePath, create
 	}
 	return &tfprotov6.Diagnostic{
 		Severity:  tfprotov6.DiagnosticSeverityError,
-		Summary:   "ID not in Unicode normal form C",
+		Summary:   nfcIDSummary,
 		Attribute: path,
 		Detail:    detail,
 	}
@@ -351,6 +353,9 @@ func idPath(steps []tftypes.AttributePathStep) *tftypes.AttributePath {
 	}
 	return tftypes.NewAttributePathWithSteps(kept)
 }
+
+// nfcIDSummary is the summary of the refusal of an ID not in NFC.
+const nfcIDSummary = "ID not in Unicode normal form C"
 
 // attributePathText writes a path the way a configuration names it, for
 // example rule[0].sources.

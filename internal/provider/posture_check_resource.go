@@ -68,7 +68,8 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"A posture check needs at least one check block, and each block the fields NetBird requires in it. " +
 			"These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working. " +
 			"A plan that breaks them may warn, and the apply stops before writing such a posture check; they never fail the plan, so a replacement or a destroy is not blocked by them. " +
-			"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new posture check NetBird would refuse destroys the current one before the create is refused. " +
+			"An empty process path is the provider's own rule: NetBird accepts it but reports it back as left out, so the provider stops the apply before writing such a posture check. " +
+			"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new posture check breaks them destroys the current one before the create is refused. " +
 			"Set `lifecycle { create_before_destroy = true }` on a posture check whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two posture checks with one name, so with it a replacement also needs a new `name`. " +
 			"`ca_certificates` in `certificate_check` is checked on the configuration as before, so `certificate_check {}` fails every plan, also with `ignore_changes`.",
 
@@ -115,7 +116,10 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"geo_location_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"locations": schema.ListNestedAttribute{
-						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
+						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing. " +
+							"A location that is a whole object not known yet, such as `locations = [terraform_data.x.output]`, fails validation with \"Missing Configuration for Required Attribute\" for `country_code` " +
+							"([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). " +
+							"Set the location attribute by attribute (`locations = [{ country_code = terraform_data.x.output.country_code }]`), which always works; a `locations` list not known as a whole also passes.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
@@ -169,15 +173,15 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check.",
+							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the path out for no path.",
 							Optional:            true,
 						},
 						"mac_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check.",
+							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the path out for no path.",
 							Optional:            true,
 						},
 						"windows_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check.",
+							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the path out for no path.",
 							Optional:            true,
 						},
 					},
@@ -875,7 +879,13 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	for _, d := range postureCheckPlanProblems(data) {
-		detail := d.Detail() + " The apply stops before writing a posture check NetBird would refuse. A replacement that creates such a posture check destroys the current one first unless create_before_destroy is set."
+		// NetBird accepts an empty path; the provider refuses it, as it
+		// does not read back.
+		stop := " The apply stops before writing a posture check NetBird would refuse."
+		if d.Summary() == emptyProcessPath {
+			stop = " The provider stops the apply before writing this posture check."
+		}
+		detail := d.Detail() + stop + " A replacement that creates such a posture check destroys the current one first unless create_before_destroy is set."
 		if wp, ok := d.(diag.DiagnosticWithPath); ok {
 			resp.Diagnostics.AddAttributeWarning(wp.Path(), d.Summary(), detail)
 		} else {
@@ -887,7 +897,8 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 // postureCheckPlanProblems lists what NetBird refuses in a planned posture
 // check: no check at all; a present block without a field its check needs
 // (min_version, an OS of os_version_check, action and locations or ranges);
-// a process without a path; a version go-version does not parse
+// a process without a path, and an empty path, which NetBird reads back as
+// left out; a version go-version does not parse
 // (isVersionValid) and a range netip.ParsePrefix does not
 // (toPeerNetworkRangeCheck).
 func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
@@ -959,9 +970,15 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 			continue
 		}
 		hasPath := false
-		for _, v := range p.Attributes() {
-			s, ok := v.(types.String)
+		for _, name := range []string{"linux_path", "mac_path", "windows_path"} {
+			s, ok := p.Attributes()[name].(types.String)
 			hasPath = hasPath || ok && (s.IsUnknown() || !s.IsNull() && s.ValueString() != "")
+			// NetBird stores a path as a string and reports "" for a path
+			// left out too, so a "" sent reads back null (#227).
+			if ok && !s.IsNull() && !s.IsUnknown() && s.ValueString() == "" {
+				diags.AddAttributeError(path.Root("process_check").AtListIndex(i).AtName(name), emptyProcessPath,
+					fmt.Sprintf("process_check[%d].%s is empty: leave the path out for no path. NetBird reads an empty path back as left out.", i, name))
+			}
 		}
 		if !hasPath {
 			diags.AddAttributeError(path.Root("process_check").AtListIndex(i), "Path required in process_check",
@@ -970,6 +987,10 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 	}
 	return diags
 }
+
+// emptyProcessPath is the summary of the provider's own rule for an empty
+// process path, which NetBird accepts but reports back as left out.
+const emptyProcessPath = "Empty process path"
 
 // allNull reports whether every value is null; an unknown one is not.
 func allNull(values map[string]attr.Value) bool {

@@ -93,6 +93,7 @@ Moving from `netbirdio/netbird` needs no change to resources or state beyond
 the address: `terraform state replace-provider netbirdio/netbird arzner/netbird`.
 Check usage in [docs](./docs/index.md).
 To look up several objects at once, use the [`netbird_groups`](./docs/data-sources/groups.md),
+[`netbird_peers`](./docs/data-sources/peers.md),
 [`netbird_users`](./docs/data-sources/users.md), [`netbird_policies`](./docs/data-sources/policies.md),
 [`netbird_networks`](./docs/data-sources/networks.md),
 [`netbird_network_resources`](./docs/data-sources/network_resources.md),
@@ -101,6 +102,65 @@ To look up several objects at once, use the [`netbird_groups`](./docs/data-sourc
 [`netbird_posture_checks`](./docs/data-sources/posture_checks.md),
 [`netbird_nameserver_groups`](./docs/data-sources/nameserver_groups.md) and
 [`netbird_dns_zones`](./docs/data-sources/dns_zones.md) data sources.
+
+To bring existing objects under Terraform in bulk, Terraform 1.14 and later have list
+resources for [`netbird_group`](./docs/list-resources/group.md),
+[`netbird_peer`](./docs/list-resources/peer.md), [`netbird_policy`](./docs/list-resources/policy.md),
+[`netbird_setup_key`](./docs/list-resources/setup_key.md) and
+[`netbird_user`](./docs/list-resources/user.md): `list` blocks in a `.tfquery.hcl` file find
+the objects with `terraform query`, and `terraform query -generate-config-out=generated.tf`
+writes a resource block and an import block by identity for each, as an import of the object
+reads it. A list block returns the first 100 objects by ID unless its `limit` says otherwise.
+Review the generated file and the plan before applying, and do not apply a plan that replaces
+an imported object.
+
+A plain `terraform query` lists the identity of every matching object. The provider checks an
+object only when Terraform asks for its resource body, with `include_resource = true` or
+`-generate-config-out`. Where it cannot tell that the generated configuration of an object is
+safe to apply, it leaves the object out of the results, with a warning whose summary names the
+object (type, name and ID) and the attribute. So generation can list fewer objects than a plain
+query. The limit counts the objects listed, so it can also reach further down the list. The
+provider does not repair an object for you.
+
+The resource can read some of the objects left out, but the provider cannot vouch for the
+configuration Terraform would generate for them. Import such an object by hand, with a resource
+block you write and an import block. That is an object
+
+- with a string that forces replacement and is valid JSON, which Terraform may write as
+  `jsonencode(...)` of another string (a setup key named `null ` would be replaced by one named
+  `null`); the warning gives the literal to write;
+- with an attribute Terraform would write so that it does not read back, such as a map key or
+  JSON object key `for`; write such a map key quoted (`"for" = [...]`).
+
+An object that the resource's own validation refuses is left out, as NetBird can hold values the
+resource does not accept (a role it does not know, a port written `00080` or `+80`, an empty
+`authorized_groups` key): the generated configuration would fail validation. It can be imported
+by hand, with the refused attribute left out of the resource block, but correct the value in
+NetBird first: an import that succeeds does not make the object safe to manage, as an attribute
+left out can change on a later update (a rule without `ports` loses its port restriction).
+
+An object holding a string or map key outside Unicode normal form C (a decomposed accent, a Kelvin
+sign for K) is left out too, with one warning for each such field. Terraform holds every string in
+NFC, so the provider cannot guarantee that the generated configuration keeps the exact spelling.
+Where the field is an ID, or two map keys differ only in normalization, the read of an import
+fails as well: correct the object in NetBird before you import it. Otherwise, to have the object
+listed, correct the spelling in NetBird; a field that names a related object, such as a group's
+or a peer's name, is corrected in that object. Or import the object by hand and review the plan
+of each change: where the resource writes the field, Terraform can write it in another spelling.
+
+Another string that is valid JSON, which `jsonencode(...)` would write as a different string, is
+listed with a warning that gives the assignment to write in the generated block. If you leave the
+expression as generated, the plan proposes a change, or fails where the resource does not let the
+value change: a user's name cannot be changed. Two list blocks that find the same object import
+it under two addresses, so write list blocks whose filters do not overlap. Each list block reads
+NetBird on its own, so an object that changes during a query can still be found by two of them:
+check the generated import blocks for a repeated ID before applying.
+
+OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
+above, which need at least one filter each, and import them with `import` blocks. The list
+resource of groups leaves out the group `All`, and the `netbird_groups` data source does not:
+filter it out yourself (`for g in data.netbird_groups.api.groups : g if g.name != "All"`), as
+NetBird refuses to change it.
 
 ### Where to get it
 
