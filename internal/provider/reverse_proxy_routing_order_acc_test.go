@@ -88,13 +88,14 @@ func expectUpstreamHost(t *testing.T, env *e2eStack, domain, expect string) {
 	t.Fatalf("want upstream Host %q, got status %d body %.180q err %v", expect, status, body, err)
 }
 
-// Test_ReverseProxyService_RoutingOrder (#137, review of #226): two enabled
-// HTTP subnet targets on path /, reversed through the API. A reversal that
-// routes alike keeps the stored order and plans nothing; any other plans an
-// update that restores the order. Where host0 and host1 are set, the Host
+// Test_ReverseProxyService_RoutingOrder (#221, first written for #137): two
+// enabled HTTP subnet targets on path /, reversed through the API. Every
+// reversal plans an update, also one that routes alike, as the refresh reads
+// the targets in NetBird's order; the apply restores the configured order,
+// and the plan after it is empty. Where host0 and host1 are set, the Host
 // header the backend gets through the proxy (pass_host_header = false) is
-// checked in both orders: NetBird keeps the spelling of an IPv6 address, so
-// another spelling is another upstream, and a bracketed host is the bare one.
+// checked in each order, the configured one again after the apply: the proxy
+// routes / to the last enabled target listed.
 func Test_ReverseProxyService_RoutingOrder(t *testing.T) {
 	ctx := context.Background()
 	cluster := testRequireProxyCluster(t)
@@ -107,29 +108,15 @@ func Test_ReverseProxyService_RoutingOrder(t *testing.T) {
 	type testCase struct {
 		name, first, second, opt0, opt1 string
 		port                            int
-		wantChange                      bool
 		host0, host1                    string
 	}
 	for _, tc := range []testCase{
-		{"mappedIPv6", expanded, mapped, "direct_upstream=true", "direct_upstream=true", 8080, true, "[" + expanded + "]:8080", "[" + mapped + "]:8080"},
-		{"mappedDefault", expanded, mapped, "direct_upstream=true", "direct_upstream=true", 80, true, "[" + expanded + "]", "[" + mapped + "]"},
-		{"IPv6", "FD00:0::1", "fd00::1", "", "", 8080, true, "", ""},
-		{"bracketIPv6", "[" + mapped + "]", mapped, "direct_upstream=true", "direct_upstream=true", 8080, false, "[" + mapped + "]:8080", "[" + mapped + "]:8080"},
-		{"hostname", "[backend]", "backend", "direct_upstream=true", "direct_upstream=true", 8080, false, "backend:8080", "backend:8080"},
-		{"hostDefault", "[backend]", "backend", "direct_upstream=true", "direct_upstream=true", 0, false, "backend", "backend"},
-		{"sessionSetUnset", "backend", "backend", `session_idle_timeout="2m"`, "", 8080, false, "", ""},
-		{"sessionSetZero", "backend", "backend", `session_idle_timeout="2m"`, `session_idle_timeout="0s"`, 8080, false, "", ""},
-		{"sessionBoth", "backend", "backend", `session_idle_timeout="2m"`, `session_idle_timeout="90s"`, 8080, false, "", ""},
-		{"sessionWithDirect", "backend", "backend", `direct_upstream=true,session_idle_timeout="2m"`, "direct_upstream=true", 8080, false, "backend:8080", "backend:8080"},
-		{"requestTimeout", "backend", "backend", `request_timeout="2m"`, `request_timeout="90s"`, 8080, true, "", ""},
-		{"sessionVersusDefault", "backend", "backend", `session_idle_timeout="2m0s"`, "", 8080, false, "", ""},
-		{"sessionAndTimeout", "backend", "backend", `request_timeout="2m",session_idle_timeout="1m"`, `request_timeout="2m"`, 8080, false, "", ""},
-		{"differentPort", "backend", "backend", "", "", 8080, true, "", ""},
-		{"direct", "backend", "backend", "direct_upstream=true", "", 8080, true, "", ""},
-		{"pathRewrite", "backend", "backend", `path_rewrite="preserve"`, "", 8080, true, "", ""},
-		{"skipTLS", "backend", "backend", "skip_tls_verify=true", "", 8080, true, "", ""},
-		{"headers", "backend", "backend", `custom_headers={X-Review="one"}`, `custom_headers={X-Review="two"}`, 8080, true, "", ""},
-		{"differentHost", "fd00::1", "fd00::2", "", "", 8080, true, "", ""},
+		{"mappedIPv6", expanded, mapped, "direct_upstream=true", "direct_upstream=true", 8080, "[" + expanded + "]:8080", "[" + mapped + "]:8080"},
+		{"bracketIPv6", "[" + mapped + "]", mapped, "direct_upstream=true", "direct_upstream=true", 8080, "[" + mapped + "]:8080", "[" + mapped + "]:8080"},
+		{"hostname", "[backend]", "backend", "direct_upstream=true", "direct_upstream=true", 8080, "backend:8080", "backend:8080"},
+		{"sessionSetUnset", "backend", "backend", `session_idle_timeout="2m"`, "", 8080, "", ""},
+		{"requestTimeout", "backend", "backend", `request_timeout="2m"`, `request_timeout="90s"`, 8080, "", ""},
+		{"differentPort", "backend", "backend", "", "", 8080, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := "r" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -166,15 +153,13 @@ func Test_ReverseProxyService_RoutingOrder(t *testing.T) {
 				if len(svc.Targets) != 2 {
 					t.Fatal("target count")
 				}
-				var m ReverseProxyServiceModel
-				if d := reverseProxyServiceAPIToTerraform(ctx, svc, &m); d.HasError() {
-					t.Fatal(d)
+				first := tc.first
+				if rev {
+					first = tc.second
 				}
-				var live []ReverseProxyServiceTargetModel
-				if d := m.Targets.ElementsAs(ctx, &live, false); d.HasError() {
-					t.Fatal(d)
+				if svc.Targets[0].Host == nil || *svc.Targets[0].Host != first {
+					t.Fatalf("reversed=%v: expected NetBird to hold %q first, found %+v", rev, first, svc.Targets)
 				}
-				t.Logf("swapsRouting=%t want=%t", swapsRouting(live, map[int]int{0: 1, 1: 0}), tc.wantChange)
 				targets, _ := json.Marshal(svc.Targets)
 				t.Logf("NetBird GET reversed=%v %s", rev, targets)
 				if tc.host0 != "" {
@@ -196,7 +181,9 @@ func Test_ReverseProxyService_RoutingOrder(t *testing.T) {
 							t.Fatal(err)
 						}
 						observe(true)
-					}, Config: conf, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{routingPlan{t, tc.wantChange}}}},
+					}, Config: conf, ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{routingPlan{t, true}}},
+						Check: func(*terraform.State) error { observe(false); return nil }},
+					{Config: conf, PlanOnly: true},
 				},
 			})
 		})

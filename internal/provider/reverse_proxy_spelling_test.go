@@ -59,9 +59,9 @@ func optionValues(t *testing.T, l types.List, name string) []string {
 
 // Test_preserveTargetPlanValues_sharedEndpointSpelling (#137, case 1):
 // targets that share their endpoint pair with none, so they used to take the
-// server's spelling and show a diff on every plan. A stored target that means
-// the same as the live one at the position it ends up at keeps its spelling;
-// any other keeps the server's value.
+// server's spelling and show a diff on every plan. A live target that means
+// what a stored one says keeps that one's spelling, in NetBird's order
+// (#221); any other keeps the server's value.
 func Test_preserveTargetPlanValues_sharedEndpointSpelling(t *testing.T) {
 	ctx := context.Background()
 	tgt := func(enabled bool, timeout string) ReverseProxyServiceTargetModel {
@@ -76,20 +76,34 @@ func Test_preserveTargetPlanValues_sharedEndpointSpelling(t *testing.T) {
 			[]ReverseProxyServiceTargetModel{tgt(true, "2m0s"), tgt(false, "1m30s")},
 			[]string{"2m", "90s"},
 		},
-		"reversed on the server, the stored order routes alike": {
+		"reversed on the server": {
 			[]ReverseProxyServiceTargetModel{tgt(false, "2m"), tgt(false, "90s")},
 			[]ReverseProxyServiceTargetModel{tgt(false, "1m30s"), tgt(false, "2m0s")},
-			[]string{"2m", "90s"},
+			[]string{"90s", "2m"},
 		},
 		"a duration changed outside Terraform": {
 			[]ReverseProxyServiceTargetModel{tgt(true, "2m"), tgt(false, "90s")},
 			[]ReverseProxyServiceTargetModel{tgt(true, "3m0s"), tgt(false, "1m30s")},
 			[]string{"3m0s", "90s"}, // the unchanged target keeps its spelling
 		},
-		"a reversed order that routes differently keeps the server's": {
+		// The disabled target was enabled as well: only the other one
+		// still means what a stored target says.
+		"reversed on the server, one enabled": {
+			[]ReverseProxyServiceTargetModel{tgt(true, "2m"), tgt(false, "90s")},
+			[]ReverseProxyServiceTargetModel{tgt(true, "1m30s"), tgt(true, "2m0s")},
+			[]string{"1m30s", "2m"},
+		},
+		// Two spellings of one duration: each live target keeps one of
+		// them, not both the first.
+		"two spellings of one duration": {
+			[]ReverseProxyServiceTargetModel{tgt(true, "2m"), tgt(true, "120s")},
+			[]ReverseProxyServiceTargetModel{tgt(true, "2m0s"), tgt(true, "2m0s")},
+			[]string{"2m", "120s"},
+		},
+		"reversed on the server, both enabled": {
 			[]ReverseProxyServiceTargetModel{tgt(true, "2m"), tgt(true, "90s")},
 			[]ReverseProxyServiceTargetModel{tgt(true, "1m30s"), tgt(true, "2m0s")},
-			[]string{"1m30s", "2m0s"},
+			[]string{"90s", "2m"},
 		},
 	} {
 		got, d := preserveTargetPlanValues(ctx, spellingList(t, tc.stored...), spellingList(t, tc.live...))
@@ -102,120 +116,23 @@ func Test_preserveTargetPlanValues_sharedEndpointSpelling(t *testing.T) {
 	}
 }
 
-// Test_swapsRouting_sessionIdleTimeout (#137, case 2): two enabled HTTP
-// targets on one endpoint that differ only in session_idle_timeout route
-// alike in either order, as NetBird does not send it to the proxy for an HTTP
-// target; a difference in an option the proxy gets is a change in routing.
-func Test_swapsRouting_sessionIdleTimeout(t *testing.T) {
-	swap := map[int]int{0: 1, 1: 0}
-	live := []ReverseProxyServiceTargetModel{
-		spellingTarget(t, true, map[string]string{"session_idle_timeout": "1m0s"}),
-		spellingTarget(t, true, map[string]string{"session_idle_timeout": "2m0s"}),
+// Test_preserveTargetPlanValues_changedTargetSpelling (#221): a target whose
+// endpoint occurs once on each side keeps its configured spelling when it
+// changed outside Terraform and moved, so the plan shows the change and the
+// move only, not the spelling.
+func Test_preserveTargetPlanValues_changedTargetSpelling(t *testing.T) {
+	at := func(path string, enabled bool, timeout string) ReverseProxyServiceTargetModel {
+		tgt := spellingTarget(t, enabled, map[string]string{"request_timeout": timeout})
+		tgt.Path = types.StringValue(path)
+		return tgt
 	}
-	if swapsRouting(live, swap) {
-		t.Error("targets that differ only in session_idle_timeout count as a change in routing")
-	}
-	got, d := preserveTargetPlanValues(context.Background(), spellingList(t, live[1], live[0]), spellingList(t, live...))
+	got, d := preserveTargetPlanValues(context.Background(),
+		spellingList(t, at("/a", true, "2m"), at("/b", true, "90s")),
+		spellingList(t, at("/b", true, "1m30s"), at("/a", false, "2m0s")))
 	if d.HasError() {
 		t.Fatal(d)
 	}
-	if g := optionValues(t, got, "session_idle_timeout"); !slices.Equal(g, []string{"2m0s", "1m0s"}) {
-		t.Errorf("expected the stored order, found %v", g)
-	}
-	live = []ReverseProxyServiceTargetModel{
-		spellingTarget(t, true, map[string]string{"request_timeout": "1m0s"}),
-		spellingTarget(t, true, map[string]string{"request_timeout": "2m0s"}),
-	}
-	if !swapsRouting(live, swap) {
-		t.Error("targets that differ in request_timeout route alike in either order")
-	}
-}
-
-// Test_servedAt_unservedOptions pins the options the routing check leaves out
-// to NetBird v0.85.2's proxy mapping of an HTTP target: targetOptionsToProto
-// in management/internals/modules/reverseproxy/service/service.go (called by
-// Service.buildPathMappings) sends skip_tls_verify, path_rewrite,
-// custom_headers, direct_upstream and request_timeout, and not
-// session_idle_timeout, which only l4TargetOptionsToProto sends. On a NetBird
-// bump, check that mapping again and update unservedOptions and this test.
-func Test_servedAt_unservedOptions(t *testing.T) {
-	if !slices.Equal(unservedOptions, []string{"session_idle_timeout"}) {
-		t.Fatalf("unservedOptions is %v; check it against NetBird's targetOptionsToProto", unservedOptions)
-	}
-	served := servedAt(spellingTarget(t, true, map[string]string{"session_idle_timeout": "1m0s", "request_timeout": "2m0s"}), routePath)
-	attrs := served.Options.Attributes()
-	if !attrs["session_idle_timeout"].IsNull() {
-		t.Error("session_idle_timeout is part of what the proxy serves")
-	}
-	if attrs["request_timeout"].IsNull() {
-		t.Error("request_timeout, which NetBird sends to the proxy, is left out")
-	}
-}
-
-// Test_swapsRouting_hostSpelling (#137, case 3): NetBird strips the brackets
-// of a host and keeps its spelling, so "fd00::1" and "[fd00::1]" route alike
-// in either order, and so do "backend" and "[backend]"; another spelling of
-// one IPv6 address does not, as the proxy sends it as the Host header.
-func Test_swapsRouting_hostSpelling(t *testing.T) {
-	for host, want := range map[string]string{"[fd00::1]": "fd00::1", "FD00:0::1": "FD00:0::1", "10.0.0.5": "10.0.0.5", "[backend]": "backend", "backend": "backend"} {
-		if got := upstreamHost(host); got != want {
-			t.Errorf("upstreamHost(%q) is %q, expected %q", host, got, want)
-		}
-	}
-}
-
-// Test_swapsRouting_routingCases are the routing cases of the #226 review
-// (two enabled HTTP subnet targets on path /, reversed on the server): a
-// reversal that routes alike keeps the stored order, any other is a change.
-// Test_ReverseProxyService_RoutingOrder runs them against NetBird.
-func Test_swapsRouting_routingCases(t *testing.T) {
-	subnet := func(host string, port int64, protocol string, opts map[string]attr.Value) ReverseProxyServiceTargetModel {
-		tgt := spellingTarget(t, true, nil)
-		tgt.TargetType, tgt.Host, tgt.Port, tgt.Protocol = types.StringValue("subnet"), types.StringValue(host), types.Int64Value(port), types.StringValue(protocol)
-		attrs := tgt.Options.Attributes()
-		for k, v := range opts {
-			attrs[k] = v
-		}
-		tgt.Options = types.ObjectValueMust(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes, attrs)
-		if opts == nil {
-			tgt.Options = types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes)
-		}
-		return tgt
-	}
-	str, yes := types.StringValue, types.BoolValue(true)
-	direct := map[string]attr.Value{"direct_upstream": yes}
-	headers := func(v string) map[string]attr.Value {
-		return map[string]attr.Value{"custom_headers": types.MapValueMust(types.StringType, map[string]attr.Value{"X-Review": str(v)})}
-	}
-	const mapped, expanded = "::ffff:172.18.0.5", "0000:0000:0000:0000:0000:ffff:ac12:0005"
-	for _, tc := range []struct {
-		name       string
-		first      ReverseProxyServiceTargetModel
-		second     ReverseProxyServiceTargetModel
-		wantChange bool
-	}{
-		{"mappedIPv6", subnet(expanded, 8080, "http", direct), subnet(mapped, 8080, "http", direct), true},
-		{"mappedDefault", subnet(expanded, 80, "http", direct), subnet(mapped, 80, "http", direct), true},
-		{"IPv6", subnet("FD00:0::1", 8080, "http", nil), subnet("fd00::1", 8080, "http", nil), true},
-		{"bracketIPv6", subnet("["+mapped+"]", 8080, "http", direct), subnet(mapped, 8080, "http", direct), false},
-		{"hostname", subnet("[backend]", 8080, "http", direct), subnet("backend", 8080, "http", direct), false},
-		{"hostDefault", subnet("[backend]", 0, "http", direct), subnet("backend", 0, "http", direct), false},
-		{"sessionSetUnset", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", nil), false},
-		{"sessionSetZero", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("0s")}), false},
-		{"sessionBoth", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("1m30s")}), false},
-		{"sessionWithDirect", subnet("backend", 8080, "http", map[string]attr.Value{"direct_upstream": yes, "session_idle_timeout": str("2m0s")}), subnet("backend", 8080, "http", direct), false},
-		{"requestTimeout", subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("2m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("1m30s")}), true},
-		{"sessionVersusDefault", subnet("backend", 8080, "http", map[string]attr.Value{"session_idle_timeout": str("2m0s"), "skip_tls_verify": types.BoolValue(false)}), subnet("backend", 8080, "http", nil), false},
-		{"sessionAndTimeout", subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("2m0s"), "session_idle_timeout": str("1m0s")}), subnet("backend", 8080, "http", map[string]attr.Value{"request_timeout": str("2m0s")}), false},
-		{"differentPort", subnet("backend", 8080, "http", nil), subnet("backend", 8081, "http", nil), true},
-		{"direct", subnet("backend", 8080, "http", direct), subnet("backend", 8080, "http", nil), true},
-		{"pathRewrite", subnet("backend", 8080, "http", map[string]attr.Value{"path_rewrite": str("preserve")}), subnet("backend", 8080, "http", nil), true},
-		{"skipTLS", subnet("backend", 8080, "https", map[string]attr.Value{"skip_tls_verify": yes}), subnet("backend", 8080, "https", nil), true},
-		{"headers", subnet("backend", 8080, "http", headers("one")), subnet("backend", 8080, "http", headers("two")), true},
-		{"differentHost", subnet("fd00::1", 8080, "http", nil), subnet("fd00::2", 8080, "http", nil), true},
-	} {
-		if got := swapsRouting([]ReverseProxyServiceTargetModel{tc.first, tc.second}, map[int]int{0: 1, 1: 0}); got != tc.wantChange {
-			t.Errorf("%s: swapsRouting is %t, expected %t", tc.name, got, tc.wantChange)
-		}
+	if g, want := optionValues(t, got, "request_timeout"), []string{"90s", "2m"}; !slices.Equal(g, want) {
+		t.Errorf("expected %v, found %v", want, g)
 	}
 }

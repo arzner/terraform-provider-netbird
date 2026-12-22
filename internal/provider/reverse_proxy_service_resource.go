@@ -418,7 +418,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("peer", "host", "domain", "subnet", "cluster")},
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target with the same `target_type` and `target_id` at the same index, the host stays as stored, provided no other current or configured target shares that `target_type` and `target_id`; where several do, their positions do not tell them apart, and leaving it out stops an in-place update before it writes (the plan warns, as it may be the first plan of a replacement, whose new service keeps nothing). On any other target a left-out host is planned `\"\"`. An `ignore_changes` on `targets[N].host` keeps hosts by index instead: Terraform passes the kept host as if configured, so a target moved to another index takes the host stored there, and the check for shared `target_type` and `target_id` does not apply. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
+							MarkdownDescription: "Backend host of a `subnet` or `cluster` target. A subnet target needs one, and so does a cluster target of an HTTP service; a cluster target of a TCP, UDP or TLS service may leave it empty. Left out on an existing target, the host stays as stored for the current target with the same `target_type` and `target_id`, wherever either is in the list, provided no other current or configured target shares that `target_type` and `target_id`; where several do, nothing tells them apart, and leaving it out stops an in-place update before it writes (the plan warns, as it may be the first plan of a replacement, whose new service keeps nothing). On any other target a left-out host is planned `\"\"`. An `ignore_changes` on `targets[N].host` keeps hosts by index instead: Terraform passes the kept host as if configured, so a target moved to another index takes the host stored there, and the check for shared `target_type` and `target_id` does not apply. For a `peer`, `host` or `domain` target NetBird uses the address it looks up (the peer's NetBird IP, the network resource's address or domain), in every mode and also with `direct_upstream`; the configuration cannot set one there, and the state shows the address NetBird uses. An unusable host is refused at plan. On an existing service the problem is a warning when it depends on a `target_type`, `host` or `options.direct_upstream` value that the current target at the same index has: `-replace` and `replace_triggered_by` plan against the current service first, with the values `ignore_changes` keeps, and check the new service's own targets afterwards. The apply of an in-place update then stops before sending the update.",
 							Optional:            true,
 							Computed:            true,
 						},
@@ -1148,11 +1148,10 @@ func preserveAuthSecrets(priorAuth, currentAuth types.Object) (types.Object, dia
 	return result, ret
 }
 
-// preserveTargetPlanValues is the read of targets against the stored ones.
-// Order and values are decided apart: the stored order is restored only
-// where it changes no routing, and a stored value (a configured host, path
-// spelling, options) is kept only on a target whose endpoint occurs once on
-// each side, so it cannot land on the wrong target.
+// preserveTargetPlanValues is the read of targets against the stored ones:
+// in NetBird's order, with a stored value (path spelling, options) kept on
+// the target it belongs to, paired by identity, so it cannot land on the
+// wrong target.
 func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types.List) (types.List, diag.Diagnostics) {
 	var ret diag.Diagnostics
 
@@ -1167,43 +1166,35 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 		return apiTargets, ret
 	}
 
-	// The server loads targets without an order. When its targets are the
-	// stored ones, each meaning the same as its counterpart, or each
-	// endpoint is held by one target on both sides, they take the stored
-	// order unless that order changes which target serves a path. The order
-	// is decided on the server's values, before any stored value is kept.
-	perm, ok := sameTargets(planModels, apiModels)
-	if !ok {
-		perm, ok = sameEndpoints(planModels, apiModels)
-	}
-	reorder := ok && !swapsRouting(apiModels, perm)
-
-	// A target whose endpoint another one shares pairs with none, unless
-	// the stored target at the position it ends up at means the same
-	// (sameTarget: options by meaning, "2m" as "2m0s"): then it keeps that
-	// target's spelling, which says what the server has (#137).
+	// The targets stay in NetBird's order, so a reorder made outside
+	// Terraform shows in the plan (#221). NetBird loads them without an
+	// ORDER BY, but each write deletes and inserts a service's targets in
+	// the order sent, and a GET answers in that order. Stored values are
+	// kept by identity, never by index: a target whose endpoint occurs once
+	// on each side pairs with that stored target (onlyPairs), changed or
+	// not. Any other target pairs with the first stored target left that
+	// means what it has (sameTarget: options by meaning, "2m" as "2m0s"),
+	// and keeps that one's spelling (#137); targets that share an endpoint
+	// mean the same then, so whichever pairs, the state means what the
+	// server holds. A target that means what no stored one says keeps the
+	// server's values, so no other target's value lands on it.
 	pairs := onlyPairs(planModels, apiModels)
+	taken := make(map[int]bool, len(pairs))
+	for _, j := range pairs {
+		taken[j] = true
+	}
 	for i := range apiModels {
 		if _, paired := pairs[i]; paired {
 			continue
 		}
-		at := i
-		if reorder {
-			at = perm[i]
-		}
-		if at < len(planModels) && sameTarget(planModels[at], apiModels[i]) {
-			pairs[i] = at
+		for j := range planModels {
+			if !taken[j] && sameTarget(planModels[j], apiModels[i]) {
+				pairs[i], taken[j] = j, true
+				break
+			}
 		}
 	}
 	ret.Append(copyTargetValues(planModels, apiModels, pairs)...)
-
-	if reorder {
-		ordered := make([]ReverseProxyServiceTargetModel, len(apiModels))
-		for i, j := range perm {
-			ordered[j] = apiModels[i]
-		}
-		apiModels = ordered
-	}
 
 	result, d := types.ListValueFrom(ctx, ReverseProxyServiceTargetModel{}.TFType(), apiModels)
 	ret.Append(d...)
@@ -1356,82 +1347,6 @@ func onlyPairs(planned, live []ReverseProxyServiceTargetModel) map[int]int {
 	return out
 }
 
-// sameTargets pairs each API target with a planned one that means the same
-// (API index to planned index), taking planned targets in order and, among
-// equal API targets, the first one left. It reports false unless every
-// target on both sides pairs.
-func sameTargets(planned, live []ReverseProxyServiceTargetModel) (map[int]int, bool) {
-	if len(planned) != len(live) {
-		return nil, false
-	}
-	byEndpoint := map[targetEndpoint][]int{}
-	for i, l := range live {
-		if e, ok := endpointOf(l); ok {
-			byEndpoint[e] = append(byEndpoint[e], i)
-		}
-	}
-	all := make([]int, len(live))
-	for i := range all {
-		all[i] = i
-	}
-	out := map[int]int{}
-	taken := make([]bool, len(live))
-	for j, p := range planned {
-		candidates := all // a planned endpoint not known yet
-		if e, ok := endpointOf(p); ok {
-			candidates = byEndpoint[e]
-		}
-		found := false
-		for _, i := range candidates {
-			if !taken[i] && sameTarget(p, live[i]) {
-				out[i], taken[i], found = j, true, true
-				break
-			}
-		}
-		if !found {
-			return nil, false
-		}
-	}
-	return out, true
-}
-
-// sameEndpoints pairs API targets with planned ones by endpoint (API index to
-// planned index) when every endpoint is known and held by exactly one target
-// on each side: then no other pairing keeps every endpoint, whatever else
-// changed. It reports false otherwise.
-func sameEndpoints(planned, live []ReverseProxyServiceTargetModel) (map[int]int, bool) {
-	if len(planned) != len(live) {
-		return nil, false
-	}
-	byEndpoint := make(map[targetEndpoint]int, len(live))
-	for i, l := range live {
-		e, ok := endpointOf(l)
-		if !ok {
-			return nil, false
-		}
-		if _, dup := byEndpoint[e]; dup {
-			return nil, false
-		}
-		byEndpoint[e] = i
-	}
-	out := make(map[int]int, len(planned))
-	for j, p := range planned {
-		e, ok := endpointOf(p)
-		if !ok {
-			return nil, false
-		}
-		i, ok := byEndpoint[e]
-		if !ok {
-			return nil, false
-		}
-		if _, dup := out[i]; dup {
-			return nil, false
-		}
-		out[i] = j
-	}
-	return out, true
-}
-
 // sameTarget reports whether an API target is the planned one: every field
 // the plan knows means what the server has. A host the server looks up and
 // a value the plan does not know yet are not compared. The path is compared
@@ -1460,124 +1375,6 @@ func sameTarget(p, l ReverseProxyServiceTargetModel) bool {
 		return l.Options.IsNull()
 	}
 	return sameOptions(p.Options, l.Options)
-}
-
-// served is a target as the proxy uses it: port 0 is the protocol's
-// default port, and a left-out path is "/".
-func served(t ReverseProxyServiceTargetModel) ReverseProxyServiceTargetModel {
-	if t.Port.ValueInt64() == 0 {
-		switch t.Protocol.ValueString() {
-		case "http":
-			t.Port = types.Int64Value(80)
-		case "https":
-			t.Port = types.Int64Value(443)
-		}
-	}
-	if t.Path.IsNull() {
-		t.Path = types.StringValue("/")
-	}
-	return t
-}
-
-// swapsRouting reports whether putting API targets in their planned order
-// (perm: API index to planned index) changes which target serves a path.
-// NetBird routes a path to the last enabled target listed for it; equal
-// targets serve alike. "" and "/" are one path to the proxy when an enabled
-// target blocks or bypasses and two otherwise, so both readings are checked.
-func swapsRouting(live []ReverseProxyServiceTargetModel, perm map[int]int) bool {
-	return swapsServing(live, perm, routePath) || swapsServing(live, perm, targetLocation)
-}
-
-// swapsServing is swapsRouting with paths told apart by pathKey.
-func swapsServing(live []ReverseProxyServiceTargetModel, perm map[int]int, pathKey func(types.String) string) bool {
-	serving := func(position func(i int) int) map[string]int {
-		last, at := map[string]int{}, map[string]int{}
-		for i, l := range live {
-			if !l.Enabled.ValueBool() {
-				continue
-			}
-			k := pathKey(l.Path)
-			if p, ok := at[k]; !ok || position(i) > p {
-				at[k], last[k] = position(i), i
-			}
-		}
-		return last
-	}
-	before, after := serving(func(i int) int { return i }), serving(func(i int) int { return perm[i] })
-	if len(before) != len(after) {
-		return true
-	}
-	for k, i := range before {
-		j, ok := after[k]
-		if !ok || !reflect.DeepEqual(servedAt(live[i], pathKey), servedAt(live[j], pathKey)) {
-			return true
-		}
-	}
-	return false
-}
-
-// servedAt is served with the path read as pathKey groups it, so targets
-// that serve one route alike compare equal: the host as the upstream URL
-// takes it, and without the options the proxy does not get.
-func servedAt(t ReverseProxyServiceTargetModel, pathKey func(types.String) string) ReverseProxyServiceTargetModel {
-	t = served(t)
-	t.Path = types.StringValue(pathKey(t.Path))
-	if !t.Host.IsNull() && !t.Host.IsUnknown() {
-		t.Host = types.StringValue(upstreamHost(t.Host.ValueString()))
-	}
-	t.Options = servedOptions(t.Options)
-	return t
-}
-
-// upstreamHost is a target's host as the proxy dials it. NetBird v0.85.2
-// strips the brackets of a host before it checks the address type, and
-// puts them back only for an IPv6 address when it builds the upstream URL
-// (Service.buildPathMappings, bracketIPv6Host,
-// management/internals/modules/reverseproxy/service/service.go): "fd00::1"
-// and "[fd00::1]" are one upstream, and so are "backend" and "[backend]".
-// The address keeps its spelling, which the proxy sends as the Host header
-// without pass_host_header, so "FD00:0::1" and "fd00::1" differ.
-func upstreamHost(host string) string {
-	return strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-}
-
-// unservedOptions are the target options NetBird stores but does not send
-// to the proxy for an HTTP target, so they do not change which target serves
-// a path. NetBird v0.85.2 maps an HTTP target's options with
-// targetOptionsToProto (Service.buildPathMappings,
-// management/internals/modules/reverseproxy/service/service.go), which
-// leaves out session_idle_timeout (only l4TargetOptionsToProto sends it).
-// Only HTTP services have more than one target (Service.validateTCPUDPMode,
-// validateTLSMode), so routing is only checked for them. Check again on a
-// NetBird bump (Test_servedAt_unservedOptions).
-var unservedOptions = []string{"session_idle_timeout"}
-
-// servedOptions is options as the routing check compares them:
-// unservedOptions null, and null as a whole when nothing but defaults is
-// left, as for a target without options. The read keeps the options as
-// they are.
-func servedOptions(options types.Object) types.Object {
-	if options.IsNull() || options.IsUnknown() {
-		return options
-	}
-	attrs := maps.Clone(options.Attributes())
-	for _, name := range unservedOptions {
-		if v, ok := attrs[name]; ok {
-			attrs[name] = nullOf(v)
-		}
-	}
-	defaults := true
-	for name, v := range attrs {
-		defaults = defaults && sameOption(name, v, nullOf(v))
-	}
-	if defaults {
-		return types.ObjectNull(options.AttributeTypes(context.Background()))
-	}
-	out, d := types.ObjectValue(options.AttributeTypes(context.Background()), attrs)
-	if d.HasError() {
-		return options
-	}
-	return out
 }
 
 // serverResolvesHost reports whether NetBird replaces a target's host with
@@ -4017,13 +3814,15 @@ func withReverseProxyRequestSecrets(ctx context.Context, req api.ServiceRequest)
 
 // adoptOmittedHosts plans the host of each target whose type keeps a
 // configured host (subnet, cluster) and whose configuration leaves it out.
-//   - The current target's host when it is the same target: the one at that
-//     position with the same target_type and target_id, a pair that occurs
-//     once among the current targets and once in the configuration. An
-//     update then does not send an empty host, which NetBird would store.
+//   - The current target's host when it is the same target: the one with the
+//     same target_type and target_id at any position, a pair that occurs once
+//     among the current targets and once in the configuration, so a target
+//     moved in the list keeps its host (#221). An update then does not send
+//     an empty host, which NetBird would store.
 //   - With the pair repeated on either side, an update refuses the omission:
-//     several targets of one cluster or subnet share it, and taking a host
-//     by position would move a backend to another path.
+//     several targets of one cluster or subnet share it, nothing tells which
+//     is which, and taking a host by position would move a backend to another
+//     path.
 //   - "" for any other target, as NetBird answers for no host: a host never
 //     moves to another target.
 //   - Unknown while a target_type or target_id not known yet may still make
@@ -4059,9 +3858,11 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 		return targetType.ValueString() + "\x00" + norm.NFC.String(targetID.ValueString()), true
 	}
 	priorCount, configCount := map[string]int{}, map[string]int{}
-	for _, c := range current {
+	currentByKey := map[string]*ReverseProxyServiceTargetModel{}
+	for i, c := range current {
 		if k, ok := keyOf(c.TargetType, c.TargetId); ok {
 			priorCount[k]++
+			currentByKey[k] = &current[i]
 		}
 	}
 	elements := slices.Clone(configured.Elements())
@@ -4083,6 +3884,17 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 	// known yet, or both read the same.
 	mayMatch := func(a, b types.String) bool {
 		return a.IsUnknown() || b.IsUnknown() || sameText(a.ValueString(), b.ValueString())
+	}
+	// mayBeCurrent reports whether a configured pair not all known yet may
+	// turn out to be a current target's. Only a subnet or cluster target
+	// gets here, so the current one keeps its host too.
+	mayBeCurrent := func(targetType, targetID types.String) bool {
+		for _, c := range current {
+			if mayMatch(targetType, c.TargetType) && mayMatch(targetID, c.TargetId) {
+				return true
+			}
+		}
+		return false
 	}
 	// mayRepeat reports whether the pair of target i, not all known yet
 	// on one side or the other, may still repeat once known: another
@@ -4124,10 +3936,6 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 		if !host.IsNull() || targetType.IsNull() || !targetType.IsUnknown() && serverResolvesHost(targetType.ValueString()) {
 			continue
 		}
-		var prior *ReverseProxyServiceTargetModel
-		if i < len(current) && !serverResolvesHost(current[i].TargetType.ValueString()) {
-			prior = &current[i]
-		}
 		planned := types.StringValue("")
 		key, known := keyOf(targetType, targetID)
 		switch {
@@ -4135,21 +3943,24 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 			// Any type: a looked-up host is not known yet either.
 			planned = types.StringUnknown()
 		case !known:
-			if prior != nil && prior.TargetType.Equal(targetType) || !create && mayRepeat(i) {
+			// A target_id not known yet may be any current target's of
+			// this type.
+			if !create && (mayBeCurrent(targetType, targetID) || mayRepeat(i)) {
 				planned = types.StringUnknown()
 			}
 		case !create && (priorCount[key] > 1 || configCount[key] > 1):
 			ambiguous.AddAttributeError(path.Root("targets").AtListIndex(i).AtName("host"), "Host needed",
-				"Several targets share this target's target_type and target_id, so its position does not tell which current "+
-					"target it is, and its host cannot be kept from the current service. Set host on each target that shares "+
+				"Several targets share this target's target_type and target_id, so nothing tells which current target it "+
+					"is, and its host cannot be kept from the current service. Set host on each target that shares "+
 					"them.")
 			planned = types.StringUnknown()
 		case !create && mayRepeat(i):
 			// Another target's pair not known yet may repeat this one's:
 			// the final plan decides.
 			planned = types.StringUnknown()
-		case prior != nil && prior.TargetType.Equal(targetType) && sameText(prior.TargetId.ValueString(), targetID.ValueString()):
-			if !prior.Host.IsNull() && !prior.Host.IsUnknown() {
+		case currentByKey[key] != nil:
+			// The current target with this pair, at any index (#221).
+			if prior := currentByKey[key]; !prior.Host.IsNull() && !prior.Host.IsUnknown() {
 				planned = prior.Host
 			}
 		}

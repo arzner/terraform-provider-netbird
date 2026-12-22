@@ -418,8 +418,8 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 					},
 				),
 			},
-			// The server loads targets without an order; each refresh keeps
-			// the configured one, so the plan stays empty.
+			// The server answers in the order it was sent, so each refresh
+			// reads the configured one and the plan stays empty.
 			{Config: testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2), PlanOnly: true},
 			{Config: testReverseProxyServiceMultiTarget(rName, domain, peerID1, peerID2), PlanOnly: true},
 			{
@@ -453,9 +453,8 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 			{
 				// Outside Terraform the first target is disabled and the
 				// targets are sent in the reverse order, which the server
-				// stores. Each endpoint pairs in one way only, so the refresh
-				// keeps the stored order with the change, and the plan shows
-				// the change, not a reordering.
+				// stores. The refresh reads NetBird's order with the change
+				// (#221), so the plan shows both.
 				PreConfig: func() {
 					err := changeServiceOutside(context.Background(), createdID, func(req *api.ServiceRequest) {
 						// The order the server returned is not guaranteed, so
@@ -478,16 +477,17 @@ func Test_ReverseProxyService_MultipleTargets(t *testing.T) {
 				RefreshState:       true,
 				ExpectNonEmptyPlan: true,
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID2),
-					resource.TestCheckResourceAttr(rNameFull, "targets.0.port", "9090"),
-					resource.TestCheckResourceAttr(rNameFull, "targets.0.enabled", "false"),
-					resource.TestCheckResourceAttr(rNameFull, "targets.1.target_id", peerID1),
-					resource.TestCheckResourceAttr(rNameFull, "targets.1.port", "8080"),
-					resource.TestCheckResourceAttr(rNameFull, "targets.1.enabled", "true"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.target_id", peerID1),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.port", "8080"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.0.enabled", "true"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.target_id", peerID2),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.port", "9090"),
+					resource.TestCheckResourceAttr(rNameFull, "targets.1.enabled", "false"),
 				),
 			},
 			{
-				// The update only enables the first target again.
+				// The update restores the configured order, with the first
+				// target enabled again.
 				Config: testReverseProxyServiceTargetsInOrder(rName, domain, peerID2, 9090, peerID1, 8080),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
@@ -4913,7 +4913,7 @@ resource "netbird_reverse_proxy_service" "%[1]s-replaced" {
 }
 
 // Test_ReverseProxyService_ClusterTargetsShareID: two targets of one cluster
-// share target_type and target_id, so a position does not tell them apart.
+// share target_type and target_id, so nothing tells them apart.
 // Reordered with the hosts left out, the in-place update stops before it
 // writes (#219, rounds 2 and 3; the plan only warns, as it may be the first
 // plan of a replacement): taking each host by position would move a backend

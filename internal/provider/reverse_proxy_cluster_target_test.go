@@ -154,8 +154,8 @@ func Test_reverseProxyService_updateClusterTarget(t *testing.T) {
 // Test_reverseProxyService_omittedHostAdopted: a configuration that leaves
 // the host of a subnet or cluster target out plans the host the same target
 // has, so an update does not send an empty one. The same target is the one
-// at that position with the same target_type and target_id, where that pair
-// occurs once among the current targets and once in the configuration:
+// with the same target_type and target_id at any position (#221), where that
+// pair occurs once among the current targets and once in the configuration:
 // several targets of one cluster or subnet share it, and taking a host by
 // position would move a backend to another path. With the pair repeated the
 // plan warns ("Host needed", at the index only) and leaves the host unknown:
@@ -229,6 +229,19 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8"), tcpCluster("us.proxy.example", "10.0.0.9")},
 			config: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8"), tcpCluster("us.proxy.example", "")},
 			want:   map[int]want{1: known("10.0.0.9")}},
+		// #221: a target keeps its host wherever it moves.
+		"two clusters, reordered": {mode: "tcp",
+			stored: []hostTarget{tcpCluster("eu.proxy.example", "10.0.0.8"), tcpCluster("us.proxy.example", "10.0.0.9")},
+			config: []hostTarget{tcpCluster("us.proxy.example", ""), tcpCluster("eu.proxy.example", "")},
+			want:   map[int]want{0: known("10.0.0.9"), 1: known("10.0.0.8")}},
+		"a subnet moved behind a new cluster": {mode: "http",
+			stored: []hostTarget{subnet("/a", "192.168.10.5")},
+			config: []hostTarget{cluster("/c", "192.168.10.7", 0), subnet("/a", "")},
+			want:   map[int]want{1: known("192.168.10.5")}},
+		"tcp cluster, target_id not known, the cluster at another index": {mode: "tcp",
+			stored: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5"), protocol: "tcp"}, tcpCluster("eu.proxy.example", "10.0.0.8")},
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("", ""); tg.unknownID = true; return tg }()},
+			want:   map[int]want{0: unknown}},
 		"single target, port changed": {mode: "http",
 			stored: []hostTarget{cluster("/a", "192.168.10.5", 8080)},
 			config: []hostTarget{cluster("/a", "", 8081)},
@@ -378,7 +391,7 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 // Test_reverseProxyService_updateRefusesAmbiguousHost: an in-place update
 // whose configuration leaves out the host of targets that share
 // target_type and target_id stops before the PUT with the plan's warning as
-// an error, at the indices only: their positions do not tell which current
+// an error, at the indices only: nothing tells which current
 // target each one is, and taking a host by position would move a backend
 // to another path.
 func Test_reverseProxyService_updateRefusesAmbiguousHost(t *testing.T) {

@@ -1821,8 +1821,8 @@ func Test_reverseProxyServiceRoundtrip_redactedSecrets(t *testing.T) {
 	}
 }
 
-// The server loads targets without an order: a reordered response keeps the
-// planned order when every target pairs, and the API order otherwise.
+// Read answers in NetBird's order, so a reorder made outside Terraform
+// shows in the plan (#221).
 func Test_preserveTargetPlanValues_order(t *testing.T) {
 	ctx := context.Background()
 	target := func(id string) ReverseProxyServiceTargetModel {
@@ -1848,7 +1848,7 @@ func Test_preserveTargetPlanValues_order(t *testing.T) {
 		planned, live []string
 		want          []string
 	}{
-		"reordered":       {[]string{"a", "b", "c"}, []string{"c", "a", "b"}, []string{"a", "b", "c"}},
+		"reordered":       {[]string{"a", "b", "c"}, []string{"c", "a", "b"}, []string{"c", "a", "b"}},
 		"one added":       {[]string{"a", "b"}, []string{"c", "b", "a"}, []string{"c", "b", "a"}},
 		"one removed":     {[]string{"a", "b", "c"}, []string{"c", "a"}, []string{"c", "a"}},
 		"one replaced":    {[]string{"a", "b"}, []string{"x", "a"}, []string{"x", "a"}},
@@ -1870,9 +1870,9 @@ func Test_preserveTargetPlanValues_order(t *testing.T) {
 	}
 }
 
-// Two targets equal in all but the enabled flag pair by it, whatever the
-// order; two enabled targets on one path keep the API order, since the later
-// one serves the path and a swap changed routing.
+// Targets read in NetBird's order whether or not a reorder changes which
+// target serves a path (#221): the proxy routes a path to the last enabled
+// target, so even a swap that routes alike is shown as NetBird has it.
 func Test_preserveTargetPlanValues_routing(t *testing.T) {
 	ctx := context.Background()
 	target := func(id, path string, enabled bool) ReverseProxyServiceTargetModel {
@@ -1901,7 +1901,7 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 		"enabled flag pairs before position": {
 			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("a", "/", false)},
 			[]ReverseProxyServiceTargetModel{target("a", "/", false), target("a", "/", true)},
-			[]out{{"a", true}, {"a", false}},
+			[]out{{"a", false}, {"a", true}},
 		},
 		"enabled targets on one path swapped": {
 			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", true)},
@@ -1911,12 +1911,12 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 		"a disabled target swapped on one path": {
 			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", false)},
 			[]ReverseProxyServiceTargetModel{target("b", "/", false), target("a", "/", true)},
-			[]out{{"a", true}, {"b", false}},
+			[]out{{"b", false}, {"a", true}},
 		},
 		"the serving target stays last": {
 			[]ReverseProxyServiceTargetModel{target("a", "/", true), target("b", "/", true), target("c", "/", true)},
 			[]ReverseProxyServiceTargetModel{target("b", "/", true), target("a", "/", true), target("c", "/", true)},
-			[]out{{"a", true}, {"b", true}, {"c", true}},
+			[]out{{"b", true}, {"a", true}, {"c", true}},
 		},
 		// One path to the proxy under strict path handling.
 		"an empty path and / may route as one": {
@@ -1927,7 +1927,7 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 		"enabled targets on other paths swapped": {
 			[]ReverseProxyServiceTargetModel{target("a", "/a", true), target("b", "/b", true)},
 			[]ReverseProxyServiceTargetModel{target("b", "/b", true), target("a", "/a", true)},
-			[]out{{"a", true}, {"b", true}},
+			[]out{{"b", true}, {"a", true}},
 		},
 	} {
 		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
@@ -1946,8 +1946,9 @@ func Test_preserveTargetPlanValues_routing(t *testing.T) {
 	}
 }
 
-// Disabled targets equal in all else pair by their options, so a reversed
-// response does not read as their options swapped.
+// Disabled targets equal in all but their options read in NetBird's order,
+// each with its own options, so a reversed response does not read as their
+// options swapped.
 func Test_preserveTargetPlanValues_options(t *testing.T) {
 	ctx := context.Background()
 	target := func(timeout string) ReverseProxyServiceTargetModel {
@@ -1993,14 +1994,14 @@ func Test_preserveTargetPlanValues_options(t *testing.T) {
 		}
 		timeouts = append(timeouts, v.ValueString())
 	}
-	if !slices.Equal(timeouts, []string{"2s", "5s"}) {
-		t.Errorf("expected the timeouts 2s, 5s in the planned order, found %v", timeouts)
+	if !slices.Equal(timeouts, []string{"5s", "2s"}) {
+		t.Errorf("expected the timeouts 5s, 2s in NetBird's order, found %v", timeouts)
 	}
 }
 
-// Order and pairing follow what the proxy routes: a path left out is "/",
-// an explicit "" is its own; targets that differ in options or action pair
-// by them; equal targets are interchangeable.
+// Targets read in NetBird's order with their own values: a path left out
+// stays left out on the target it belongs to, and targets that differ in
+// options or action keep their own.
 func Test_preserveTargetPlanValues_pairing(t *testing.T) {
 	ctx := context.Background()
 	type spec struct {
@@ -2076,17 +2077,17 @@ func Test_preserveTargetPlanValues_pairing(t *testing.T) {
 		"no options pairs with no options": {
 			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "inherit", "5s"}},
 			[]spec{{"a", root, false, "inherit", "5s"}, {"a", root, false, "inherit", ""}},
-			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "inherit", "5s"}},
+			[]spec{{"a", root, false, "inherit", "5s"}, {"a", root, false, "inherit", ""}},
 		},
 		"actions pair by action": {
 			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "block", ""}},
 			[]spec{{"a", root, false, "block", ""}, {"a", root, false, "inherit", ""}},
-			[]spec{{"a", root, false, "inherit", ""}, {"a", root, false, "block", ""}},
+			[]spec{{"a", root, false, "block", ""}, {"a", root, false, "inherit", ""}},
 		},
 		"equal targets serve alike": {
 			[]spec{{"x", x, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}},
 			[]spec{{"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"x", x, true, "inherit", ""}},
-			[]spec{{"x", x, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}},
+			[]spec{{"a", root, true, "inherit", ""}, {"a", root, true, "inherit", ""}, {"x", x, true, "inherit", ""}},
 		},
 	} {
 		got, d := preserveTargetPlanValues(ctx, list(tc.planned...), list(tc.live...))
@@ -2099,9 +2100,9 @@ func Test_preserveTargetPlanValues_pairing(t *testing.T) {
 	}
 }
 
-// Read keeps the stored target order when the server returns the same
-// targets in another order.
-func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
+// Read answers in NetBird's order when the server returns the stored
+// targets in another order, so the plan shows the reorder (#221).
+func Test_reverseProxyService_readShowsTargetOrder(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2155,15 +2156,14 @@ func Test_reverseProxyService_readKeepsTargetOrder(t *testing.T) {
 	var targets types.List
 	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
 	targets.ElementsAs(ctx, &got, false)
-	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
-		got[1].TargetId.ValueString() != "b" || got[1].Port.ValueInt64() != 9090 {
-		t.Errorf("expected the stored order a, b, found %+v", got)
+	if len(got) != 2 || got[0].TargetId.ValueString() != "b" || got[0].Port.ValueInt64() != 9090 ||
+		got[1].TargetId.ValueString() != "a" || got[1].Port.ValueInt64() != 8080 {
+		t.Errorf("expected NetBird's order b, a, found %+v", got)
 	}
 }
 
-// Read keeps the stored order when a target changed on the server and each
-// endpoint pairs in one way only, so the plan shows the change and no
-// reordering.
+// Read shows both a target changed on the server and the order NetBird
+// answers in.
 func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2189,7 +2189,7 @@ func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
 	if !ok {
 		t.Fatal("a target is not an object")
 	}
-	// b was disabled on the server: it must read so at b's stored index.
+	// b was disabled and moved first on the server.
 	target := func(id string, port int) tftypes.Value {
 		values := map[string]tftypes.Value{}
 		for n, at := range targetType.AttributeTypes {
@@ -2219,32 +2219,9 @@ func Test_reverseProxyService_readShowsChangedTarget(t *testing.T) {
 	var targets types.List
 	resp.State.GetAttribute(ctx, path.Root("targets"), &targets)
 	targets.ElementsAs(ctx, &got, false)
-	// b changed on the server and keeps its stored position, with the change.
-	if len(got) != 2 || got[0].TargetId.ValueString() != "a" || got[0].Port.ValueInt64() != 8080 ||
-		got[1].TargetId.ValueString() != "b" || got[1].Enabled.ValueBool() {
-		t.Errorf("expected the stored order a, b (disabled), found %+v", got)
-	}
-}
-
-// Port 0 is the protocol's default port to the proxy: two targets on one
-// path that differ only in 0 and 80 serve alike, so their order is no
-// change in routing.
-func Test_swapsRouting_defaultPort(t *testing.T) {
-	target := func(port int64) ReverseProxyServiceTargetModel {
-		return ReverseProxyServiceTargetModel{
-			TargetId: types.StringValue("a"), TargetType: types.StringValue("peer"), Host: types.StringNull(),
-			Port: types.Int64Value(port), Protocol: types.StringValue("http"), Path: types.StringValue("/"),
-			Enabled: types.BoolValue(true), AccessAction: types.StringValue("inherit"),
-			Options: types.ObjectNull(ReverseProxyTargetOptionsModel{}.TFType().AttrTypes),
-		}
-	}
-	live := []ReverseProxyServiceTargetModel{target(80), target(0)}
-	if swapsRouting(live, map[int]int{0: 1, 1: 0}) {
-		t.Error("ports 0 and 80 serve alike, yet the swap counts as a change in routing")
-	}
-	live = []ReverseProxyServiceTargetModel{target(8080), target(0)}
-	if !swapsRouting(live, map[int]int{0: 1, 1: 0}) {
-		t.Error("ports 0 and 8080 serve differently, yet the swap is no change in routing")
+	if len(got) != 2 || got[0].TargetId.ValueString() != "b" || got[0].Enabled.ValueBool() ||
+		got[1].TargetId.ValueString() != "a" || got[1].Port.ValueInt64() != 8080 {
+		t.Errorf("expected NetBird's order b (disabled), a, found %+v", got)
 	}
 }
 
@@ -2287,8 +2264,8 @@ func Test_preserveTargetPlanValues_disabledKeepsHosts(t *testing.T) {
 }
 
 // State written before direct_upstream existed holds null for it; the
-// server's false means the same, so a reordered response keeps the stored
-// order and the refresh writes false.
+// server's false means the same, so the refresh writes false on the target
+// it belongs to in a reordered response.
 func Test_preserveTargetPlanValues_legacyDirectUpstream(t *testing.T) {
 	ctx := context.Background()
 	options := func(directUpstream types.Bool) types.Object {
@@ -2331,10 +2308,10 @@ func Test_preserveTargetPlanValues_legacyDirectUpstream(t *testing.T) {
 	}
 	var models []ReverseProxyServiceTargetModel
 	got.ElementsAs(ctx, &models, false)
-	if len(models) != 2 || models[0].TargetId.ValueString() != "a" {
-		t.Fatalf("expected the stored order a, b, found %v", models)
+	if len(models) != 2 || models[1].TargetId.ValueString() != "a" {
+		t.Fatalf("expected NetBird's order b, a, found %v", models)
 	}
-	if v := models[0].Options.Attributes()["direct_upstream"]; !v.Equal(types.BoolValue(false)) {
+	if v := models[1].Options.Attributes()["direct_upstream"]; !v.Equal(types.BoolValue(false)) {
 		t.Errorf("expected direct_upstream false after the refresh, found %v", v)
 	}
 }
