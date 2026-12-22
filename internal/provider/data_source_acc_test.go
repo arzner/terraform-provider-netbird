@@ -117,7 +117,7 @@ func Test_PostureCheck_DataSource(t *testing.T) {
 func Test_Route_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "r" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-	cfg := testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, `["example.com"]`,
+	cfg := testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, testRouteDomains(rName),
 		fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`)
 	dsCase(t, cfg+dataSourceByID("route", rName),
 		samePair("route", rName, "network_id", "description", "groups.#"))

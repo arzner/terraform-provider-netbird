@@ -121,7 +121,7 @@ data "netbird_posture_check" "%[1]s" {
 		// user-chosen label rather than a server-assigned ID, so it is the same
 		// kind of alternative selector as a name.
 		rName := "r" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-		cfg := testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, `["example.com"]`,
+		cfg := testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, testRouteDomains(rName),
 			fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`) + fmt.Sprintf(`
 data "netbird_route" "%[1]s" {
   network_id = netbird_route.%[1]s.network_id
@@ -549,7 +549,7 @@ data "netbird_policy" "d" {
 `, rName)},
 		// A route's second selector is its network_id rather than a name.
 		{"route", testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`,
-			`["example.com"]`, notAll, `null`) + fmt.Sprintf(`
+			testRouteDomains(rName), notAll, `null`) + fmt.Sprintf(`
 data "netbird_route" "d" {
   id         = netbird_route.%[1]s.id
   network_id = "%[1]s-not-the-network"

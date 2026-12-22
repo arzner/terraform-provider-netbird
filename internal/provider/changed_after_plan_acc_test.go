@@ -274,10 +274,10 @@ func Test_ChangedAfterPlan_Route(t *testing.T) {
   network_id  = %q
   groups      = [%q]
   description = %q
-  domains     = ["example.com"]
+  domains     = %s
   peer_groups = [%q]
   enabled     = true
-}`, rName, rName, e2eGroupAllID(), desc, e2eGroupNotAllID())
+}`, rName, rName, e2eGroupAllID(), desc, testRouteDomains(rName), e2eGroupNotAllID())
 		},
 		a: "first", b: "second", third: "third",
 		get: func(id string) (string, error) {
