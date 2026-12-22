@@ -240,7 +240,7 @@ func Test_policyAPIToTerraform_listOrder(t *testing.T) {
 	}
 
 	// Without prior state (import) the resource reads the order NetBird
-	// stores the IDs in; ports, which are not IDs, stay sorted.
+	// stores the IDs and the ports in (#243).
 	var imported PolicyModel
 	if d := policyAPIToTerraform(context.Background(), policy, &imported); d.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", d)
@@ -252,8 +252,8 @@ func Test_policyAPIToTerraform_listOrder(t *testing.T) {
 	if got := objectListAttr(rule, "sources"); !got.Equal(stringList("s2", "s1")) {
 		t.Errorf("rule sources should keep the server's order, got %s", got)
 	}
-	if got := objectListAttr(rule, "ports"); !got.Equal(stringList("443", "80")) {
-		t.Errorf("rule ports should be sorted, got %s", got)
+	if got := objectListAttr(rule, "ports"); !got.Equal(stringList("80", "443")) {
+		t.Errorf("rule ports should keep the server's order, got %s", got)
 	}
 
 	// The data sources sort them.
@@ -263,7 +263,7 @@ func Test_policyAPIToTerraform_listOrder(t *testing.T) {
 	}
 	readRule := listElementObject(read.Rules, 0)
 	if !read.SourcePostureChecks.Equal(stringList("pc1", "pc2")) || !objectListAttr(readRule, "sources").Equal(stringList("s1", "s2")) ||
-		!objectListAttr(readRule, "destinations").Equal(stringList("d1", "d2")) {
+		!objectListAttr(readRule, "destinations").Equal(stringList("d1", "d2")) || !objectListAttr(readRule, "ports").Equal(stringList("443", "80")) {
 		t.Errorf("the data source should sort the IDs, got %s and %s", read.SourcePostureChecks, readRule)
 	}
 

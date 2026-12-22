@@ -244,7 +244,8 @@ next plan and apply set it. This applies to the updates of
 One exception: the ID lists NetBird keeps in the order it was given
 (`auto_groups` of `netbird_setup_key` and `netbird_user`, `groups` and
 `domains` of `netbird_nameserver_group`, `disabled_management_groups` of
-`netbird_dns_settings`, the lists of `netbird_policy`, `resources` of
+`netbird_dns_settings`, the lists of `netbird_policy`, a rule's `ports` and
+`port_ranges` included, `resources` of
 `netbird_group`, and the lists of `netbird_agent_network_policy`) are
 compared with NetBird's order as the refresh before the plan read it,
 position by position, since the state keeps its own order of the same

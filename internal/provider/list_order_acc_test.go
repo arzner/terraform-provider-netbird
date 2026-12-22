@@ -227,9 +227,9 @@ data "netbird_policy" "%[1]s" {
 			resource.TestCheckResourceAttr("data.netbird_policy."+rName, "rule.0.ports.0", "443"),
 		},
 		// NetBird compares the lists ignoring their order and skips the
-		// reorder (Policy.Equal), so it still holds the groups as configured,
-		// which an import reads (#76); the ports, which are not IDs, sort.
-		map[string]string{"rule.0.sources.0": desc[0], "rule.0.destinations.0": desc[0], "rule.0.ports.0": "443"},
+		// reorder (Policy.Equal), so it still holds the groups and the ports
+		// as configured, which an import reads (#76, #243).
+		map[string]string{"rule.0.sources.0": desc[0], "rule.0.destinations.0": desc[0], "rule.0.ports.0": "8080"},
 	)
 }
 
