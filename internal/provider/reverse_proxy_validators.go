@@ -191,9 +191,39 @@ func headerAuthProblems(auth types.Object) diag.Diagnostics {
 					fmt.Sprintf("NetBird refuses this header auth: %s.", problem))
 			}
 		}
-		if value, ok := attrs["value"].(types.String); ok && !value.IsNull() && !value.IsUnknown() && len(value.ValueString()) > maxCustomHeaderValLen {
-			diags.AddAttributeError(at.AtName("value"), "Header auth not usable",
-				fmt.Sprintf("NetBird refuses a header auth value longer than %d bytes.", maxCustomHeaderValLen))
+		for _, name := range []string{"value", "value_wo"} {
+			if value, ok := attrs[name].(types.String); ok && !value.IsNull() && !value.IsUnknown() && len(value.ValueString()) > maxCustomHeaderValLen {
+				diags.AddAttributeError(at.AtName(name), "Header auth not usable",
+					fmt.Sprintf("NetBird refuses a header auth value longer than %d bytes.", maxCustomHeaderValLen))
+			}
+		}
+	}
+	return diags
+}
+
+// requestHeaderAuthProblems is headerAuthProblems on the header auths a
+// create or update sends: the plan's, with the write-only values put in.
+// The update sends the configuration's list or the state's, both checked
+// already; this keeps a header name NetBird would refuse, and quote in its
+// answer, from ever being sent. Diagnostics name list indices only.
+func requestHeaderAuthProblems(req api.ServiceRequest) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if req.Auth == nil || req.Auth.HeaderAuths == nil {
+		return diags
+	}
+	for i, h := range *req.Auth.HeaderAuths {
+		if !h.Enabled {
+			continue
+		}
+		at := path.Root("auth").AtName("header_auths").AtListIndex(i)
+		if problem := headerAuthNameProblem(h.Header); problem != "" {
+			diags.AddAttributeError(at.AtName("header"), "Header auth not usable",
+				fmt.Sprintf("NetBird refuses the header auth at index %d as the request sends it (enabled, which ignore_changes may keep from the state): %s. Nothing was changed.", i, problem))
+		}
+		if len(h.Value) > maxCustomHeaderValLen {
+			diags.AddAttributeError(at, "Header auth not usable",
+				fmt.Sprintf("NetBird refuses the header auth at index %d as the request sends it (enabled, which ignore_changes may keep from the state): "+
+					"its value is longer than %d bytes. Nothing was changed.", i, maxCustomHeaderValLen))
 		}
 	}
 	return diags
@@ -210,31 +240,6 @@ func headerAuthNameProblem(name string) string {
 		return fmt.Sprintf("the header is %s", strings.TrimSuffix(why, "; use pass_host_header"))
 	}
 	return ""
-}
-
-// headerAuthValueMissing refuses an enabled header auth whose configured
-// value is empty on a new service: NetBird requires one on create and only
-// keeps the stored one on an update (validateHeaderAuthValues, v0.85.2).
-func headerAuthValueMissing(auth types.Object) diag.Diagnostics {
-	var diags diag.Diagnostics
-	if auth.IsNull() || auth.IsUnknown() {
-		return diags
-	}
-	list, ok := auth.Attributes()["header_auths"].(types.List)
-	if !ok || list.IsNull() || list.IsUnknown() {
-		return diags
-	}
-	for i, e := range list.Elements() {
-		obj, ok := e.(types.Object)
-		if !ok || obj.IsNull() || obj.IsUnknown() || !knownTrue(obj, "enabled") {
-			continue
-		}
-		if value, ok := obj.Attributes()["value"].(types.String); ok && value.Equal(types.StringValue("")) {
-			diags.AddAttributeError(path.Root("auth").AtName("header_auths").AtListIndex(i).AtName("value"), "Header auth value required",
-				"NetBird needs a value for an enabled header auth of a new service.")
-		}
-	}
-	return diags
 }
 
 // lookedUpHostProblems refuses a configured host on a peer, host or domain

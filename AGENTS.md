@@ -186,6 +186,22 @@ and `Test_writeOnlySecrets` checks most of them:
 - Document the migration in the resource description and the examples: an
   ephemeral variable, replacing the stored attribute, setting the version, and
   removing the stored attribute from `ignore_changes`.
+- A nested write-only attribute (`netbird_reverse_proxy_service`'s password,
+  pin and header auth values) is listed in `writeOnlySecrets` by its path of
+  attribute names; its stored attribute and version sit next to it, and the
+  two require each other. Where the server never returns a secret and reads
+  `""` as "keep the one stored", do not build a keep path on what the plan or
+  the state says the server holds: a refresh, `ignore_changes` or a left-out
+  version can set any public attribute. Send every enabled entry's configured
+  secret on every create and update (`reverseProxyWriteOnlySecrets`), refuse
+  an enabled entry without one before the write, and let the version only
+  plan the update. In a list, match the configuration's entries by what the
+  server matches elements by (the header name for header auths), not by
+  index. Send a name the server keeps unnormalized as it answered it (from
+  the `service_read` record), not as the state's NFC copy. A
+  replacement is a create and sends every write-only value from the
+  configuration. A data source that reads the resource's mapping drops the
+  write-only attributes (`withoutWriteOnlyAttrs`).
 
 ## Plan behavior: unknown vs null, replacement
 
