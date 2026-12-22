@@ -43,11 +43,11 @@ resource "netbird_nameserver_group" "example" {
 
 ### Optional
 
-- `description` (String) Description of the nameserver group
-- `domains` (List of String) Match domain list. It should be empty only if primary is true.
-- `enabled` (Boolean) Nameserver group status
+- `description` (String) Description of the nameserver group. Left out of the configuration, a new object gets `""` and an existing one keeps the value it has.
+- `domains` (List of String) Match domain list. It should be empty only if primary is true. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.
+- `enabled` (Boolean) Nameserver group status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `primary` (Boolean) Defines if a nameserver group is primary that resolves all domains. It should be true only if domains list is empty.
-- `search_domains_enabled` (Boolean) Search domain status for match domains. It should be true only if domains list is not empty.
+- `search_domains_enabled` (Boolean) Search domain status for match domains. It should be true only if domains list is not empty. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
 
 ### Read-Only
 

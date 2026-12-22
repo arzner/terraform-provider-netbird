@@ -6,7 +6,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -67,11 +66,10 @@ func (r *Network) Schema(ctx context.Context, req resource.SchemaRequest, resp *
 				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "Network Description",
+				MarkdownDescription: "Network Description. Left out of the configuration, a new object gets `\"\"` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             stringdefault.StaticString(""),
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.String{adoptString(""), stringplanmodifier.UseStateForUnknown()},
 			},
 			"routers": schema.ListAttribute{
 				MarkdownDescription: "Network Router IDs",

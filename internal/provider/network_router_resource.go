@@ -15,8 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -72,16 +70,16 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Network router status",
+				MarkdownDescription: "Network router status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"masquerade": schema.BoolAttribute{
-				MarkdownDescription: "Indicate if peer should masquerade traffic to this route's prefix",
+				MarkdownDescription: "Indicate if peer should masquerade traffic to this route's prefix. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"peer": schema.StringAttribute{
 				MarkdownDescription: "Peer Identifier associated with route. This property can not be set together with peer_groups",
@@ -90,11 +88,10 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 				Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer_groups"))},
 			},
 			"metric": schema.Int32Attribute{
-				MarkdownDescription: "Route metric number. Lowest number has higher priority",
+				MarkdownDescription: "Route metric number. Lowest number has higher priority. Left out of the configuration, a new object gets `9999` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int32default.StaticInt32(9999),
-				PlanModifiers:       []planmodifier.Int32{int32planmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.Int32{adoptInt32(9999), int32planmodifier.UseStateForUnknown()},
 				Validators:          []validator.Int32{int32validator.Between(1, 9999)},
 			},
 			"peer_groups": schema.ListAttribute{

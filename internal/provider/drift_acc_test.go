@@ -20,6 +20,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -121,7 +123,9 @@ func Test_Drift_DNSZone(t *testing.T) {
 func Test_Drift_NameserverGroup(t *testing.T) {
 	testE2E(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-	cfg := testNameserverGroupResource(rName, `1.1.1.1`, `53`, fmt.Sprintf("[%q]", e2eGroupAllID()))
+	// Left out, enabled would be adopted rather than restored (#212).
+	cfg := strings.Replace(testNameserverGroupResource(rName, `1.1.1.1`, `53`, fmt.Sprintf("[%q]", e2eGroupAllID())),
+		"\tname = ", "\tenabled = true\n\tname = ", 1)
 	driftCase(t, "netbird_nameserver_group."+rName, cfg,
 		func(id string) error {
 			// Everything except the flag under test is carried over: the server
@@ -283,8 +287,10 @@ func Test_Drift_NetworkResource(t *testing.T) {
 	testE2E(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	netID := e2eNetworkID()
-	cfg := testNetworkResourceResource(rName, netID, `example.com`,
-		fmt.Sprintf("[%q]", e2eGroupNotAllID()), rName)
+	// Left out, the description would be adopted rather than restored
+	// (#212).
+	cfg := strings.Replace(testNetworkResourceResource(rName, netID, `example.com`,
+		fmt.Sprintf("[%q]", e2eGroupNotAllID()), rName), "\tname = ", "\tdescription = \"\"\n\tname = ", 1)
 	driftCase(t, "netbird_network_resource."+rName, cfg,
 		func(id string) error {
 			desc := "changed elsewhere"
@@ -568,7 +574,8 @@ func Test_Drift_AgentNetworkBudgetRule(t *testing.T) {
 	testE2E(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_agent_network_budget_rule." + rName
-	driftCase(t, address, testAgentNetworkBudgetRuleResource(rName),
+	// Left out, enabled would be adopted rather than restored (#212).
+	driftCase(t, address, testWithEnabled(testAgentNetworkBudgetRuleResource(rName), "netbird_agent_network_budget_rule"),
 		func(id string) error {
 			// The update replaces the whole rule, so the targets and limits are
 			// carried through from the rule as it stands.
@@ -593,7 +600,8 @@ func Test_Drift_AgentNetworkPolicy(t *testing.T) {
 	testE2E(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_agent_network_policy." + rName
-	driftCase(t, address, testAgentNetworkPolicyResource(rName),
+	// Left out, enabled would be adopted rather than restored (#212).
+	driftCase(t, address, testWithEnabled(testAgentNetworkPolicyResource(rName), "netbird_agent_network_policy"),
 		func(id string) error {
 			// A policy points at a provider and a guardrail, and the update
 			// replaces the whole object, so both have to be carried through from
@@ -667,4 +675,11 @@ func Test_Drift_UserInviteDeletedElsewhere(t *testing.T) {
 			},
 		},
 	})
+}
+
+// testWithEnabled sets enabled = true in the first block of the resource type,
+// so a drift test covers a configured value (left out, it is adopted, #212).
+func testWithEnabled(config, resourceType string) string {
+	re := regexp.MustCompile(`(resource "` + resourceType + `" "[^"]+" \{\n)`)
+	return re.ReplaceAllString(config, "${1}  enabled = true\n")
 }

@@ -169,6 +169,40 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- **Behaviour change:** an Optional attribute left out of the configuration now keeps the value
+  NetBird holds on an update, instead of being reset to the provider's default (#212). A new object
+  still gets that default. Before, a `description` set in the dashboard was cleared by an
+  unrelated rename of the network, a router's `metric` went back to 9999 and a route disabled in
+  the dashboard was re-enabled. This applies to the `description` of networks, network
+  resources, routes and nameserver groups; `enabled` of network resources, routers, routes,
+  nameserver groups, DNS zones, policies, reverse proxy services and the agent network provider,
+  policy and budget rule; router and route `metric`, `masquerade` and `keep_route`; DNS record
+  `ttl`; DNS zone `enable_search_domain`; nameserver group `domains` and `search_domains_enabled`;
+  setup key `type` and `expiry_seconds` (a key whose configuration leaves them out is no longer
+  planned for replacement: before, an imported reusable key without `type`, or a key created with
+  an expiry whose configuration dropped `expiry_seconds`, was replaced by a new key); the agent network provider's `skip_tls_verification`, the policy's
+  `guardrail_ids`, the budget rule's `target_groups` and `target_users`, the guardrail's
+  `model_allowlist.enabled`, `prompt_capture.enabled` and `redact_pii`, and the fields of
+  `token_limit` and `budget_limit`; and the reverse proxy service's `pass_host_header` and
+  `rewrite_redirects`. A configuration that relied on leaving one of these out to reset it must
+  now set the value. A change made in NetBird between the plan and the apply still stops the
+  apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
+  targets) keep their provider default: they are matched by position, so there is no stored value
+  to keep, and NetBird requires some of them (a rule's `action` and `protocol`) in a request. Checks
+  across attributes moved from configuration validation to the plan, where they see the adopted
+  values: a reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit
+  whose configuration drops a cap, is checked on the planned value instead of being refused as
+  one-off or uncapped. A configuration that contradicts itself is still refused by every plan,
+  including the refresh that `terraform destroy` runs first; `terraform destroy -refresh=false`
+  now goes through. An imported key has no `expiry_seconds` (NetBird reports an expiry date but
+  no lifetime) and keeps none while the configuration leaves it out. A value set later is checked
+  against the key's timestamps: one the key cannot have been created with (a lifetime for a key
+  that never expires, `0` for one that does, or a lifetime shorter than the time from its
+  `updated_at` or `last_used`, whichever is earlier, to its expiry) replaces the key, since an update cannot send it, and so does a
+  value known only at apply; any other is recorded as configured, which the provider cannot
+  verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
+  key with one NetBird refuses to create.
+
 - Composite import IDs separate their parts with `/` everywhere. `netbird_dns_record` takes
   `zone_id/record_id`; the `zone_id:record_id` of earlier versions is deprecated: it is accepted
   with a warning for one minor release and removed in the next (#209).

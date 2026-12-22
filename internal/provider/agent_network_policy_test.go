@@ -50,9 +50,10 @@ func Test_validateLimit_tokenLimit(t *testing.T) {
 			wantError: true,
 		},
 		{
-			name:      "enabled with omitted caps is rejected (they default to 0)",
+			// Omitted caps are adopted: ModifyPlan checks the planned values.
+			name:      "enabled with omitted caps waits for the plan",
 			limit:     tokenLimit(types.BoolValue(true), types.Int64Null(), types.Int64Null(), types.Int64Value(2592000)),
-			wantError: true,
+			wantError: false,
 		},
 		{
 			name:      "enabled with only group_cap set is fine",

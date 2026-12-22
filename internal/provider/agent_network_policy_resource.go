@@ -14,8 +14,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -26,7 +24,7 @@ import (
 
 var _ resource.Resource = &AgentNetworkPolicy{}
 var _ resource.ResourceWithImportState = &AgentNetworkPolicy{}
-var _ resource.ResourceWithValidateConfig = &AgentNetworkPolicy{}
+var _ resource.ResourceWithModifyPlan = &AgentNetworkPolicy{}
 
 func NewAgentNetworkPolicy() resource.Resource {
 	return &AgentNetworkPolicy{}
@@ -104,10 +102,10 @@ func (r *AgentNetworkPolicy) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the policy is enabled",
+				MarkdownDescription: "Whether the policy is enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"source_groups": schema.ListAttribute{
 				MarkdownDescription: "NetBird group IDs whose members may call the destination providers. Must contain at least one non-empty group ID.",
@@ -130,11 +128,11 @@ func (r *AgentNetworkPolicy) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"guardrail_ids": schema.ListAttribute{
-				MarkdownDescription: "Agent Network guardrail IDs attached to this policy",
+				MarkdownDescription: "Agent Network guardrail IDs attached to this policy. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				PlanModifiers:       []planmodifier.List{adoptEmptyStringList()},
 				Validators: []validator.List{
 					listvalidator.NoNullValues(),
 					listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
@@ -161,11 +159,12 @@ func (r *AgentNetworkPolicy) Configure(_ context.Context, req resource.Configure
 	r.client = client.AgentNetwork
 }
 
-// zeroCap reports whether a cap resolves to zero. A null cap picks up the
-// schema's 0 default, so it counts as zero. An unknown cap is not known to
-// be zero; validateLimit skips the positive-cap check while one is unknown.
+// zeroCap reports whether a cap is known to be zero. A null cap (left out of
+// the configuration) is adopted, from the state or as 0 for a new limit, so
+// in the configuration it is not known yet; the plan holds the adopted value.
+// validateLimit skips the positive-cap check while a cap is not known.
 func zeroCap[T int64 | float64](null, unknown bool, v T) bool {
-	return null || !unknown && v == 0
+	return !null && !unknown && v == 0
 }
 
 // validateLimit mirrors the server's validatePolicyLimits for one limit block.
@@ -206,7 +205,7 @@ func validateLimit(limit types.Object, name string, capNames [2]string, diags *d
 	}
 
 	// A cap known only at apply may be positive: the check waits for it.
-	if groupZero && userZero && !anyUnknown(attrs[capNames[0]], attrs[capNames[1]]) {
+	if groupZero && userZero {
 		diags.AddAttributeError(
 			path.Root(name),
 			"Invalid "+name,
@@ -214,16 +213,6 @@ func validateLimit(limit types.Object, name string, capNames [2]string, diags *d
 				name, capNames[0], capNames[1]),
 		)
 	}
-}
-
-// anyUnknown reports whether any of the values is not known yet.
-func anyUnknown(values ...attr.Value) bool {
-	for _, v := range values {
-		if v != nil && v.IsUnknown() {
-			return true
-		}
-	}
-	return false
 }
 
 func checkNonNegativeInt64(v types.Int64, block, attrName string, diags *diag.Diagnostics) {
@@ -240,16 +229,12 @@ func checkNonNegativeFloat64(v types.Float64, block, attrName string, diags *dia
 	}
 }
 
-// ValidateConfig surfaces the server's limit rules at plan time instead of
-// letting them fail mid-apply.
-func (r *AgentNetworkPolicy) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data AgentNetworkPolicyModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	validateAgentNetworkLimits(data.TokenLimit, data.BudgetLimit, &resp.Diagnostics)
+// ModifyPlan surfaces the server's limit rules at plan time instead of
+// letting them fail mid-apply. It checks the planned values, where a value
+// left out of the configuration holds what it is adopted as, and never
+// refuses a destroy, which a ValidateConfig check would.
+func (r *AgentNetworkPolicy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }
 
 func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPolicy, data *AgentNetworkPolicyModel) diag.Diagnostics {

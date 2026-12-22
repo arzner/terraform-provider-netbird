@@ -62,7 +62,7 @@ resource "netbird_policy" "ssh_example" {
 ### Optional
 
 - `description` (String) Policy Description
-- `enabled` (Boolean) Policy enabled
+- `enabled` (Boolean) Policy enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `rule` (Block List) (see [below for nested schema](#nestedblock--rule))
 - `source_posture_checks` (List of String) Posture checks associated with policy
 

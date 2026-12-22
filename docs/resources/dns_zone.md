@@ -33,8 +33,8 @@ resource "netbird_dns_zone" "internal" {
 ### Optional
 
 - `distribution_groups` (Set of String) Group IDs that define groups of peers that will resolve this zone. Needed to create the zone, also when a new domain replaces it. Left out on an existing zone, the plan keeps the groups from the state; a change made on the server after the plan stops the apply before it writes anything (run plan again).
-- `enable_search_domain` (Boolean) Enable this zone as a search domain
-- `enabled` (Boolean) DNS Zone status
+- `enable_search_domain` (Boolean) Enable this zone as a search domain. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
+- `enabled` (Boolean) DNS Zone status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 
 ### Read-Only
 
