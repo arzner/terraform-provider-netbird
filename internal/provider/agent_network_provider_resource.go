@@ -18,7 +18,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
@@ -141,16 +140,16 @@ func (r *AgentNetworkProvider) Schema(_ context.Context, _ resource.SchemaReques
 				},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the provider is enabled",
+				MarkdownDescription: "Whether the provider is enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"skip_tls_verification": schema.BoolAttribute{
-				MarkdownDescription: "Skip upstream TLS certificate verification (for self-hosted gateways with private certificates)",
+				MarkdownDescription: "Skip upstream TLS certificate verification (for self-hosted gateways with private certificates). Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"identity_header_user_id": schema.StringAttribute{
 				MarkdownDescription: "Wire header name the proxy stamps with the caller's display identity",

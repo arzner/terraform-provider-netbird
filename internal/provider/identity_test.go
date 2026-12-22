@@ -15,12 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// identityPending lists importable resources without an identity yet, with
-// the reason.
-var identityPending = map[string]string{
-	"netbird_reverse_proxy_service": "after its changed-after-plan guard (#204, #205) lands",
-}
-
 // Test_identity_everyImportableResource: every resource that can be imported
 // has an identity in resourceIdentities, and every part of it is a string
 // attribute of its state, declared as an ID (#203), so the identity derived
@@ -39,12 +33,6 @@ func Test_identity_everyImportableResource(t *testing.T) {
 			continue
 		}
 		parts, declared := resourceIdentities[meta.TypeName]
-		if _, pending := identityPending[meta.TypeName]; pending {
-			if declared {
-				t.Errorf("%s has an identity: remove it from identityPending", meta.TypeName)
-			}
-			continue
-		}
 		if !declared {
 			t.Errorf("%s can be imported but has no identity", meta.TypeName)
 			continue

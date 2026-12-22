@@ -28,7 +28,7 @@ resource "netbird_network" "example" {
 
 ### Optional
 
-- `description` (String) Network Description
+- `description` (String) Network Description. Left out of the configuration, a new object gets `""` and an existing one keeps the value it has.
 
 ### Read-Only
 

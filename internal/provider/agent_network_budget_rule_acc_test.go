@@ -57,8 +57,10 @@ resource "netbird_agent_network_budget_rule" "%[1]s" {
 `, rName, groups[0], groups[1], env.UserID)
 	updated := fmt.Sprintf(`
 resource "netbird_agent_network_budget_rule" "%[1]s" {
-  name    = "%[1]s-renamed"
-  enabled = false
+  name          = "%[1]s-renamed"
+  enabled       = false
+  target_groups = []
+  target_users  = []
 
   # Left out, the cap would be kept; disabling it is explicit.
   token_limit = {
@@ -121,8 +123,8 @@ data "netbird_agent_network_budget_rule" "by_name" {
 			// order that does not sort.
 			{ResourceName: address, ImportState: true, ImportStateVerify: true},
 			{
-				// The update replaces the whole rule: the targets left out are
-				// sent empty, so the rule applies to every caller.
+				// Targets set to [] are sent empty, so the rule applies to
+				// every caller (left out, they would be kept).
 				Config: updated,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate),
@@ -166,7 +168,9 @@ data "netbird_agent_network_budget_rule" "by_name" {
 					checkOrder("data.netbird_agent_network_budget_rule.by_name", "target_groups", groups[1], groups[0]),
 					resource.TestCheckResourceAttr("data.netbird_agent_network_budget_rule.by_id", "target_users.0", env.UserID),
 					resource.TestCheckResourceAttr("data.netbird_agent_network_budget_rule.by_id", "token_limit.user_cap", "1000000"),
-					resource.TestCheckResourceAttr("data.netbird_agent_network_budget_rule.by_id", "enabled", "true"),
+					// enabled is left out of created again: the rule stays
+					// disabled, as the update left it (#212).
+					resource.TestCheckResourceAttr("data.netbird_agent_network_budget_rule.by_id", "enabled", "false"),
 				),
 			},
 		},

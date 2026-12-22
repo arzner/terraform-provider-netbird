@@ -84,7 +84,9 @@ func Test_agentNetworkBudgetRuleRequest(t *testing.T) {
 	}
 }
 
-// The server's limit rules are refused at plan time, as for a policy.
+// The server's limit rules are refused at plan time, as for a policy, on the
+// planned values (a cap left out of the configuration holds what it is
+// adopted as), and a destroy is never refused.
 func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 	ctx := context.Background()
 	r := &AgentNetworkBudgetRule{}
@@ -98,32 +100,52 @@ func Test_agentNetworkBudgetRule_validateConfig(t *testing.T) {
 	if !ok {
 		t.Fatal("token_limit is not an object")
 	}
+	value := func(groupCap, window int64, userCap any) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["name"] = tftypes.NewValue(tftypes.String, "r")
+		values["token_limit"] = tftypes.NewValue(limitType, map[string]tftypes.Value{
+			"enabled":        tftypes.NewValue(tftypes.Bool, true),
+			"group_cap":      tftypes.NewValue(tftypes.Number, groupCap),
+			"user_cap":       tftypes.NewValue(tftypes.Number, userCap),
+			"window_seconds": tftypes.NewValue(tftypes.Number, window),
+		})
+		return tftypes.NewValue(typ, values)
+	}
 	for name, tc := range map[string]struct {
 		groupCap, window int64
-		wantErr          string
+		planErr          string
 	}{
 		"no cap":       {0, 3600, "group_cap or user_cap to be greater than 0"},
 		"short window": {10, 30, "window_seconds must be at least 60"},
 		"valid":        {10, 3600, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			values := map[string]tftypes.Value{}
-			for n, at := range typ.AttributeTypes {
-				values[n] = tftypes.NewValue(at, nil)
+			check := func(stage string, diags diag.Diagnostics, want string) {
+				got := diagText(diags)
+				if want == "" && diags.HasError() || !strings.Contains(got, want) {
+					t.Errorf("%s: expected %q, found %q", stage, want, got)
+				}
 			}
-			values["name"] = tftypes.NewValue(tftypes.String, "r")
-			values["token_limit"] = tftypes.NewValue(limitType, map[string]tftypes.Value{
-				"enabled":        tftypes.NewValue(tftypes.Bool, true),
-				"group_cap":      tftypes.NewValue(tftypes.Number, tc.groupCap),
-				"user_cap":       tftypes.NewValue(tftypes.Number, nil),
-				"window_seconds": tftypes.NewValue(tftypes.Number, tc.window),
-			})
-			var resp resource.ValidateConfigResponse
-			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}, &resp)
-			got := diagText(resp.Diagnostics)
-			if tc.wantErr == "" && resp.Diagnostics.HasError() || !strings.Contains(got, tc.wantErr) {
-				t.Errorf("expected %q, found %q", tc.wantErr, got)
-			}
+			// The plan holds user_cap as adopted: 0 for a new rule.
+			planned := value(tc.groupCap, tc.window, int64(0))
+			var mresp resource.ModifyPlanResponse
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: value(tc.groupCap, tc.window, nil)},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+			}, &mresp)
+			check("plan", mresp.Diagnostics, tc.planErr)
+			// Destroy is never refused, even under this configuration.
+			var dresp resource.ModifyPlanResponse
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: value(tc.groupCap, tc.window, int64(0))},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: planned},
+			}, &dresp)
+			check("destroy", dresp.Diagnostics, "")
 		})
 	}
 }
@@ -153,8 +175,8 @@ func Test_agentNetworkBudgetRuleRequest_nullTarget(t *testing.T) {
 }
 
 // A cap known only at apply may be positive, so the "at least one cap"
-// check waits for it, for token and USD caps alike; a null cap is the 0
-// default and still counts.
+// check waits for it, for token and USD caps alike; so does a null cap, which
+// is adopted and checked on the planned value.
 func Test_validateLimit_unknownCap(t *testing.T) {
 	ctx := context.Background()
 	token := func(groupCap, userCap types.Int64) types.Object {
@@ -176,7 +198,7 @@ func Test_validateLimit_unknownCap(t *testing.T) {
 		wantErr       bool
 	}{
 		"token: unknown user cap":   {token(types.Int64Null(), types.Int64Unknown()), nullBudget, false},
-		"token: both null":          {token(types.Int64Null(), types.Int64Null()), nullBudget, true},
+		"token: both null":          {token(types.Int64Null(), types.Int64Null()), nullBudget, false},
 		"token: zero and unknown":   {token(types.Int64Value(0), types.Int64Unknown()), nullBudget, false},
 		"budget: unknown group cap": {nullToken, budget(types.Float64Unknown(), types.Float64Null()), false},
 		"budget: both zero":         {nullToken, budget(types.Float64Value(0), types.Float64Value(0)), true},
