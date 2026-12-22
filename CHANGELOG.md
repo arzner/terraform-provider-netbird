@@ -631,7 +631,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   NetBird's order of each of these lists as digests in the private state, and an update compares
   NetBird's order with the record by position before it writes: a reorder made after the plan,
   which the state cannot show, stops the update ("... changed after the plan") instead of being
-  overwritten, as with `ignore_changes` on one index of the list. A state written by an older
+  overwritten, as with `ignore_changes` on one index of the list. Unlike other values, such a
+  list stops the update also when NetBird already holds the planned list by then (a plan from A
+  to B with B on the server), writing nothing; the next plan shows no change. A key created with
+  `revoked = true` records the order the revoking update answered, or the read back when its
+  answer is lost, so a later update without a refresh is not refused. A state written by an older
   version has no record; with `-refresh=false` the update compares NetBird's order with the state
   and asks for a refresh when they differ ("... not recorded"). The reverse proxy service's record
   of the whole service (#205) does this already. A group's `peers` stay sorted: NetBird returns

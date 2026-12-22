@@ -238,6 +238,16 @@ next plan and apply set it. This applies to the updates of
 `netbird_peer`, `netbird_policy`, `netbird_posture_check`, `netbird_route`,
 `netbird_scim`, `netbird_setup_key` and `netbird_user`.
 
+One exception: the ID lists NetBird keeps in the order it was given
+(`auto_groups` of `netbird_setup_key` and `netbird_user`, `groups` and
+`domains` of `netbird_nameserver_group`, `disabled_management_groups` of
+`netbird_dns_settings`, the lists of `netbird_policy`, `resources` of
+`netbird_group`, and the lists of `netbird_agent_network_policy`) are
+compared with NetBird's order as the refresh before the plan read it,
+position by position, since the state keeps its own order of the same
+elements. A plan from A to B stops there also when the server already
+holds B, writing nothing; the next plan shows no change.
+
 `netbird_reverse_proxy_service` is checked as a whole and more strictly. The
 provider records the service as NetBird last returned it, on every refresh
 and after each of its own writes. An update goes ahead only when the live

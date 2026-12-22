@@ -408,13 +408,15 @@ func Test_SetupKey_CreateRevoked(t *testing.T) {
 }
 
 // setupKeyFaultProxy stands between the provider and NetBird. It records the
-// key value of the last create, and per step it can assign a group to the key
-// right after the create, refuse the next update, or apply the next update
-// and lose its answer.
+// key value of the last create, and per step it can assign groups to the key
+// right after the create (assign, or the group not named All), refuse the
+// next update, or apply the next update and lose its answer. A fault can
+// name several of group, refuse and lose.
 type setupKeyFaultProxy struct {
 	*httptest.Server
 	mu       sync.Mutex
 	fault    string
+	assign   []string
 	createID string
 	secret   string
 }
@@ -440,8 +442,14 @@ func newSetupKeyFaultProxy(t *testing.T, target string) *setupKeyFaultProxy {
 				p.mu.Lock()
 				p.createID, p.secret = created.Id, created.Key
 				p.mu.Unlock()
-				if fault == "group" {
-					if _, err := testClient().SetupKeys.Update(r.Context(), created.Id, api.SetupKeyRequest{AutoGroups: []string{e2eGroupNotAllID()}}); err != nil {
+				if strings.Contains(fault, "group") {
+					groups := []string{e2eGroupNotAllID()}
+					p.mu.Lock()
+					if p.assign != nil {
+						groups = p.assign
+					}
+					p.mu.Unlock()
+					if _, err := testClient().SetupKeys.Update(r.Context(), created.Id, api.SetupKeyRequest{AutoGroups: groups}); err != nil {
 						t.Errorf("assigning a group after the create: %v", err)
 					}
 				}
@@ -452,16 +460,16 @@ func newSetupKeyFaultProxy(t *testing.T, target string) *setupKeyFaultProxy {
 			w.WriteHeader(rec.Code)
 			_, _ = w.Write(rec.Body.Bytes())
 			return
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/setup-keys/") && (fault == "refuse" || fault == "lose"):
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/setup-keys/") && (strings.Contains(fault, "refuse") || strings.Contains(fault, "lose")):
 			p.mu.Lock()
 			p.fault = ""
 			p.mu.Unlock()
-			if fault == "lose" {
+			if strings.Contains(fault, "lose") {
 				forward.ServeHTTP(httptest.NewRecorder(), r)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
-			_, _ = io.WriteString(w, `{"message":"injected-`+fault+`","code":502}`)
+			_, _ = io.WriteString(w, `{"message":"injected-fault","code":502}`)
 			return
 		}
 		forward.ServeHTTP(w, r)
@@ -592,6 +600,81 @@ resource "netbird_setup_key" %[2]q {
 			},
 		)
 	})
+}
+
+// Test_SetupKey_CreateRevokedOrderRecord (#76): a key created with revoked =
+// true is revoked by an update right after the create, and the order record
+// follows the key that update answered, or the read back after a lost
+// answer, not the create's answer. So a later update planned without a
+// refresh goes through: a group assigned between the create and the revoke,
+// groups NetBird reordered there, and a lost answer of the revoke.
+func Test_SetupKey_CreateRevokedOrderRecord(t *testing.T) {
+	env := testE2E(t)
+	proxy := newSetupKeyFaultProxy(t, env.ManagementURL)
+	rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	ids := testGroupTriple(t, rName)
+	a, b := ids[0], ids[1]
+	address := "netbird_setup_key." + rName
+	config := func(groups ...string) string {
+		list := "" // left out: the groups NetBird holds
+		if groups != nil {
+			list = `auto_groups    = ["` + strings.Join(groups, `", "`) + `"]`
+		}
+		return fmt.Sprintf(`provider "netbird" {
+  management_url = %[1]q
+}
+
+resource "netbird_setup_key" %[2]q {
+  name           = %[2]q
+  type           = "reusable"
+  expiry_seconds = 86400
+  revoked        = true
+  %[3]s
+}
+`, proxy.URL, rName, list)
+	}
+	for name, tc := range map[string]struct {
+		fault          string
+		assign, create []string // assigned after the create; configured
+		held, then     []string // held after the apply; configured next
+	}{
+		"group assigned between create and revoke": {fault: "group", assign: []string{a}, held: []string{a}, then: []string{b}},
+		"reordered between create and revoke":      {fault: "group", create: []string{b, a}, assign: []string{a, b}, held: []string{a, b}, then: []string{b}},
+		"revoke answer lost, reordered":            {fault: "group lose", create: []string{b, a}, assign: []string{a, b}, held: []string{a, b}, then: []string{b}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy: func(s *terraform.State) error {
+					return testCheckGone(testClient().SetupKeys.Get, &proxy.createID)(s)
+				},
+				AdditionalCLIOptions: &resource.AdditionalCLIOptions{Plan: resource.PlanOptions{NoRefresh: true}},
+				Steps: []resource.TestStep{
+					{
+						PreConfig: func() {
+							proxy.inject(tc.fault)()
+							proxy.mu.Lock()
+							proxy.assign = tc.assign
+							proxy.mu.Unlock()
+						},
+						Config: config(tc.create...),
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(address, "revoked", "true"),
+							checkSetupKeyOnServer(&proxy.createID, true, tc.held...),
+						),
+					},
+					{
+						Config: config(tc.then...),
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(address, "revoked", "true"),
+							checkSetupKeyOnServer(&proxy.createID, true, tc.then...),
+						),
+					},
+				},
+			})
+		})
+	}
 }
 
 // setupKeyRecordedUnrevoked checks that the state holds the key whose

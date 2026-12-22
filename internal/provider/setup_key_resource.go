@@ -406,7 +406,12 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 	// NetBird ignores revoked on create, so a key configured as revoked is
 	// revoked by an update right away, in the same apply.
 	if wantRevoked && !setupKey.Revoked {
-		resp.Diagnostics.Append(r.revokeCreated(ctx, setupKey.Id, &data)...)
+		seen, d := r.revokeCreated(ctx, setupKey.Id, &data)
+		resp.Diagnostics.Append(d...)
+		// The record follows the key data took last, as NetBird answered it.
+		if seen != nil {
+			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, seen)...)
+		}
 		if resp.Diagnostics.HasError() {
 			// The key exists; the state records it as NetBird holds it.
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -424,9 +429,10 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 // assigned since the create stays. If the update fails, a read-back decides:
 // revoked means the answer was lost and all is well; unrevoked, or a read
 // that fails, is an error that leaves the key tainted, so the next apply
-// replaces it, and data records the key as last seen.
-func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyModel) diag.Diagnostics {
-	var diags diag.Diagnostics
+// replaces it, and data records the key as last seen. seen is the ID lists
+// of that key, as NetBird answered them, for the order record, or nil when
+// data kept the create's answer (the first read failed).
+func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyModel) (seen []idListOrder, diags diag.Diagnostics) {
 	key := data.Key
 	defer func() { data.Key = key }()
 	const summary = "Setup key created but not revoked"
@@ -436,9 +442,10 @@ func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyM
 	current, err := r.client.SetupKeys.Get(ctx, id)
 	if err != nil {
 		diags.AddError(summary, why+"Reading the key for that failed: "+apiErrorDetail(err)+usable)
-		return diags
+		return nil, diags
 	}
 	diags.Append(setupKeyAPIToTerraform(ctx, current, data)...)
+	seen = setupKeyIDLists(current.AutoGroups)
 	groups := current.AutoGroups
 	if groups == nil {
 		groups = []string{}
@@ -446,7 +453,7 @@ func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyM
 	revoked, err := r.client.SetupKeys.Update(ctx, id, api.SetupKeyRequest{AutoGroups: groups, Revoked: true})
 	if err == nil {
 		diags.Append(setupKeyAPIToTerraform(ctx, revoked, data)...)
-		return diags
+		return setupKeyIDLists(revoked.AutoGroups), diags
 	}
 	back, getErr := r.client.SetupKeys.Get(ctx, id)
 	switch {
@@ -457,11 +464,13 @@ func (r *SetupKey) revokeCreated(ctx context.Context, id string, data *SetupKeyM
 	case back.Revoked:
 		// The update took effect; only its answer was lost.
 		diags.Append(setupKeyAPIToTerraform(ctx, back, data)...)
+		seen = setupKeyIDLists(back.AutoGroups)
 	default:
 		diags.Append(setupKeyAPIToTerraform(ctx, back, data)...)
+		seen = setupKeyIDLists(back.AutoGroups)
 		diags.AddError(summary, why+"The update failed: "+apiErrorDetail(err)+usable)
 	}
-	return diags
+	return seen, diags
 }
 
 func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
