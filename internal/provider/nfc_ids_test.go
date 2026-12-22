@@ -111,13 +111,17 @@ func Test_nonNFCIDs(t *testing.T) {
 }
 
 // Test_NewProtocol6Server_keepsOptionalInterfaces: the wrapper embeds the
-// required interface only. The provider defines no list resources, actions
-// or state stores, whose optional interfaces it would hide; one that does
-// has to extend the wrapper first.
+// required interface only, so it hides every optional one it does not
+// implement itself. It serves list resources (#210); the provider defines
+// no actions or state stores, and one that does has to extend the wrapper
+// first.
 func Test_NewProtocol6Server_keepsOptionalInterfaces(t *testing.T) {
 	p := New("test")()
+	server := NewProtocol6Server(New("test"))()
 	if _, ok := p.(fwprovider.ProviderWithListResources); ok {
-		t.Error("the provider has list resources: forward ProviderServerWithListResource in nfcIDServer")
+		if _, ok := server.(tfprotov6.ListResourceServer); !ok {
+			t.Error("the provider has list resources: forward ListResourceServer in nfcIDServer")
+		}
 	}
 	if _, ok := p.(fwprovider.ProviderWithActions); ok {
 		t.Error("the provider has actions: forward ProviderServerWithActions in nfcIDServer")
@@ -149,6 +153,12 @@ func protocolValue(t *testing.T, typ tftypes.Type, set map[string]tftypes.Value)
 // configuredServer is the provider's server, configured against a stub.
 func configuredServer(t *testing.T, url string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
 	t.Helper()
+	return configuredServerWith(t, url, nil)
+}
+
+// configuredServerWith is configuredServer with more provider settings.
+func configuredServerWith(t *testing.T, url string, settings map[string]tftypes.Value) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
+	t.Helper()
 	ctx := context.Background()
 	server := NewProtocol6Server(New("test"))()
 	schema, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
@@ -156,10 +166,14 @@ func configuredServer(t *testing.T, url string) (tfprotov6.ProviderServer, *tfpr
 		t.Fatal(err)
 	}
 	clearConnectionEnv(t, nil)
-	config := protocolValue(t, schema.Provider.ValueType(), map[string]tftypes.Value{
+	values := map[string]tftypes.Value{
 		"management_url": tftypes.NewValue(tftypes.String, url),
 		"token":          tftypes.NewValue(tftypes.String, "t"),
-	})
+	}
+	for k, v := range settings {
+		values[k] = v
+	}
+	config := protocolValue(t, schema.Provider.ValueType(), values)
 	resp, err := server.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: config})
 	if err != nil {
 		t.Fatal(err)
