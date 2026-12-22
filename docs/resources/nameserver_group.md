@@ -62,7 +62,7 @@ Required:
 
 Optional:
 
-- `ns_type` (String) Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update.
+- `ns_type` (String) Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update. The final plan, after `ignore_changes`, is checked: another type warns at plan, and the apply stops before writing; it never fails the plan, so a replacement or a destroy is not blocked by it.
 - `port` (Number) Nameserver Port. Left out of the configuration, it is `53`, also on an update.
 
 ## Import

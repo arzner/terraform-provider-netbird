@@ -346,12 +346,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- `netbird_nameserver_group`: `nameservers[*].ns_type` accepts only `udp`, the only type NetBird
-  supports, in any case, and other values are refused at plan instead of by NetBird. NetBird
-  reads the type regardless of case and answers `udp`, so `UDP` or `Udp` ended the apply with
-  "Provider produced inconsistent result"; the request now sends `udp`, and the state keeps the
-  configured spelling. A new check compares the values of every enum in NetBird's API spec with
-  what the provider accepts, and found this one (#211).
+- `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
+  supports, in any case, stops the apply before anything is written, instead of NetBird refusing
+  the request, and the plan warns about it. NetBird reads the type regardless of case and answers
+  `udp`, so `UDP` or `Udp` ended the apply with "Provider produced inconsistent result"; the
+  request now sends `udp`, and the state keeps the configured spelling. Like the rules from #218,
+  this checks the plan after `ignore_changes`: a group whose type `ignore_changes` keeps out of
+  the request, a destroy and an import work as before. A new check compares the values of every
+  enum in NetBird's API spec with what the provider accepts, and found this one (#211).
 - `netbird_posture_check`: the apply stops before writing what NetBird's validation refuses,
   instead of NetBird refusing the request, and the plan may warn about it (#218): a posture check
   without any check, a present `netbird_version_check` without `min_version`, an

@@ -6,12 +6,14 @@ package provider
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32default"
@@ -29,6 +31,23 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &NameserverGroup{}
 var _ resource.ResourceWithImportState = &NameserverGroup{}
+var _ resource.ResourceWithModifyPlan = &NameserverGroup{}
+
+// nameserverTypes are the nameserver types NetBird v0.85.2 supports
+// (dns.ToNameServerType, which ParseNameServerURL calls with the type in
+// lower case). The final plan is checked against them (ModifyPlan), and
+// Test_SpecConformance compares them with the spec's enum.
+var nameserverTypes = []string{"udp"}
+
+// nameserverTypeSent is the type as the request sends it: in lower case, as
+// NetBird stores and answers it.
+func nameserverTypeSent(t string) string { return strings.ToLower(t) }
+
+// nameserverTypeSupported reports whether NetBird accepts a nameserver type:
+// one of nameserverTypes in any case, as it reads the type in lower case.
+func nameserverTypeSupported(t string) bool {
+	return slices.ContainsFunc(nameserverTypes, func(s string) bool { return strings.EqualFold(s, t) })
+}
 
 func NewNameserverGroup() resource.Resource {
 	return &NameserverGroup{}
@@ -101,15 +120,10 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 							Required:            true,
 						},
 						"ns_type": schema.StringAttribute{
-							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update.",
+							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update. The final plan, after `ignore_changes`, is checked: another type warns at plan, and the apply stops before writing; it never fails the plan, so a replacement or a destroy is not blocked by it.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("udp"),
-							// NetBird refuses any other type and reads it
-							// regardless of case (ParseNameServerURL), storing
-							// "udp"; the request sends it so, and the read keeps
-							// the configured spelling.
-							Validators: []validator.String{stringvalidator.OneOfCaseInsensitive("udp")},
 						},
 						"port": schema.Int32Attribute{
 							MarkdownDescription: "Nameserver Port. Left out of the configuration, it is `53`, also on an update.",
@@ -267,9 +281,8 @@ func nameserverGroupTerraformToAPI(ctx context.Context, data *NameserverGroupMod
 			return nameserverGroupReq, ret
 		}
 		nameserverGroupReq.Nameservers[i] = api.Nameserver{
-			Ip: jIP.ValueString(),
-			// NetBird stores the type in lower case.
-			NsType: api.NameserverNsType(strings.ToLower(jNSType.ValueString())),
+			Ip:     jIP.ValueString(),
+			NsType: api.NameserverNsType(nameserverTypeSent(jNSType.ValueString())),
 			Port:   int(jPort.ValueInt32()),
 		}
 	}
@@ -284,6 +297,11 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about these (ModifyPlan); nothing is created.
+	if resp.Diagnostics.Append(nameserverGroupPlanProblems(data)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -352,6 +370,12 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	if data.Id.ValueString() == "" {
 		r.Create(ctx, resource.CreateRequest{Config: req.Config, Plan: req.Plan, ProviderMeta: req.ProviderMeta}, (*resource.CreateResponse)(resp))
+		return
+	}
+
+	// The plan only warned about these (ModifyPlan); an in-place update
+	// stops before reading or writing anything.
+	if resp.Diagnostics.Append(nameserverGroupPlanProblems(data)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -440,4 +464,53 @@ func nameserverDomainProblem(d string) string {
 		return fmt.Sprintf("%q is not a valid domain: %s.", d, err) // not an API error: parsing a configured domain
 	}
 	return ""
+}
+
+// ModifyPlan warns at plan time about a nameserver type NetBird refuses,
+// and Create and Update refuse it before any API call. It checks the final
+// plan, after ignore_changes, which is what the request sends, so a type
+// left to the state keeps working. The plan never fails on it: Terraform
+// plans a -replace or replace_triggered_by first as an update, and the
+// provider cannot tell that from a real one. A destroy is not checked, and
+// a value known only at apply passes; NetBird remains the backstop.
+func (r *NameserverGroup) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var data NameserverGroupModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for _, d := range nameserverGroupPlanProblems(data) {
+		detail := d.Detail() + " The apply stops before writing a nameserver group NetBird would refuse."
+		if wp, ok := d.(diag.DiagnosticWithPath); ok {
+			resp.Diagnostics.AddAttributeWarning(wp.Path(), d.Summary(), detail)
+		} else {
+			resp.Diagnostics.AddWarning(d.Summary(), detail)
+		}
+	}
+}
+
+// nameserverGroupPlanProblems lists what NetBird refuses in a planned
+// nameserver group: a nameserver type other than nameserverTypes. The
+// message does not repeat the value.
+func nameserverGroupPlanProblems(data NameserverGroupModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if data.Nameservers.IsNull() || data.Nameservers.IsUnknown() {
+		return diags
+	}
+	for i, e := range data.Nameservers.Elements() {
+		o, ok := e.(types.Object)
+		if !ok || o.IsNull() || o.IsUnknown() {
+			continue
+		}
+		t, ok := o.Attributes()["ns_type"].(types.String)
+		if !ok || t.IsNull() || t.IsUnknown() || nameserverTypeSupported(t.ValueString()) {
+			continue
+		}
+		diags.AddAttributeError(path.Root("nameservers").AtListIndex(i).AtName("ns_type"), "Unsupported nameserver type",
+			fmt.Sprintf("NetBird supports only the nameserver types %q, in any case, and refuses the nameserver group with another.", nameserverTypes))
+	}
+	return diags
 }

@@ -1329,6 +1329,10 @@ func (s openAPISpec) request(name string, readOnly bool) (map[string]specPropert
 	if root.array {
 		return nil, fmt.Errorf("%s: %w", name, cannotFollow("a request schema that is an array or a map: the members of its items are not compared"))
 	}
+	if root.enum.set || root.itemEnum.set {
+		// Only the members are compared, never the request as a whole.
+		return nil, fmt.Errorf("%s: %w", name, cannotFollow("an enum on a request schema"))
+	}
 	props, err := s.properties(name)
 	if err != nil {
 		return nil, err
@@ -1811,6 +1815,9 @@ const specMaxDepth = 12
 // read-only parent makes every member read-only.
 func (w *specWalk) checkNested(typeName, key string, prop specProperty, a attrInfo, depth int) {
 	w.t.Helper()
+	if !w.enumComparable(typeName, key, prop, a) {
+		return
+	}
 	spec, err := w.spec.shapeOf(prop)
 	if err != nil {
 		w.t.Errorf("%s: the shape of %s does not resolve in the spec: %v", typeName, key, err)

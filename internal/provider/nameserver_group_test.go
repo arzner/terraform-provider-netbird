@@ -9,7 +9,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -268,26 +270,51 @@ func Test_nameserverGroup_nsTypeCase(t *testing.T) {
 	}
 }
 
-// Test_nameserverGroup_nsTypeValidator: ns_type accepts udp in any case, as
-// NetBird does, and refuses any other type at plan.
-func Test_nameserverGroup_nsTypeValidator(t *testing.T) {
-	var resp resource.SchemaResponse
-	(&NameserverGroup{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
-	nested, ok := resp.Schema.Attributes["nameservers"].(schema.ListNestedAttribute)
+// Test_nameserverGroup_nsTypeRule: ns_type takes udp in any case, as NetBird
+// does. Another type is not refused by the configuration, which
+// ignore_changes cannot override: the final plan warns (ModifyPlan), and
+// Create and Update refuse it (nameserverGroupPlanProblems).
+func Test_nameserverGroup_nsTypeRule(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&NameserverGroup{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	nested, ok := sch.Schema.Attributes["nameservers"].(schema.ListNestedAttribute)
 	if !ok {
 		t.Fatal("nameservers is not a nested list")
 	}
-	nsType, ok := nested.NestedObject.Attributes["ns_type"].(schema.StringAttribute)
-	if !ok {
-		t.Fatal("ns_type is not a string")
+	if nsType, ok := nested.NestedObject.Attributes["ns_type"].(schema.StringAttribute); !ok || len(nsType.Validators) != 0 {
+		t.Errorf("ns_type should have no validator, found %+v", nested.NestedObject.Attributes["ns_type"])
 	}
-	for value, want := range map[string]bool{"udp": true, "UDP": true, "Udp": true, "tcp": false, "": false} {
-		accepted := true
-		for _, v := range nsType.Validators {
-			accepted = accepted && validatorAccepts(v, value)
+	for value, want := range map[string]bool{"udp": true, "UDP": true, "Udp": true, "tcp": false, "tls": false, "": false} {
+		data := NameserverGroupModel{Nameservers: types.ListValueMust(types.ObjectType{AttrTypes: nsObjAttrs}, []attr.Value{
+			types.ObjectValueMust(nsObjAttrs, map[string]attr.Value{"ip": types.StringValue("8.8.8.8"), "ns_type": types.StringValue(value), "port": types.Int32Value(53)}),
+		})}
+		problems := nameserverGroupPlanProblems(data)
+		if problems.HasError() == want {
+			t.Errorf("ns_type %q: problems %v, expected accepted %t", value, problems, want)
 		}
-		if accepted != want {
-			t.Errorf("ns_type %q: accepted %t, expected %t", value, accepted, want)
+		if !want && (len(problems) != 1 || value != "" && strings.Contains(problems[0].Detail(), value)) {
+			t.Errorf("ns_type %q: expected one problem that does not repeat the value, found %v", value, problems)
 		}
+		// The plan only warns.
+		plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+		full := data
+		full.Id, full.Name, full.Description = types.StringUnknown(), types.StringValue("n"), types.StringValue("")
+		full.Groups, full.Domains = types.ListValueMust(types.StringType, nil), types.ListValueMust(types.StringType, nil)
+		full.Enabled, full.Primary, full.SearchDomainsEnabled = types.BoolValue(true), types.BoolValue(true), types.BoolValue(false)
+		if d := plan.Set(ctx, &full); d.HasError() {
+			t.Fatal(d)
+		}
+		resp := resource.ModifyPlanResponse{Plan: plan}
+		(&NameserverGroup{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan}, &resp)
+		if resp.Diagnostics.HasError() || (resp.Diagnostics.WarningsCount() == 1) == want {
+			t.Errorf("ns_type %q: plan diagnostics %v", value, resp.Diagnostics)
+		}
+	}
+	unknown := NameserverGroupModel{Nameservers: types.ListValueMust(types.ObjectType{AttrTypes: nsObjAttrs}, []attr.Value{
+		types.ObjectValueMust(nsObjAttrs, map[string]attr.Value{"ip": types.StringValue("8.8.8.8"), "ns_type": types.StringUnknown(), "port": types.Int32Value(53)}),
+	})}
+	if d := nameserverGroupPlanProblems(unknown); d.HasError() {
+		t.Errorf("a type known only at apply passes, found %v", d)
 	}
 }
