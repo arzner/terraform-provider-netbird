@@ -324,7 +324,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 		}}
 		geoValues.Locations, d = types.ListValueFrom(ctx, locationType, locations)
 		ret.Append(d...)
-		geoValues.Locations, d = sortedList(ctx, objectListAttr(data.GeoLocationCheck, "locations"), geoValues.Locations)
+		geoValues.Locations, d = alignedList(ctx, objectListAttr(data.GeoLocationCheck, "locations"), geoValues.Locations)
 		ret.Append(d...)
 		data.GeoLocationCheck, d = types.ObjectValueFrom(
 			ctx,
@@ -357,7 +357,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 	}
 
 	if postureCheck.Checks.PeerNetworkRangeCheck != nil {
-		ranges, rd := sortedStringList(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
+		ranges, rd := alignedStringList(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
 		ret.Append(rd...)
 		data.PeerNetworkRangeCheck, d = types.ObjectValueFrom(
 			ctx,
@@ -382,7 +382,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 	}
 
 	if postureCheck.Checks.CertificateCheck != nil {
-		cas, cd := sortedStringList(ctx, objectListAttr(data.CertificateCheck, "ca_certificates"), postureCheck.Checks.CertificateCheck.CaCertificates)
+		cas, cd := alignedStringList(ctx, objectListAttr(data.CertificateCheck, "ca_certificates"), postureCheck.Checks.CertificateCheck.CaCertificates)
 		ret.Append(cd...)
 		data.CertificateCheck, d = types.ObjectValue(certificateCheckTypes, map[string]attr.Value{"ca_certificates": cas})
 		ret.Append(d...)
@@ -430,7 +430,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 			processData,
 		)
 		ret.Append(d...)
-		data.ProcessCheck, d = sortedList(ctx, prior, data.ProcessCheck)
+		data.ProcessCheck, d = alignedList(ctx, prior, data.ProcessCheck)
 		ret.Append(d...)
 	} else {
 		data.ProcessCheck = types.ListNull(types.ObjectType{

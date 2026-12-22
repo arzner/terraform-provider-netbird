@@ -346,6 +346,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_posture_check`: a read keeps each process, location, range and CA certificate at its
+  index when one of them changed outside Terraform. NetBird stores these lists in the order it was
+  given, but the read sorted them anew whenever they differed from the state, so `ignore_changes`
+  on one element (`process_check[0].linux_path`) took another element's value: a refresh planned
+  an update, a dependent `replace_triggered_by` fired, and the apply sent the other element twice,
+  losing the changed one. Elements now stay at the index of an equal one in the state, and the
+  changed ones take the free indexes in NetBird's order; the same elements in another order keep
+  the state's order, and an import or a data source still reads them sorted (#237).
+
 - `netbird_posture_check`: a `process_check` path that is `""` in the final plan is refused before
   the write, and the plan may warn about it; leave the path out for no path. NetBird stores a
   path as a string and reports `""` for a path left out as well, so `""` next to another path
