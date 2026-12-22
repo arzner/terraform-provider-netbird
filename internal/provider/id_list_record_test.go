@@ -10,6 +10,9 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // Test_idListsChangedAfterPlan: an update compares NetBird's order of each
@@ -37,10 +40,15 @@ func Test_idListsChangedAfterPlan(t *testing.T) {
 		"recorded, list added":      {recorded: lists(a, "g1"), live: append(lists(a, "g1"), lists(b, "g1")...), prior: lists(a, "g1"), want: "Setup key not recorded"},
 		"recorded, state in NFC":    {recorded: lists(a, "g\u0301"), state: lists(a, "g\u0301"), live: lists(a, "g\u0301"), prior: lists(a, "\u01f5")},
 		// The state was written in another order since the record (an
-		// older provider version), so the record is not trusted: with the
-		// state in NetBird's order the update goes ahead, otherwise it asks
-		// for a refresh, even where NetBird's order matches the record.
-		"other state, in order":          {recorded: lists(a, "g1", "g2"), state: lists(a, "g1", "g2"), live: lists(a, "g2", "g1"), prior: lists(a, "g2", "g1")},
+		// older provider version), so the record is not bound: the update
+		// asks for a refresh where NetBird's order differs from the record
+		// or from the state.
+		"other state, in order":  {recorded: lists(a, "g1", "g2"), state: lists(a, "g1", "g2"), live: lists(a, "g2", "g1"), prior: lists(a, "g2", "g1"), want: "Setup key not recorded"},
+		"other state, unchanged": {recorded: lists(a, "g2", "g1"), state: lists(a, "g1", "g2"), live: lists(a, "g2", "g1"), prior: lists(a, "g2", "g1")},
+		// The CLI's Unicode tables differ from the provider's, so the
+		// record cannot be bound; another client respelled the ID after the
+		// plan, which the state's NFC does not show, but the record does.
+		"unbound, respelled":             {recorded: lists(a, "g\u0301"), state: lists(a, "other"), live: lists(a, "\u01f5"), prior: lists(a, "\u01f5"), want: "Setup key not recorded"},
 		"other state, recorded":          {recorded: lists(a, "g1", "g2"), state: lists(a, "g1", "g2"), live: lists(a, "g1", "g2"), prior: lists(a, "g2", "g1"), want: "Setup key not recorded"},
 		"other state, one list":          {recorded: append(lists(a, "g1", "g2"), lists(b, "g3")...), state: append(lists(a, "g1", "g2"), lists(b, "g3")...), live: append(lists(a, "g1", "g2"), lists(b, "g4")...), prior: append(lists(a, "g2", "g1"), lists(b, "g3")...), want: "Setup key not recorded"},
 		"not recorded, state in order":   {live: lists(a, "g2", "g1"), prior: lists(a, "g2", "g1")},
@@ -57,12 +65,12 @@ func Test_idListsChangedAfterPlan(t *testing.T) {
 				if state == nil {
 					state = tc.prior
 				}
-				if d := saveIDListOrder(ctx, private, tc.recorded, state); d.HasError() {
+				if d := saveIDListOrder(ctx, private, tc.recorded, state, tfsdk.State{}); d.HasError() {
 					t.Fatal(d)
 				}
 			}
 			var diags diag.Diagnostics
-			stop := idListsChangedAfterPlan(ctx, private, "setup key", tc.live, tc.prior, &diags)
+			stop := idListsChangedAfterPlan(ctx, private, "setup key", tc.live, tc.prior, tfsdk.State{}, &diags)
 			if stop != (tc.want != "") {
 				t.Fatalf("expected a stop %v, found %v", tc.want != "", diags)
 			}
@@ -92,22 +100,22 @@ func Test_idListsChangedAfterPlan(t *testing.T) {
 	}
 	// Only digests are recorded.
 	private := fakePrivate{}
-	saveIDListOrder(ctx, private, lists(a, "secret-group"), lists(a, "secret-group"))
+	saveIDListOrder(ctx, private, lists(a, "secret-group"), lists(a, "secret-group"), tfsdk.State{})
 	if strings.Contains(string(private[idListOrderKey]), "secret-group") {
 		t.Error("the record holds an ID")
 	}
 	// A record an unreleased build wrote, without the state's order, is
 	// not trusted.
 	private[idListOrderKey] = []byte(`{"auto_groups":"` + idListDigest([]string{"g1", "g2"}) + `"}`)
-	if record, d := idListOrderFor(ctx, private, lists(a, "g1", "g2")); d.HasError() || record != nil {
+	if record, d := idListOrderFor(ctx, private, lists(a, "g1", "g2"), tfsdk.State{}); d.HasError() || record != nil {
 		t.Errorf("expected no record, found %v %v", record, d)
 	}
 	var diags diag.Diagnostics
-	if !idListsChangedAfterPlan(ctx, private, "setup key", lists(a, "g2", "g1"), lists(a, "g1", "g2"), &diags) || diags[0].Summary() != "Setup key not recorded" {
+	if !idListsChangedAfterPlan(ctx, private, "setup key", lists(a, "g2", "g1"), lists(a, "g1", "g2"), tfsdk.State{}, &diags) || diags[0].Summary() != "Setup key not recorded" {
 		t.Errorf("expected the update without a record to stop, found %v", diags)
 	}
 	// A nil list removes the record.
-	saveIDListOrder(ctx, private, nil, nil)
+	saveIDListOrder(ctx, private, nil, nil, tfsdk.State{})
 	if _, ok := private[idListOrderKey]; ok {
 		t.Error("the record was kept")
 	}
@@ -134,6 +142,58 @@ func Test_writtenIDLists(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := writtenIDLists(tc.sent, tc.previous, tc.stored); (got != nil) != tc.want {
 				t.Errorf("expected recorded %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_idListOrderRestBinding (#254): a record of a list the state holds in
+// another order than NetBird ("Order not stored") is bound to the rest of
+// the state written with it, so an older provider version's write that
+// NetBird stored unbinds it; an attribute only NetBird sets does not, and a
+// record of a list in the state's order is bound to that list alone.
+func Test_idListOrderRestBinding(t *testing.T) {
+	ctx := context.Background()
+	type model struct {
+		Name    types.String `tfsdk:"name"`
+		Updated types.String `tfsdk:"updated"`
+		Groups  types.List   `tfsdk:"groups"`
+	}
+	sch := schema.Schema{Attributes: map[string]schema.Attribute{
+		"name":    schema.StringAttribute{Optional: true},
+		"updated": schema.StringAttribute{Computed: true},
+		"groups":  schema.ListAttribute{Optional: true, ElementType: types.StringType},
+	}}
+	state := func(name, updated string, groups ...string) tfsdk.State {
+		st := writtenState(ctx, tfsdk.State{Schema: sch}, &model{types.StringValue(name), types.StringValue(updated), testStringList(groups...)})
+		if st.Raw.IsNull() {
+			t.Fatal("no state")
+		}
+		return st
+	}
+	at := path.Root("groups")
+	l := func(ids ...string) []idListOrder { return []idListOrder{{at, ids}} }
+	for name, tc := range map[string]struct {
+		netbird []string
+		prior   tfsdk.State
+		bound   bool
+	}{
+		"order not stored, unchanged":       {netbird: []string{"g1", "g2"}, prior: state("a", "t1", "g2", "g1"), bound: true},
+		"order not stored, NetBird's field": {netbird: []string{"g1", "g2"}, prior: state("a", "t2", "g2", "g1"), bound: true},
+		"order not stored, written since":   {netbird: []string{"g1", "g2"}, prior: state("b", "t1", "g2", "g1")},
+		"same order, written since":         {netbird: []string{"g2", "g1"}, prior: state("b", "t1", "g2", "g1"), bound: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			private := fakePrivate{}
+			if d := saveIDListOrder(ctx, private, l(tc.netbird...), l("g2", "g1"), state("a", "t1", "g2", "g1")); d.HasError() {
+				t.Fatal(d)
+			}
+			record, d := idListOrderFor(ctx, private, l("g2", "g1"), tc.prior)
+			if d.HasError() {
+				t.Fatal(d)
+			}
+			if m := record[at.String()]; m.bound != tc.bound || m.netbird != idListDigest(tc.netbird) {
+				t.Errorf("expected bound %v, found %+v", tc.bound, m)
 			}
 		})
 	}

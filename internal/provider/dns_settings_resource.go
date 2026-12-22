@@ -137,7 +137,7 @@ func (r *DNSSettings) Create(ctx context.Context, req resource.CreateRequest, re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -157,7 +157,7 @@ func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *
 		return
 	}
 
-	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, dnsSettingsIDLists(dnsSettings), map[string]*types.List{"disabled_management_groups": &data.DisabledManagementGroups})...)
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, dnsSettingsIDLists(dnsSettings), map[string]*types.List{"disabled_management_groups": &data.DisabledManagementGroups}, req.State)...)
 	resp.Diagnostics.Append(dnsSettingsAPIToTerraform(ctx, dnsSettings, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -166,7 +166,7 @@ func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -184,7 +184,7 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 			return nil, err
 		}
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, req.Private, "DNS settings", dnsSettingsIDLists(settings), dnsSettingsPriorIDLists(ctx, live), &d) {
+		if idListsChangedAfterPlan(ctx, req.Private, "DNS settings", dnsSettingsIDLists(settings), dnsSettingsPriorIDLists(ctx, live), req.State, &d) {
 			return d, nil
 		}
 		return dnsSettingsAPIToTerraform(ctx, settings, live), nil
@@ -208,7 +208,7 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *DNSSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

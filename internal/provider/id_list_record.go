@@ -12,12 +12,16 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
 
 // The ID lists NetBird keeps in the order given (apiOrderStringList) are read
@@ -36,10 +40,16 @@ import (
 // (#254): Terraform keeps private state keys an older provider version does
 // not know through that version's refreshes and updates, so after a
 // downgrade and an upgrade the record may describe a list the state no
-// longer holds in that order. An entry is only trusted while its digest of
-// the state's order matches the state (idListOrderFor); any other entry is
-// treated as absent, as is a record without these digests, which only
-// unreleased builds wrote.
+// longer holds in that order. An entry is only bound to the state while its
+// digest of the state's order matches the state (idListOrderFor), and, when
+// it records another order than the state's (after "Order not stored"),
+// while the rest of what the provider wrote to the state is unchanged too:
+// an older version's write that NetBird stored leaves the record of the
+// order NetBird kept, though NetBird no longer holds it. A refresh trusts
+// only a bound entry; an update stops when NetBird's order differs from any
+// entry, bound or not, and, for a list without a bound entry, when it differs
+// from the state's (idListsChangedAfterRecord). A record without the state's
+// order, which only unreleased builds wrote, is treated as none.
 
 // idListOrderKey is the private state key of the record: by attribute path,
 // a digest of each ID list in NetBird's order and one of it in the state's
@@ -47,10 +57,108 @@ import (
 const idListOrderKey = "id_list_order"
 
 // idListEntry is the record of one list: digests of it in NetBird's order
-// and as the state holds it, in NFC (stateListDigest).
+// and as the state holds it, in NFC (stateListDigest), and, when the two
+// orders differ, of the rest of the state written with it (stateRestDigest).
 type idListEntry struct {
 	NetBird string `json:"netbird"`
 	State   string `json:"state"`
+	Rest    string `json:"rest,omitempty"`
+}
+
+// idListMark is an entry of the record as an update or a refresh reads it:
+// the digest of NetBird's order, and whether the entry is bound to the
+// state the call starts from.
+type idListMark struct {
+	netbird string
+	bound   bool
+}
+
+// stateRestDigest is a digest of what the provider writes to st: each
+// attribute or block it can be configured with, as the state holds it.
+// Attributes only NetBird sets are left out, so a refresh by another
+// provider version that only reads new values of them leaves it unchanged,
+// as are write-only ones, which the state holds as null.
+// Every value is in NFC, as Terraform holds configured strings.
+func stateRestDigest(ctx context.Context, st tfsdk.State) string {
+	var parts []string
+	if st.Schema != nil && !st.Raw.IsNull() {
+		add := func(name string) {
+			var v attr.Value
+			if d := st.GetAttribute(ctx, path.Root(name), &v); d.HasError() {
+				parts = append(parts, name+"=?")
+				return
+			}
+			parts = append(parts, name+"="+valueKey(ctx, v))
+		}
+		for name, a := range st.Schema.GetAttributes() {
+			if a.IsWriteOnly() || (a.IsComputed() && !a.IsOptional() && !a.IsRequired()) {
+				continue
+			}
+			add(name)
+		}
+		for name := range st.Schema.GetBlocks() {
+			add(name)
+		}
+	}
+	sort.Strings(parts)
+	return idListDigest(parts)
+}
+
+// valueKey is v as a string that does not depend on the order of a set's
+// elements, a map's keys or an object's attributes, in NFC.
+func valueKey(ctx context.Context, v attr.Value) string {
+	if v == nil || v.IsNull() {
+		return "null"
+	}
+	if v.IsUnknown() {
+		return "unknown"
+	}
+	keyed := func(m map[string]attr.Value) []string {
+		out := make([]string, 0, len(m))
+		for k, e := range m {
+			out = append(out, fmt.Sprintf("%q:%s", norm.NFC.String(k), valueKey(ctx, e)))
+		}
+		sort.Strings(out)
+		return out
+	}
+	elems := func(l []attr.Value) []string {
+		out := make([]string, len(l))
+		for i, e := range l {
+			out[i] = valueKey(ctx, e)
+		}
+		return out
+	}
+	switch x := v.(type) {
+	case basetypes.ObjectValuable:
+		if o, d := x.ToObjectValue(ctx); !d.HasError() {
+			return "{" + strings.Join(keyed(o.Attributes()), ",") + "}"
+		}
+	case basetypes.MapValuable:
+		if m, d := x.ToMapValue(ctx); !d.HasError() {
+			return "map{" + strings.Join(keyed(m.Elements()), ",") + "}"
+		}
+	case basetypes.ListValuable:
+		if l, d := x.ToListValue(ctx); !d.HasError() {
+			return "[" + strings.Join(elems(l.Elements()), ",") + "]"
+		}
+	case basetypes.SetValuable:
+		if l, d := x.ToSetValue(ctx); !d.HasError() {
+			e := elems(l.Elements())
+			sort.Strings(e)
+			return "set[" + strings.Join(e, ",") + "]"
+		}
+	}
+	return norm.NFC.String(v.String())
+}
+
+// writtenState is model, which the call writes to the state, as a state of
+// the schema of st.
+func writtenState(ctx context.Context, st tfsdk.State, model any) tfsdk.State {
+	out := tfsdk.State{Schema: st.Schema}
+	if st.Schema != nil {
+		_ = out.Set(ctx, model)
+	}
+	return out
 }
 
 // idListDigest is a digest of ids in their order.
@@ -84,28 +192,37 @@ func idsAt(lists []idListOrder, at path.Path) []string {
 }
 
 // idListRecord is the record of each list, by its path, with the order state
-// holds it in.
-func idListRecord(lists, state []idListOrder) map[string]idListEntry {
+// holds it in and, for a list state holds in another order, rest, the
+// digest of the rest of the state.
+func idListRecord(lists, state []idListOrder, rest func() string) map[string]idListEntry {
 	record := make(map[string]idListEntry, len(lists))
 	for _, l := range lists {
-		record[l.at.String()] = idListEntry{NetBird: idListDigest(l.ids), State: stateListDigest(idsAt(state, l.at))}
+		inState := idsAt(state, l.at)
+		e := idListEntry{NetBird: idListDigest(l.ids), State: stateListDigest(inState)}
+		if !slices.EqualFunc(l.ids, inState, sameText) {
+			e.Rest = rest()
+		}
+		record[l.at.String()] = e
 	}
 	return record
 }
 
 // saveIDListOrder records lists, as NetBird holds them, in the private state,
-// bound to state, the lists as the state the call writes holds them; without
-// lists (nil: a read back that failed or answered something else than the
-// write) it removes the record, and the next update without a refresh
-// compares NetBird's order with the state instead.
-func saveIDListOrder(ctx context.Context, private privateSetter, lists, state []idListOrder) diag.Diagnostics {
+// bound to state, the lists as the state the call writes holds them, and,
+// for a list the state holds in another order, to the rest of written, that
+// state (writtenState); without lists (nil: a read back that failed or
+// answered something else than the write) it removes the record, and the
+// next update without a refresh compares NetBird's order with the state
+// instead.
+func saveIDListOrder(ctx context.Context, private privateSetter, lists, state []idListOrder, written tfsdk.State) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
 	var raw []byte
 	if lists != nil {
 		var err error
-		if raw, err = json.Marshal(idListRecord(lists, state)); err != nil {
+		rest := sync.OnceValue(func() string { return stateRestDigest(ctx, written) })
+		if raw, err = json.Marshal(idListRecord(lists, state, rest)); err != nil {
 			var diags diag.Diagnostics
 			addAPIError(&diags, "Provider error", providerError("cannot record the ID lists in the private state"))
 			return diags
@@ -114,13 +231,15 @@ func saveIDListOrder(ctx context.Context, private privateSetter, lists, state []
 	return private.SetKey(ctx, idListOrderKey, raw)
 }
 
-// idListOrderFor is the record of the private state, as the digest of each
-// list in NetBird's order by its path, of the lists whose recorded state
-// order is that of prior, the lists the state holds: a record of another
-// order describes a state an older provider version has since written, and
-// is left out. It is nil when the private state holds no record or one it
-// cannot read, such as one of an unreleased build without the state's order.
-func idListOrderFor(ctx context.Context, private privateGetter, prior []idListOrder) (map[string]string, diag.Diagnostics) {
+// idListOrderFor is the record of the private state, by the path of each
+// list, with whether each entry is bound to the state the call starts from:
+// prior, the lists it holds, and priorState, the whole of it. An entry is
+// bound when its recorded state order is that of prior and, for an entry of
+// two orders, the rest of priorState is as recorded; any other entry
+// describes a state an older provider version has since written. It is nil
+// when the private state holds no record or one it cannot read, such as one
+// of an unreleased build without the state's order.
+func idListOrderFor(ctx context.Context, private privateGetter, prior []idListOrder, priorState tfsdk.State) (map[string]idListMark, diag.Diagnostics) {
 	if isNilPrivate(private) {
 		return nil, nil
 	}
@@ -132,11 +251,18 @@ func idListOrderFor(ctx context.Context, private privateGetter, prior []idListOr
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return nil, diags
 	}
-	out := make(map[string]string, len(record))
+	rest := sync.OnceValue(func() string { return stateRestDigest(ctx, priorState) })
+	out := make(map[string]idListMark, len(record))
+	for at, e := range record {
+		if e.NetBird == "" || e.State == "" {
+			return nil, diags
+		}
+		out[at] = idListMark{netbird: e.NetBird}
+	}
 	for _, l := range prior {
 		at := l.at.String()
-		if e, ok := record[at]; ok && e.NetBird != "" && e.State == stateListDigest(l.ids) {
-			out[at] = e.NetBird
+		if e, ok := record[at]; ok && e.State == stateListDigest(l.ids) && (e.Rest == "" || e.Rest == rest()) {
+			out[at] = idListMark{netbird: e.NetBird, bound: true}
 		}
 	}
 	return out, diags
@@ -146,14 +272,17 @@ func idListOrderFor(ctx context.Context, private privateGetter, prior []idListOr
 // update, live, in its order, with the record of the refresh the plan was
 // made from, by position, and adds the changed-after-plan error for each list
 // that differs or that only one of them has. For a list without a record
-// bound to the state's order (idListOrderFor), as in a state written by an
-// older provider version, it compares live with the list the state holds,
-// prior, by position (in NFC, as Terraform holds them), and asks for a
-// refresh when they differ: the order the plan was made from is not known,
-// and an update must not overwrite one another client set. It reports
-// whether the update must stop.
-func idListsChangedAfterPlan(ctx context.Context, private privateGetter, noun string, live, prior []idListOrder, diags *diag.Diagnostics) bool {
-	record, d := idListOrderFor(ctx, private, prior)
+// bound to the state (idListOrderFor: prior, the lists the state holds, and
+// priorState, the whole of it), as in a state written by an older provider
+// version, it asks for a refresh when NetBird's order differs from the
+// recorded one, if any, or from prior by position (in NFC, as Terraform
+// holds them): the order the plan was made from is not known, and an update
+// must not overwrite one another client set. The record's order is compared
+// byte by byte, so this also holds where the CLI's Unicode tables, by which
+// Terraform holds the state, differ from the provider's and no entry can be
+// bound. It reports whether the update must stop.
+func idListsChangedAfterPlan(ctx context.Context, private privateGetter, noun string, live, prior []idListOrder, priorState tfsdk.State, diags *diag.Diagnostics) bool {
+	record, d := idListOrderFor(ctx, private, prior, priorState)
 	diags.Append(d...)
 	if diags.HasError() {
 		return true
@@ -163,24 +292,24 @@ func idListsChangedAfterPlan(ctx context.Context, private privateGetter, noun st
 
 // idListsChangedAfterRecord is idListsChangedAfterPlan with the record,
 // record, already read (nil for none).
-func idListsChangedAfterRecord(record map[string]string, noun string, live, prior []idListOrder, diags *diag.Diagnostics) bool {
+func idListsChangedAfterRecord(record map[string]idListMark, noun string, live, prior []idListOrder, diags *diag.Diagnostics) bool {
 	var stale, unrecorded []string
 	seen := map[string]bool{}
 	for _, l := range live {
 		at := l.at.String()
 		seen[at] = true
-		if digest, ok := record[at]; ok {
-			if digest != idListDigest(l.ids) {
+		m, ok := record[at]
+		switch {
+		case ok && m.bound:
+			if m.netbird != idListDigest(l.ids) {
 				stale = append(stale, at)
 			}
-			continue
-		}
-		if !slices.EqualFunc(l.ids, idsAt(prior, l.at), sameText) {
+		case ok && m.netbird != idListDigest(l.ids), !slices.EqualFunc(l.ids, idsAt(prior, l.at), sameText):
 			unrecorded = append(unrecorded, at)
 		}
 	}
-	for at := range record {
-		if !seen[at] {
+	for at, m := range record {
+		if !seen[at] && m.bound {
 			stale = append(stale, at)
 		}
 	}
@@ -191,8 +320,8 @@ func idListsChangedAfterRecord(record map[string]string, noun string, live, prio
 		summary := strings.ToUpper(noun[:1]) + noun[1:] + " not recorded"
 		diags.AddError(summary,
 			fmt.Sprintf("The state holds no record of the order in which NetBird held the lists of the %[1]s at the last "+
-				"refresh, or one of another order than the state's, as a state written or refreshed by an older provider "+
-				"version has, and NetBird holds them in another order than the state at:\n\n%[2]s\n\nso the update cannot "+
+				"refresh, or one of another state than this one, as a state written or refreshed by an older provider "+
+				"version has, and NetBird holds them in another order than the state or that record at:\n\n%[2]s\n\nso the update cannot "+
 				"check whether they changed after the plan. Nothing was changed. Run plan again with refresh (without "+
 				"-refresh=false): the refresh records them.",
 				noun, strings.Join(idListLines(unrecorded), "\n")))
@@ -259,20 +388,20 @@ func listIDs(ctx context.Context, l types.List) []string {
 // the state's order: that is the order the state was written with, or a
 // reorder NetBird did not store ("Order not stored", #242). An empty list has
 // no order and is left out.
-func idListsInNetBirdOrder(ctx context.Context, private privateGetter, live, prior []idListOrder) (map[string]bool, diag.Diagnostics) {
-	record, diags := idListOrderFor(ctx, private, prior)
+func idListsInNetBirdOrder(ctx context.Context, private privateGetter, live, prior []idListOrder, priorState tfsdk.State) (map[string]bool, diag.Diagnostics) {
+	record, diags := idListOrderFor(ctx, private, prior, priorState)
 	return idListsOutsideRecord(record, live), diags
 }
 
 // idListsOutsideRecord is idListsInNetBirdOrder with the record, record,
 // already read (nil for none).
-func idListsOutsideRecord(record map[string]string, live []idListOrder) map[string]bool {
+func idListsOutsideRecord(record map[string]idListMark, live []idListOrder) map[string]bool {
 	out := map[string]bool{}
 	for _, l := range live {
 		if len(l.ids) == 0 {
 			continue
 		}
-		if digest, ok := record[l.at.String()]; !ok || digest != idListDigest(l.ids) {
+		if m, ok := record[l.at.String()]; !ok || !m.bound || m.netbird != idListDigest(l.ids) {
 			out[l.at.String()] = true
 		}
 	}
@@ -280,16 +409,17 @@ func idListsOutsideRecord(record map[string]string, live []idListOrder) map[stri
 }
 
 // readInNetBirdOrder clears the prior value of each list in lists, keyed by
-// its attribute path, that idListsInNetBirdOrder names, so that the mapping
-// (apiOrderStringList), finding no prior order, takes NetBird's.
-func readInNetBirdOrder(ctx context.Context, private privateGetter, live []idListOrder, lists map[string]*types.List) diag.Diagnostics {
+// its attribute path, that idListsInNetBirdOrder names for priorState, the
+// state the refresh starts from, so that the mapping (apiOrderStringList),
+// finding no prior order, takes NetBird's.
+func readInNetBirdOrder(ctx context.Context, private privateGetter, live []idListOrder, lists map[string]*types.List, priorState tfsdk.State) diag.Diagnostics {
 	var prior []idListOrder
 	for _, l := range live {
 		if p := lists[l.at.String()]; p != nil {
 			prior = append(prior, idListOrder{l.at, listIDs(ctx, *p)})
 		}
 	}
-	inOrder, diags := idListsInNetBirdOrder(ctx, private, live, prior)
+	inOrder, diags := idListsInNetBirdOrder(ctx, private, live, prior, priorState)
 	for at, l := range lists {
 		if inOrder[at] && l != nil {
 			*l = types.ListNull(l.ElementType(ctx))

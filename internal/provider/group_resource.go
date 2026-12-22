@@ -313,7 +313,7 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -337,7 +337,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 		return
 	}
 
-	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, groupResourceIDLists(&group.Resources), map[string]*types.List{"resources": &data.Resources})...)
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, groupResourceIDLists(&group.Resources), map[string]*types.List{"resources": &data.Resources}, req.State)...)
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, group, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -346,7 +346,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -381,7 +381,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	priorResources := groupPriorIDLists(ctx, &live)
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, currentGroup, &live)...)
 	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) ||
-		idListsChangedAfterPlan(ctx, req.Private, "group", groupResourceIDLists(&currentGroup.Resources), priorResources, &resp.Diagnostics) {
+		idListsChangedAfterPlan(ctx, req.Private, "group", groupResourceIDLists(&currentGroup.Resources), priorResources, req.State, &resp.Diagnostics) {
 		return
 	}
 
@@ -415,7 +415,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	// not store. A failed read warns about nothing, as the update itself
 	// succeeded, and removes the record of the order.
 	if len(reordered) == 0 {
-		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data))...)
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 		return
 	}
 	stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString())
@@ -425,7 +425,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, storedLists), "netbird_group", "group",
 			"To store the new order, change another attribute of the group, such as its name, in the same apply.")
 	}
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists), groupPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists), groupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 // ModifyPlan may warn at plan time about a peer the planned group lists more

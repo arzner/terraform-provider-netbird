@@ -320,7 +320,7 @@ func (r *AgentNetworkPolicy) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -338,13 +338,13 @@ func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest,
 		addAPIError(&resp.Diagnostics, "Error reading Agent Network Policy", err)
 		return
 	}
-	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, agentNetworkPolicyIDLists(p), map[string]*types.List{"source_groups": &data.SourceGroups, "destination_provider_ids": &data.DestinationProviderIds, "guardrail_ids": &data.GuardrailIds})...)
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, agentNetworkPolicyIDLists(p), map[string]*types.List{"source_groups": &data.SourceGroups, "destination_provider_ids": &data.DestinationProviderIds, "guardrail_ids": &data.GuardrailIds}, req.State)...)
 	resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, p, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -359,7 +359,7 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 			return nil, err
 		}
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, req.Private, "Agent Network policy", agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, live), &d) {
+		if idListsChangedAfterPlan(ctx, req.Private, "Agent Network policy", agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, live), req.State, &d) {
 			return d, nil
 		}
 		return agentNetworkPolicyAPIToTerraform(ctx, p, live), nil
@@ -381,7 +381,7 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *AgentNetworkPolicy) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

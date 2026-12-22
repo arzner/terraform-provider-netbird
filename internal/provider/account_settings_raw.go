@@ -171,8 +171,9 @@ func stateAccount(accounts []api.Account, id string) *api.Account {
 type settingsBaseline struct {
 	prior, planned, config AccountSettingsModel
 	// private holds the record of NetBird's order of the group lists at the
-	// refresh (id_list_order, #254).
+	// refresh (id_list_order, #254), bound to state, the prior state.
 	private privateGetter
+	state   tfsdk.State
 }
 
 // settingsListsChangedError carries the diagnostics of a group list NetBird
@@ -250,7 +251,7 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 			return nil, &settingsChangedError{names: names}
 		}
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, base.private, "account settings", accountSettingsIDLists(&current.account), accountSettingsPriorIDLists(ctx, &base.prior), &d) {
+		if idListsChangedAfterPlan(ctx, base.private, "account settings", accountSettingsIDLists(&current.account), accountSettingsPriorIDLists(ctx, &base.prior), base.state, &d) {
 			return nil, &settingsListsChangedError{diags: d}
 		}
 	}

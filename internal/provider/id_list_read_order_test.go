@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -45,11 +46,11 @@ func Test_idListsInNetBirdOrder(t *testing.T) {
 				if state == nil {
 					state = prior
 				}
-				if d := saveIDListOrder(ctx, private, tc.record, state); d.HasError() {
+				if d := saveIDListOrder(ctx, private, tc.record, state, tfsdk.State{}); d.HasError() {
 					t.Fatal(d)
 				}
 			}
-			got, d := idListsInNetBirdOrder(ctx, private, live, prior)
+			got, d := idListsInNetBirdOrder(ctx, private, live, prior, tfsdk.State{})
 			if d.HasError() {
 				t.Fatal(d)
 			}
@@ -59,7 +60,7 @@ func Test_idListsInNetBirdOrder(t *testing.T) {
 		})
 	}
 	// A data source or an import has no private state: NetBird's order.
-	if got, _ := idListsInNetBirdOrder(ctx, nil, live, prior); len(got) != 2 {
+	if got, _ := idListsInNetBirdOrder(ctx, nil, live, prior, tfsdk.State{}); len(got) != 2 {
 		t.Errorf("expected both lists in NetBird's order without a private state, found %v", got)
 	}
 }
@@ -71,9 +72,9 @@ func Test_readInNetBirdOrder(t *testing.T) {
 	live := []idListOrder{{path.Root("groups"), []string{"g2", "g1"}}, {path.Root("domains"), []string{"b", "a"}}}
 	private := fakePrivate{}
 	saveIDListOrder(ctx, private, []idListOrder{{path.Root("groups"), []string{"g1", "g2"}}, {path.Root("domains"), []string{"b", "a"}}},
-		[]idListOrder{{path.Root("groups"), []string{"g1", "g2"}}, {path.Root("domains"), []string{"a", "b"}}})
+		[]idListOrder{{path.Root("groups"), []string{"g1", "g2"}}, {path.Root("domains"), []string{"a", "b"}}}, tfsdk.State{})
 	groups, domains := testStringList("g1", "g2"), testStringList("a", "b")
-	if d := readInNetBirdOrder(ctx, private, live, map[string]*types.List{"groups": &groups, "domains": &domains}); d.HasError() {
+	if d := readInNetBirdOrder(ctx, private, live, map[string]*types.List{"groups": &groups, "domains": &domains}, tfsdk.State{}); d.HasError() {
 		t.Fatal(d)
 	}
 	if !groups.IsNull() {
@@ -160,11 +161,11 @@ func Test_policyReadInNetBirdOrder(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			private := fakePrivate{}
 			if tc.record != nil {
-				saveIDListOrder(ctx, private, policyStoredIDLists(tc.record), policyPriorIDLists(ctx, state(t)))
+				saveIDListOrder(ctx, private, policyStoredIDLists(tc.record), policyPriorIDLists(ctx, state(t)), tfsdk.State{})
 			}
 			data := state(t)
 			live := in(1, 0)
-			if d := policyReadInNetBirdOrder(ctx, private, live, &data); d.HasError() {
+			if d := policyReadInNetBirdOrder(ctx, private, live, &data, tfsdk.State{}); d.HasError() {
 				t.Fatal(d)
 			}
 			if d := policyAPIToTerraform(ctx, live, &data); d.HasError() {
@@ -179,17 +180,17 @@ func Test_policyReadInNetBirdOrder(t *testing.T) {
 	private := fakePrivate{}
 	recorded := in(1, 0)
 	(*recorded.Rules[0].Ports)[0], (*recorded.Rules[0].Ports)[1] = "80", "443"
-	saveIDListOrder(ctx, private, policyStoredIDLists(recorded), policyPriorIDLists(ctx, state(t)))
+	saveIDListOrder(ctx, private, policyStoredIDLists(recorded), policyPriorIDLists(ctx, state(t)), tfsdk.State{})
 	data := state(t)
 	live := in(1, 0)
-	policyReadInNetBirdOrder(ctx, private, live, &data)
+	policyReadInNetBirdOrder(ctx, private, live, &data, tfsdk.State{})
 	policyAPIToTerraform(ctx, live, &data)
 	if got := order(t, data); !maps.Equal(got, map[string]int{"ports": 1}) {
 		t.Errorf("expected only the ports in NetBird's order, found %v", got)
 	}
 	// A policy without rules in the state leaves the rules alone.
 	empty := PolicyModel{SourcePostureChecks: testStringList("pc1"), Rules: types.ListNull(PolicyRuleModel{}.TFType())}
-	if d := policyReadInNetBirdOrder(ctx, fakePrivate{}, in(1, 0), &empty); d.HasError() || !empty.SourcePostureChecks.IsNull() || !empty.Rules.IsNull() {
+	if d := policyReadInNetBirdOrder(ctx, fakePrivate{}, in(1, 0), &empty, tfsdk.State{}); d.HasError() || !empty.SourcePostureChecks.IsNull() || !empty.Rules.IsNull() {
 		t.Errorf("expected only source_posture_checks cleared, found %v %v", empty.SourcePostureChecks, d)
 	}
 }

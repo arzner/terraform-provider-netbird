@@ -264,7 +264,7 @@ func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -290,7 +290,7 @@ func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, routeIDLists(route), map[string]*types.List{
 		"groups": &data.Groups, "peer_groups": &data.PeerGroups, "access_control_groups": &data.AccessControlGroups, "domains": &data.Domains,
-	})...)
+	}, req.State)...)
 	resp.Diagnostics.Append(routeAPIToTerraform(ctx, route, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -299,7 +299,7 @@ func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -323,7 +323,7 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 			return nil, err
 		}
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, req.Private, "route", routeIDLists(route), routePriorIDLists(ctx, live), &d) {
+		if idListsChangedAfterPlan(ctx, req.Private, "route", routeIDLists(route), routePriorIDLists(ctx, live), req.State, &d) {
 			return d, nil
 		}
 		return routeAPIToTerraform(ctx, route, live), nil
@@ -362,7 +362,7 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	// NetBird stores a reorder of a route's lists (Route.Equal compares them
 	// by position), so the answer is what it holds.
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 // routeIDLists are the route's lists NetBird keeps in the order given, at

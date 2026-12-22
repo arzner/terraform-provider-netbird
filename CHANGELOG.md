@@ -412,12 +412,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   state no longer held, and it was still taken for the state's: with the state written `[B, A]`
   by v0.2.0, the record at `[A, B]`, NetBird set back to `[A, B]` by another client and a
   configuration `[B, C]` that ignores index 0, the apply wrote `[B, C]` and dropped A, with or
-  without a refresh. Now a list whose record was written for another order of the state is read
-  in NetBird's order, as one without a record is, and an update from a plan without refresh
-  compares NetBird's order with the state and asks for a refresh when they differ. A reverse
-  proxy service's record of its lists is also trusted only while it agrees with the record of
-  the service, which a build between #205 and this change refreshes on its own. A record that
-  an unreleased build wrote without the state's order is treated as none.
+  without a refresh. The same happened after "Order not stored": with the state at `[B, A]`,
+  NetBird and the record at `[A, B]`, an older version that wrote `[B, A]` together with another
+  change, which NetBird stores, left the record behind. Now a list whose record was written for
+  another order of the state, or, when the record holds another order than the state, for
+  another value of any attribute the provider writes, is read in NetBird's order, as one
+  without a record is. An update from a plan without refresh asks for a refresh when NetBird's
+  order differs from the state's or from the record's, byte by byte, so a record that cannot be
+  matched with the state, as when Terraform's Unicode tables differ from the provider's, still
+  stops an update after another client respelled an ID. A reverse proxy service's record of its
+  lists is also trusted only while it agrees with the record of the service, which a build
+  between #205 and this change refreshes on its own, and a saved plan whose request another
+  client already applied in full is still applied (#205). A record that an unreleased build
+  wrote without the state's order is treated as none.
 - `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
   after a change outside Terraform, instead of planning the peer at another index twice (#243).
   NetBird keeps a group's peers as memberships and returns them in an order of its own, so the

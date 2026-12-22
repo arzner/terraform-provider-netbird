@@ -330,7 +330,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -354,7 +354,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, nameserverGroupIDLists(nameserverGroup), map[string]*types.List{"groups": &data.Groups, "domains": &data.Domains})...)
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, nameserverGroupIDLists(nameserverGroup), map[string]*types.List{"groups": &data.Groups, "domains": &data.Domains}, req.State)...)
 	resp.Diagnostics.Append(nameserverGroupAPIToTerraform(ctx, nameserverGroup, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -363,7 +363,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -393,7 +393,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 			return nil, err
 		}
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, req.Private, "nameserver group", nameserverGroupIDLists(group), nameserverGroupPriorIDLists(ctx, live), &d) {
+		if idListsChangedAfterPlan(ctx, req.Private, "nameserver group", nameserverGroupIDLists(group), nameserverGroupPriorIDLists(ctx, live), req.State, &d) {
 			return d, nil
 		}
 		return nameserverGroupAPIToTerraform(ctx, group, live), nil
@@ -420,7 +420,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

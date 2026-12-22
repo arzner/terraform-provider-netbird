@@ -354,7 +354,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)), writtenState(ctx, resp.State, &data))...)
 }
 
 // userIDLists are the user's ID lists NetBird keeps in the order given, at
@@ -381,7 +381,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 	for _, u := range users {
 		if u.Id == data.Id.ValueString() {
 			withCallerPermissions(ctx, r.client, &u)
-			resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, userIDLists(u.AutoGroups), map[string]*types.List{"auto_groups": &data.AutoGroups})...)
+			resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, userIDLists(u.AutoGroups), map[string]*types.List{"auto_groups": &data.AutoGroups}, req.State)...)
 			resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, &u, &data)...)
 
 			if resp.Diagnostics.HasError() {
@@ -390,7 +390,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 			// Save updated data into Terraform state
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(u.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)))...)
+			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(u.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)), writtenState(ctx, resp.State, &data))...)
 			return
 		}
 	}
@@ -468,7 +468,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	}
 	resp.Diagnostics.Append(staleUserPlan(ctx, data, config, state, current)...)
 	if resp.Diagnostics.HasError() ||
-		idListsChangedAfterPlan(ctx, req.Private, "user", userIDLists(live.AutoGroups), userIDLists(listIDs(ctx, state.AutoGroups)), &resp.Diagnostics) {
+		idListsChangedAfterPlan(ctx, req.Private, "user", userIDLists(live.AutoGroups), userIDLists(listIDs(ctx, state.AutoGroups)), req.State, &resp.Diagnostics) {
 		return
 	}
 	// Values not known at plan time are checked now, before any write.
@@ -536,7 +536,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	withCallerPermissions(ctx, r.client, user)
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	// The answer comes from a listing after the write: what NetBird stores.
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)), writtenState(ctx, resp.State, &data))...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

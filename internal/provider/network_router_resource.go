@@ -176,7 +176,7 @@ func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, 
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, networkRouterIDLists(networkRouter), networkRouterPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, networkRouterIDLists(networkRouter), networkRouterPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -200,7 +200,7 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 		return
 	}
 
-	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, networkRouterIDLists(networkRouter), map[string]*types.List{"peer_groups": &data.PeerGroups})...)
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, networkRouterIDLists(networkRouter), map[string]*types.List{"peer_groups": &data.PeerGroups}, req.State)...)
 	resp.Diagnostics.Append(networkRouterAPIToTerraform(ctx, networkRouter, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -209,7 +209,7 @@ func (r *NetworkRouter) Read(ctx context.Context, req resource.ReadRequest, resp
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, networkRouterIDLists(networkRouter), networkRouterPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, networkRouterIDLists(networkRouter), networkRouterPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -237,7 +237,7 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 		}
 		previous = networkRouterIDLists(router)
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, req.Private, "network router", networkRouterIDLists(router), networkRouterPriorIDLists(ctx, live), &d) {
+		if idListsChangedAfterPlan(ctx, req.Private, "network router", networkRouterIDLists(router), networkRouterPriorIDLists(ctx, live), req.State, &d) {
 			return d, nil
 		}
 		return networkRouterAPIToTerraform(ctx, router, live), nil
@@ -280,7 +280,7 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, written, networkRouterPriorIDLists(ctx, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, written, networkRouterPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
 }
 
 // networkRouterIDLists are the router's lists NetBird keeps in the order
