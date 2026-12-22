@@ -139,16 +139,15 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
 		return
 	}
-	// The resource types warn only: the plan never fails on them, so a
-	// replacement or a destroy is not blocked (Create and Update refuse them).
+	// What Create and Update refuse only warns here: the plan never fails
+	// on it, so a replacement or a destroy is not blocked. The diagnostics
+	// are not tied to the attribute, so Terraform does not print the
+	// configuration line, which holds the resource ID, and does not point
+	// at a value ignore_changes leaves out of the plan.
 	for _, d := range policyPlanProblems(rules) {
-		detail := d.Detail() + " The apply stops before writing such a policy."
-		if wp, ok := d.(diag.DiagnosticWithPath); ok {
-			resp.Diagnostics.AddAttributeWarning(wp.Path(), d.Summary(), detail)
-		} else {
-			resp.Diagnostics.AddWarning(d.Summary(), detail)
-		}
+		resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+" The apply stops before writing such a policy.")
 	}
+	resp.Diagnostics.Append(policyResourceTypeWarnings(rules)...)
 	for i, e := range rules.Elements() {
 		obj, ok := e.(types.Object)
 		if !ok || obj.IsNull() || obj.IsUnknown() {
@@ -181,26 +180,29 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 
 // policyResourceTypes are the types NetBird v0.85.2 and v0.84.1 know for
 // the resource selector of a rule (ResourceType.Valid). NetBird stores a
-// selector of another type as given, but the network map it sends to peers
-// leaves such a selector out (resourceToProto), so the rule does not apply.
-// A destination resource of a known type is used by its ID; a source
-// resource only as a peer, of any other known type the rule falls back to
-// its source groups. Test_SpecConformance compares the table with the
-// spec's enum.
+// selector of any type as given, and links a policy to the network
+// resource of a destination by its ID (ResourcePoliciesMap), so a
+// destination of another type works today; the plan warns about it, as a
+// future NetBird may refuse it. Test_SpecConformance compares the table with
+// the spec's enum.
 var policyResourceTypes = acceptedStrings{values: []string{"domain", "host", "peer", "subnet"}}
+
+// policySourceResourceTypes are the types NetBird uses a source resource
+// with: only a peer. For a source resource of another type it looks the
+// source up in the rule's source groups, which a rule with a source
+// resource has none of, so the plan warns about it.
+var policySourceResourceTypes = acceptedStrings{values: []string{"peer"}}
 
 // policyResourceTypeRule is how the resource types are checked, for the
 // schema descriptions.
-const policyResourceTypeRule = "NetBird stores another type without using it, so the final plan, after `ignore_changes`, is checked: a plan with another type may warn, and the apply stops before writing such a policy; it never fails the plan, so a replacement or a destroy is not blocked by it. " +
-	"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new policy has another type destroys the current one before the create is refused; set `lifecycle { create_before_destroy = true }` on a policy whose configuration relies on `ignore_changes` to keep the current one."
+const policyResourceTypeRule = "A `type` left null in a configured resource would be sent as `\"\"`, so the final plan, after `ignore_changes`, is checked: the plan may warn about it, and the apply stops before writing such a policy; it never fails the plan, so a replacement or a destroy is not blocked by it. " +
+	"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new policy has a null `type` destroys the current one before the create is refused; set `lifecycle { create_before_destroy = true }` on a policy whose configuration relies on `ignore_changes` to keep the current one."
 
-// policyPlanProblems lists what NetBird stores but does not use in the
-// planned rules: a resource selector of a type it does not route. The
-// messages do not repeat the value. Unknown values pass.
-func policyPlanProblems(rules types.List) diag.Diagnostics {
-	var diags diag.Diagnostics
+// policySelectorTypes calls visit with the path and the known type of each
+// known resource selector of the planned rules: null for a type left null.
+func policySelectorTypes(rules types.List, visit func(at string, side string, t types.String)) {
 	if rules.IsNull() || rules.IsUnknown() {
-		return diags
+		return
 	}
 	for i, e := range rules.Elements() {
 		rule, ok := e.(types.Object)
@@ -213,13 +215,49 @@ func policyPlanProblems(rules types.List) diag.Diagnostics {
 				continue
 			}
 			t, ok := selector.Attributes()["type"].(types.String)
-			if !ok || t.IsNull() || t.IsUnknown() || policyResourceTypes.accepts(t.ValueString()) {
+			if !ok || t.IsUnknown() {
 				continue
 			}
-			diags.AddAttributeError(path.Root("rule").AtListIndex(i).AtName(side), "Unsupported resource type",
-				fmt.Sprintf("NetBird knows only the resource types %q: it stores a selector of another type, but leaves it out of the network map, so the rule does not apply.", policyResourceTypes.values))
+			visit(fmt.Sprintf("rule[%d].%s.type", i, side), side, t)
 		}
 	}
+}
+
+// policyPlanProblems lists what the request would send wrongly in the
+// planned rules: a resource selector whose type is null, which the request
+// sends as "" and the state then reads back as "" instead of null. The
+// diagnostics name the attribute in the text and are not tied to it, so
+// Terraform does not print the configuration line, which holds the
+// resource ID. Unknown values pass.
+func policyPlanProblems(rules types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	policySelectorTypes(rules, func(at, _ string, t types.String) {
+		if t.IsNull() {
+			diags.AddError("Resource type required",
+				fmt.Sprintf("%s is null: the request would send it as an empty type, which NetBird stores; set the type of the resource.", at))
+		}
+	})
+	return diags
+}
+
+// policyResourceTypeWarnings warns about a resource selector of a type
+// NetBird does not use it with, without repeating the value: a destination
+// of a type it does not know, and a source of a type other than a peer.
+// Neither is refused: NetBird stores both, and a destination of another type
+// works by its resource ID.
+func policyResourceTypeWarnings(rules types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	policySelectorTypes(rules, func(at, side string, t types.String) {
+		switch {
+		case t.IsNull():
+		case side == "source_resource" && !policySourceResourceTypes.accepts(t.ValueString()):
+			diags.AddWarning("Source resource not used as a resource",
+				fmt.Sprintf("%s is not %q: NetBird uses a source resource only as a peer, and for another type looks the source up in the rule's source groups, which a rule with a source resource has none of, so the rule may match no source.", at, policySourceResourceTypes.values[0]))
+		case side == "destination_resource" && !policyResourceTypes.accepts(t.ValueString()):
+			diags.AddWarning("Unknown resource type",
+				fmt.Sprintf("%s is not one of the resource types %q: NetBird does not check it; the policy works by resource ID today, but a future NetBird may refuse it.", at, policyResourceTypes.values))
+		}
+	})
 	return diags
 }
 
@@ -615,7 +653,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. `type` is one of `domain`, `host`, `peer` and `subnet`; NetBird uses a source resource only as a peer, and for a rule with a source resource of another of these types looks the source up in its source groups, which it has none of. " + policyResourceTypeRule,
+							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. NetBird uses a source resource only of `type` `peer`: for another type it looks the source up in the rule's source groups, which a rule with a source resource has none of, so the plan warns about it. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
@@ -634,7 +672,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. `type` is one of `domain`, `host`, `peer` and `subnet`; NetBird uses the destination resource by its `id`. " + policyResourceTypeRule,
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`; it does not check the type, and uses a destination resource by its `id`, so the plan warns about another type, which a future NetBird may refuse. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
@@ -1031,7 +1069,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Refused before any API call: NetBird would store it without using it.
+	// Refused before any API call, as ModifyPlan warned.
 	if resp.Diagnostics.Append(policyPlanProblems(data.Rules)...); resp.Diagnostics.HasError() {
 		return
 	}
@@ -1113,7 +1151,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Refused before any API call: NetBird would store it without using it.
+	// Refused before any API call, as ModifyPlan warned.
 	if resp.Diagnostics.Append(policyPlanProblems(data.Rules)...); resp.Diagnostics.HasError() {
 		return
 	}

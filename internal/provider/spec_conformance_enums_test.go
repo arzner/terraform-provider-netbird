@@ -58,13 +58,33 @@ var specEnumExtra = map[string]string{
 // whose accepted values the check cannot read.
 var specEnumUnvalidated = map[string]string{}
 
-// specEnumAllOfUnion lists enum properties whose allOf of enums allows no
-// value as written, while NetBird means the values of any part; the check
-// compares the union of the parts' values instead. A listed property whose
-// keywords allow a value as written fails, so the entry goes once the spec
-// is fixed.
-var specEnumAllOfUnion = map[string]string{
-	"Resource.type": "ResourceType is the allOf of NetworkResourceType (domain, host, subnet) and [peer]; NetBird's generated api.ResourceType and ResourceType.Valid take any of the four",
+// specEnumAllOfUnion lists enum properties whose enum is an allOf of plain
+// enums that allows no value as written, while NetBird means the values of
+// any part; the check compares the union of the parts instead. Only that
+// exact allOf is read so: parts are the values each part allows, in order.
+// Any other constraint beside it (an enum next to the reference, another
+// allOf around it) is intersected as usual, and a listed property whose enum
+// is no longer that allOf, or whose keywords allow a value as written,
+// fails, so the entry goes once the spec is fixed.
+var specEnumAllOfUnion = map[string]allOfUnion{
+	"Resource.type": {parts: [][]string{{"host", "subnet", "domain"}, {"peer"}},
+		reason: "ResourceType is the allOf of NetworkResourceType (domain, host, subnet) and [peer]; NetBird's generated api.ResourceType and ResourceType.Valid take any of the four"},
+}
+
+// allOfUnion is an entry of specEnumAllOfUnion.
+type allOfUnion struct {
+	parts  [][]string
+	reason string
+}
+
+// allOfUnionReasons are the reasons of specEnumAllOfUnion, for the stale
+// check.
+func allOfUnionReasons() map[string]string {
+	out := map[string]string{}
+	for k, v := range specEnumAllOfUnion {
+		out[k] = v.reason
+	}
+	return out
 }
 
 // specEnumFoldCase lists enum properties whose attribute accepts the spec's
@@ -98,15 +118,17 @@ type planEnum struct {
 }
 
 // specEnumPlanChecked lists enum properties whose resource checks the values
-// in ModifyPlan, where ignore_changes cannot break a configuration that
-// worked (#225); the check compares the rule's own table with the spec. Such
-// an attribute must have no validator: the check would not see what it
-// refuses or lets through.
+// on the final plan rather than with a validator, where ignore_changes
+// cannot break a configuration that worked (#225): it refuses another value
+// before the write (ns_type), or only warns about it (Resource.type, which
+// NetBird stores and routes by ID). The check compares the rule's own table
+// with the spec. Such an attribute must have no validator: the check would
+// not see what it refuses or lets through.
 var specEnumPlanChecked = map[string]planEnum{
 	"Nameserver.ns_type": {rule: nameserverTypes,
 		reason: "netbird_nameserver_group checks the final plan (nameserverGroupPlanProblems), so a type under ignore_changes keeps working"},
 	"Resource.type": {rule: policyResourceTypes,
-		reason: "netbird_policy checks the final plan (policyPlanProblems), so a type under ignore_changes keeps working; Test_policyResourceTypes compares the table with NetBird's ResourceType.Valid"},
+		reason: "netbird_policy warns at the final plan about a destination of another type (policyResourceTypeWarnings), as NetBird stores and routes it by ID; Test_policyResourceTypes compares the table with NetBird's ResourceType.Valid"},
 }
 
 // specEnumFoldBeside lists enum properties whose attribute has a
@@ -130,9 +152,10 @@ func planCheckedReasons() map[string]string {
 type specEnum struct {
 	set    bool
 	values []string
-	// union are the values any applying keyword allows, for
-	// specEnumAllOfUnion.
-	union []string
+	// parts are the values of each part when the enum is exactly an allOf
+	// of plain enums, for specEnumAllOfUnion; any other constraint beside
+	// it clears them.
+	parts [][]string
 	// nonString is set when a value is not a string.
 	nonString bool
 }
@@ -146,15 +169,10 @@ func (e specEnum) and(o specEnum) specEnum {
 	case !e.set:
 		return o
 	}
-	out := specEnum{set: true, values: []string{}, union: slices.Clone(e.union), nonString: e.nonString || o.nonString}
+	out := specEnum{set: true, values: []string{}, nonString: e.nonString || o.nonString}
 	for _, v := range e.values {
 		if slices.Contains(o.values, v) {
 			out.values = append(out.values, v)
-		}
-	}
-	for _, v := range o.union {
-		if !slices.Contains(out.union, v) {
-			out.union = append(out.union, v)
 		}
 	}
 	return out
@@ -183,7 +201,6 @@ func ownEnum(d schemaDoc) specEnum {
 			out.values[len(out.values)-1] = sc.Value
 		}
 	}
-	out.union = slices.Clone(out.values)
 	return out
 }
 
@@ -419,13 +436,28 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 		w.t.Errorf("%s: cannot compare the enum of %s (NetBird %s): a value is not a string", typeName, key, w.spec.version)
 		return
 	}
-	if reason, listed := specEnumAllOfUnion[key]; listed {
+	if rule, listed := specEnumAllOfUnion[key]; listed {
 		w.enums["union:"+key] = true
-		if len(enum.values) > 0 {
-			w.t.Errorf("%s: %s is listed in specEnumAllOfUnion (%s), but its enum keywords allow %q as written (NetBird %s); remove it from the list", typeName, key, reason, enum.values, w.spec.version)
+		switch {
+		case enum.parts == nil:
+			w.t.Errorf("%s: %s is listed in specEnumAllOfUnion (%s), but its enum is not an allOf of plain enums alone (NetBird %s): another constraint applies beside it, which is compared as written; update the listing", typeName, key, rule.reason, w.spec.version)
+			return
+		case !sameEnumParts(enum.parts, rule.parts):
+			w.t.Errorf("%s: %s is listed in specEnumAllOfUnion with the parts %q, but the parts of its allOf allow %q (NetBird %s); update the listing", typeName, key, rule.parts, enum.parts, w.spec.version)
+			return
+		case len(enum.values) > 0:
+			w.t.Errorf("%s: %s is listed in specEnumAllOfUnion (%s), but its enum keywords allow %q as written (NetBird %s); remove it from the list", typeName, key, rule.reason, enum.values, w.spec.version)
 			return
 		}
-		enum.values = enum.union
+		var union []string
+		for _, p := range enum.parts {
+			for _, v := range p {
+				if !slices.Contains(union, v) {
+					union = append(union, v)
+				}
+			}
+		}
+		enum.values = union
 	}
 	if len(enum.values) == 0 {
 		w.t.Errorf("%s: the enum keywords of %s allow no value in the spec (NetBird %s); list it in specEnumUnvalidated with what NetBird accepts", typeName, key, w.spec.version)
@@ -540,6 +572,17 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 	}
 }
 
+// sameEnumParts reports whether two lists of parts allow the same values,
+// part by part.
+func sameEnumParts(a, b [][]string) bool {
+	return slices.EqualFunc(a, b, func(x, y []string) bool {
+		x, y = slices.Clone(x), slices.Clone(y)
+		slices.Sort(x)
+		slices.Sort(y)
+		return slices.Equal(x, y)
+	})
+}
+
 // staleEnumEntries reports entries of the enum lists without a reason or
 // that no check applied.
 func (w *specWalk) staleEnumEntries() {
@@ -554,7 +597,7 @@ func (w *specWalk) staleEnumEntries() {
 		{"specEnumFoldCase", "fold:", foldReasons()},
 		{"specEnumPlanChecked", "plan:", planCheckedReasons()},
 		{"specEnumFoldBeside", "foldBeside:", specEnumFoldBeside},
-		{"specEnumAllOfUnion", "union:", specEnumAllOfUnion},
+		{"specEnumAllOfUnion", "union:", allOfUnionReasons()},
 	} {
 		for _, entry := range sortedKeys(list.entries) {
 			if strings.TrimSpace(list.entries[entry]) == "" {
@@ -596,15 +639,16 @@ schemas:
       kinds: {type: array, items: {$ref: '#/components/schemas/Kind'}}
       free: {type: string}
 `
-	run := func(attrs map[string]attrInfo, notAccepted, extra, unvalidated, foldBeside, union map[string]string, fold map[string]foldRule, plan map[string]planEnum) []string {
+	run := func(attrs map[string]attrInfo, notAccepted, extra, unvalidated, foldBeside map[string]string, union map[string]allOfUnion, fold map[string]foldRule, plan map[string]planEnum) []string {
 		t.Helper()
-		saved := [5]map[string]string{specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside, specEnumAllOfUnion}
+		saved := [4]map[string]string{specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside}
+		savedUnion := specEnumAllOfUnion
 		savedFold, savedPlan := specEnumFoldCase, specEnumPlanChecked
 		specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside, specEnumFoldCase, specEnumPlanChecked = notAccepted, extra, unvalidated, foldBeside, fold, plan
 		specEnumAllOfUnion = union
 		defer func() {
 			specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside = saved[0], saved[1], saved[2], saved[3]
-			specEnumAllOfUnion = saved[4]
+			specEnumAllOfUnion = savedUnion
 			specEnumFoldCase, specEnumPlanChecked = savedFold, savedPlan
 		}()
 		var doc struct {
@@ -636,7 +680,8 @@ schemas:
 	for name, tc := range map[string]struct {
 		attrs                          map[string]attrInfo
 		notAccepted, extra, unvalidate map[string]string
-		foldBeside, union              map[string]string
+		foldBeside                     map[string]string
+		union                          map[string]allOfUnion
 		fold                           map[string]foldRule
 		plan                           map[string]planEnum
 		want                           []string // substrings, one per finding, in order
@@ -712,11 +757,18 @@ schemas:
 		// An allOf whose parts allow no common value, read as either part.
 		"an empty allOf read as the union of its parts": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))),
 			unvalidate: map[string]string{"Request.kinds": "fixture"},
-			union:      map[string]string{"Request.contradiction": "fixture"},
+			union:      map[string]allOfUnion{"Request.contradiction": {parts: [][]string{{"a", "b"}, {"c"}}, reason: "fixture"}},
 			want:       []string{`Request.contradiction allows only ["a" "b" "c"] in the spec (NetBird test), but "contradiction" has no OneOf validator`}},
 		"an allOf read as a union that allows a value as written": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))), unvalidate: unvalidated,
-			union: map[string]string{"Request.narrowed": "fixture"},
+			union: map[string]allOfUnion{"Request.narrowed": {parts: [][]string{{"a", "b"}, {"b", "c"}}, reason: "fixture"}},
 			want:  []string{`Request.narrowed is listed in specEnumAllOfUnion (fixture), but its enum keywords allow ["b"] as written`}},
+		"an allOf read as a union with other parts": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))),
+			unvalidate: map[string]string{"Request.kinds": "fixture"},
+			union:      map[string]allOfUnion{"Request.contradiction": {parts: [][]string{{"a", "b"}, {"d"}}, reason: "fixture"}},
+			want:       []string{`Request.contradiction is listed in specEnumAllOfUnion with the parts [["a" "b"] ["d"]], but the parts of its allOf allow [["a" "b"] ["c"]]`}},
+		"a union listing of an enum that is not an allOf": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))), unvalidate: unvalidated,
+			union: map[string]allOfUnion{"Request.kind": {parts: [][]string{{"a", "b"}}, reason: "fixture"}},
+			want:  []string{`Request.kind is listed in specEnumAllOfUnion (fixture), but its enum is not an allOf of plain enums alone`}},
 		"two validators accept what both do": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), oneOfQuiet{"a", "b"}))), unvalidate: unvalidated},
 		"no validator": {attrs: withKinds(base(str("kind", false, stringvalidator.LengthAtLeast(1)))), unvalidate: unvalidated,
 			want: []string{`Request.kind allows only ["a" "b"] in the spec (NetBird test), but "kind" has no OneOf validator`}},
@@ -1066,6 +1118,15 @@ func Test_SpecConformance_enumShapeMutations(t *testing.T) {
 		{"enum beside a reference on a flattened object", "AccountSettings", "extra", `{$ref: "#/components/schemas/AccountExtraSettings", enum: [{}]}`, "netbird_account_settings", nil},
 		{"untyped enum on a request", "NetworkRequest", "", `{enum: []}`, "netbird_network", nil},
 		{"a spelling the request does not send", "Nameserver", "ns_type", `{type: string, enum: [UDP]}`, "netbird_nameserver_group", nil},
+		// Resource.type is read as the union of ResourceType's parts only
+		// while it is exactly that allOf (#246 review): any constraint beside
+		// it narrows it as usual.
+		{"an enum beside the reference to ResourceType", "Resource", "type", `{$ref: '#/components/schemas/ResourceType', enum: [peer]}`, "netbird_policy", nil},
+		{"an empty enum beside the reference to ResourceType", "Resource", "type", `{$ref: '#/components/schemas/ResourceType', enum: []}`, "netbird_policy", nil},
+		{"an allOf around ResourceType", "Resource", "type", `{allOf: [{$ref: '#/components/schemas/ResourceType'}, {enum: [peer]}]}`, "netbird_policy", nil},
+		{"another part in ResourceType", "ResourceType", "", `{allOf: [{$ref: '#/components/schemas/NetworkResourceType'}, {type: string, enum: [peer]}, {enum: [host]}]}`, "netbird_policy", nil},
+		{"an enum beside the allOf of ResourceType", "ResourceType", "", `{allOf: [{$ref: '#/components/schemas/NetworkResourceType'}, {type: string, enum: [peer]}], enum: [peer]}`, "netbird_policy", nil},
+		{"a changed part in ResourceType", "ResourceType", "", `{allOf: [{$ref: '#/components/schemas/NetworkResourceType'}, {type: string, enum: [peer, cluster]}]}`, "netbird_policy", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parse := func(raw string) schemaDoc {

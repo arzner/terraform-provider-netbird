@@ -346,17 +346,20 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
-- `netbird_policy`: a `source_resource` or `destination_resource` whose `type` is not one of
-  `domain`, `host`, `peer` and `subnet` stops the apply before writing such a policy, and the plan
-  may warn about it (#238). NetBird stores any type as given, but its `ResourceType.Valid` knows
-  only these, and the network map it sends to peers leaves a selector of another type out, so the
-  rule did not apply. Like the rules from #218, this checks the plan after `ignore_changes`: a
-  type `ignore_changes` keeps out of the request, a destroy and an import work as before. The plan
-  never fails on it, so for a `-replace` or `replace_triggered_by` the plan may not warn, and a
-  replacement whose new policy has another type destroys the current one before the create is
-  refused; set `lifecycle { create_before_destroy = true }` to keep the current one. NetBird uses
-  a source resource only as a peer: a rule with a source resource of another of these types
-  matches no source, as before.
+- `netbird_policy`: a `source_resource` or `destination_resource` whose `type` is left null stops
+  the apply before writing such a policy, and the plan may warn about it (#238). The request sent
+  it as `""`, which NetBird stored, so the apply ended with "Provider produced inconsistent
+  result". Like the rules from #218, this checks the plan after `ignore_changes`, also for a type
+  known only at apply: a type `ignore_changes` keeps out of the request, a destroy and an import
+  work as before. The plan never fails on it, so for a `-replace` or `replace_triggered_by` the
+  plan may not warn, and a replacement whose new policy has a null type destroys the current one
+  before the create is refused; set `lifecycle { create_before_destroy = true }` to keep the
+  current one. The plan also warns, without refusing it, about a `destination_resource` whose
+  `type` is not one of `domain`, `host`, `peer` and `subnet`, the types NetBird knows: NetBird
+  does not check the type and uses the destination by its resource ID, so such a policy works
+  today, but a future NetBird may refuse it. It warns as well about a `source_resource` whose
+  `type` is not `peer`: NetBird uses a source resource only as a peer, and for another type looks
+  the source up in the rule's source groups, which such a rule has none of.
 - `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
   supports, in any case, stops the apply before writing such a nameserver group, instead of
   NetBird refusing the request, and the plan may warn about it. NetBird reads the type regardless

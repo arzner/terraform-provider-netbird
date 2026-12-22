@@ -32,6 +32,10 @@ func Test_policyResourceTypes(t *testing.T) {
 			t.Errorf("%q: the table accepts %t, NetBird's ResourceType.Valid %t", v, got, want)
 		}
 	}
+	// A source resource is used only as a peer.
+	if !slices.Equal(policySourceResourceTypes.values, []string{string(api.ResourceTypePeer)}) || policySourceResourceTypes.foldCase {
+		t.Errorf("expected only peer for a source resource, found %+v", policySourceResourceTypes)
+	}
 }
 
 // policyRulesWith is a list of one rule with the given resource selectors
@@ -59,50 +63,66 @@ func policySelector(typ types.String) attr.Value {
 	return types.ObjectValueMust(PolicyRuleResourceModel{}.TFType().AttrTypes, map[string]attr.Value{"id": types.StringValue("r1"), "type": typ})
 }
 
-// Test_policyResourceTypeRule: a resource selector of a type NetBird does
-// not route is one problem per selector, without the value; the plan only
-// warns about it, and a type known only at apply passes.
+// Test_policyResourceTypeRule (#246): a known null type in a resource
+// selector is a problem Create and Update refuse; a destination of a type
+// NetBird does not know, and a source that is not a peer, only warn. The
+// plan never fails on either. The diagnostics name the attribute in the
+// text, are not tied to it (Terraform would print the configuration line,
+// with the resource ID), and do not repeat the value.
 func Test_policyResourceTypeRule(t *testing.T) {
 	ctx := context.Background()
 	var sch resource.SchemaResponse
 	(&Policy{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	unknownSelector := types.ObjectUnknown(PolicyRuleResourceModel{}.TFType().AttrTypes)
 	for _, tc := range []struct {
 		name                string
 		source, destination attr.Value
-		problems            []string // the attributes, in order
+		problems, warnings  []string // the attributes the text names, in order
 	}{
-		{"a source peer", policySelector(types.StringValue("peer")), nil, nil},
-		{"a source subnet", policySelector(types.StringValue("subnet")), nil, nil},
-		{"a source of another type", policySelector(types.StringValue("review-src")), nil, []string{"source_resource"}},
-		{"a source in another case", policySelector(types.StringValue("Peer")), nil, []string{"source_resource"}},
-		{"a destination host", nil, policySelector(types.StringValue("host")), nil},
-		{"a destination subnet", nil, policySelector(types.StringValue("subnet")), nil},
-		{"a destination domain", nil, policySelector(types.StringValue("domain")), nil},
-		{"a destination peer", nil, policySelector(types.StringValue("peer")), nil},
-		{"a destination of another type", nil, policySelector(types.StringValue("review-dst")), []string{"destination_resource"}},
-		{"a destination in another case", nil, policySelector(types.StringValue("Host")), []string{"destination_resource"}},
-		{"both sides", policySelector(types.StringValue("review-src")), policySelector(types.StringValue("")), []string{"source_resource", "destination_resource"}},
-		{"types known only at apply", policySelector(types.StringUnknown()), policySelector(types.StringUnknown()), nil},
-		{"selectors known only at apply", types.ObjectUnknown(PolicyRuleResourceModel{}.TFType().AttrTypes), types.ObjectUnknown(PolicyRuleResourceModel{}.TFType().AttrTypes), nil},
+		{"a source peer", policySelector(types.StringValue("peer")), nil, nil, nil},
+		{"a source subnet", policySelector(types.StringValue("subnet")), nil, nil, []string{"rule[0].source_resource.type"}},
+		{"a source of another type", policySelector(types.StringValue("review-src")), nil, nil, []string{"rule[0].source_resource.type"}},
+		{"a source in another case", policySelector(types.StringValue("Peer")), nil, nil, []string{"rule[0].source_resource.type"}},
+		{"a destination host", nil, policySelector(types.StringValue("host")), nil, nil},
+		{"a destination subnet", nil, policySelector(types.StringValue("subnet")), nil, nil},
+		{"a destination domain", nil, policySelector(types.StringValue("domain")), nil, nil},
+		{"a destination peer", nil, policySelector(types.StringValue("peer")), nil, nil},
+		{"a destination of another type", nil, policySelector(types.StringValue("review-dst")), nil, []string{"rule[0].destination_resource.type"}},
+		{"a destination in another case", nil, policySelector(types.StringValue("Host")), nil, []string{"rule[0].destination_resource.type"}},
+		{"a source type left null", policySelector(types.StringNull()), nil, []string{"rule[0].source_resource.type"}, nil},
+		{"a destination type left null", nil, policySelector(types.StringNull()), []string{"rule[0].destination_resource.type"}, nil},
+		{"both sides", policySelector(types.StringNull()), policySelector(types.StringValue("")), []string{"rule[0].source_resource.type"}, []string{"rule[0].destination_resource.type"}},
+		{"types known only at apply", policySelector(types.StringUnknown()), policySelector(types.StringUnknown()), nil, nil},
+		{"selectors known only at apply", unknownSelector, unknownSelector, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rules := policyRulesWith(tc.source, tc.destination)
-			problems := policyPlanProblems(rules)
-			if len(problems) != len(tc.problems) || problems.ErrorsCount() != len(tc.problems) {
-				t.Fatalf("expected the problems %v, found %v", tc.problems, problems)
-			}
-			for i, d := range problems {
-				for _, v := range []string{"review-src", "review-dst", "Host", "Peer"} {
-					if strings.Contains(d.Detail(), v) || strings.Contains(d.Summary(), v) {
-						t.Errorf("the problem repeats the value: %v", d)
+			problems, warnings := policyPlanProblems(rules), policyResourceTypeWarnings(rules)
+			check := func(kind string, got diag.Diagnostics, want []string, errs bool) {
+				t.Helper()
+				if len(got) != len(want) || (got.ErrorsCount() == len(want)) != errs && len(want) > 0 {
+					t.Fatalf("expected the %s %v, found %v", kind, want, got)
+				}
+				for i, d := range got {
+					if wp, ok := d.(diag.DiagnosticWithPath); ok && len(wp.Path().Steps()) > 0 {
+						t.Errorf("%s tied to %s: Terraform would print the configuration line", kind, wp.Path())
+					}
+					if !strings.Contains(d.Detail(), want[i]) {
+						t.Errorf("expected the %s to name %s, found %v", kind, want[i], d)
+					}
+					for _, v := range []string{"review-src", "review-dst", "Host", "Peer", "r1"} {
+						if strings.Contains(d.Detail(), v) || strings.Contains(d.Summary(), v) {
+							t.Errorf("the %s repeats the value: %v", kind, d)
+						}
 					}
 				}
-				wp, ok := d.(diag.DiagnosticWithPath)
-				if want := "rule[0]." + tc.problems[i]; !ok || wp.Path().String() != want {
-					t.Errorf("expected the problem at %s, found %v", want, d)
-				}
 			}
-			// The plan only warns, once per problem.
+			check("problems", problems, tc.problems, true)
+			check("warnings", warnings, tc.warnings, false)
+			if warnings.HasError() {
+				t.Errorf("a type NetBird stores is not refused: %v", warnings)
+			}
+			// The plan only warns: about the problems and the types.
 			plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
 			model := PolicyModel{Id: types.StringUnknown(), Name: types.StringValue("p"), Description: types.StringValue(""), Enabled: types.BoolValue(true),
 				SourcePostureChecks: types.ListNull(types.StringType), Rules: rules}
@@ -111,8 +131,13 @@ func Test_policyResourceTypeRule(t *testing.T) {
 			}
 			resp := resource.ModifyPlanResponse{Plan: plan}
 			(&Policy{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan}, &resp)
-			if resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != len(tc.problems) {
-				t.Errorf("expected %d warnings and no error, found %v", len(tc.problems), resp.Diagnostics)
+			if resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != len(tc.problems)+len(tc.warnings) {
+				t.Errorf("expected %d warnings and no error, found %v", len(tc.problems)+len(tc.warnings), resp.Diagnostics)
+			}
+			for _, d := range resp.Diagnostics {
+				if wp, ok := d.(diag.DiagnosticWithPath); ok && len(wp.Path().Steps()) > 0 {
+					t.Errorf("plan warning tied to %s", wp.Path())
+				}
 			}
 		})
 	}
