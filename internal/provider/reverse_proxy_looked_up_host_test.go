@@ -274,8 +274,9 @@ func Test_reverseProxyService_keptHostOfAnotherTarget(t *testing.T) {
 			defer srv.Close()
 			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
 			plan := p.service("http", true, tc.planned)
+			state := refreshedServiceState(t, r, p.schema, state)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			recordedUpdate(t, r, ctx, resource.UpdateRequest{
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)
@@ -379,8 +380,9 @@ func Test_reverseProxyService_keptHostLookedUp(t *testing.T) {
 			defer srv.Close()
 			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
 			plan := p.service("http", true, tc.planned)
+			state := refreshedServiceState(t, r, p.schema, state)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			recordedUpdate(t, r, ctx, resource.UpdateRequest{
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)

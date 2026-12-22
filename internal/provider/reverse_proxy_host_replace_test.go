@@ -89,6 +89,7 @@ type hostTarget struct {
 	zeroPort       bool
 	requestTimeout string
 	sessionIdle    string
+	unknownAction  bool
 }
 
 func hostOf(s string) *string { return &s }
@@ -162,11 +163,14 @@ func (p hostPlanner) target(tg hostTarget, stored bool) tftypes.Value {
 		values["options"] = tftypes.NewValue(p.optsType, opts)
 	}
 	if stored {
-		values["enabled"] = tftypes.NewValue(tftypes.Bool, true)
+		values["enabled"] = tftypes.NewValue(tftypes.Bool, !tg.disabled)
 		values["access_action"] = tftypes.NewValue(tftypes.String, "inherit")
 	}
 	if tg.action != "" {
 		values["access_action"] = tftypes.NewValue(tftypes.String, tg.action)
+	}
+	if tg.unknownAction {
+		values["access_action"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
 	}
 	return tftypes.NewValue(p.targetType, values)
 }
@@ -661,12 +665,17 @@ func Test_reverseProxyService_updateRefusesHostBeforeWrite(t *testing.T) {
 			r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
 			state := p.service(tc.mode, true, hostTarget{id: tc.target.id, targetType: tc.target.targetType, host: hostOf("192.168.10.5")})
 			plan := p.service(tc.mode, true, tc.target)
+			// The state a plan starts from: refreshed against the stub. Its
+			// read is not one of the update's requests.
+			state = refreshedServiceState(t, r, p.schema, state)
+			private := recordOf(t, r, ctx)
+			clear(requests)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			r.update(ctx, resource.UpdateRequest{
 				Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
 				Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State:  tfsdk.State{Schema: p.schema, Raw: state},
-			}, &resp)
+			}, private, &resp)
 			summary := tc.summary
 			if summary == "" {
 				summary = "Host not usable"

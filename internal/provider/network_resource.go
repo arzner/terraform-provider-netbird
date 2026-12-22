@@ -211,7 +211,7 @@ func (r *Network) Update(ctx context.Context, req resource.UpdateRequest, resp *
 		return
 	}
 
-	if guardFromRead(ctx, "network", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NetworkModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_network", "network", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NetworkModel) (diag.Diagnostics, error) {
 		n, err := r.client.Networks.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
