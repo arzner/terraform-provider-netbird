@@ -52,7 +52,7 @@ var specEnumExtra = map[string]string{
 var specEnumUnvalidated = map[string]string{
 	// The allOf of NetworkResourceType and enum [peer] allows no value as
 	// written; NetBird's ResourceType has domain, host, peer and subnet.
-	"Resource.type": "a member of the object attributes source_resource and destination_resource, which carry no validators of their own; the spec's enum allows no value as written (allOf of NetworkResourceType and [peer]), and NetBird checks the type",
+	"Resource.type": "a member of the object attributes source_resource and destination_resource, which carry no validators of their own; the spec's enum allows no value as written (allOf of NetworkResourceType and [peer]), and NetBird v0.85.2 does not validate the type either (\"TODO: validate the resource id and type\", management/server/http/handlers/policies/policies_handler.go)",
 }
 
 // specEnum is what enum keywords allow: set once any applies, values the
@@ -60,6 +60,8 @@ var specEnumUnvalidated = map[string]string{
 type specEnum struct {
 	set    bool
 	values []string
+	// nonString is set when a value is not a string.
+	nonString bool
 }
 
 // and is the values both allow: the parts of a composition and a reference
@@ -71,7 +73,7 @@ func (e specEnum) and(o specEnum) specEnum {
 	case !e.set:
 		return o
 	}
-	out := specEnum{set: true, values: []string{}}
+	out := specEnum{set: true, values: []string{}, nonString: e.nonString || o.nonString}
 	for _, v := range e.values {
 		if slices.Contains(o.values, v) {
 			out.values = append(out.values, v)
@@ -80,7 +82,10 @@ func (e specEnum) and(o specEnum) specEnum {
 	return out
 }
 
-// ownEnum is a node's own enum as written, each value as its text.
+// ownEnum is a node's own enum as written, each value as its text. A value
+// that is not a string is marked: an attribute holds strings as written,
+// while a number or boolean would compare by a spelling the spec does not
+// fix, so compareEnum refuses it.
 func ownEnum(d schemaDoc) specEnum {
 	m, _ := d.written.(map[string]any)
 	raw, ok := m["enum"]
@@ -88,100 +93,133 @@ func ownEnum(d schemaDoc) specEnum {
 		return specEnum{}
 	}
 	out := specEnum{set: true, values: []string{}}
-	list, _ := raw.([]any)
+	list, ok := raw.([]any)
+	out.nonString = !ok
 	for _, v := range list {
-		if sc, ok := v.(specScalar); ok {
-			out.values = append(out.values, sc.Value)
-		} else {
-			// Not a scalar: no attribute value equals it.
-			out.values = append(out.values, fmt.Sprint(v))
+		sc, ok := v.(specScalar)
+		if !ok || sc.Tag != "!!str" {
+			out.nonString = true
+		}
+		out.values = append(out.values, fmt.Sprint(v))
+		if ok {
+			out.values[len(out.values)-1] = sc.Value
 		}
 	}
 	return out
 }
 
 // acceptedValues is what an attribute's validators accept: set when one of
-// them accepts only listed values, values those every such validator
-// accepts. err tells why the values could not be read.
+// them accepts only the values it names. values are those named values
+// every validator accepts; validators are all of them, which decide whether
+// a spec value is accepted. foldCase is set when every such validator
+// compares regardless of case; the resource must then send the spec's
+// spelling. err tells why the values could not be read.
 type acceptedValues struct {
-	set    bool
-	values []string
-	err    string
+	set        bool
+	foldCase   bool
+	values     []string
+	validators []validator.String
+	err        string
+}
+
+// accepts reports whether every validator accepts value.
+func (a acceptedValues) accepts(value string) bool {
+	for _, v := range a.validators {
+		if !validatorAccepts(v, value) {
+			return false
+		}
+	}
+	return a.set
+}
+
+// inSpec reports whether the spec's enum allows an accepted value, in the
+// spec's spelling where the validators compare regardless of case.
+func (a acceptedValues) inSpec(enum []string, value string) bool {
+	return slices.ContainsFunc(enum, func(e string) bool { return e == value || a.foldCase && strings.EqualFold(e, value) })
 }
 
 // attributeAccepts reads the accepted values of a string attribute's
-// validators, or of a list's or set's element validators.
+// validators.
 func attributeAccepts(a rschema.Attribute) acceptedValues {
-	var validators []validator.String
-	switch a := a.(type) {
-	case interface{ StringValidators() []validator.String }:
-		validators = a.StringValidators()
-	default:
+	sa, ok := a.(interface{ StringValidators() []validator.String })
+	if !ok {
 		// A list or set: element validators are wrapped in
 		// listvalidator.ValueStringsAre and the like, which do not show
 		// what they wrap, so such an attribute needs specEnumUnvalidated.
 		return acceptedValues{}
 	}
-	var out acceptedValues
-	for _, v := range validators {
-		values, ok, err := oneOfValues(v)
+	out := acceptedValues{validators: sa.StringValidators(), foldCase: true}
+	var named []string
+	for _, v := range out.validators {
+		values, foldCase, ok, err := oneOfValues(v)
 		switch {
 		case err != "":
 			out.err = err
-		case ok && !out.set:
-			out.set, out.values = true, values
 		case ok:
-			var both []string
-			for _, x := range out.values {
-				if slices.Contains(values, x) {
-					both = append(both, x)
-				}
-			}
-			out.values = both
+			out.set = true
+			out.foldCase = out.foldCase && foldCase
+			named = append(named, values...)
+		}
+	}
+	if !out.set {
+		return acceptedValues{validators: out.validators, err: out.err}
+	}
+	// What every validator accepts, the other OneOfs and any other string
+	// validator (such as LengthAtLeast) included.
+	for _, x := range named {
+		if out.accepts(x) && !slices.Contains(out.values, x) {
+			out.values = append(out.values, x)
 		}
 	}
 	return out
 }
 
-// stringOneOfType is the type stringvalidator.OneOf returns.
-var stringOneOfType = reflect.TypeOf(stringvalidator.OneOf())
+// stringOneOfType and stringOneOfFoldType are the types stringvalidator.OneOf
+// and OneOfCaseInsensitive return.
+var (
+	stringOneOfType     = reflect.TypeOf(stringvalidator.OneOf())
+	stringOneOfFoldType = reflect.TypeOf(stringvalidator.OneOfCaseInsensitive())
+)
 
-// oneOfValues reads the values a OneOf-style validator accepts: the
-// provider's oneOfQuiet holds them, stringvalidator.OneOf names them in its
+// oneOfValues reads the values a OneOf-style validator accepts, and whether
+// it compares regardless of case: the provider's oneOfQuiet holds them,
+// stringvalidator.OneOf and OneOfCaseInsensitive name them in their
 // description, each quoted. Each value read is confirmed against the
 // validator itself, so a description in another form fails the check
 // rather than misleading it.
-func oneOfValues(v validator.String) ([]string, bool, string) {
+func oneOfValues(v validator.String) ([]string, bool, bool, string) {
 	var values []string
+	foldCase := false
 	quiet, isQuiet := v.(oneOfQuiet)
 	switch {
 	case isQuiet:
 		values = slices.Clone([]string(quiet))
-	case reflect.TypeOf(v) == stringOneOfType:
+	case reflect.TypeOf(v) == stringOneOfType, reflect.TypeOf(v) == stringOneOfFoldType:
+		foldCase = reflect.TypeOf(v) == stringOneOfFoldType
 		desc := v.Description(context.Background())
 		list, ok := strings.CutPrefix(desc, "value must be one of: [")
 		list, closed := strings.CutSuffix(list, "]")
 		if !ok || !closed {
-			return nil, false, fmt.Sprintf("cannot read the values of %q", desc)
+			return nil, false, false, fmt.Sprintf("cannot read the values of %q", desc)
 		}
 		for list = strings.TrimSpace(list); list != ""; list = strings.TrimSpace(list) {
 			quoted, err := strconv.QuotedPrefix(list)
 			if err != nil {
-				return nil, false, fmt.Sprintf("cannot read the values of %q", desc)
+				return nil, false, false, fmt.Sprintf("cannot read the values of %q", desc)
 			}
 			value, _ := strconv.Unquote(quoted)
 			values = append(values, value)
 			list = list[len(quoted):]
 		}
 	default:
-		return nil, false, ""
+		return nil, false, false, ""
 	}
 	for _, x := range values {
 		if !validatorAccepts(v, x) {
-			return nil, false, fmt.Sprintf("its validator refuses %q, which it names", x)
+			return nil, false, false, fmt.Sprintf("its validator refuses %q, which it names", x)
 		}
 	}
-	return values, true, ""
+	return values, foldCase, true, ""
 }
 
 // validatorAccepts reports whether v accepts value.
@@ -196,12 +234,18 @@ func validatorAccepts(v validator.String, value string) bool {
 // without the enum bookkeeping compares nothing.
 func (w *specWalk) checkEnum(typeName, key string, prop specProperty, a attrInfo) {
 	w.t.Helper()
-	if w.enums == nil {
-		return
-	}
 	enum := prop.enum
 	if prop.array {
 		enum = prop.itemEnum
+	}
+	w.compareEnum(typeName, key, enum, a)
+}
+
+// compareEnum compares an enum with what an attribute accepts.
+func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) {
+	w.t.Helper()
+	if w.enums == nil {
+		return
 	}
 	if !enum.set || !a.configurable {
 		// No enum, or an attribute the server sets: nothing is sent.
@@ -212,6 +256,10 @@ func (w *specWalk) checkEnum(typeName, key string, prop specProperty, a attrInfo
 		if a.accepted.set {
 			w.t.Errorf("%s: %s is listed in specEnumUnvalidated (%s), but %q accepts %q; remove it from the list", typeName, key, reason, a.name, a.accepted.values)
 		}
+		return
+	}
+	if enum.nonString {
+		w.t.Errorf("%s: cannot compare the enum of %s (NetBird %s): a value is not a string", typeName, key, w.spec.version)
 		return
 	}
 	if len(enum.values) == 0 {
@@ -230,12 +278,12 @@ func (w *specWalk) checkEnum(typeName, key string, prop specProperty, a attrInfo
 		entry := key + "=" + v
 		if _, listed := specEnumNotAccepted[entry]; listed {
 			w.enums["notAccepted:"+entry] = true
-			if slices.Contains(a.accepted.values, v) {
+			if a.accepted.accepts(v) {
 				w.t.Errorf("%s: specEnumNotAccepted lists %s, but %q accepts it; remove it from the list", typeName, entry, a.name)
 			}
 			continue
 		}
-		if !slices.Contains(a.accepted.values, v) {
+		if !a.accepted.accepts(v) {
 			w.t.Errorf("%s: %s allows %q in the spec (NetBird %s), but %q does not accept it; accept it or list it in specEnumNotAccepted", typeName, key, v, w.spec.version, a.name)
 		}
 	}
@@ -243,12 +291,12 @@ func (w *specWalk) checkEnum(typeName, key string, prop specProperty, a attrInfo
 		entry := key + "=" + v
 		if _, listed := specEnumExtra[entry]; listed {
 			w.enums["extra:"+entry] = true
-			if slices.Contains(enum.values, v) {
+			if a.accepted.inSpec(enum.values, v) {
 				w.t.Errorf("%s: specEnumExtra lists %s, but the spec allows it; remove it from the list", typeName, entry)
 			}
 			continue
 		}
-		if !slices.Contains(enum.values, v) {
+		if !a.accepted.inSpec(enum.values, v) {
 			w.t.Errorf("%s: %q accepts %q, which %s does not allow in the spec (NetBird %s); stop accepting it or list it in specEnumExtra", typeName, a.name, v, key, w.spec.version)
 		}
 	}
@@ -348,6 +396,10 @@ schemas:
 			want: []string{`Request.kind allows "b" in the spec (NetBird test), but "kind" does not accept it`}},
 		"a value the spec does not have": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z")))), unvalidate: unvalidated,
 			want: []string{`"kind" accepts "z", which Request.kind does not allow`}},
+		// The resource sends the spec's spelling of a value it accepts in any case.
+		"a case-insensitive validator": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("A", "b")))), unvalidate: unvalidated},
+		"a case-insensitive validator with a value the spec does not have": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b", "Z")))), unvalidate: unvalidated,
+			want: []string{`"kind" accepts "Z", which Request.kind does not allow`}},
 		"two validators accept what both do": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), oneOfQuiet{"a", "b"}))), unvalidate: unvalidated},
 		"no validator": {attrs: withKinds(base(str("kind", false, stringvalidator.LengthAtLeast(1)))), unvalidate: unvalidated,
 			want: []string{`Request.kind allows only ["a" "b"] in the spec (NetBird test), but "kind" has no OneOf validator`}},
@@ -398,15 +450,160 @@ schemas:
 // description writes them, and those of oneOfQuiet.
 func Test_oneOfValues(t *testing.T) {
 	for _, want := range [][]string{{"a"}, {"a b", `c"d`, `e\f`, "ü"}, {}} {
-		got, ok, err := oneOfValues(stringvalidator.OneOf(want...))
+		got, _, ok, err := oneOfValues(stringvalidator.OneOf(want...))
 		if !ok || err != "" || !slices.Equal(got, want) {
 			t.Errorf("OneOf(%q): read %q (%t, %s)", want, got, ok, err)
 		}
 	}
-	if got, ok, err := oneOfValues(oneOfQuiet{"x", "y"}); !ok || err != "" || !slices.Equal(got, []string{"x", "y"}) {
+	if got, _, ok, err := oneOfValues(oneOfQuiet{"x", "y"}); !ok || err != "" || !slices.Equal(got, []string{"x", "y"}) {
 		t.Errorf("oneOfQuiet: read %q (%t, %s)", got, ok, err)
 	}
-	if _, ok, err := oneOfValues(stringvalidator.LengthAtLeast(1)); ok || err != "" {
+	if got, fold, ok, err := oneOfValues(stringvalidator.OneOfCaseInsensitive("udp")); !ok || !fold || err != "" || !slices.Equal(got, []string{"udp"}) {
+		t.Errorf("OneOfCaseInsensitive: read %q (fold %t, %t, %s)", got, fold, ok, err)
+	}
+	if _, fold, _, _ := oneOfValues(stringvalidator.OneOf("udp")); fold {
+		t.Error("OneOf compares regardless of case")
+	}
+	if _, _, ok, err := oneOfValues(stringvalidator.LengthAtLeast(1)); ok || err != "" {
 		t.Errorf("LengthAtLeast is not a OneOf: %t, %s", ok, err)
+	}
+}
+
+// Test_specCheck_enumShapes are the enum shapes of the #236 review: each
+// enum reaches the comparison, or the check refuses its shape.
+func Test_specCheck_enumShapes(t *testing.T) {
+	type testcase struct {
+		name, root string
+		attr       rschema.Attribute
+		want       string
+	}
+	opt := func(v ...validator.String) rschema.StringAttribute {
+		return rschema.StringAttribute{Optional: true, Computed: true, Validators: v}
+	}
+	a := opt(stringvalidator.OneOf("a"))
+	onlyAB := opt(stringvalidator.OneOf("a", "b"))
+	list := rschema.ListAttribute{Optional: true, ElementType: types.StringType}
+	open := rschema.MapAttribute{Optional: true, ElementType: types.StringType}
+	nested := rschema.ListNestedAttribute{Optional: true, NestedObject: rschema.NestedAttributeObject{Attributes: map[string]rschema.Attribute{"name": a}}}
+	obj := rschema.SingleNestedAttribute{Optional: true, Attributes: map[string]rschema.Attribute{"name": a}}
+	pair := func(x, y string) string {
+		return "{allOf: [{properties: {x: " + x + "}}, {properties: {x: " + y + "}}]}"
+	}
+	prop := func(x string) string { return "{type: object, properties: {x: " + x + "}}" }
+	const annotation = "{description: label}"
+	const ref = "{$ref: '#/components/schemas/Kind'}"
+	const refList = "{type: array, items: " + ref + "}"
+	const missesB = `allows "b"`
+	const noOneOf = "has no OneOf validator"
+	const nestedItems = "an enum on the items of a collection's items"
+	const wholeValue = "an enum on an array, a map or an object"
+	for _, tc := range []testcase{
+		{"optional+computed", prop(ref), a, missesB},
+		{"computed", prop(ref), rschema.StringAttribute{Computed: true}, ""},
+		{"allOf-parts", prop("{allOf: [" + ref + ", {enum: [b, c]}]}"), a, missesB},
+		{"allOf-ref-annotation", pair(ref, annotation), a, missesB},
+		{"allOf-annotation-ref", pair(annotation, ref), a, missesB},
+		{"allOf-list-annotation", pair(refList, annotation), list, noOneOf},
+		{"allOf-annotation-list", pair(annotation, refList), list, noOneOf},
+		{"oneOf", prop("{oneOf: [" + ref + "]}"), a, missesB},
+		{"anyOf", prop("{anyOf: [" + ref + "]}"), a, missesB},
+		{"multi-oneOf", prop("{oneOf: [" + ref + ", {enum: [c]}]}"), a, "cannot follow"},
+		{"multi-anyOf", prop("{anyOf: [" + ref + ", {enum: [c]}]}"), a, "cannot follow"},
+		{"named-array-inline-composed", prop("{type: array, items: {allOf: [{$ref: '#/components/schemas/Item'}, {description: more}]}}"), nested, missesB},
+		{"map-elements", prop("{type: object, additionalProperties: " + ref + "}"), open, noOneOf},
+		{"list-elements", prop(refList), list, noOneOf},
+		{"map-of-lists", prop("{type: object, additionalProperties: " + refList + "}"), rschema.MapAttribute{Optional: true, ElementType: types.ListType{ElemType: types.StringType}}, nestedItems},
+		{"list-of-lists", prop("{type: array, items: " + refList + "}"), rschema.ListAttribute{Optional: true, ElementType: types.ListType{ElemType: types.StringType}}, nestedItems},
+		{"whole-list", prop("{type: array, enum: [[a],[b]], items: {type: string}}"), list, wholeValue},
+		{"whole-object", prop("{type: object, enum: [{name: a}], properties: {name: {type: string}}}"), obj, wholeValue},
+		{"whole-array-item", prop("{type: array, items: {type: object, enum: [{name: a}], properties: {name: {type: string}}}}"), nested, wholeValue},
+		{"other-string-constraint", prop(ref), opt(stringvalidator.OneOf("a", "b"), stringvalidator.LengthAtLeast(2)), `does not accept`},
+		{"two-OneOfs", prop(ref), opt(stringvalidator.OneOf("a", "b"), oneOfQuiet{"a"}), missesB},
+		{"empty-intersection", prop("{allOf: [" + ref + ", {enum: [c]}]}"), onlyAB, "allow no value"},
+		{"typed-intersection", prop(`{allOf: [{enum: [1]}, {enum: ["1"]}]}`), opt(stringvalidator.OneOf("1")), "not a string"},
+		{"spec-non-string", prop(`{type: integer, enum: [1]}`), opt(stringvalidator.OneOf("1")), "not a string"},
+		{"string-true", prop(`{type: string, enum: ["true"]}`), opt(stringvalidator.OneOf("true")), ""},
+		{"enum-only", prop("{enum: [a,b]}"), a, missesB},
+		{"map-keys", prop("{type: object, propertyNames: " + ref + ", additionalProperties: {type: string}}"), open, "an enum on a map's names"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doc struct {
+				Schemas map[string]schemaDoc `yaml:"schemas"`
+			}
+			raw := "schemas:\n  Kind: {type: string, enum: [a,b]}\n  Item: {type: object, properties: {name: " + ref + "}}\n  Request: " + tc.root
+			if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+				t.Fatal(err)
+			}
+			rec := &specRecorder{}
+			w := specWalk{t: rec, spec: openAPISpec{version: "test", schemas: doc.Schemas}, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}, enums: map[string]bool{}}
+			attrs := schemaMembers(map[string]rschema.Attribute{"x": tc.attr}, nil)
+			w.checkRequest(specResource{typeName: "test"}, specSchema{schema: "Request"}, attrs, map[string]string{}, false)
+			out := strings.Join(rec.errs, " | ")
+			t.Logf("walk findings: %s", out)
+			if tc.want == "" && out != "" || !strings.Contains(out, tc.want) {
+				t.Errorf("want %q, got %q", tc.want, out)
+			}
+		})
+	}
+}
+
+// Test_SpecConformance_enumMutations changes one enum of the real spec at a
+// time (from the #236 review): the check must notice every change.
+func Test_SpecConformance_enumMutations(t *testing.T) {
+	s := loadSpec(t)
+	type item struct{ name, component, prop, raw, resource, root string }
+	for _, tc := range []item{
+		{"projected-version", "MinKernelVersionCheck", "min_kernel_version", `{type: string, enum: ["5.3.3"]}`, "netbird_posture_check", "Checks"},
+		{"projected-resource-id", "Resource", "id", `{type: string, enum: ["some-id"]}`, "netbird_group", "GroupRequest"},
+		{"map-of-list", "PolicyRuleMinimum", "authorized_groups", `{type: object, additionalProperties: {type: array, items: {type: string, enum: ["root","admin"]}}}`, "netbird_policy", "PolicyUpdate"},
+		{"missing-udp", "Nameserver", "ns_type", `{type: string, enum: [udp,tcp]}`, "netbird_nameserver_group", "NameserverGroupRequest"},
+		{"nested-rewrite", "ServiceTargetOptions", "path_rewrite", `{type: string, enum: [preserve,replace]}`, "netbird_reverse_proxy_service", "ServiceRequest"},
+		{"quiet", "GeoLocationCheck", "action", `{type: string, enum: [allow,deny,review]}`, "netbird_posture_check", "Checks"},
+		{"annotation-on-inherited-protocol", "PolicyRuleUpdate", "", `{allOf: [{$ref: '#/components/schemas/PolicyRuleMinimum'}, {type: object, properties: {protocol: {description: extra}}}]}`, "netbird_policy", "PolicyUpdate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var d schemaDoc
+			if err := yaml.Unmarshal([]byte(tc.raw), &d); err != nil {
+				t.Fatal(err)
+			}
+			if tc.prop != "" {
+				prev := s.schemas[tc.component].Properties[tc.prop]
+				s.schemas[tc.component].Properties[tc.prop] = d
+				defer func() { s.schemas[tc.component].Properties[tc.prop] = prev }()
+			} else {
+				prev := s.schemas[tc.component]
+				// Add only a description to the second branch, preserving other declarations.
+				prev.AllOf[1].Properties["protocol"] = d.AllOf[1].Properties["protocol"]
+				var extended schemaDoc
+				if err := yaml.Unmarshal([]byte("{type: string, enum: [all,tcp,udp,icmp,netbird-ssh,review]}"), &extended); err != nil {
+					t.Fatal(err)
+				}
+				p := s.schemas["PolicyRuleMinimum"].Properties["protocol"]
+				s.schemas["PolicyRuleMinimum"].Properties["protocol"] = extended
+				defer func() {
+					delete(prev.AllOf[1].Properties, "protocol")
+					s.schemas["PolicyRuleMinimum"].Properties["protocol"] = p
+				}()
+			}
+			for _, rm := range specResources {
+				if rm.typeName != tc.resource {
+					continue
+				}
+				for _, sm := range rm.schemas {
+					if sm.schema != tc.root {
+						continue
+					}
+					rec := &specRecorder{}
+					w := specWalk{t: rec, spec: s, seen: map[string]bool{}, checked: map[string]bool{}, expanded: map[string]bool{}, projected: map[string]bool{}, enums: map[string]bool{}}
+					w.checkRequest(rm, sm, resourceAttributes(t, rm.resource()), map[string]string{}, false)
+					t.Logf("checked %d properties, findings: %v", len(w.checked), rec.errs)
+					if len(rec.errs) == 0 {
+						t.Errorf("%s enum mutation went undetected", tc.name)
+					}
+					return
+				}
+			}
+			t.Fatalf("resource or request missing: %s", tc.resource)
+		})
 	}
 }

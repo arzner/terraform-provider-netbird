@@ -101,14 +101,15 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 							Required:            true,
 						},
 						"ns_type": schema.StringAttribute{
-							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports. Left out of the configuration, it is `udp`, also on an update.",
+							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("udp"),
-							// NetBird refuses any other type, and stores "UDP" as
-							// "udp" (ParseNameServerURL), which ended the apply
-							// with an inconsistent result.
-							Validators: []validator.String{stringvalidator.OneOf("udp")},
+							// NetBird refuses any other type and reads it
+							// regardless of case (ParseNameServerURL), storing
+							// "udp"; the request sends it so, and the read keeps
+							// the configured spelling.
+							Validators: []validator.String{stringvalidator.OneOfCaseInsensitive("udp")},
 						},
 						"port": schema.Int32Attribute{
 							MarkdownDescription: "Nameserver Port. Left out of the configuration, it is `53`, also on an update.",
@@ -175,19 +176,37 @@ func nameserverGroupAPIToTerraform(ctx context.Context, nameserverGroup *api.Nam
 	ret.Append(d...)
 	data.Domains, d = sortedStringList(ctx, data.Domains, nameserverGroup.Domains)
 	ret.Append(d...)
+	// The type as planned or stored where it names the server's in another
+	// case: NetBird reads the type regardless of case and answers "udp".
+	var priorTypes []types.String
+	if !data.Nameservers.IsNull() && !data.Nameservers.IsUnknown() {
+		for _, e := range data.Nameservers.Elements() {
+			t := types.StringNull()
+			if o, ok := e.(types.Object); ok && !o.IsNull() && !o.IsUnknown() {
+				if v, ok := o.Attributes()["ns_type"].(types.String); ok {
+					t = v
+				}
+			}
+			priorTypes = append(priorTypes, t)
+		}
+	}
 	nameservers := make([]struct {
 		IP     types.String `tfsdk:"ip"`
 		NSType types.String `tfsdk:"ns_type"`
 		Port   types.Int32  `tfsdk:"port"`
 	}, len(nameserverGroup.Nameservers))
 	for i, j := range nameserverGroup.Nameservers {
+		nsType := types.StringValue(string(j.NsType))
+		if i < len(priorTypes) && !priorTypes[i].IsNull() && !priorTypes[i].IsUnknown() && strings.EqualFold(priorTypes[i].ValueString(), string(j.NsType)) {
+			nsType = priorTypes[i]
+		}
 		nameservers[i] = struct {
 			IP     types.String "tfsdk:\"ip\""
 			NSType types.String "tfsdk:\"ns_type\""
 			Port   types.Int32  "tfsdk:\"port\""
 		}{
 			IP:     types.StringValue(j.Ip),
-			NSType: types.StringValue(string(j.NsType)),
+			NSType: nsType,
 			Port:   types.Int32Value(int32(j.Port)),
 		}
 	}
@@ -248,8 +267,9 @@ func nameserverGroupTerraformToAPI(ctx context.Context, data *NameserverGroupMod
 			return nameserverGroupReq, ret
 		}
 		nameserverGroupReq.Nameservers[i] = api.Nameserver{
-			Ip:     jIP.ValueString(),
-			NsType: api.NameserverNsType(jNSType.ValueString()),
+			Ip: jIP.ValueString(),
+			// NetBird stores the type in lower case.
+			NsType: api.NameserverNsType(strings.ToLower(jNSType.ValueString())),
 			Port:   int(jPort.ValueInt32()),
 		}
 	}

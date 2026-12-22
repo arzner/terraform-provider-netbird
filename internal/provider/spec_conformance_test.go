@@ -788,6 +788,10 @@ func (s openAPISpec) checkWritten(written any, seen map[string]bool, depth int) 
 	if err := s.checkNode(m); err != nil {
 		return err
 	}
+	if _, ok := m["enum"]; ok {
+		// The enum check compares values, not the names a map gives them.
+		return cannotFollow("an enum on a map's names")
+	}
 	if ref, ok := m["$ref"].(specScalar); ok {
 		name := refName(ref.Value)
 		target, exists := s.schemas[name]
@@ -932,6 +936,10 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 				return specProperty{}, cannotFollow("a collection of collections of objects")
 			}
 		}
+		if item.array && item.itemEnum.set {
+			// One level of items is compared with an attribute's elements.
+			return specProperty{}, fmt.Errorf("items: %w", cannotFollow("an enum on the items of a collection's items"))
+		}
 		out.inline, out.array = item.inline, true
 		out.itemEnum = item.enum
 		if !item.array {
@@ -1014,6 +1022,12 @@ func (s openAPISpec) property(d schemaDoc, depth int) (specProperty, error) {
 		// Nothing says what the array holds, so it would pass for one value,
 		// or for a map when only additionalProperties describes it.
 		return specProperty{}, cannotFollow("an array without items")
+	}
+	if out.enum.set {
+		// Only single values are compared with what an attribute accepts.
+		if shape, err := s.shapeOf(out); err != nil || (shape.kind != shapeScalar && shape.kind != shapeAny) {
+			return specProperty{}, cannotFollow("an enum on an array, a map or an object")
+		}
 	}
 	return out, nil
 }
@@ -1429,6 +1443,7 @@ func (s openAPISpec) propertiesOwned(doc schemaDoc, owner string) (map[string]sp
 					prop.inline, prop.ref, prop.items, prop.itemSchema = prev.inline, prev.ref, prev.items, prev.itemSchema
 					prop.array, prop.isMap, prop.object, prop.openMap, prop.shaped = prev.array, prev.isMap, prev.object, prev.openMap, prev.shaped
 					prop.itemReadOnly = prev.itemReadOnly
+					prop.enum, prop.itemEnum = prev.enum, prev.itemEnum
 				case onlyAnnotates(first.written) || s.sameSchema(first, again):
 					declared[p] = again
 				default:
@@ -1764,6 +1779,10 @@ func (w *specWalk) checkScalar(typeName, key string, prop specProperty, a attrIn
 		w.t.Errorf("%s: %s.%s is read-only in the spec but %q, which holds it, is configurable", typeName, key, leaf, a.name)
 	} else if !w.singleValue(lp) {
 		w.t.Errorf("%s: specProjected maps %s to %q, which is not a single value in the spec", typeName, key, leaf)
+	} else {
+		// The attribute holds this member's value, of each object of an
+		// array.
+		w.compareEnum(typeName, key+"."+leaf, lp.enum, a)
 	}
 	for _, name := range sortedKeys(props) {
 		if name == leaf {

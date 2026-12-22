@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -209,4 +211,83 @@ func Test_nameserverDomainProblem(t *testing.T) {
 func longDomain() string {
 	label := strings.Repeat("a", 63)
 	return label + "." + label + "." + label + "." + strings.Repeat("b", 61) + ".c"
+}
+
+// Test_nameserverGroup_nsTypeCase: NetBird reads ns_type regardless of case
+// and answers "udp" (#236 review), so the request sends lower case, and the
+// read keeps the planned or stored spelling where it names the same type.
+func Test_nameserverGroup_nsTypeCase(t *testing.T) {
+	ctx := context.Background()
+	list := func(types_ ...string) types.List {
+		var elems []attr.Value
+		for _, v := range types_ {
+			elems = append(elems, types.ObjectValueMust(nsObjAttrs, map[string]attr.Value{
+				"ip": types.StringValue("8.8.8.8"), "ns_type": types.StringValue(v), "port": types.Int32Value(53),
+			}))
+		}
+		return types.ListValueMust(types.ObjectType{AttrTypes: nsObjAttrs}, elems)
+	}
+	model := func(nameservers types.List) *NameserverGroupModel {
+		return &NameserverGroupModel{
+			Name: types.StringValue("n"), Description: types.StringValue(""), Groups: types.ListNull(types.StringType),
+			Domains: types.ListNull(types.StringType), Enabled: types.BoolValue(true), Primary: types.BoolValue(true),
+			SearchDomainsEnabled: types.BoolValue(false), Nameservers: nameservers,
+		}
+	}
+	req, d := nameserverGroupTerraformToAPI(ctx, model(list("UDP", "Udp")))
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	for i, ns := range req.Nameservers {
+		if ns.NsType != api.NameserverNsTypeUdp {
+			t.Errorf("nameserver %d: expected the request to send udp, found %q", i, ns.NsType)
+		}
+	}
+	answer := &api.NameserverGroup{Id: "g", Name: "n", Groups: []string{}, Domains: []string{}, Enabled: true, Primary: true,
+		Nameservers: []api.Nameserver{{Ip: "8.8.8.8", NsType: "udp", Port: 53}, {Ip: "8.8.8.8", NsType: "udp", Port: 53}, {Ip: "8.8.8.8", NsType: "udp", Port: 53}}}
+	for name, tc := range map[string]struct {
+		prior types.List
+		want  []string
+	}{
+		"planned spellings kept":          {list("UDP", "Udp", "udp"), []string{"UDP", "Udp", "udp"}},
+		"another type takes the server's": {list("tcp", "UDP"), []string{"udp", "UDP", "udp"}},
+		"an import has none":              {types.ListNull(types.ObjectType{AttrTypes: nsObjAttrs}), []string{"udp", "udp", "udp"}},
+	} {
+		data := model(tc.prior)
+		if d := nameserverGroupAPIToTerraform(ctx, answer, data); d.HasError() {
+			t.Fatalf("%s: %v", name, d)
+		}
+		var got []string
+		for _, e := range data.Nameservers.Elements() {
+			v, _ := e.(types.Object).Attributes()["ns_type"].(types.String)
+			got = append(got, v.ValueString())
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: expected %q, found %q", name, tc.want, got)
+		}
+	}
+}
+
+// Test_nameserverGroup_nsTypeValidator: ns_type accepts udp in any case, as
+// NetBird does, and refuses any other type at plan.
+func Test_nameserverGroup_nsTypeValidator(t *testing.T) {
+	var resp resource.SchemaResponse
+	(&NameserverGroup{}).Schema(context.Background(), resource.SchemaRequest{}, &resp)
+	nested, ok := resp.Schema.Attributes["nameservers"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatal("nameservers is not a nested list")
+	}
+	nsType, ok := nested.NestedObject.Attributes["ns_type"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("ns_type is not a string")
+	}
+	for value, want := range map[string]bool{"udp": true, "UDP": true, "Udp": true, "tcp": false, "": false} {
+		accepted := true
+		for _, v := range nsType.Validators {
+			accepted = accepted && validatorAccepts(v, value)
+		}
+		if accepted != want {
+			t.Errorf("ns_type %q: accepted %t, expected %t", value, accepted, want)
+		}
+	}
 }
