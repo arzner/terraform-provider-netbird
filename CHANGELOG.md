@@ -252,6 +252,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_posture_check`: the plan fails for what NetBird's validation refuses, instead of the
+  apply (#218): a posture check without any check, a present `netbird_version_check` without
+  `min_version`, an `os_version_check` without an OS, a `geo_location_check` without `action` or
+  `locations`, a `peer_network_range_check` without `action` or `ranges`, and a `process_check`
+  without a path (`""` counts as none). A value known only at apply passes. Configurations NetBird
+  accepts are unchanged: the attributes stay optional in the schema.
+
 - The check for changes after the plan compares whether a nested object, map or list of objects
   is there at all before it compares its members. An account's `dashboard_features` left out and
   set to `{}` on the server after the plan (an object whose only member is null) passed the

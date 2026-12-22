@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -365,5 +366,34 @@ data "netbird_posture_check" "lookup" {
 				Check: resource.TestCheckResourceAttr("data.netbird_posture_check.lookup", "description", ""),
 			},
 		},
+	})
+}
+
+// Test_PostureCheck_RequiredFieldsRefusedAtPlan: a present check block that
+// leaves out a field NetBird requires fails the plan, instead of the apply
+// (#218). Nothing is created.
+func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
+	testE2E(t)
+	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	config := func(body string) string {
+		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n%s\n}", rName, rName, body)
+	}
+	var steps []resource.TestStep
+	for _, tc := range []struct{ body, want string }{
+		{"", `at least one check`},
+		{"  netbird_version_check {}", `netbird_version_check needs min_version`},
+		{"  os_version_check {}", `os_version_check needs at least one OS`},
+		{"  geo_location_check {\n    locations = [{ country_code = \"DE\" }]\n  }", `geo_location_check needs action`},
+		{"  geo_location_check {\n    action = \"allow\"\n  }", `geo_location_check needs locations`},
+		{"  peer_network_range_check {\n    ranges = [\"10.0.0.0/8\"]\n  }", `peer_network_range_check needs action`},
+		{"  peer_network_range_check {\n    action = \"deny\"\n  }", `peer_network_range_check needs ranges`},
+		{"  process_check {\n    linux_path = \"\"\n  }", `process_check\[0\] needs a path`},
+	} {
+		steps = append(steps, resource.TestStep{Config: config(tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)})
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps:                    steps,
 	})
 }

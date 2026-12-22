@@ -394,10 +394,156 @@ func Test_postureCheck_certificateCheckRequiresCAs(t *testing.T) {
 				values[n] = tftypes.NewValue(at, nil)
 			}
 			values["certificate_check"] = tc.block
+			// Another check, so that the posture check has one without
+			// certificate_check (NetBird refuses one without checks).
+			vt, _ := typ.AttributeTypes["netbird_version_check"].(tftypes.Object)
+			values["netbird_version_check"] = tftypes.NewValue(vt, map[string]tftypes.Value{"min_version": tftypes.NewValue(tftypes.String, "0.40.0")})
 			var resp resource.ValidateConfigResponse
 			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}, &resp)
 			if resp.Diagnostics.HasError() != tc.wantError {
 				t.Fatalf("expected error %v, found %v", tc.wantError, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// Test_postureCheck_requiredFields: the fields NetBird's validation requires
+// (management/server/posture, v0.84.1 and v0.85.2) are refused at plan time
+// when a present block leaves them out; a value known only at apply passes.
+func Test_postureCheck_requiredFields(t *testing.T) {
+	ctx := context.Background()
+	r := &PostureCheck{}
+	var sch resource.SchemaResponse
+	r.Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	// block is a check block with the given attributes, the others null.
+	block := func(name string, set map[string]tftypes.Value) tftypes.Value {
+		bt, ok := typ.AttributeTypes[name].(tftypes.Object)
+		if !ok {
+			t.Fatalf("%s is not an object", name)
+		}
+		values := map[string]tftypes.Value{}
+		for n, at := range bt.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		for n, v := range set {
+			values[n] = v
+		}
+		return tftypes.NewValue(bt, values)
+	}
+	processType, ok := typ.AttributeTypes["process_check"].(tftypes.List)
+	if !ok {
+		t.Fatal("process_check is not a list")
+	}
+	processObj, ok := processType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a process is not an object")
+	}
+	process := func(set map[string]tftypes.Value) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range processObj.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		for n, v := range set {
+			values[n] = v
+		}
+		return tftypes.NewValue(processObj, values)
+	}
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	ranges := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("10.0.0.0/8")})
+	geoType, _ := typ.AttributeTypes["geo_location_check"].(tftypes.Object)
+	locType, _ := geoType.AttributeTypes["locations"].(tftypes.List)
+	locObj, _ := locType.ElementType.(tftypes.Object)
+	locations := tftypes.NewValue(locType, []tftypes.Value{tftypes.NewValue(locObj, map[string]tftypes.Value{
+		"country_code": str("DE"), "city_name": tftypes.NewValue(tftypes.String, nil),
+	})})
+	version := block("netbird_version_check", map[string]tftypes.Value{"min_version": str("0.40.0")})
+	for name, tc := range map[string]struct {
+		blocks  map[string]tftypes.Value
+		wantErr string // a part of the error, empty for none
+	}{
+		"no check at all": {wantErr: "at least one check"},
+		"version check":   {blocks: map[string]tftypes.Value{"netbird_version_check": version}},
+		"version check without min_version": {
+			blocks:  map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", nil)},
+			wantErr: "min_version",
+		},
+		"version check with min_version known at apply": {
+			blocks: map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", map[string]tftypes.Value{"min_version": unknown})},
+		},
+		"os check with one OS": {
+			blocks: map[string]tftypes.Value{"os_version_check": block("os_version_check", map[string]tftypes.Value{"linux_min_kernel_version": str("5.10")})},
+		},
+		"os check without an OS": {
+			blocks:  map[string]tftypes.Value{"os_version_check": block("os_version_check", nil)},
+			wantErr: "at least one OS",
+		},
+		"os check with an OS known at apply": {
+			blocks: map[string]tftypes.Value{"os_version_check": block("os_version_check", map[string]tftypes.Value{"ios_min_version": unknown})},
+		},
+		"geo check": {
+			blocks: map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{"action": str("allow"), "locations": locations})},
+		},
+		"geo check without action": {
+			blocks:  map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{"locations": locations})},
+			wantErr: "geo_location_check needs action",
+		},
+		"geo check without locations": {
+			blocks:  map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{"action": str("deny")})},
+			wantErr: "geo_location_check needs locations",
+		},
+		"geo check with locations known at apply": {
+			blocks: map[string]tftypes.Value{"geo_location_check": block("geo_location_check", map[string]tftypes.Value{
+				"action": str("deny"), "locations": tftypes.NewValue(locType, tftypes.UnknownValue)})},
+		},
+		"network check": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"action": str("allow"), "ranges": ranges})},
+		},
+		"network check without action": {
+			blocks:  map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"ranges": ranges})},
+			wantErr: "peer_network_range_check needs action",
+		},
+		"network check without ranges": {
+			blocks:  map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"action": str("allow")})},
+			wantErr: "peer_network_range_check needs ranges",
+		},
+		"network check with action known at apply": {
+			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{"action": unknown, "ranges": ranges})},
+		},
+		"process with a path": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{process(map[string]tftypes.Value{"linux_path": str("/usr/bin/x")})})},
+		},
+		"process without a path": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{
+				process(map[string]tftypes.Value{"linux_path": str("/usr/bin/x")}), process(map[string]tftypes.Value{"mac_path": str("")}),
+			})},
+			wantErr: "process_check[1] needs a path",
+		},
+		"process with a path known at apply": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, []tftypes.Value{process(map[string]tftypes.Value{"windows_path": unknown})})},
+		},
+		"checks known at apply": {
+			blocks: map[string]tftypes.Value{"process_check": tftypes.NewValue(processType, tftypes.UnknownValue)},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			values := map[string]tftypes.Value{}
+			for n, at := range typ.AttributeTypes {
+				values[n] = tftypes.NewValue(at, nil)
+			}
+			values["name"] = str("pc")
+			for n, v := range tc.blocks {
+				values[n] = v
+			}
+			var resp resource.ValidateConfigResponse
+			r.ValidateConfig(ctx, resource.ValidateConfigRequest{Config: tfsdk.Config{Schema: sch.Schema, Raw: tftypes.NewValue(typ, values)}}, &resp)
+			got := diagText(resp.Diagnostics)
+			if tc.wantErr == "" && resp.Diagnostics.HasError() || tc.wantErr != "" && !strings.Contains(got, tc.wantErr) {
+				t.Errorf("expected %q, found %q", tc.wantErr, got)
 			}
 		})
 	}

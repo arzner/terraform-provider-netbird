@@ -67,13 +67,14 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"netbird_version_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"min_version": schema.StringAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "Minimum NetBird version. Required when the block is present: left out, the plan fails.",
 						Optional:            true,
 						Validators:          []validator.String{stringvalidator.RegexMatches(regexp.MustCompile(version.VersionRegexpRaw), "Invalid NetBird Version")},
 					},
 				},
 			},
 			"os_version_check": schema.SingleNestedBlock{
+				MarkdownDescription: "Minimum OS versions. Needs at least one OS: without one, the plan fails.",
 				Attributes: map[string]schema.Attribute{
 					"android_min_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on Android. Left out of the configuration, peers on Android fail the check.",
@@ -105,7 +106,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"geo_location_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"locations": schema.ListNestedAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan fails.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
@@ -122,7 +123,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 						Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan fails.",
 						Optional:            true,
 						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
 					},
@@ -131,13 +132,13 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"peer_network_range_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"ranges": schema.ListAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "Network ranges in CIDR format the check matches. Required when the block is present (at least one): left out, the plan fails.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						MarkdownDescription: "NetBird requires it in this block: left out, NetBird refuses the posture check.",
+						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan fails.",
 						Optional:            true,
 						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
 					},
@@ -147,7 +148,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				MarkdownDescription: "Requires a certificate held by the peer that chains to one of the given CA certificates. Not supported on iOS and Android, which always fail this check and are denied access.",
 				Attributes: map[string]schema.Attribute{
 					"ca_certificates": schema.ListAttribute{
-						MarkdownDescription: "PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one). Left out, the configuration is refused.",
+						MarkdownDescription: "PEM-encoded CA certificates the peer's certificate must chain to. Required when the block is present (at least one): left out, the plan fails.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.SizeAtLeast(1), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(pemCertificate{})},
@@ -155,6 +156,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				},
 			},
 			"process_check": schema.ListNestedBlock{
+				MarkdownDescription: "Processes that must run on the peer. Each needs at least one path: without one, the plan fails.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
@@ -755,16 +757,73 @@ func (pemCertificate) ValidateString(_ context.Context, req validator.StringRequ
 	}
 }
 
-// ValidateConfig requires ca_certificates in a present certificate_check block;
-// the server refuses a certificate check without CAs.
+// ValidateConfig refuses at plan time what NetBird's validation refuses
+// (management/server/posture, Checks.Validate and each check's Validate,
+// v0.84.1 and v0.85.2), so the plan fails instead of the apply (#218): a
+// posture check without any check; a present block that leaves out a field
+// its check needs (min_version, an OS of os_version_check, action and
+// locations or ranges, ca_certificates); and a process without a path. A
+// value known only at apply passes; NetBird remains the backstop.
 func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data PostureCheckModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || data.CertificateCheck.IsNull() || data.CertificateCheck.IsUnknown() {
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	if cas, ok := data.CertificateCheck.Attributes()["ca_certificates"].(types.List); ok && cas.IsNull() {
-		resp.Diagnostics.AddAttributeError(path.Root("certificate_check").AtName("ca_certificates"), "CA certificates required",
-			"A certificate_check block needs at least one CA certificate in ca_certificates.")
+	blocks := []types.Object{data.NetbirdVersionCheck, data.OSVersionCheck, data.GeoLocationCheck, data.PeerNetworkRangeCheck, data.CertificateCheck}
+	anyCheck := data.ProcessCheck.IsUnknown() || len(data.ProcessCheck.Elements()) > 0
+	for _, b := range blocks {
+		anyCheck = anyCheck || !b.IsNull()
 	}
+	if !anyCheck {
+		resp.Diagnostics.AddError("Posture check without checks",
+			"A posture check needs at least one check: netbird_version_check, os_version_check, geo_location_check, peer_network_range_check, certificate_check or process_check.")
+	}
+	required := func(block types.Object, name string, attrs ...string) {
+		if block.IsNull() || block.IsUnknown() {
+			return
+		}
+		for _, a := range attrs {
+			if v, ok := block.Attributes()[a]; ok && v.IsNull() {
+				resp.Diagnostics.AddAttributeError(path.Root(name).AtName(a), "Required in "+name,
+					fmt.Sprintf("%s needs %s: NetBird refuses the posture check without it.", name, a))
+			}
+		}
+	}
+	required(data.NetbirdVersionCheck, "netbird_version_check", "min_version")
+	required(data.GeoLocationCheck, "geo_location_check", "action", "locations")
+	required(data.PeerNetworkRangeCheck, "peer_network_range_check", "action", "ranges")
+	required(data.CertificateCheck, "certificate_check", "ca_certificates")
+	if os := data.OSVersionCheck; !os.IsNull() && !os.IsUnknown() && allNull(os.Attributes()) {
+		resp.Diagnostics.AddAttributeError(path.Root("os_version_check"), "OS required in os_version_check",
+			"os_version_check needs at least one OS: android_min_version, ios_min_version, darwin_min_version, linux_min_kernel_version or windows_min_kernel_version.")
+	}
+	if data.ProcessCheck.IsUnknown() {
+		return
+	}
+	for i, e := range data.ProcessCheck.Elements() {
+		p, ok := e.(types.Object)
+		if !ok || p.IsNull() || p.IsUnknown() {
+			continue
+		}
+		hasPath := false
+		for _, v := range p.Attributes() {
+			s, ok := v.(types.String)
+			hasPath = hasPath || ok && (s.IsUnknown() || !s.IsNull() && s.ValueString() != "")
+		}
+		if !hasPath {
+			resp.Diagnostics.AddAttributeError(path.Root("process_check").AtListIndex(i), "Path required in process_check",
+				fmt.Sprintf("process_check[%d] needs a path: linux_path, mac_path or windows_path. NetBird refuses a process without one.", i))
+		}
+	}
+}
+
+// allNull reports whether every value is null; an unknown one is not.
+func allNull(values map[string]attr.Value) bool {
+	for _, v := range values {
+		if !v.IsNull() {
+			return false
+		}
+	}
+	return true
 }
