@@ -233,31 +233,6 @@ func headerAuthNameProblem(name string) string {
 	return ""
 }
 
-// headerAuthValueMissing refuses an enabled header auth whose configured
-// value is empty on a new service: NetBird requires one on create and only
-// keeps the stored one on an update (validateHeaderAuthValues, v0.85.2).
-func headerAuthValueMissing(auth types.Object) diag.Diagnostics {
-	var diags diag.Diagnostics
-	if auth.IsNull() || auth.IsUnknown() {
-		return diags
-	}
-	list, ok := auth.Attributes()["header_auths"].(types.List)
-	if !ok || list.IsNull() || list.IsUnknown() {
-		return diags
-	}
-	for i, e := range list.Elements() {
-		obj, ok := e.(types.Object)
-		if !ok || obj.IsNull() || obj.IsUnknown() || !knownTrue(obj, "enabled") {
-			continue
-		}
-		if value, ok := obj.Attributes()["value"].(types.String); ok && value.Equal(types.StringValue("")) {
-			diags.AddAttributeError(path.Root("auth").AtName("header_auths").AtListIndex(i).AtName("value"), "Header auth value required",
-				"NetBird needs a value for an enabled header auth of a new service.")
-		}
-	}
-	return diags
-}
-
 // lookedUpHostProblems refuses a configured host on a peer, host or domain
 // target. NetBird replaces it with the address it looks up (the peer's IP,
 // the resource's address or domain) before it answers or maps the service,

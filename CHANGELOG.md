@@ -47,7 +47,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   writing anything, an update whose planned header auths are neither the configuration's nor the
   state's unchanged, one that would keep a stored secret through `ignore_changes` while its
   write-only variant is set, and one whose header auths changed on the server after the plan
-  (#198).
+  (#198). With `auth.header_auths` ignored, a state written by v0.2.0 (which restored stored
+  header values by position on refresh) is not trusted: until one apply without that
+  `ignore_changes` has sent the configured values, an update that would send a stored value the
+  configuration does not set for that header name stops before writing anything.
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only

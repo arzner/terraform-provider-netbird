@@ -32,13 +32,17 @@ import (
 //
 // Also refused: header names that repeat in the plan or on the server; header
 // auths partly ignored, so that the plan pairs one entry's name with
-// another's value; and a stored secret the plan keeps (through ignore_changes)
+// another's value; a stored secret the plan keeps (through ignore_changes)
 // while the configuration sets its write-only variant, which would stay in
-// the state. These depend on the state (prior; null on create) and the live
-// service (live, the service as read just before an update; nil on create), so they run here and not at plan:
-// the first plan of a -replace is an update plan that the replacement never
-// applies. Diagnostics name list indices, never a value or a header name.
-func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types.Object, live *api.Service, req *api.ServiceRequest) diag.Diagnostics {
+// the state; and, in a state without the marker that this provider version
+// sent the header values (valuesSent false: written by v0.2.0, which restored
+// stored values by position on refresh), a planned stored value of an enabled
+// header auth that the configuration does not hold for the same name. These
+// depend on the state (prior; null on create) and the live service (live, the
+// service as read just before an update; nil on create), so they run here and
+// not at plan: the first plan of a -replace is an update plan that the
+// replacement never applies. Diagnostics name list indices, never a value or a header name.
+func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types.Object, live *api.Service, valuesSent bool, req *api.ServiceRequest) diag.Diagnostics {
 	var diags diag.Diagnostics
 	if req.Auth == nil || config.IsUnknown() || plan.IsNull() || plan.IsUnknown() {
 		return diags
@@ -115,6 +119,14 @@ func reverseProxyWriteOnlySecrets(ctx context.Context, config, plan, prior types
 			// NetBird stores a disabled header's value in plaintext: it
 			// carries none.
 			h.Value = ""
+			continue
+		}
+		if !valuesSent && storedSecret(p.Value) && (!inConfig || !cfg.Value.Equal(p.Value)) {
+			diags.AddAttributeError(at.AtName("value"), "Header auth value not confirmed",
+				fmt.Sprintf("The plan keeps a stored value for auth.header_auths[%d] that the configuration does not set for this header "+
+					"name, which ignore_changes on auth.header_auths or an attribute in it does. The state comes from an earlier provider "+
+					"version, which restored stored values by position on refresh, so the value may be another header auth's. Remove "+
+					"auth.header_auths from ignore_changes for one apply, which sends the configured values. Nothing was changed.", i))
 			continue
 		}
 		switch {

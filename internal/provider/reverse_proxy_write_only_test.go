@@ -202,6 +202,7 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 		prior     *auth        // the state's; default: the plan's
 		live      *api.Service // default: live; create: none
 		create    bool
+		legacy    bool // a state without the marker that the header values were sent
 		wantError string
 		want      sentSecrets
 	}{
@@ -238,6 +239,39 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			config:  auth{headers: []woHeader{{enabled: true, header: "x-old", wo: s("b-value"), version: v(2)}, {enabled: true, header: "X-Key", value: s("new-value")}}},
 			planned: &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", version: v(1)}}},
 			want:    sentSecrets{headers: []string{"a-value", "b-value"}},
+		},
+		"legacy state, whole list ignored, values swapped": {
+			// v0.2.0 restored the stored values by position: the state's
+			// X-Key may hold X-Old's value. The configuration pairs them
+			// otherwise, so nothing proves the planned values.
+			legacy:    true,
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", value: s("b-value")}}},
+			planned:   &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("b-value")}, {enabled: true, header: "X-Old", value: s("a-value")}}},
+			wantError: "Header auth value not confirmed",
+		},
+		"legacy state, whole list ignored, name not configured": {
+			legacy:    true,
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-New", value: s("a-value")}}},
+			planned:   &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			wantError: "Header auth value not confirmed",
+		},
+		"legacy state, whole list ignored, values as configured": {
+			legacy:  true,
+			config:  auth{headers: []woHeader{{enabled: true, header: "x-old", value: s("b-value")}, {enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned: &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}, {enabled: true, header: "X-Old", value: s("b-value")}}},
+			want:    sentSecrets{headers: []string{"a-value", "b-value"}},
+		},
+		"legacy state, disabled row differs": {
+			// Not sent: a disabled header auth carries no value.
+			legacy:  true,
+			config:  auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
+			planned: &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("b-value")}}},
+			want:    sentSecrets{headers: []string{""}},
+		},
+		"legacy state, plan follows the configuration": {
+			legacy: true,
+			config: auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}, {enabled: true, header: "X-Old", wo: s("b-value"), version: v(1)}}},
+			want:   sentSecrets{headers: []string{"new-value", "b-value"}},
 		},
 		"planned name not configured": {
 			// ignore_changes on a header name: the plan keeps X-Old, which
@@ -339,7 +373,7 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 				prior = types.ObjectNull(prior.AttributeTypes(context.Background()))
 			}
 			req := woRequest(planned.password, planned.pin, planned.headers)
-			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, &req)
+			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, !tc.legacy, &req)
 			text := diagText(d)
 			for _, secret := range []string{"a-value", "b-value", "new-value", "old-value", "key-value", "new-password", "old-password", "123456", "654321"} {
 				if strings.Contains(text, secret) {

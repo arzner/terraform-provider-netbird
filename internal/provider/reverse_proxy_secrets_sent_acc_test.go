@@ -7,6 +7,8 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"testing"
 
@@ -696,6 +698,182 @@ resource "netbird_reverse_proxy_service" %[1]q {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectEmptyPlan(),
 				}},
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_LegacyHeaderValues: v0.2.0 restored the stored
+// header values on refresh by position, so after the header auths were
+// reordered on the server its state holds each value under the other name.
+// With auth.header_auths ignored, this version cannot trust those values: a
+// rename is refused before writing anything, and NetBird keeps the right
+// ones. Without ignore_changes the update sends the configured values; from
+// then on the state's values are the ones sent, and an ignored rename sends
+// them even where the configuration has moved on.
+//
+// It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
+// of its binary, which a dev_overrides block serves for arzner/netbird (the
+// registry has no such provider).
+func Test_ReverseProxyService_LegacyHeaderValues(t *testing.T) {
+	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
+	if dir == "" {
+		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
+	}
+	rc := filepath.Join(t.TempDir(), "v020.tfrc")
+	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	peerID := testPeerID(t, "peer1")
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	a, b := "a-"+acctest.RandString(24), "b-"+acctest.RandString(24)
+	service := func(name, lifecycle, a string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    header_auths = [
+      { enabled = true, header = "X-A", value = %q },
+      { enabled = true, header = "X-B", value = %q },
+    ]
+  }
+%s}
+`, rName, name, domain, peerID, a, b, lifecycle)
+	}
+	const ignored = "  lifecycle {\n    ignore_changes = [auth.header_auths]\n  }\n"
+	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
+	configured := map[string]string{"X-A": a, "X-B": b}
+	hashes := map[string]string{}
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:     func() { testEnsureManagementRunning(t) },
+		CheckDestroy: testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				ExternalProviders: legacy,
+				Config:            service(rName, ignored, a),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testStoredSecrets(t, env, &id, configured, nil, hashes),
+				),
+			},
+			{
+				// Reordered on the server, values unchanged: v0.2.0's refresh
+				// pairs them by position.
+				PreConfig: func() {
+					if err := changeServiceOutside(context.Background(), id, func(req *api.ServiceRequest) {
+						h := *req.Auth.HeaderAuths
+						req.Auth.HeaderAuths = &[]api.HeaderAuthConfig{h[1], h[0]}
+					}); err != nil {
+						t.Fatalf("reorder the header auths on the server: %v", err)
+					}
+				},
+				ExternalProviders: legacy,
+				Config:            service(rName, ignored, a),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "X-B"),
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.value", a),
+					testStoredSecrets(t, env, &id, configured, nil, hashes),
+				),
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Config:                   service(rName+"-renamed", ignored, a),
+				ExpectError:              regexp.MustCompile(`Header auth value not confirmed`),
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Config:                   service(rName+"-renamed", "", a),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "X-A"),
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.value", a),
+					testStoredSecrets(t, env, &id, configured, nil, hashes),
+				),
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				// X-A changed in the configuration, kept by ignore_changes:
+				// the state's value is sent.
+				Config: service(rName, ignored, "a2-"+acctest.RandString(24)),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "name", rName),
+					testStoredSecrets(t, env, &id, configured, nil, hashes),
+				),
+			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_IgnoredHeaderValueSent: a service this provider
+// created has its header values marked as sent, so with auth.header_auths
+// ignored a rename sends the state's stored value even though the
+// configuration has a new one.
+func Test_ReverseProxyService_IgnoredHeaderValueSent(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	env := testE2E(t)
+	peerID := testPeerID(t, "peer1")
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	a, a2 := "a-"+acctest.RandString(24), "a2-"+acctest.RandString(24)
+	service := func(name, value, lifecycle string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name    = %q
+  domain  = %q
+  enabled = true
+
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {
+    header_auths = [{ enabled = true, header = "X-A", value = %q }]
+  }
+%s}
+`, rName, name, domain, peerID, value, lifecycle)
+	}
+	hashes := map[string]string{}
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config: service(rName, a, ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id),
+					testStoredSecrets(t, env, &id, map[string]string{"X-A": a}, nil, hashes),
+				),
+			},
+			{
+				Config: service(rName+"-renamed", a2, "  lifecycle {\n    ignore_changes = [auth.header_auths]\n  }\n"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "auth.header_auths.0.value", a),
+					testStoredSecrets(t, env, &id, map[string]string{"X-A": a}, nil, hashes),
+				),
 			},
 		},
 	})

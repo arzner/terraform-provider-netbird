@@ -135,7 +135,7 @@ func serverRules() []serverRule {
 			probe: func(p hostPlanner) tftypes.Value {
 				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuthWo("X-Token", strings.Repeat("v", 4097)))
 			}},
-		{rule: "header auth value required on create", source: "manager/manager.go:311", check: "ModifyPlan: headerAuthValueMissing",
+		{rule: "header auth value required on create", source: "manager/manager.go:311", check: "schema: value LengthAtLeast(1)",
 			probe: func(p hostPlanner) tftypes.Value {
 				return p.withAuth(svc(p, "http"), "header_auths", p.headerAuth("X-Token", ""))
 			}},

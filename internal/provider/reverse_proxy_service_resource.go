@@ -291,7 +291,10 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"`ignore_changes` on individual `header_auths` fields (such as `auth.header_auths[0].header` or a `value_wo_version`) is not " +
 			"supported: ignore `auth.header_auths` as a whole or not at all. The update stops before writing anything when the planned list is " +
 			"neither the configuration's nor the state's unchanged, since a value could be sent under another header auth's name. Ignored as a " +
-			"whole, the state's list is kept, and each header auth's value is taken from the configuration's of the same name. " +
+			"whole, the state's list is kept: each header auth sends its stored value from the state, or the write-only value of the " +
+			"configuration's header auth of the same name. A state written by v0.2.0, which restored stored values by position on refresh, " +
+			"is not trusted for this: until one apply without `ignore_changes` on `auth.header_auths` has sent the configured values, an " +
+			"update that would send a stored value the configuration does not set for that name stops before writing anything. " +
 			"Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last nonempty value of " +
 			"a name. An update stops when a header auth it does not change was added, removed, renamed (also in letter case only), enabled or " +
 			"disabled on the server after the plan, also while it changes another one, and when header auth names repeat on the server; names " +
@@ -1008,11 +1011,10 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 
 // redactedSecretAPIToTerraform maps the blank the API returns for a secret to
 // null, so an import matches a configuration that omits the secret; read as
-// "", the import planned an update to null. A prior value, including a
-// configured "", is put back by preserveAuthSecrets; so a "" stored by an
-// earlier version of the provider plans one update to null. That update
-// sends a blank, which keeps the server's secret only when the method is
-// enabled both on the server and in the request.
+// "", the import planned an update to null. A prior value is put back by
+// preserveAuthSecrets; a "" stored by an earlier version of the provider
+// plans one update to the configured secret (an empty one is refused at
+// plan), which sends it.
 func redactedSecretAPIToTerraform(secret string) types.String {
 	if secret == "" {
 		return types.StringNull()
@@ -1803,7 +1805,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes), nil, &serviceReq)...)
+	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes), nil, true, &serviceReq)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1818,6 +1820,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	}
 	if resp.Private != nil {
 		resp.Diagnostics.Append(storeAnsweredHeaderNames(ctx, resp.Private, svc)...)
+		resp.Diagnostics.Append(markHeaderValuesSent(ctx, resp.Private)...)
 	}
 
 	// Save plan values to preserve fields the API may override
@@ -2057,7 +2060,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, prior.Auth, live, &serviceReq)...)
+	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, prior.Auth, live, headerValuesWereSent(ctx, req.Private), &serviceReq)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -2073,6 +2076,7 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	}
 	if resp.Private != nil {
 		resp.Diagnostics.Append(storeAnsweredHeaderNames(ctx, resp.Private, svc)...)
+		resp.Diagnostics.Append(markHeaderValuesSent(ctx, resp.Private)...)
 	}
 
 	// Save plan values to preserve fields the API may override
@@ -2178,9 +2182,6 @@ func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.Modif
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
-	}
-	if create {
-		resp.Diagnostics.Append(headerAuthValueMissing(config.Auth)...)
 	}
 	if create && config.Private.IsNull() {
 		// The server creates a service public unless told otherwise; show
