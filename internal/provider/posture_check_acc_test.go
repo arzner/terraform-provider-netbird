@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -692,6 +693,114 @@ resource "netbird_posture_check" %q {
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 				CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
 				Steps:                    steps,
+			})
+		})
+	}
+}
+
+// Test_PostureCheck_RequiredFieldsInvalidReplacement: a replacement whose new
+// posture check NetBird would refuse (the version block left to
+// ignore_changes and removed from the configuration, so the create has no
+// check) is refused by Create without a POST. Terraform destroys the current
+// posture check first, as it did before #218 with NetBird refusing the
+// create; with create_before_destroy the current one stays (and a
+// replacement needs a new name, as NetBird refuses a second posture check
+// with the same one).
+func Test_PostureCheck_RequiredFieldsInvalidReplacement(t *testing.T) {
+	testE2E(t)
+	for _, tc := range []struct {
+		name                string
+		taint, beforeDelete bool
+	}{
+		{"replace_triggered_by", false, false},
+		{"taint", true, false},
+		{"replace_triggered_by with create_before_destroy", false, true},
+		{"taint with create_before_destroy", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+			address := "netbird_posture_check." + rName
+			config := func(trigger, name, body string) string {
+				return fmt.Sprintf(`resource "terraform_data" "trigger" {
+  input = %q
+}
+
+resource "netbird_posture_check" %q {
+  name = %q
+%s
+  lifecycle {
+    create_before_destroy = %t
+    ignore_changes        = [netbird_version_check]
+    replace_triggered_by  = [terraform_data.trigger]
+  }
+}`, trigger, rName, name, body, tc.beforeDelete)
+			}
+			version := "  netbird_version_check {\n    min_version = \"0.40.0\"\n  }"
+			var id, firstID string
+			// The posture checks named rName, or rName and a suffix, on the
+			// server.
+			named := func() ([]api.PostureCheck, error) {
+				checks, err := testClient().PostureChecks.List(context.Background())
+				var out []api.PostureCheck
+				for _, c := range checks {
+					if strings.HasPrefix(c.Name, rName) {
+						out = append(out, c)
+					}
+				}
+				return out, err
+			}
+			afterRefusal := func() {
+				checks, err := named()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !tc.beforeDelete {
+					// The current one was destroyed, and nothing created.
+					if len(checks) != 0 {
+						t.Fatalf("expected no posture check named %s after the refused create, found %+v", rName, checks)
+					}
+					return
+				}
+				// The current one stays as it was, and nothing was created.
+				if len(checks) != 1 || checks[0].Id != firstID || checks[0].Checks.NbVersionCheck == nil || checks[0].Checks.NbVersionCheck.MinVersion != "0.40.0" {
+					t.Fatalf("expected only the current posture check %s, unchanged, found %+v", firstID, checks)
+				}
+			}
+			refused := resource.TestStep{Config: config("1", rName, ""), ExpectError: regexp.MustCompile(`at least one check`)}
+			if tc.taint {
+				refused.Taint = []string{address}
+			} else {
+				refused.Config = config("2", rName, "")
+			}
+			trigger := "1"
+			if !tc.taint {
+				trigger = "2"
+			}
+			// NetBird refuses a second posture check with the same name, so
+			// with create_before_destroy a replacement needs a new name.
+			name := rName
+			if tc.beforeDelete {
+				name = rName + "b"
+			}
+			resource.Test(t, resource.TestCase{
+				PreCheck:                 func() { testEnsureManagementRunning(t) },
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy: func(s *terraform.State) error {
+					if checks, err := named(); err != nil || len(checks) != 0 {
+						return fmt.Errorf("expected no posture check named %s, found %+v (%v)", rName, checks, err)
+					}
+					return nil
+				},
+				Steps: []resource.TestStep{
+					{Config: config("1", rName, version), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), testRecordID(address, &firstID))},
+					// The block left to the state: nothing to change.
+					{Config: config("1", rName, ""), PlanOnly: true},
+					refused,
+					// A configuration NetBird accepts creates the posture
+					// check again, or, with create_before_destroy, renames or
+					// replaces the current one.
+					{PreConfig: afterRefusal, Config: config(trigger, name, version), Check: testRecordID(address, &id)},
+				},
 			})
 		})
 	}

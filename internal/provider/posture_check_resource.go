@@ -67,7 +67,9 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 		MarkdownDescription: "Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. " +
 			"A posture check needs at least one check block, and each block the fields NetBird requires in it. " +
 			"These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working. " +
-			"They warn at plan, and the apply stops before writing a posture check that breaks them; they never fail the plan, so a replacement or a destroy is not blocked by them. " +
+			"A plan that breaks them may warn, and the apply stops before writing such a posture check; they never fail the plan, so a replacement or a destroy is not blocked by them. " +
+			"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new posture check NetBird would refuse destroys the current one before the create is refused. " +
+			"Set `lifecycle { create_before_destroy = true }` on a posture check whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two posture checks with one name, so with it a replacement also needs a new `name`. " +
 			"`ca_certificates` in `certificate_check` is checked on the configuration as before, so `certificate_check {}` fails every plan, also with `ignore_changes`.",
 
 		Blocks: map[string]schema.Block{
@@ -873,7 +875,7 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 		return
 	}
 	for _, d := range postureCheckPlanProblems(data) {
-		detail := d.Detail() + " The apply stops before writing a posture check NetBird would refuse."
+		detail := d.Detail() + " The apply stops before writing a posture check NetBird would refuse. A replacement that creates such a posture check destroys the current one first unless create_before_destroy is set."
 		if wp, ok := d.(diag.DiagnosticWithPath); ok {
 			resp.Diagnostics.AddAttributeWarning(wp.Path(), d.Summary(), detail)
 		} else {
