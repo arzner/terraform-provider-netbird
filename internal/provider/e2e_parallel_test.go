@@ -59,6 +59,7 @@ var e2eSerialTests = map[string]string{
 	"Test_ReverseProxyService_LegacyReentry":              "sets TF_CLI_CONFIG_FILE",
 	"Test_ReverseProxyService_LegacyHeaderValues":         "sets TF_CLI_CONFIG_FILE",
 	"Test_PostureCheck_ListOrderOldState":                 "sets TF_CLI_CONFIG_FILE",
+	"Test_Policy_LocalUsersCLISwitch":                     "sets TF_ACC_TERRAFORM_PATH to switch the CLI",
 
 	// Account-wide singletons.
 	"Test_Account_*":                                "writes the account settings",
