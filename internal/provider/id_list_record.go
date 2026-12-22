@@ -142,7 +142,7 @@ func idListsChangedAfterPlan(ctx context.Context, private privateGetter, noun st
 	}
 	summary := strings.ToUpper(noun[:1]) + noun[1:] + " not recorded"
 	diags.AddError(summary,
-		fmt.Sprintf("The state holds no record of the order in which NetBird held the IDs of the %[1]s at the last "+
+		fmt.Sprintf("The state holds no record of the order in which NetBird held the lists of the %[1]s at the last "+
 			"refresh, which a state written by an older provider version lacks, and NetBird holds them in another order "+
 			"than the state at:\n\n%[2]s\n\nso the update cannot check whether they changed after the plan. Nothing was "+
 			"changed. Run plan again with refresh (without -refresh=false): the refresh records them.",
