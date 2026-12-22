@@ -1033,7 +1033,24 @@ func preserveTargetPlanValues(ctx context.Context, planTargets, apiTargets types
 	}
 	reorder := ok && !swapsRouting(apiModels, perm)
 
-	ret.Append(copyTargetValues(planModels, apiModels, onlyPairs(planModels, apiModels))...)
+	// A target whose endpoint another one shares pairs with none, unless
+	// the stored target at the position it ends up at means the same
+	// (sameTarget: options by meaning, "2m" as "2m0s"): then it keeps that
+	// target's spelling, which says what the server has (#137).
+	pairs := onlyPairs(planModels, apiModels)
+	for i := range apiModels {
+		if _, paired := pairs[i]; paired {
+			continue
+		}
+		at := i
+		if reorder {
+			at = perm[i]
+		}
+		if at < len(planModels) && sameTarget(planModels[at], apiModels[i]) {
+			pairs[i] = at
+		}
+	}
+	ret.Append(copyTargetValues(planModels, apiModels, pairs)...)
 
 	if reorder {
 		ordered := make([]ReverseProxyServiceTargetModel, len(apiModels))
@@ -1355,11 +1372,59 @@ func swapsServing(live []ReverseProxyServiceTargetModel, perm map[int]int, pathK
 }
 
 // servedAt is served with the path read as pathKey groups it, so targets
-// that serve one route alike compare equal.
+// that serve one route alike compare equal: the host as the upstream URL
+// takes it, and without the options the proxy does not get.
 func servedAt(t ReverseProxyServiceTargetModel, pathKey func(types.String) string) ReverseProxyServiceTargetModel {
 	t = served(t)
 	t.Path = types.StringValue(pathKey(t.Path))
+	if !t.Host.IsNull() && !t.Host.IsUnknown() {
+		t.Host = types.StringValue(upstreamHost(t.Host.ValueString()))
+	}
+	t.Options = withoutUnservedOptions(t.Options)
 	return t
+}
+
+// upstreamHost is a target's host as the proxy dials it. NetBird v0.85.2
+// strips the brackets of an IP address and puts them back for IPv6 when it
+// builds the upstream URL (Service.buildPathMappings, bracketIPv6Host,
+// management/internals/modules/reverseproxy/service/service.go), so
+// "fd00::1" and "[fd00::1]" are one upstream; an IP address is compared in
+// its canonical form.
+func upstreamHost(host string) string {
+	bare := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if addr, err := netip.ParseAddr(bare); err == nil {
+		return addr.String()
+	}
+	return host
+}
+
+// unservedOptions are the target options NetBird stores but does not send
+// to the proxy for an HTTP target, so they do not change which target serves
+// a path. NetBird v0.85.2 maps an HTTP target's options with
+// targetOptionsToProto (Service.buildPathMappings,
+// management/internals/modules/reverseproxy/service/service.go), which
+// leaves out session_idle_timeout (only l4TargetOptionsToProto sends it).
+// Only HTTP services have more than one target (Service.validateTCPUDPMode,
+// validateTLSMode), so routing is only checked for them. Check again on a
+// NetBird bump (Test_servedAt_unservedOptions).
+var unservedOptions = []string{"session_idle_timeout"}
+
+// withoutUnservedOptions is options with unservedOptions null.
+func withoutUnservedOptions(options types.Object) types.Object {
+	if options.IsNull() || options.IsUnknown() {
+		return options
+	}
+	attrs := maps.Clone(options.Attributes())
+	for _, name := range unservedOptions {
+		if v, ok := attrs[name]; ok {
+			attrs[name] = nullOf(v)
+		}
+	}
+	out, d := types.ObjectValue(options.AttributeTypes(context.Background()), attrs)
+	if d.HasError() {
+		return options
+	}
+	return out
 }
 
 // serverResolvesHost reports whether NetBird replaces a target's host with
