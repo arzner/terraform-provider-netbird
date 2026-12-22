@@ -236,6 +236,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		sources    []string
 		stored     map[string][]string  // the map in the state; nil stores none
 		read       *map[string][]string // the map the refresh recorded, if not stored
+		boundTo    map[string][]string  // the state the record was written with, if not the stored one
 		planned    types.Map
 		config     *types.Map // the map the configuration sets; nil leaves it out
 		liveRuleID string
@@ -272,6 +273,18 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"kept, order not stored, name in another Unicode form": {stored: map[string][]string{"g1": {"Kate", "root"}}, read: &map[string][]string{"g1": {"root", "\u212Aate"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}),
 			live:    map[string][]string{"g1": {"root", "\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root", "\u212Aate"}}},
+		// The record was written with another state, as before a downgrade:
+		// the update asks for a refresh, unless the state could not match
+		// it anyway, as the CLI merged two keys NetBird holds.
+		"kept, record of another state": {stored: map[string][]string{"g1": {"root", "admin"}}, read: &map[string][]string{"g1": {"admin", "root"}},
+			boundTo: map[string][]string{"g1": {"admin", "root"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root", "admin"}}),
+			live: map[string][]string{"g1": {"admin", "root"}}, wantGets: 1, wantError: "Policy not recorded"},
+		"kept, keys merged by the CLI": {stored: map[string][]string{"g1": {"root"}}, read: &map[string][]string{"g1": {"root"}, "g9": {"ops"}},
+			boundTo: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
+			live: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, wantGets: 1, wantError: "Ambiguous authorized_groups keys in NetBird"},
+		"kept, keys merged by the CLI, changed since": {stored: map[string][]string{"g1": {"root"}}, read: &map[string][]string{"g1": {"root"}, "g9": {"ops"}},
+			boundTo: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
+			live: map[string][]string{"g1": {"root"}, "g9": {"ops", "dev"}}, wantGets: 1, wantError: "Policy not recorded"},
 		"kept {}, live restricted since the plan": {stored: map[string][]string{}, planned: testAuthorizedGroups(nil), live: root,
 			wantGets: 1, wantError: "changed after this plan"},
 		"kept, live changed since the plan": {stored: root, planned: testAuthorizedGroups(root),
@@ -488,7 +501,11 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			if refreshed != nil {
 				readRule.AuthorizedGroups = &refreshed
 			}
-			if d := saveLocalUsersRead(ctx, private, &api.Policy{Rules: []api.PolicyRule{readRule}}, prior.Rules); d.HasError() {
+			boundTo := prior.Rules
+			if tc.boundTo != nil {
+				boundTo = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.boundTo) })).Rules
+			}
+			if d := saveLocalUsersRead(ctx, private, &api.Policy{Rules: []api.PolicyRule{readRule}}, boundTo); d.HasError() {
 				t.Fatal(d)
 			}
 			resp := resource.UpdateResponse{State: state}
@@ -982,7 +999,7 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 					delete(private, policyLocalUsersStateKey)
 				}
 			}
-			record, d := localUsersReadOf(ctx, private, prior.Rules)
+			record, _, d := localUsersReadOf(ctx, private, prior.Rules, policy(tc.live))
 			if d.HasError() {
 				t.Fatal(d)
 			}
@@ -1117,7 +1134,7 @@ func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 			if d := r.recordLocalUsersWritten(ctx, private, written, state.Rules); d.HasError() {
 				t.Fatal(d)
 			}
-			record, _ := localUsersReadOf(ctx, private, state.Rules)
+			record, _, _ := localUsersReadOf(ctx, private, state.Rules, &api.Policy{})
 			if tc.wantRecord != (record != nil) || tc.wantRecord && record["r1"] != localUsersDigest(tc.stored) {
 				t.Errorf("expected a record %v, found %v", tc.wantRecord, record)
 			}

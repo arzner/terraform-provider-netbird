@@ -62,6 +62,35 @@ func localUserNameWarnings(policy *api.Policy) diag.Diagnostics {
 	return diags
 }
 
+// localUsersAmbiguousKeys refuses each rule whose map the plan keeps while
+// the state holds fewer keys, or other numbers of names per key, than
+// NetBird: the CLI merged keys its Unicode tables take for one. With only
+// unchanged, if not nil, it checks just the rules NetBird holds as recorded
+// whose binding to the state fails, as such a state cannot match it: the
+// update reports that before "Policy not recorded", as its advice helps.
+func localUsersAmbiguousKeys(prior, planned PolicyModel, live *api.Policy, unchanged map[string]bool) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for i := range planned.Rules.Elements() {
+		plannedGroups, _ := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
+		if plannedGroups.IsUnknown() || !authorizedGroupsKept(prior, planned, i) {
+			continue
+		}
+		id := objectStringAttr(listElementObject(prior.Rules, i), "id")
+		if unchanged != nil && !unchanged[id.ValueString()] {
+			continue
+		}
+		liveRule := liveRuleByID(live, id)
+		if liveRule != nil && !sameShape(plannedGroups, liveRule.AuthorizedGroups) {
+			diags.AddError("Ambiguous authorized_groups keys in NetBird",
+				fmt.Sprintf("NetBird holds group keys in rule[%d].authorized_groups that Terraform, by its own Unicode "+
+					"tables, takes for one key, so the state holds fewer of them than NetBird and cannot stand for the map "+
+					"NetBird keeps. Nothing was changed. Rename or remove one of these keys in NetBird, then run plan "+
+					"again.", i))
+		}
+	}
+	return diags
+}
+
 // localUsersNotVouched refuses, before an update, each rule whose
 // authorized_groups the plan changes while the live map (the rule with the
 // stored rule ID) holds a key or a name the provider cannot vouch for: the
@@ -75,23 +104,13 @@ func localUserNameWarnings(policy *api.Policy) diag.Diagnostics {
 // random. One the plan leaves unknown is the server's
 // (keepLiveAuthorizedGroups).
 func localUsersNotVouched(prior, planned PolicyModel, live *api.Policy) diag.Diagnostics {
-	var diags diag.Diagnostics
+	diags := localUsersAmbiguousKeys(prior, planned, live, nil)
 	for i := range planned.Rules.Elements() {
 		plannedGroups, _ := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
-		if plannedGroups.IsUnknown() {
+		if plannedGroups.IsUnknown() || authorizedGroupsKept(prior, planned, i) {
 			continue
 		}
 		liveRule := liveRuleByID(live, objectStringAttr(listElementObject(prior.Rules, i), "id"))
-		if authorizedGroupsKept(prior, planned, i) {
-			if liveRule != nil && !sameShape(plannedGroups, liveRule.AuthorizedGroups) {
-				diags.AddError("Ambiguous authorized_groups keys in NetBird",
-					fmt.Sprintf("NetBird holds group keys in rule[%d].authorized_groups that Terraform, by its own Unicode "+
-						"tables, takes for one key, so the state holds fewer of them than NetBird and cannot stand for the map "+
-						"NetBird keeps. Nothing was changed. Rename or remove one of these keys in NetBird, then run plan "+
-						"again.", i))
-			}
-			continue
-		}
 		if len(plannedGroups.Elements()) == 0 || liveRule == nil || vouchedAuthorizedGroups(liveRule.AuthorizedGroups) {
 			continue
 		}
@@ -715,23 +734,33 @@ func localUsersOrderOf(ctx context.Context, private privateGetter, prior types.L
 
 // localUsersReadOf is the record of the private state for the rules prior
 // holds as it was written with (localUsersBound), nil when it holds none or
-// one it cannot read.
-func localUsersReadOf(ctx context.Context, private privateGetter, prior types.List) (map[string]string, diag.Diagnostics) {
+// one it cannot read, and the IDs of the other recorded rules whose map
+// NetBird still holds as recorded.
+func localUsersReadOf(ctx context.Context, private privateGetter, prior types.List, live *api.Policy) (map[string]string, map[string]bool, diag.Diagnostics) {
 	if isNilPrivate(private) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	raw, diags := private.GetKey(ctx, policyLocalUsersReadKey)
 	if diags.HasError() || len(raw) == 0 {
-		return nil, diags
+		return nil, nil, diags
 	}
 	var record map[string]string
 	if err := json.Unmarshal(raw, &record); err != nil {
-		return nil, diags
+		return nil, nil, diags
 	}
 	bound, d := localUsersBound(ctx, private, prior)
 	diags.Append(d...)
-	maps.DeleteFunc(record, func(id string, _ string) bool { return !bound[id] })
-	return record, diags
+	unbound := map[string]bool{}
+	for id, digest := range record {
+		if bound[id] {
+			continue
+		}
+		if l := liveRuleByID(live, types.StringValue(id)); l != nil && localUsersDigest(l.AuthorizedGroups) == digest {
+			unbound[id] = true
+		}
+		delete(record, id)
+	}
+	return record, unbound, diags
 }
 
 // localUsersChangedAfterPlan compares the authorized_groups of each stored

@@ -1332,8 +1332,14 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		// refresh by their bytes: Terraform holds them in its own NFC, which
 		// may not be the provider's, so the shared guard, which compares in
 		// NFC, leaves them out.
-		record, d := localUsersReadOf(ctx, private, prior.Rules)
+		record, unbound, d := localUsersReadOf(ctx, private, prior.Rules, live)
 		resp.Diagnostics.Append(d...)
+		if len(unbound) > 0 {
+			if d := localUsersAmbiguousKeys(prior, data, live, unbound); d.HasError() {
+				resp.Diagnostics.Append(d...)
+				return
+			}
+		}
 		if resp.Diagnostics.HasError() || localUsersChangedAfterPlan(record, rules, prior, data, live, &resp.Diagnostics) {
 			return
 		}
