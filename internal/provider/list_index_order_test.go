@@ -27,15 +27,6 @@ func listStrings(v attr.Value) []string {
 	return out
 }
 
-// strList is a list of strings.
-func strList(values ...string) types.List {
-	elems := make([]attr.Value, len(values))
-	for i, v := range values {
-		elems[i] = types.StringValue(v)
-	}
-	return types.ListValueMust(types.StringType, elems)
-}
-
 // Test_agentNetworkGuardrail_modelsOrder: the resource reads a guardrail's
 // models in NetBird's order exactly, also against a prior holding the same
 // models in another order, so an index names the model NetBird holds there
