@@ -276,9 +276,9 @@ Optional:
 Optional:
 
 - `allowed_cidrs` (List of String) CIDR allowlist. Left out of the configuration, the list is empty.
-- `allowed_countries` (List of String) ISO 3166-1 alpha-2 country codes to allow. Left out of the configuration, the list is empty.
+- `allowed_countries` (List of String) ISO 3166-1 alpha-2 country codes to allow, in upper case (NetBird stores them so). Left out of the configuration, the list is empty.
 - `blocked_cidrs` (List of String) CIDR blocklist. Left out of the configuration, the list is empty.
-- `blocked_countries` (List of String) ISO 3166-1 alpha-2 country codes to block. Left out of the configuration, the list is empty.
+- `blocked_countries` (List of String) ISO 3166-1 alpha-2 country codes to block, in upper case (NetBird stores them so). Left out of the configuration, the list is empty.
 - `crowdsec_mode` (String) CrowdSec IP reputation mode: `off`, `enforce` or `observe`. The server accepts each mode whether or not the cluster supports CrowdSec: with `enforce`, a proxy without a ready CrowdSec checker denies every request from outside the tunnel, while `observe` lets them through. Requests over the NetBird tunnel, including all access to a private service, are not checked against CrowdSec. Left out, the server treats it as `off`.
 
 
