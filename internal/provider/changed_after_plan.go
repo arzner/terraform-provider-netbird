@@ -430,18 +430,14 @@ func isStale(ctx context.Context, before, planned, configured, now attr.Value) b
 // isStaleInOrder is isStale for a list of strings compared position by
 // position, as walkObjectList compares a list of objects without ids: each
 // index, a missing element counting as null, must hold the value the plan was
-// made from or the planned one. A list that is null on any side is one leaf.
+// made from or the planned one. A list that is absent (null, or missing with
+// its block) has no elements; whether it is there at all is compared before,
+// as for any list (presenceStale).
 func isStaleInOrder(ctx context.Context, before, planned, now attr.Value) bool {
 	if planned != nil && planned.IsUnknown() || before != nil && before.IsUnknown() {
 		return false
 	}
-	lb, okB := before.(types.List)
-	lp, okP := planned.(types.List)
-	ln, okN := now.(types.List)
-	if !okB || !okP || !okN || lb.IsNull() || lp.IsNull() || ln.IsNull() || ln.IsUnknown() {
-		return !sameInOrderValue(ctx, now, before) && !sameInOrderValue(ctx, now, planned)
-	}
-	b, pl, n := lb.Elements(), lp.Elements(), ln.Elements()
+	b, pl, n := elements(before), elements(planned), elements(now)
 	at := func(l []attr.Value, i int) attr.Value {
 		if i < len(l) {
 			return l[i]
@@ -454,17 +450,6 @@ func isStaleInOrder(ctx context.Context, before, planned, now attr.Value) bool {
 		}
 	}
 	return false
-}
-
-// sameInOrderValue is sameValue with lists compared element by element in
-// order.
-func sameInOrderValue(ctx context.Context, a, b attr.Value) bool {
-	la, okA := a.(types.List)
-	lb, okB := b.(types.List)
-	if !okA || !okB || la.IsNull() || lb.IsNull() || la.IsUnknown() || lb.IsUnknown() {
-		return sameValue(ctx, a, b)
-	}
-	return sameInOrder(ctx, la.Elements(), lb.Elements())
 }
 
 // sameValue reports whether two canonical values (canonical) are equal:

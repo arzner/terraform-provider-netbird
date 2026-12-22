@@ -346,6 +346,25 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_posture_check`: processes, locations, ranges and CA certificates are read in exactly
+  the order NetBird holds them. NetBird stores these lists in the order it was given, but the read
+  sorted them whenever they differed from the state, so `ignore_changes` on one element
+  (`process_check[0].linux_path`) took another element's value after a change outside
+  Terraform: a refresh planned an update, a dependent `replace_triggered_by` fired, and the apply
+  sent the other element twice, losing the changed one. Now an index names the element the server
+  holds there, also with duplicates, inserts and removals, after a refresh, an import and a write
+  alike. A reorder outside Terraform is therefore a change the next plan shows, and the apply
+  writes the configuration's order. With `ignore_changes` on an index, Terraform keeps the
+  position, not the element: a configuration `[A, C]` with index 0 ignored plans `[C, C]` after
+  the server reordered the list to `[C, A]`, and a configuration changed to `[C, A]` plans
+  nothing. A state sorted by an earlier version refreshes to the server's order, so a
+  configuration in that order plans nothing. The data sources still report the lists sorted.
+  The check for changes after the plan compares each of these lists with the plan position by
+  position, ranges and CA certificates included, also where the plan adds or removes the block:
+  a saved plan applies when every index holds the value the plan was made from or the planned
+  one, and stops when an index holds neither, as after a reorder or a third value on the
+  server (#237).
+
 - `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
   supports, in any case, stops the apply before anything is written, instead of NetBird refusing
   the request, and the plan may warn about it. NetBird reads the type regardless of case and
@@ -359,6 +378,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `name`, as NetBird refuses two groups with one name) to keep the current one. A new check
   compares the values of every enum in NetBird's API spec with what the provider accepts, and
   found this one (#211).
+
 - `netbird_agent_network_guardrail` and `netbird_reverse_proxy_service`: `model_allowlist.models`
   and the `access_restrictions` lists (`allowed_cidrs`, `blocked_cidrs`, `allowed_countries`,
   `blocked_countries`) are read in exactly the order NetBird holds them (#243). NetBird stores

@@ -231,7 +231,29 @@ func (r *PostureCheck) Configure(ctx context.Context, req resource.ConfigureRequ
 	r.client = client
 }
 
+// postureCheckGuardOptions compares the ranges and CA certificates by index,
+// as the guard compares the processes and locations, lists of objects without
+// ids, already: NetBird keeps their order, and an index names an element
+// (#237).
+var postureCheckGuardOptions = changedAfterPlanOptions{orderedStrings: []string{
+	"peer_network_range_check.ranges", "certificate_check.ca_certificates",
+}}
+
+// postureCheckListOrder orders a list read from the server against its prior
+// value: serverOrderList for the resource, sortedList for the data sources.
+type postureCheckListOrder func(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics)
+
+// postureCheckAPIToTerraform maps a posture check as the resource reads it.
+// NetBird stores the processes, locations, ranges and CA certificates in the
+// order it was given, also a reorder only, and returns them in that order, so
+// they are read in that order exactly (#237): an index names the element the
+// server holds there, which ignore_changes on that index keeps, and a reorder
+// on the server is a change.
 func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCheck, data *PostureCheckModel) diag.Diagnostics {
+	return postureCheckAPIToTerraformOrdered(ctx, postureCheck, data, serverOrderList)
+}
+
+func postureCheckAPIToTerraformOrdered(ctx context.Context, postureCheck *api.PostureCheck, data *PostureCheckModel, order postureCheckListOrder) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
 	data.Id = types.StringValue(postureCheck.Id)
@@ -324,7 +346,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 		}}
 		geoValues.Locations, d = types.ListValueFrom(ctx, locationType, locations)
 		ret.Append(d...)
-		geoValues.Locations, d = sortedList(ctx, objectListAttr(data.GeoLocationCheck, "locations"), geoValues.Locations)
+		geoValues.Locations, d = order(ctx, objectListAttr(data.GeoLocationCheck, "locations"), geoValues.Locations)
 		ret.Append(d...)
 		data.GeoLocationCheck, d = types.ObjectValueFrom(
 			ctx,
@@ -357,7 +379,9 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 	}
 
 	if postureCheck.Checks.PeerNetworkRangeCheck != nil {
-		ranges, rd := sortedStringList(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
+		ranges, rd := types.ListValueFrom(ctx, types.StringType, postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
+		ret.Append(rd...)
+		ranges, rd = order(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), ranges)
 		ret.Append(rd...)
 		data.PeerNetworkRangeCheck, d = types.ObjectValueFrom(
 			ctx,
@@ -382,7 +406,9 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 	}
 
 	if postureCheck.Checks.CertificateCheck != nil {
-		cas, cd := sortedStringList(ctx, objectListAttr(data.CertificateCheck, "ca_certificates"), postureCheck.Checks.CertificateCheck.CaCertificates)
+		cas, cd := types.ListValueFrom(ctx, types.StringType, postureCheck.Checks.CertificateCheck.CaCertificates)
+		ret.Append(cd...)
+		cas, cd = order(ctx, objectListAttr(data.CertificateCheck, "ca_certificates"), cas)
 		ret.Append(cd...)
 		data.CertificateCheck, d = types.ObjectValue(certificateCheckTypes, map[string]attr.Value{"ca_certificates": cas})
 		ret.Append(d...)
@@ -430,7 +456,7 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 			processData,
 		)
 		ret.Append(d...)
-		data.ProcessCheck, d = sortedList(ctx, prior, data.ProcessCheck)
+		data.ProcessCheck, d = order(ctx, prior, data.ProcessCheck)
 		ret.Append(d...)
 	} else {
 		data.ProcessCheck = types.ListNull(types.ObjectType{
@@ -706,7 +732,7 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
-	if guardFromRead(ctx, "netbird_posture_check", "posture check", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *PostureCheckModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_posture_check", "posture check", req, &resp.Diagnostics, postureCheckGuardOptions, func(live *PostureCheckModel) (diag.Diagnostics, error) {
 		check, err := r.client.PostureChecks.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

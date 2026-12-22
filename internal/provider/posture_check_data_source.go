@@ -204,7 +204,7 @@ func (d *PostureCheckDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 
-	resp.Diagnostics.Append(postureCheckAPIToTerraform(ctx, postureCheck, &data)...)
+	resp.Diagnostics.Append(postureCheckAPIToTerraformOrdered(ctx, postureCheck, &data, sortedList)...)
 
 	if resp.Diagnostics.HasError() {
 		return
