@@ -950,6 +950,8 @@ func Test_ReverseProxyService_TCPMode(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 			},
+			// Import by identity (#209).
+			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
 			{
 				// The server does not change a service's mode: the plan
 				// passes with a warning (a replacement would be fine), and the

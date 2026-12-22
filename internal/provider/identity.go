@@ -54,6 +54,7 @@ var resourceIdentities = map[string][]identityPart{
 	"netbird_policy":                    {{"id", "the policy"}},
 	"netbird_posture_check":             {{"id", "the posture check"}},
 	"netbird_reverse_proxy_domain":      {{"id", "the reverse proxy domain"}},
+	"netbird_reverse_proxy_service":     {{"id", "the reverse proxy service"}},
 	"netbird_reverse_proxy_token":       {{"id", "the reverse proxy token"}},
 	"netbird_route":                     {{"id", "the route"}},
 	"netbird_scim":                      {{"id", "the SCIM integration"}},
