@@ -7,6 +7,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -404,4 +405,136 @@ func Test_Policy_LocalUsersIndexOldState(t *testing.T) {
 			},
 		},
 	})
+}
+
+// Test_Policy_LocalUsersIndexDowngrade (#243): Terraform keeps the private
+// state across a provider that does not know its keys, which may change the
+// state: here v0.2.0 applies ["bob", "alice"], and another client then
+// restores ["alice", "bob"], the order the record of the first apply holds.
+// The record describes another state than the prior one, so it backs
+// nothing: a refresh reads NetBird's order, and ignore_changes on index 0
+// keeps alice, and an update from a saved plan without a refresh refuses
+// ("Policy not recorded") instead of writing ["bob", "carol"]. "edited"
+// changes the state as v0.2.0 would, also where it is not built (CI).
+func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
+	env := testE2E(t)
+	testEnsureManagementRunning(t)
+	head := luProvider(t)
+	old := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
+	src := e2eGroupNotAllID()
+	for _, how := range []string{"v020", "edited"} {
+		for _, when := range []string{"before plan", "after plan"} {
+			t.Run(how+"/"+when, func(t *testing.T) {
+				if how == "v020" && old == "" {
+					t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
+				}
+				p, req := luPolicy(t, map[string][]string{src: {"alice", "bob"}})
+				c := luNewCLI(t, env, head)
+				use := func(dir string) {
+					c.write("override.tfrc", fmt.Sprintf("provider_installation {\n dev_overrides {\n  \"arzner/netbird\" = %q\n }\n direct {}\n}\n", dir))
+				}
+				description := "after"
+				config := func(names, lc string) {
+					c.write("main.tf", luPreamble+strings.Replace(luConfig(p.Name, fmt.Sprintf("authorized_groups = { %q = %s }", src, names), lc), `"after"`, fmt.Sprintf("%q", description), 1))
+				}
+				config(`["alice", "bob"]`, "")
+				c.run(0, "import", "netbird_policy.test", *p.Id)
+				c.run(0, "apply", "-auto-approve")
+				if how == "v020" {
+					// With another description, so NetBird stores the order.
+					use(old)
+					description = "downgraded"
+					config(`["bob", "alice"]`, "")
+					c.run(0, "apply", "-auto-approve")
+					use(head)
+				} else {
+					luSetStateUsers(c, src, "bob", "alice")
+				}
+				if got := r3Read(c); !slices.Equal(got, []string{"bob", "alice"}) {
+					t.Fatalf("expected the state reordered, found %d names in another order", len(got))
+				}
+				restore := func() {
+					req.Description = ptr("temporary")
+					r3Edit(t, p, req, "alice", "bob")
+					req.Description = ptr(description)
+					r3Edit(t, p, req, "alice", "bob")
+				}
+				config(`["bob", "carol"]`, fmt.Sprintf("lifecycle { ignore_changes = [rule[0].authorized_groups[%q][0]] }", src))
+				if when == "before plan" {
+					restore()
+					c.run(0, "apply", "-auto-approve")
+					if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "carol"}) {
+						t.Fatalf("expected the ignored index to keep alice, NetBird holds %d names in another order or other ones", len(got))
+					}
+					return
+				}
+				c.run(2, "plan", "-refresh=false", "-detailed-exitcode", "-out=saved")
+				restore()
+				before := c.writes.Load()
+				code, out := r3Cmd(c, "apply", "saved")
+				if code != 1 || c.writes.Load() != before || !strings.Contains(out, "Policy not recorded") {
+					t.Fatalf("expected the update refused without a write (exit %d, %d writes): %s", code, c.writes.Load()-before, r4Reason(out))
+				}
+				if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "bob"}) {
+					t.Fatalf("NetBird holds %d names in another order or other ones than expected", len(got))
+				}
+				c.run(0, "apply", "-auto-approve")
+				if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "carol"}) {
+					t.Fatalf("expected the ignored index to keep alice, NetBird holds %d names in another order or other ones", len(got))
+				}
+			})
+		}
+	}
+}
+
+// luSetStateUsers changes the local users of the source group of the
+// policy in the state, keeping the private state, as a provider version
+// that does not know the records would.
+func luSetStateUsers(c *luCLI, src string, users ...string) {
+	c.t.Helper()
+	file := filepath.Join(c.dir, "terraform.tfstate")
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	// edit decodes raw into v, applies f and encodes it again.
+	edit := func(raw json.RawMessage, v any, f func()) json.RawMessage {
+		c.t.Helper()
+		if err := json.Unmarshal(raw, v); err != nil {
+			c.t.Fatal(err)
+		}
+		f()
+		out, err := json.Marshal(v)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		return out
+	}
+	var state map[string]json.RawMessage
+	raw = edit(raw, &state, func() {
+		var serial int
+		state["serial"] = edit(state["serial"], &serial, func() { serial++ })
+		var resources []map[string]json.RawMessage
+		state["resources"] = edit(state["resources"], &resources, func() {
+			for _, r := range resources {
+				if string(r["type"]) != `"netbird_policy"` {
+					continue
+				}
+				var instances []map[string]json.RawMessage
+				r["instances"] = edit(r["instances"], &instances, func() {
+					var attrs map[string]json.RawMessage
+					instances[0]["attributes"] = edit(instances[0]["attributes"], &attrs, func() {
+						var rules []map[string]json.RawMessage
+						attrs["rule"] = edit(attrs["rule"], &rules, func() {
+							var groups map[string][]string
+							rules[0]["authorized_groups"] = edit(rules[0]["authorized_groups"], &groups, func() { groups[src] = users })
+						})
+					})
+				})
+			}
+		})
+	})
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		c.t.Fatal(err)
+	}
 }
