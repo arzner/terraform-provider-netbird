@@ -35,7 +35,7 @@ resource "netbird_group" "example" {
 ### Optional
 
 - `peers` (List of String) List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
-- `resources` (List of String) List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
+- `resources` (List of String) List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type.
 
 ### Read-Only
 
