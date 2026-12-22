@@ -76,14 +76,14 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"netbird_version_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"min_version": schema.StringAttribute{
-						MarkdownDescription: "Minimum NetBird version, a version NetBird parses (`0.40.0`, `v0.40.0-rc.1`). Required when the block is present: left out, the plan warns and the apply stops before writing.",
+						MarkdownDescription: "Minimum NetBird version, a version NetBird parses (`0.40.0`, `v0.40.0-rc.1`). Required when the block is present: left out, the plan may warn and the apply stops before writing.",
 						Optional:            true,
 						Validators:          []validator.String{versionLike{}},
 					},
 				},
 			},
 			"os_version_check": schema.SingleNestedBlock{
-				MarkdownDescription: "Minimum OS versions. Needs at least one OS: without one, the plan warns and the apply stops before writing.",
+				MarkdownDescription: "Minimum OS versions. Needs at least one OS: without one, the plan may warn and the apply stops before writing.",
 				Attributes: map[string]schema.Attribute{
 					"android_min_version": schema.StringAttribute{
 						MarkdownDescription: "Minimum version for peers on Android. Left out of the configuration, peers on Android fail the check.",
@@ -115,7 +115,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"geo_location_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"locations": schema.ListNestedAttribute{
-						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan warns and the apply stops before writing.",
+						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
@@ -132,7 +132,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 						Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan warns and the apply stops before writing.",
+						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.",
 						Optional:            true,
 						Validators:          []validator.String{oneOfQuiet{"allow", "deny"}},
 					},
@@ -141,13 +141,13 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"peer_network_range_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"ranges": schema.ListAttribute{
-						MarkdownDescription: "Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. Required when the block is present (at least one): left out, the plan warns and the apply stops before writing.",
+						MarkdownDescription: "Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
 					},
 					"action": schema.StringAttribute{
-						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan warns and the apply stops before writing.",
+						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.",
 						Optional:            true,
 						Validators:          []validator.String{oneOfQuiet{"allow", "deny"}},
 					},
@@ -165,7 +165,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				},
 			},
 			"process_check": schema.ListNestedBlock{
-				MarkdownDescription: "Processes that must run on the peer. Each needs at least one path: without one, the plan warns and the apply stops before writing.",
+				MarkdownDescription: "Processes that must run on the peer. Each needs at least one path: without one, the plan may warn and the apply stops before writing.",
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
