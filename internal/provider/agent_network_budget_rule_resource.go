@@ -221,7 +221,7 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -245,7 +245,7 @@ func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -282,7 +282,7 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

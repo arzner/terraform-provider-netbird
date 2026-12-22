@@ -15,24 +15,34 @@ import (
 // Test_idListsChangedAfterPlan: an update compares NetBird's order of each
 // ID list with the record of the refresh by position, so a reorder after the
 // plan stops it, also one the state cannot show (the state keeps its order
-// for a list with the same elements). Without a record it compares with the
-// state and asks for a refresh on a difference. The diagnostics name paths,
-// never IDs.
+// for a list with the same elements). Without a record, or with one written
+// for another order of the state than prior (as an older provider version
+// leaves it after it wrote the state, #254), it compares with the state and
+// asks for a refresh on a difference. The diagnostics name paths, never IDs.
 func Test_idListsChangedAfterPlan(t *testing.T) {
 	ctx := context.Background()
 	a, b := path.Root("auto_groups"), path.Root("rule").AtListIndex(1).AtName("sources")
 	lists := func(at path.Path, ids ...string) []idListOrder { return []idListOrder{{at, ids}} }
 	for name, tc := range map[string]struct {
 		recorded    []idListOrder // nil: no record
+		state       []idListOrder // the state recorded with it, prior when nil
 		live, prior []idListOrder
 		want        string // "" lets the update through
 	}{
-		"recorded, unchanged":            {recorded: lists(a, "g2", "g1"), live: lists(a, "g2", "g1"), prior: lists(a, "g1", "g2")},
-		"recorded, reordered":            {recorded: lists(a, "g2", "g1"), live: lists(a, "g1", "g2"), prior: lists(a, "g2", "g1"), want: "Setup key changed after the plan"},
-		"recorded, member replaced":      {recorded: lists(a, "g2", "g1"), live: lists(a, "g2", "g3"), prior: lists(a, "g2", "g1"), want: "Setup key changed after the plan"},
-		"recorded, nil and empty":        {recorded: lists(a), live: []idListOrder{{a, []string{}}}},
-		"recorded, list gone":            {recorded: append(lists(a, "g1"), lists(b, "g1")...), live: lists(a, "g1"), want: "Setup key changed after the plan"},
-		"recorded, list added":           {recorded: lists(a, "g1"), live: append(lists(a, "g1"), lists(b, "g1")...), want: "Setup key changed after the plan"},
+		"recorded, unchanged":       {recorded: lists(a, "g2", "g1"), live: lists(a, "g2", "g1"), prior: lists(a, "g1", "g2")},
+		"recorded, reordered":       {recorded: lists(a, "g2", "g1"), live: lists(a, "g1", "g2"), prior: lists(a, "g2", "g1"), want: "Setup key changed after the plan"},
+		"recorded, member replaced": {recorded: lists(a, "g2", "g1"), live: lists(a, "g2", "g3"), prior: lists(a, "g2", "g1"), want: "Setup key changed after the plan"},
+		"recorded, nil and empty":   {recorded: lists(a), live: []idListOrder{{a, []string{}}}},
+		"recorded, list gone":       {recorded: append(lists(a, "g1"), lists(b, "g1")...), live: lists(a, "g1"), prior: append(lists(a, "g1"), lists(b, "g1")...), want: "Setup key changed after the plan"},
+		"recorded, list added":      {recorded: lists(a, "g1"), live: append(lists(a, "g1"), lists(b, "g1")...), prior: lists(a, "g1"), want: "Setup key not recorded"},
+		"recorded, state in NFC":    {recorded: lists(a, "g\u0301"), state: lists(a, "g\u0301"), live: lists(a, "g\u0301"), prior: lists(a, "\u01f5")},
+		// The state was written in another order since the record (an
+		// older provider version), so the record is not trusted: with the
+		// state in NetBird's order the update goes ahead, otherwise it asks
+		// for a refresh, even where NetBird's order matches the record.
+		"other state, in order":          {recorded: lists(a, "g1", "g2"), state: lists(a, "g1", "g2"), live: lists(a, "g2", "g1"), prior: lists(a, "g2", "g1")},
+		"other state, recorded":          {recorded: lists(a, "g1", "g2"), state: lists(a, "g1", "g2"), live: lists(a, "g1", "g2"), prior: lists(a, "g2", "g1"), want: "Setup key not recorded"},
+		"other state, one list":          {recorded: append(lists(a, "g1", "g2"), lists(b, "g3")...), state: append(lists(a, "g1", "g2"), lists(b, "g3")...), live: append(lists(a, "g1", "g2"), lists(b, "g4")...), prior: append(lists(a, "g2", "g1"), lists(b, "g3")...), want: "Setup key not recorded"},
 		"not recorded, state in order":   {live: lists(a, "g2", "g1"), prior: lists(a, "g2", "g1")},
 		"not recorded, state in NFC":     {live: lists(a, "g\u0301"), prior: lists(a, "\u01f5")},
 		"not recorded, state sorted":     {live: lists(a, "g2", "g1"), prior: lists(a, "g1", "g2"), want: "Setup key not recorded"},
@@ -43,7 +53,11 @@ func Test_idListsChangedAfterPlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			private := fakePrivate{}
 			if tc.recorded != nil {
-				if d := saveIDListOrder(ctx, private, tc.recorded); d.HasError() {
+				state := tc.state
+				if state == nil {
+					state = tc.prior
+				}
+				if d := saveIDListOrder(ctx, private, tc.recorded, state); d.HasError() {
 					t.Fatal(d)
 				}
 			}
@@ -53,6 +67,13 @@ func Test_idListsChangedAfterPlan(t *testing.T) {
 				t.Fatalf("expected a stop %v, found %v", tc.want != "", diags)
 			}
 			if tc.want == "" {
+				return
+			}
+			if name == "other state, one list" {
+				// b is recorded for the state and changed: both errors.
+				if len(diags) != 2 || diags[0].Summary() != "Setup key changed after the plan" || diags[1].Summary() != tc.want {
+					t.Fatalf("expected both errors, found %v", diags)
+				}
 				return
 			}
 			if len(diags) != 1 || diags[0].Summary() != tc.want {
@@ -71,12 +92,22 @@ func Test_idListsChangedAfterPlan(t *testing.T) {
 	}
 	// Only digests are recorded.
 	private := fakePrivate{}
-	saveIDListOrder(ctx, private, lists(a, "secret-group"))
+	saveIDListOrder(ctx, private, lists(a, "secret-group"), lists(a, "secret-group"))
 	if strings.Contains(string(private[idListOrderKey]), "secret-group") {
 		t.Error("the record holds an ID")
 	}
+	// A record an unreleased build wrote, without the state's order, is
+	// not trusted.
+	private[idListOrderKey] = []byte(`{"auto_groups":"` + idListDigest([]string{"g1", "g2"}) + `"}`)
+	if record, d := idListOrderFor(ctx, private, lists(a, "g1", "g2")); d.HasError() || record != nil {
+		t.Errorf("expected no record, found %v %v", record, d)
+	}
+	var diags diag.Diagnostics
+	if !idListsChangedAfterPlan(ctx, private, "setup key", lists(a, "g2", "g1"), lists(a, "g1", "g2"), &diags) || diags[0].Summary() != "Setup key not recorded" {
+		t.Errorf("expected the update without a record to stop, found %v", diags)
+	}
 	// A nil list removes the record.
-	saveIDListOrder(ctx, private, nil)
+	saveIDListOrder(ctx, private, nil, nil)
 	if _, ok := private[idListOrderKey]; ok {
 		t.Error("the record was kept")
 	}

@@ -509,7 +509,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -544,7 +544,7 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -599,7 +599,7 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 // accountSettingsIDLists are the account's group lists NetBird keeps in the

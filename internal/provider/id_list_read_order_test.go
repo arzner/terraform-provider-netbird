@@ -18,14 +18,17 @@ import (
 // Test_idListsInNetBirdOrder (#243): a refresh takes a list's order from
 // NetBird unless the record of the last refresh or verified write backs it,
 // that is NetBird's order is the recorded one; without a record, as in a
-// state an older version wrote, every list is read in NetBird's order. An
-// empty list has no order.
+// state an older version wrote, every list is read in NetBird's order, as
+// is a list whose record was written for another order of the state (#254).
+// An empty list has no order.
 func Test_idListsInNetBirdOrder(t *testing.T) {
 	ctx := context.Background()
 	a, b := path.Root("a"), path.Root("b")
 	live := []idListOrder{{a, []string{"g2", "g1"}}, {b, []string{"g3"}}, {path.Root("empty"), nil}}
+	prior := []idListOrder{{a, []string{"g1", "g2"}}, {b, []string{"g3"}}}
 	for name, tc := range map[string]struct {
 		record []idListOrder
+		state  []idListOrder // the state recorded with it, prior when nil
 		want   []string
 	}{
 		"no record":           {want: []string{a.String(), b.String()}},
@@ -33,15 +36,20 @@ func Test_idListsInNetBirdOrder(t *testing.T) {
 		"reordered outside":   {record: []idListOrder{{a, []string{"g1", "g2"}}, {b, []string{"g3"}}}, want: []string{a.String()}},
 		"another list only":   {record: []idListOrder{{b, []string{"g3"}}}, want: []string{a.String()}},
 		"record of an empty":  {record: []idListOrder{{a, nil}, {b, []string{"g3"}}}, want: []string{a.String()}},
+		"other state order":   {record: live, state: []idListOrder{{a, []string{"g2", "g1"}}, {b, []string{"g3"}}}, want: []string{a.String()}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			private := fakePrivate{}
 			if tc.record != nil {
-				if d := saveIDListOrder(ctx, private, tc.record); d.HasError() {
+				state := tc.state
+				if state == nil {
+					state = prior
+				}
+				if d := saveIDListOrder(ctx, private, tc.record, state); d.HasError() {
 					t.Fatal(d)
 				}
 			}
-			got, d := idListsInNetBirdOrder(ctx, private, live)
+			got, d := idListsInNetBirdOrder(ctx, private, live, prior)
 			if d.HasError() {
 				t.Fatal(d)
 			}
@@ -51,7 +59,7 @@ func Test_idListsInNetBirdOrder(t *testing.T) {
 		})
 	}
 	// A data source or an import has no private state: NetBird's order.
-	if got, _ := idListsInNetBirdOrder(ctx, nil, live); len(got) != 2 {
+	if got, _ := idListsInNetBirdOrder(ctx, nil, live, prior); len(got) != 2 {
 		t.Errorf("expected both lists in NetBird's order without a private state, found %v", got)
 	}
 }
@@ -62,7 +70,8 @@ func Test_readInNetBirdOrder(t *testing.T) {
 	ctx := context.Background()
 	live := []idListOrder{{path.Root("groups"), []string{"g2", "g1"}}, {path.Root("domains"), []string{"b", "a"}}}
 	private := fakePrivate{}
-	saveIDListOrder(ctx, private, []idListOrder{{path.Root("groups"), []string{"g1", "g2"}}, {path.Root("domains"), []string{"b", "a"}}})
+	saveIDListOrder(ctx, private, []idListOrder{{path.Root("groups"), []string{"g1", "g2"}}, {path.Root("domains"), []string{"b", "a"}}},
+		[]idListOrder{{path.Root("groups"), []string{"g1", "g2"}}, {path.Root("domains"), []string{"a", "b"}}})
 	groups, domains := testStringList("g1", "g2"), testStringList("a", "b")
 	if d := readInNetBirdOrder(ctx, private, live, map[string]*types.List{"groups": &groups, "domains": &domains}); d.HasError() {
 		t.Fatal(d)
@@ -151,7 +160,7 @@ func Test_policyReadInNetBirdOrder(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			private := fakePrivate{}
 			if tc.record != nil {
-				saveIDListOrder(ctx, private, policyStoredIDLists(tc.record))
+				saveIDListOrder(ctx, private, policyStoredIDLists(tc.record), policyPriorIDLists(ctx, state(t)))
 			}
 			data := state(t)
 			live := in(1, 0)
@@ -170,7 +179,7 @@ func Test_policyReadInNetBirdOrder(t *testing.T) {
 	private := fakePrivate{}
 	recorded := in(1, 0)
 	(*recorded.Rules[0].Ports)[0], (*recorded.Rules[0].Ports)[1] = "80", "443"
-	saveIDListOrder(ctx, private, policyStoredIDLists(recorded))
+	saveIDListOrder(ctx, private, policyStoredIDLists(recorded), policyPriorIDLists(ctx, state(t)))
 	data := state(t)
 	live := in(1, 0)
 	policyReadInNetBirdOrder(ctx, private, live, &data)

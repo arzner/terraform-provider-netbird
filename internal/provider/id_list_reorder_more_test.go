@@ -7,6 +7,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -22,13 +24,6 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 		return &api.Service{Id: "s1", Name: "s", AccessGroups: &access,
 			Auth: api.ServiceAuthConfig{BearerAuth: &api.BearerAuthConfig{Enabled: true, DistributionGroups: &distribution}}}
 	}
-	private := fakePrivate{}
-	if d := saveServiceRead(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"})); d.HasError() {
-		t.Fatal(d)
-	}
-	if _, ok := private[idListOrderKey]; !ok {
-		t.Fatal("no record of the lists' order")
-	}
 	// The state, as a refresh maps it, holds the lists in another order.
 	state := func() ReverseProxyServiceModel {
 		var data ReverseProxyServiceModel
@@ -37,8 +32,15 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 		}
 		return data
 	}
-	// NetBird holds the recorded order: the state keeps its own.
 	data := state()
+	private := fakePrivate{}
+	if d := saveServiceRead(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), reverseProxyServiceStateIDLists(ctx, &data)); d.HasError() {
+		t.Fatal(d)
+	}
+	if _, ok := private[idListOrderKey]; !ok {
+		t.Fatal("no record of the lists' order")
+	}
+	// NetBird holds the recorded order: the state keeps its own.
 	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), &data); d.HasError() {
 		t.Fatal(d)
 	}
@@ -56,10 +58,69 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 	if objectListAttr(data.Auth, "bearer_auth", "distribution_groups").ElementType(ctx) != types.StringType {
 		t.Error("the cleared list lost its element type")
 	}
-	if d := saveServiceRead(ctx, private, nil); d.HasError() {
+	// A state written in another order since the record (by an older
+	// provider version) is read in NetBird's order.
+	data = state()
+	data.AccessGroups = testStringList("g2", "g1")
+	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), &data); d.HasError() {
+		t.Fatal(d)
+	}
+	if !data.AccessGroups.IsNull() || objectListAttr(data.Auth, "bearer_auth", "distribution_groups").IsNull() {
+		t.Errorf("expected only access_groups in NetBird's order, found %v, %v", data.AccessGroups, data.Auth)
+	}
+	if d := saveServiceRead(ctx, private, nil, nil); d.HasError() {
 		t.Fatal(d)
 	}
 	if _, ok := private[idListOrderKey]; ok {
 		t.Error("the record of the lists' order was kept without a service")
+	}
+}
+
+// Test_serviceListOrder (#254): the record of the order of the service's
+// group lists is trusted only where it agrees with the state's order and with
+// the record of the service: an older provider version refreshes the record
+// of the service, keeping the state's order, and leaves that of the lists
+// as it was.
+func Test_serviceListOrder(t *testing.T) {
+	ctx := context.Background()
+	access, distribution := path.Root("access_groups"), path.Root("auth").AtName("bearer_auth").AtName("distribution_groups")
+	svc := func(access, distribution []string) *api.Service {
+		return &api.Service{Id: "s1", Name: "s", AccessGroups: &access,
+			Auth: api.ServiceAuthConfig{BearerAuth: &api.BearerAuthConfig{Enabled: true, DistributionGroups: &distribution}}}
+	}
+	prior := []idListOrder{{access, []string{"g1", "g2"}}, {distribution, []string{"g3", "g4"}}}
+	private := fakePrivate{}
+	if d := saveServiceRead(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), prior); d.HasError() {
+		t.Fatal(d)
+	}
+	read, d := serviceReadOf(ctx, private)
+	if d.HasError() || read == nil {
+		t.Fatal("no record of the service", d)
+	}
+	record, d := serviceListOrder(ctx, private, read, prior)
+	if d.HasError() || len(record) != 2 {
+		t.Fatalf("expected both lists recorded, found %v %v", record, d)
+	}
+	// An older version refreshed the service after another client reordered
+	// access_groups: the record of the service holds the new order, that of
+	// the lists the old one.
+	older := fakePrivate{idListOrderKey: private[idListOrderKey]}
+	if d := saveServiceRead(ctx, older, svc([]string{"g2", "g1"}, []string{"g3", "g4"}), prior); d.HasError() {
+		t.Fatal(d)
+	}
+	older[idListOrderKey] = private[idListOrderKey]
+	read, _ = serviceReadOf(ctx, older)
+	record, _ = serviceListOrder(ctx, older, read, prior)
+	if _, ok := record[access.String()]; ok || record[distribution.String()] == "" {
+		t.Errorf("expected only distribution_groups recorded, found %v", record)
+	}
+	var diags diag.Diagnostics
+	if !idListsChangedAfterRecord(record, "reverse proxy service", reverseProxyServiceIDLists(svc([]string{"g2", "g1"}, []string{"g3", "g4"})), prior, &diags) ||
+		len(diags) != 1 || diags[0].Summary() != "Reverse proxy service not recorded" {
+		t.Errorf("expected the update to ask for a refresh, found %v", diags)
+	}
+	// Without a record of the service, none of the lists is trusted.
+	if record, _ := serviceListOrder(ctx, private, nil, prior); record != nil {
+		t.Errorf("expected no record without the service, found %v", record)
 	}
 }

@@ -354,7 +354,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)))...)
 }
 
 // userIDLists are the user's ID lists NetBird keeps in the order given, at
@@ -390,7 +390,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 			// Save updated data into Terraform state
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(u.AutoGroups))...)
+			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(u.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)))...)
 			return
 		}
 	}
@@ -533,10 +533,10 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// stored either way, so the state takes the answer and the mismatch is
 	// reported.
 	planned := data
-	// The answer comes from a listing after the write: what NetBird stores.
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups))...)
 	withCallerPermissions(ctx, r.client, user)
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
+	// The answer comes from a listing after the write: what NetBird stores.
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups), userIDLists(listIDs(ctx, data.AutoGroups)))...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

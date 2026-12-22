@@ -405,6 +405,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   nothing else changes, reads the router back and records the order NetBird kept, also when the
   state kept an order NetBird did not store, so the next refresh plans nothing.
   `network_traffic_logs_groups`, which a self-hosted server does not store, stays sorted.
+- The record of NetBird's order of an ID list, of every resource above, is trusted only for the
+  order the state held when it was written (#254). Terraform keeps the private state of a newer
+  provider version through the refreshes and updates of an older one, so after a downgrade, an
+  apply or refresh with the older version and an upgrade, the record described an order the
+  state no longer held, and it was still taken for the state's: with the state written `[B, A]`
+  by v0.2.0, the record at `[A, B]`, NetBird set back to `[A, B]` by another client and a
+  configuration `[B, C]` that ignores index 0, the apply wrote `[B, C]` and dropped A, with or
+  without a refresh. Now a list whose record was written for another order of the state is read
+  in NetBird's order, as one without a record is, and an update from a plan without refresh
+  compares NetBird's order with the state and asks for a refresh when they differ. A reverse
+  proxy service's record of its lists is also trusted only while it agrees with the record of
+  the service, which a build between #205 and this change refreshes on its own. A record that
+  an unreleased build wrote without the state's order is treated as none.
 - `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
   after a change outside Terraform, instead of planning the peer at another index twice (#243).
   NetBird keeps a group's peers as memberships and returns them in an order of its own, so the

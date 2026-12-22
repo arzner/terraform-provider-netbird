@@ -137,7 +137,7 @@ func (r *DNSSettings) Create(ctx context.Context, req resource.CreateRequest, re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -166,7 +166,7 @@ func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -208,7 +208,7 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, dnsSettingsIDLists(dnsSettings), dnsSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *DNSSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

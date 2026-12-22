@@ -397,7 +397,7 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 		Valid:               setupKey.Valid,
 	}, &data)...)
 	data.Key = types.StringValue(setupKey.Key)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups), setupKeyIDLists(listIDs(ctx, data.AutoGroups)))...)
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -410,7 +410,7 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 		resp.Diagnostics.Append(d...)
 		// The record follows the key data took last, as NetBird answered it.
 		if seen != nil {
-			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, seen)...)
+			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, seen, setupKeyIDLists(listIDs(ctx, data.AutoGroups)))...)
 		}
 		if resp.Diagnostics.HasError() {
 			// The key exists; the state records it as NetBird holds it.
@@ -504,7 +504,7 @@ func (r *SetupKey) Read(ctx context.Context, req resource.ReadRequest, resp *res
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups), setupKeyIDLists(listIDs(ctx, data.AutoGroups)))...)
 }
 
 // setupKeyIDLists are the setup key's ID lists NetBird keeps in the order
@@ -560,7 +560,7 @@ func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	// NetBird writes a setup key on every update and answers with what it
 	// stored.
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, setupKeyIDLists(setupKey.AutoGroups), setupKeyIDLists(listIDs(ctx, data.AutoGroups)))...)
 }
 
 func (r *SetupKey) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

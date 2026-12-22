@@ -254,8 +254,11 @@ One exception: the ID lists NetBird keeps in the order it was given
 `netbird_agent_network_budget_rule`) are
 compared with NetBird's order as the refresh before the plan read it,
 position by position, since the state keeps its own order of the same
-elements as long as NetBird still holds the order recorded at the last
-refresh or write; otherwise a refresh reads NetBird's order. A plan from A
+elements as long as NetBird and the state still hold the orders recorded at
+the last refresh or write (an older provider version that writes the state
+leaves the record behind, which then no longer counts); otherwise a refresh
+reads NetBird's order, and an update without a refresh asks for one when
+NetBird's order differs from the state's. A plan from A
 to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
 

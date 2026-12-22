@@ -264,7 +264,7 @@ func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data))...)
 }
 
 func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -299,7 +299,7 @@ func (r *Route) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data))...)
 }
 
 func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -362,7 +362,7 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	// NetBird stores a reorder of a route's lists (Route.Equal compares them
 	// by position), so the answer is what it holds.
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, routeIDLists(route), routePriorIDLists(ctx, &data))...)
 }
 
 // routeIDLists are the route's lists NetBird keeps in the order given, at
