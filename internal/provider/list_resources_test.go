@@ -736,6 +736,9 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 			if tc.limit == 0 && requests != 0 {
 				t.Errorf("a limit of 0 listed policies %d times", requests)
 			}
+			if strings.Contains(left, "import the object by hand") {
+				t.Errorf("ambiguous keys fail the read too, and an import by hand is advised: %s", left)
+			}
 			if strings.Count(left, "left out: string not in Unicode normal form C") != tc.leftOut {
 				t.Errorf("expected the objects left out one each, found %s", left)
 			}
@@ -750,7 +753,9 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 // out, checked on what the API returned (the mapping turns map keys into
 // NFC), with one warning for each string, which names the object and the
 // field. Two objects of one name get warnings of their own, and the values
-// under a key not in NFC are checked too, the key named by its place.
+// under a key not in NFC are checked too, the key named by its place. An
+// object whose read fails too (an ID not in NFC) is not to be imported by
+// hand, for any of its fields.
 func Test_listResources_nonNFC(t *testing.T) {
 	str := func(s string) *string { return &s }
 	policy := func(id, name string, groups map[string][]string, src, dst *api.Resource) api.Policy {
@@ -809,9 +814,15 @@ func Test_listResources_nonNFC(t *testing.T) {
 					continue
 				}
 				for _, d := range r.Diagnostics {
+					if !strings.Contains(d.Summary, "string not in Unicode normal form C") {
+						continue // the read's own refusal of an ID
+					}
 					summaries = append(summaries, d.Summary)
-					if !strings.Contains(d.Detail, "correct the spelling in NetBird") || strings.Contains(d.Detail, "\u212A") || strings.Contains(d.Detail, "e\u0301") {
-						t.Errorf("the warning spells the string or gives no advice: %s", d.Detail)
+					// An object whose read fails gets no advice to import it.
+					readable := !strings.Contains(d.Summary, `"same"`) && !strings.Contains(d.Summary, `"keys"`)
+					if strings.Contains(d.Detail, "Or import the object by hand") != readable || !strings.Contains(d.Detail, "correct the") ||
+						strings.Contains(d.Detail, "\u212A") || strings.Contains(d.Detail, "e\u0301") {
+						t.Errorf("the warning spells the string or gives the wrong advice: %s", d.Detail)
 					}
 				}
 			}
@@ -890,6 +901,77 @@ func Test_listResources_refusalAlone(t *testing.T) {
 			if w := warningTexts(r); !strings.Contains(w, `write rule[0].description as a string`) || !strings.HasSuffix(w, `In the generated resource block, in the block rule[0], set description = "[\"api\", \"prod\"]"`) {
 				t.Errorf("expected the assignment in the rule's block, found %s", w)
 			}
+		}
+	}
+}
+
+// Test_listResources_peerAsRead: NetBird's list of peers names in groups
+// also a group that refers to the peer as a resource only, and a read of
+// the peer does not, so a listed peer is fetched as a read fetches it before
+// it is mapped: what is listed is what an import reads. Peers are fetched
+// only for their resource objects, and not past the limit.
+func Test_listResources_peerAsRead(t *testing.T) {
+	when := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	peer := func(id string, groups ...api.GroupMinimum) api.Peer {
+		return api.Peer{Id: id, Name: id, Ip: "100.64.0." + id[1:], DnsLabel: id + ".netbird.cloud", Groups: groups, ExtraDnsLabels: []string{},
+			CreatedAt: when, LastLogin: when, LastSeen: when}
+	}
+	all, ref, member := api.GroupMinimum{Id: "g0", Name: "All"}, api.GroupMinimum{Id: "g1", Name: "reference"}, api.GroupMinimum{Id: "g2", Name: "member"}
+	fixtures := map[string]any{
+		// p1 is in g1's resources only, p2 a member of g2.
+		"/api/peers":    []api.Peer{peer("p1", all, ref), peer("p2", all, member)},
+		"/api/peers/p1": peer("p1", all),
+		"/api/peers/p2": peer("p2", all, member),
+	}
+	gets := 0
+	srv := listStub(t, fixtures, func(r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/peers/") {
+			gets++
+		}
+	})
+	server, schema := configuredServer(t, srv.URL)
+	groupsOf := func(r tfprotov6.ListResourceResult) []string {
+		v, err := r.Resource.Unmarshal(schema.ResourceSchemas["netbird_peer"].ValueType())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := tftypes.WalkAttributePath(v, tftypes.NewAttributePath().WithAttributeName("groups"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var elems []tftypes.Value
+		if err := got.(tftypes.Value).As(&elems); err != nil { //nolint:forcetypeassert // an attribute is a value
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, e := range elems {
+			var id string
+			_ = e.As(&id)
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	want := map[string]string{"p1": "g0", "p2": "g0,g2"}
+	for _, r := range listAll(t, server, schema, "netbird_peer", nil, true) {
+		if r.Identity == nil || r.Resource == nil {
+			t.Fatalf("incomplete result: %s", warningTexts(r))
+		}
+		if got := strings.Join(groupsOf(r), ","); got != want[r.DisplayName] {
+			t.Errorf("%s: expected the groups %s a read gives, found %s", r.DisplayName, want[r.DisplayName], got)
+		}
+	}
+	if gets != 2 {
+		t.Errorf("expected each peer fetched once, found %d fetches", gets)
+	}
+	for _, tc := range []struct {
+		include bool
+		limit   int64
+		want    int
+	}{{false, 100, 0}, {true, 1, 1}} {
+		gets = 0
+		listLimited(t, server, schema, "netbird_peer", nil, tc.include, tc.limit)
+		if gets != tc.want {
+			t.Errorf("include_resource %v, limit %d: expected %d fetches, found %d", tc.include, tc.limit, tc.want, gets)
 		}
 	}
 }

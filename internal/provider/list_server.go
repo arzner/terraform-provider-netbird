@@ -115,9 +115,31 @@ func (s *nfcIDServer) checkListResult(ctx context.Context, typeName string, resu
 	if result.Resource == nil {
 		return result
 	}
-	if diags := s.check(ctx, "resource", typeName, result.Resource, false); len(diags) > 0 {
+	var paths []string
+	kept := result.Diagnostics[:0:0]
+	for _, d := range result.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning && d.Summary == pendingNonNFC {
+			paths = append(paths, d.Detail)
+		} else {
+			kept = append(kept, d)
+		}
+	}
+	result.Diagnostics = kept
+	unreadable := s.check(ctx, "resource", typeName, result.Resource, false)
+	if len(paths) > 0 {
+		// Strings not in NFC: the advice depends on whether a read of
+		// the object fails too, for every field.
+		var diags []*tfprotov6.Diagnostic
+		for _, p := range paths {
+			summary, detail := nonNFCWarning(label, p, len(unreadable) == 0)
+			diags = append(diags, &tfprotov6.Diagnostic{Severity: tfprotov6.DiagnosticSeverityWarning, Summary: summary, Detail: detail})
+		}
+		result.Resource = nil
+		return leftOut(result, label, append(diags, unreadable...), correctInNetBird)
+	}
+	if len(unreadable) > 0 {
 		// The identity's ID is in NFC: the label names it.
-		return leftOut(result, label, diags, correctInNetBird)
+		return leftOut(result, label, unreadable, correctInNetBird)
 	}
 	warnings, refusal := s.reviewListed(ctx, typeName, label, result.Resource)
 	if refusal != nil {
@@ -263,8 +285,9 @@ func (s *nfcIDServer) reviewListed(ctx context.Context, typeName, label string, 
 		}
 		return nil, refuse("NetBird holds a value in "+where+" the resource refuses",
 			fmt.Sprintf("NetBird holds a value in %s of the %s that the resource's validation refuses (%s: %s), so the "+
-				"configuration generated for it would be invalid, and so would a configuration that holds it. Correct "+
-				"the value in NetBird, then list or import the object.",
+				"configuration generated for it would be invalid. Correct the value in NetBird, then list the object. It "+
+				"can be imported by hand with the attribute left out, but an attribute left out can change on a later "+
+				"update (a rule without ports loses its port restriction).",
 				where, label, d.Summary, d.Detail))
 	}
 

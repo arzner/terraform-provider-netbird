@@ -132,21 +132,21 @@ block you write and an import block. That is an object
 - with an attribute Terraform would write so that it does not read back, such as a map key or
   JSON object key `for`; write such a map key quoted (`"for" = [...]`).
 
-Correct the following objects in NetBird before you import or manage them, because an import by
-hand would fail:
+An object that the resource's own validation refuses is left out, as NetBird can hold values the
+resource does not accept (a role it does not know, a port written `00080` or `+80`, an empty
+`authorized_groups` key): the generated configuration would fail validation. It can be imported
+by hand, with the refused attribute left out of the resource block, but correct the value in
+NetBird first: an import that succeeds does not make the object safe to manage, as an attribute
+left out can change on a later update (a rule without `ports` loses its port restriction).
 
-- an object that the resource's own validation refuses, as NetBird can hold values the resource
-  does not accept (a role it does not know, a port written `00080` or `+80`);
-- an object holding an ID outside Unicode normal form C, or two map keys that differ only in
-  normalization, which fail the read as well.
-
-An object holding another string or map key outside Unicode normal form C (a decomposed accent,
-a Kelvin sign for K) is left out too, with one warning for each such field. Terraform holds every
-string in NFC, so the provider cannot guarantee that the generated configuration keeps the exact
-spelling. To have the object listed, correct the spelling in NetBird; a field that names a related
-object, such as a group's or a peer's name, is corrected in that object. Or import the object by
-hand and review the plan of each change: where the resource writes the field, Terraform can write
-it in another spelling.
+An object holding a string or map key outside Unicode normal form C (a decomposed accent, a Kelvin
+sign for K) is left out too, with one warning for each such field. Terraform holds every string in
+NFC, so the provider cannot guarantee that the generated configuration keeps the exact spelling.
+Where the field is an ID, or two map keys differ only in normalization, the read of an import
+fails as well: correct the object in NetBird before you import it. Otherwise, to have the object
+listed, correct the spelling in NetBird; a field that names a related object, such as a group's
+or a peer's name, is corrected in that object. Or import the object by hand and review the plan
+of each change: where the resource writes the field, Terraform can write it in another spelling.
 
 Another string that is valid JSON, which `jsonencode(...)` would write as a different string, is
 listed with a warning that gives the assignment to write in the generated block. If you leave the

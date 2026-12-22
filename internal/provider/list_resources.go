@@ -60,6 +60,10 @@ type listed struct {
 	id, display string
 	raw         any
 	model       func() (any, diag.Diagnostics)
+	// resolve, when set, fetches the object as a read of it does, into
+	// what raw points at, before it is checked and mapped: the list
+	// response can differ from it.
+	resolve func() diag.Diagnostics
 }
 
 // listResource lists the objects of one resource type.
@@ -181,24 +185,7 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 				Raw:    tftypes.NewValue(idType, map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, f.id)}),
 			}
 			if req.IncludeResource {
-				if paths := nonNFCStrings(f.raw); len(paths) > 0 {
-					result = list.ListResult{Diagnostics: nonNFCResult(typeName, f.id, f.display, paths)}
-					if !push(result) {
-						return
-					}
-					continue
-				}
-				model, mapped := f.model()
-				res := &tfsdk.Resource{Schema: sch.Schema, Raw: tftypes.NewValue(stateType, nil)}
-				if !mapped.HasError() {
-					mapped.Append(res.Set(ctx, model)...)
-				}
-				if mapped.HasError() {
-					result = list.ListResult{Diagnostics: skippedResult(typeName, f.id, f.display, mapped)}
-				} else {
-					result.Resource = res
-					result.Diagnostics.Append(mapped...)
-				}
+				result = l.resource(ctx, typeName, sch.Schema, stateType, f, result)
 			}
 			if !push(result) {
 				return
@@ -206,6 +193,47 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 		}
 	}
 }
+
+// resource adds to a result the listed object's resource, as an import by
+// its identity reads it. An object holding strings not in NFC is mapped
+// too, and handed on with them as pending warnings: the protocol server
+// tells whether the resource can read it, and leaves it out (see
+// nfcIDServer.checkListResult).
+func (l *listResource) resource(ctx context.Context, typeName string, sch resourceschema.Schema, stateType tftypes.Type, f listed, result list.ListResult) list.ListResult {
+	if f.resolve != nil {
+		if d := f.resolve(); d.HasError() {
+			return list.ListResult{Diagnostics: skippedResult(typeName, f.id, f.display, d)}
+		}
+	}
+	paths := nonNFCStrings(f.raw)
+	model, mapped := f.model()
+	res := &tfsdk.Resource{Schema: sch, Raw: tftypes.NewValue(stateType, nil)}
+	if !mapped.HasError() {
+		mapped.Append(res.Set(ctx, model)...)
+	}
+	if mapped.HasError() {
+		var out diag.Diagnostics
+		label := objectLabel(typeName, f.id, f.display)
+		for _, p := range paths {
+			out.AddWarning(nonNFCWarning(label, p, false))
+		}
+		out.Append(skippedResult(typeName, f.id, f.display, mapped)...)
+		return list.ListResult{Diagnostics: out}
+	}
+	result.Resource = res
+	if len(paths) > 0 {
+		for _, p := range paths {
+			result.Diagnostics.AddWarning(pendingNonNFC, p)
+		}
+		return result
+	}
+	result.Diagnostics.Append(mapped...)
+	return result
+}
+
+// pendingNonNFC is the summary of a warning that hands the path of a
+// string not in NFC to the protocol server, which words the warning.
+const pendingNonNFC = "netbird provider: string not in NFC, pending"
 
 // skippedResult turns the errors of an object that cannot be listed into
 // warnings that name it: Terraform stops a query at the first error, and the
@@ -234,25 +262,27 @@ func skippedResult(typeName, id, display string, diags diag.Diagnostics) diag.Di
 const correctInNetBird = "The resource cannot read the object as NetBird holds it, so an import fails as well: " +
 	"correct the object in NetBird, then list or import it."
 
-// nonNFCResult leaves out an object holding strings not in NFC, one warning
-// for each, which names the object and the API field but not the string.
-// Terraform holds every string in NFC, so the provider cannot guarantee that
-// the generated configuration keeps NetBird's spelling: where the resource
-// writes the field, an update could write another spelling (an SSH local
-// user name, a login NetBird looks up as written).
-func nonNFCResult(typeName, id, display string, paths []string) diag.Diagnostics {
-	var out diag.Diagnostics
-	label := objectLabel(typeName, id, display)
-	for _, p := range paths {
-		out.AddWarning("Listed "+label+" left out: string not in Unicode normal form C in "+p,
-			fmt.Sprintf("NetBird holds a string in %s of the %s that is not in Unicode normal form C (for example a "+
-				"decomposed accent, or a Kelvin sign for K). Terraform holds every string in NFC, so the provider cannot "+
-				"guarantee that the generated configuration keeps the exact spelling, and leaves the object out of the "+
-				"results. To have it listed, correct the spelling in NetBird; a field that names a related object (a "+
-				"group's or peer's name) is corrected in that object. Or import the object by hand, and review the plan "+
-				"of each change: where the resource writes the field, Terraform can write it in another spelling.", p, label))
+// nonNFCWarning is the warning of a string not in NFC in a listed object,
+// which names the object and the API field but not the string. Terraform
+// holds every string in NFC, so the provider cannot guarantee that the
+// generated configuration keeps NetBird's spelling. readable tells whether
+// the resource can read the object at all: an ID not in NFC, or two keys
+// that differ only in normalization, fail the read of an import too.
+func nonNFCWarning(label, path string, readable bool) (string, string) {
+	detail := fmt.Sprintf("NetBird holds a string in %s of the %s that is not in Unicode normal form C (for example a "+
+		"decomposed accent, or a Kelvin sign for K). Terraform holds every string in NFC, so the provider cannot "+
+		"guarantee that the generated configuration keeps the exact spelling, and leaves the object out of the "+
+		"results. ", path, label)
+	if readable {
+		detail += "To have it listed, correct the spelling in NetBird; a field that names a related object (a group's " +
+			"or peer's name) is corrected in that object. Or import the object by hand, and review the plan of each " +
+			"change: where the resource writes the field, Terraform can write it in another spelling."
+	} else {
+		detail += "The resource cannot read the object as NetBird holds it either (an ID not in normal form C, or two " +
+			"keys that differ only in normalization), so an import by hand fails too: correct the object in NetBird " +
+			"first, then list or import it."
 	}
-	return out
+	return "Listed " + label + " left out: string not in Unicode normal form C in " + path, detail
 }
 
 // nonNFCStrings are the paths, in the API's field names, of the strings and
@@ -523,6 +553,18 @@ func NewPeerListResource() list.ListResource {
 					d := imported(p.Id, &data)
 					d.Append(peerAPIToTerraform(ctx, &p, &data)...)
 					return &data, d
+				}, resolve: func() diag.Diagnostics {
+					// The list response holds a group in groups that refers
+					// to the peer as a resource only; a read of the peer
+					// does not (#210).
+					var d diag.Diagnostics
+					got, err := client.Peers.Get(ctx, p.Id)
+					if err != nil {
+						addAPIError(&d, "Error reading the listed peer", err)
+						return d
+					}
+					p = *got
+					return d
 				}})
 			}
 			return out, diags

@@ -79,6 +79,24 @@ func (c idCheck) CheckValue(v any) error {
 
 func (c idCheck) String() string { return *c.id }
 
+// withoutValue is a known value check of a list that does not hold a value.
+type withoutValue struct{ value string }
+
+func (c withoutValue) CheckValue(v any) error {
+	list, ok := v.([]any)
+	if !ok {
+		return fmt.Errorf("expected a list, found %T", v)
+	}
+	for _, e := range list {
+		if e == c.value {
+			return fmt.Errorf("the list holds %q", c.value)
+		}
+	}
+	return nil
+}
+
+func (c withoutValue) String() string { return "without " + c.value }
+
 // Test_ListResources_Query lists what a configuration created with each list
 // resource (#210), and checks that the configuration `terraform query
 // -generate-config-out` writes for the listed objects imports them with no
@@ -251,14 +269,30 @@ list "netbird_group" "api" {
 `, rName, peer.Ip)
 	// NetBird matches a MAC filter in each interface's whole record, address
 	// included; the provider matches the MAC exactly.
-	macQuery := `
+	macQuery := fmt.Sprintf(`
 list "netbird_peer" "mac" {
   provider = netbird
   config {
     mac = "20"
   }
 }
-`
+
+list "netbird_peer" "ref" {
+  provider         = netbird
+  include_resource = true
+  config {
+    ip = %q
+  }
+}
+`, peer.Ip)
+	// A group that refers to the peer as a resource only: NetBird's list of
+	// peers names it in the peer's groups, a read of the peer does not, and
+	// the listed peer is what a read gives.
+	refGroup, err := testClient().Groups.Create(ctx, api.GroupRequest{Name: rName + "-ref", Resources: &[]api.Resource{{Id: peerID, Type: api.ResourceTypePeer}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testClient().Groups.Delete(context.Background(), refGroup.Id) })
 	byName := queryfilter.ByDisplayName(knownvalue.StringExact(rName))
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -307,6 +341,9 @@ list "netbird_peer" "mac" {
 					querycheck.ExpectLength("netbird_peer.ip", 1),
 					querycheck.ExpectIdentity("netbird_peer.ip", map[string]knownvalue.Check{"id": idCheck{&peerID}}),
 					querycheck.ExpectLength("netbird_peer.mac", 0),
+					querycheck.ExpectResourceKnownValues("netbird_peer.ref", queryfilter.ByResourceIdentity(map[string]knownvalue.Check{"id": idCheck{&peerID}}), []querycheck.KnownValueCheck{
+						{Path: tfjsonpath.New("groups"), KnownValue: withoutValue{refGroup.Id}},
+					}),
 					querycheck.ExpectNoIdentity("netbird_group.api", map[string]knownvalue.Check{"id": knownvalue.StringExact(all.Id)}),
 					querycheck.ExpectIdentity("netbird_group.api", map[string]knownvalue.Check{"id": idCheck{&groupID}}),
 					querycheck.ExpectNoIdentity("netbird_setup_key.k", map[string]knownvalue.Check{"id": knownvalue.StringExact(jsonKey.Id)}),
