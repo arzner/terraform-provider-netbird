@@ -180,10 +180,11 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 
 // policyResourceTypes are the types NetBird v0.85.2 and v0.84.1 know for
 // the resource selector of a rule (ResourceType.Valid). NetBird stores a
-// selector of any type as given, and links a policy to the network
-// resource of a destination by its ID (ResourcePoliciesMap), so a
-// destination of another type works today; the plan warns about it, as a
-// future NetBird may refuse it. Test_SpecConformance compares the table with
+// selector of any type as given. A destination of another type can work by
+// its network resource ID (ResourcePoliciesMap), but may be ignored: when
+// another policy selects the same network resource, NetBird replaces the
+// restored entry (decode.go), and a peer ID with another type reaches no
+// peer. So the plan warns about it, without refusing it. Test_SpecConformance compares the table with
 // the spec's enum.
 var policyResourceTypes = acceptedStrings{values: []string{"domain", "host", "peer", "subnet"}}
 
@@ -255,7 +256,7 @@ func policyResourceTypeWarnings(rules types.List) diag.Diagnostics {
 				fmt.Sprintf("%s is not %q: NetBird uses a source resource only as a peer, and for another type looks the source up in the rule's source groups, which a rule with a source resource has none of, so the rule may match no source.", at, policySourceResourceTypes.values[0]))
 		case side == "destination_resource" && !policyResourceTypes.accepts(t.ValueString()):
 			diags.AddWarning("Unknown resource type",
-				fmt.Sprintf("%s is not one of the resource types %q: NetBird does not check it; the policy works by resource ID today, but a future NetBird may refuse it.", at, policyResourceTypes.values))
+				fmt.Sprintf("%s is not one of the resource types %q. NetBird stores this type without checking it. A destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type. A future NetBird version may reject an unknown type.", at, policyResourceTypes.values))
 		}
 	})
 	return diags
@@ -672,7 +673,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`; it does not check the type, and uses a destination resource by its `id`, so the plan warns about another type, which a future NetBird may refuse. " + policyResourceTypeRule,
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,

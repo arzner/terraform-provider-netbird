@@ -62,7 +62,7 @@ var specEnumUnvalidated = map[string]string{}
 // enums that allows no value as written, while NetBird means the values of
 // any part; the check compares the union of the parts instead. Only that
 // exact allOf is read so: parts are the values each part allows, in order.
-// Any other constraint beside it (an enum next to the reference, another
+// Any other enum constraint beside it (an enum next to the reference, another
 // allOf around it) is intersected as usual, and a listed property whose enum
 // is no longer that allOf, or whose keywords allow a value as written,
 // fails, so the entry goes once the spec is fixed.

@@ -18,7 +18,9 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
 // policyWrites counts the policy writes NetBird gets through a proxy in
@@ -175,9 +177,12 @@ resource "netbird_policy" "test" {
 				// The plan only warns, and the create writes nothing; also
 				// for a type that turns null only at apply.
 				{Config: config(name, q("peer"), e2eResourceHostID(), "null", false), PlanOnly: true, ExpectNonEmptyPlan: true},
-				// terraform_data.late is new, so its output is known only at
-				// apply.
-				{PreConfig: reset, Config: config(name, q("peer"), e2eResourceHostID(), "terraform_data.late.output", false), ExpectError: required},
+				// terraform_data.late is new, so its id, and the type, are known
+				// only at apply, where the type turns null.
+				{PreConfig: reset, Config: config(name, q("peer"), e2eResourceHostID(), `terraform_data.late.id == "impossible" ? "host" : null`, false), ExpectError: required,
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectUnknownValue(address, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("destination_resource").AtMapKey("type")),
+					}}},
 				{PreConfig: func() { noWrites(); noPolicy(name) }, Config: config(name, "null", e2eResourceHostID(), q("host"), false), ExpectError: required},
 				{PreConfig: func() { noWrites(); noPolicy(name); reset() }, Config: config(name, q("peer"), e2eResourceHostID(), q("host"), false),
 					Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), oneWrite)},

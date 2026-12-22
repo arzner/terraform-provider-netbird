@@ -356,10 +356,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   before the create is refused; set `lifecycle { create_before_destroy = true }` to keep the
   current one. The plan also warns, without refusing it, about a `destination_resource` whose
   `type` is not one of `domain`, `host`, `peer` and `subnet`, the types NetBird knows: NetBird
-  does not check the type and uses the destination by its resource ID, so such a policy works
-  today, but a future NetBird may refuse it. It warns as well about a `source_resource` whose
-  `type` is not `peer`: NetBird uses a source resource only as a peer, and for another type looks
-  the source up in the rule's source groups, which such a rule has none of.
+  stores this type without checking it. A destination with an unknown type can work by network
+  resource ID, but may be ignored, including when another policy selects the same resource. Set
+  the resource's actual type; a future NetBird version may reject an unknown type. It warns as
+  well about a `source_resource` whose `type` is not `peer`: NetBird uses a source resource only
+  as a peer, and for another type looks the source up in the rule's source groups, which such a
+  rule has none of.
 - `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
   supports, in any case, stops the apply before writing such a nameserver group, instead of
   NetBird refusing the request, and the plan may warn about it. NetBird reads the type regardless
