@@ -6,9 +6,11 @@ package provider
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -16,7 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -50,8 +52,8 @@ type SetupKeyModel struct {
 	LastUsed            types.String `tfsdk:"last_used"`
 	Key                 types.String `tfsdk:"key"`
 	Type                types.String `tfsdk:"type"`
-	UsageLimit          types.Int32  `tfsdk:"usage_limit"`
-	UsedTimes           types.Int32  `tfsdk:"used_times"`
+	UsageLimit          types.Int64  `tfsdk:"usage_limit"`
+	UsedTimes           types.Int64  `tfsdk:"used_times"`
 	ExpirySeconds       types.Int32  `tfsdk:"expiry_seconds"`
 	State               types.String `tfsdk:"state"`
 	AutoGroups          types.List   `tfsdk:"auto_groups"`
@@ -115,16 +117,20 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				PlanModifiers:       []planmodifier.String{adoptString("one-off"), stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.OneOf("one-off", "reusable")},
 			},
-			"usage_limit": schema.Int32Attribute{
+			"usage_limit": schema.Int64Attribute{
 				MarkdownDescription: "Maximum number of times SetupKey can be used (0 for unlimited). A one-off key is always limited to 1 by the server, so leave this unset for one-off keys. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
-				PlanModifiers: []planmodifier.Int32{
-					int32planmodifier.UseStateForUnknown(),
-					int32planmodifier.RequiresReplace(),
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+					int64planmodifier.RequiresReplace(),
 				},
+				// NetBird keeps it as a 64-bit integer; the API client's int
+				// is 32 bits wide in a 32-bit build of the provider, where a
+				// value outside it would wrap (a negative limit is unlimited).
+				Validators: []validator.Int64{int64validator.Between(math.MinInt, math.MaxInt)},
 			},
-			"used_times": schema.Int32Attribute{
+			"used_times": schema.Int64Attribute{
 				MarkdownDescription: "Number of times Setup Key was used",
 				Computed:            true,
 				// The server changes it on its own: unknown in an update plan (#208).
@@ -278,7 +284,7 @@ func (r *SetupKey) ModifyPlan(ctx context.Context, req resource.ModifyPlanReques
 		return
 	}
 	var typ types.String
-	var usageLimit types.Int32
+	var usageLimit types.Int64
 	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("type"), &typ)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("usage_limit"), &usageLimit)...)
 	if resp.Diagnostics.HasError() {
@@ -289,11 +295,11 @@ func (r *SetupKey) ModifyPlan(ctx context.Context, req resource.ModifyPlanReques
 
 // checkOneOffUsageLimit refuses a configured usage limit other than 1 for a
 // one-off key. Null or unknown values are not known to conflict.
-func checkOneOffUsageLimit(typ types.String, usageLimit types.Int32, diags *diag.Diagnostics) {
+func checkOneOffUsageLimit(typ types.String, usageLimit types.Int64, diags *diag.Diagnostics) {
 	if typ.IsNull() || typ.IsUnknown() || usageLimit.IsNull() || usageLimit.IsUnknown() {
 		return
 	}
-	if typ.ValueString() != "one-off" || usageLimit.ValueInt32() == 1 {
+	if typ.ValueString() != "one-off" || usageLimit.ValueInt64() == 1 {
 		return
 	}
 	diags.AddAttributeError(
@@ -338,8 +344,8 @@ func setupKeyAPIToTerraform(ctx context.Context, setupKey *api.SetupKey, data *S
 	data.Revoked = types.BoolValue(setupKey.Revoked)
 	data.State = types.StringValue(setupKey.State)
 	data.Type = types.StringValue(setupKey.Type)
-	data.UsageLimit = types.Int32Value(int32(setupKey.UsageLimit))
-	data.UsedTimes = types.Int32Value(int32(setupKey.UsedTimes))
+	data.UsageLimit = types.Int64Value(int64(setupKey.UsageLimit))
+	data.UsedTimes = types.Int64Value(int64(setupKey.UsedTimes))
 	data.Valid = types.BoolValue(setupKey.Valid)
 	return ret
 }
@@ -361,7 +367,7 @@ func (r *SetupKey) Create(ctx context.Context, req resource.CreateRequest, resp 
 		ExpiresIn:           int(data.ExpirySeconds.ValueInt32()),
 		Name:                data.Name.ValueString(),
 		Type:                data.Type.ValueString(),
-		UsageLimit:          int(data.UsageLimit.ValueInt32()),
+		UsageLimit:          int(data.UsageLimit.ValueInt64()),
 	}
 
 	// The mapping below overwrites the plan with NetBird's answer.

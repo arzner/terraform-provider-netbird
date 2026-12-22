@@ -95,7 +95,9 @@ func (r *SetupKeyEphemeral) Schema(_ context.Context, _ ephemeral.SchemaRequest,
 			"usage_limit": schema.Int64Attribute{
 				MarkdownDescription: "How many peers can register with the key (0 for unlimited). Defaults to 1.",
 				Optional:            true,
-				Validators:          []validator.Int64{int64validator.Between(0, math.MaxInt32)},
+				// NetBird keeps it as a 64-bit integer; the API client's int
+				// is 32 bits wide in a 32-bit build of the provider.
+				Validators: []validator.Int64{int64validator.Between(0, math.MaxInt)},
 			},
 			"ephemeral": schema.BoolAttribute{
 				MarkdownDescription: "Peers registered with the key are ephemeral: NetBird removes them after they have been offline for a while. Defaults to false.",
