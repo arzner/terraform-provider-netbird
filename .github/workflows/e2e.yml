@@ -243,8 +243,10 @@ jobs:
           NB_E2E_PROXY_IMAGE: ${{ steps.login.outcome == 'success' && needs.images.outputs.proxy || '' }}
           NB_E2E_CLIENT_IMAGE: ${{ steps.login.outcome == 'success' && needs.images.outputs.client || '' }}
         # -parallel: the acceptance tests not listed in e2eSerialTests run in
-        # parallel (internal/provider/e2e_parallel_test.go), eight at a time.
-        run: go test -v -tags e2e -timeout 35m -parallel 8 -cover -coverprofile=coverage.out ./internal/provider/
+        # parallel (internal/provider/e2e_parallel_test.go), four at a time:
+        # the runner's CPU count. Terraform's runs are CPU-bound there, so
+        # eight measured no faster than four (#21).
+        run: go test -v -tags e2e -timeout 35m -parallel 4 -cover -coverprofile=coverage.out ./internal/provider/
         # Above the 35m the go test timeout allows, because that timeout only
         # starts once the tests are running: compiling the package and building
         # the images happen inside this step but outside it. Killing the step
@@ -295,6 +297,6 @@ jobs:
           NB_SPEC_VERSION: ${{ env.NB_PREVIOUS_VERSION }}
         run: |
           echo "server images: $NB_PREVIOUS_VERSION; provider library: $(go list -m -f '{{.Version}}' github.com/netbirdio/netbird)"
-          go test -v -tags e2e -timeout 40m -parallel 8 ./internal/provider/
+          go test -v -tags e2e -timeout 40m -parallel 4 ./internal/provider/
         timeout-minutes: 45
 
