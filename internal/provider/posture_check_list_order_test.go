@@ -127,7 +127,14 @@ func Test_postureCheck_guardInOrder(t *testing.T) {
 		"an index the server adds":        {strs("a", "c"), strs("a", "b"), strs("a", "b", "d"), true, true},
 		"an index the server drops":       {strs("a", "b", "c"), strs("a", "b", "d"), strs("a", "b"), true, true},
 		"null on the server":              {strs("a"), strs("a"), types.ListNull(types.StringType), true, true},
-		"null in the state":               {types.ListNull(types.StringType), strs("a", "b"), strs("b", "a"), true, false},
+		// A list the plan adds or removes compares by index too: a prefix
+		// of it holds the planned or the prior values, a permutation does
+		// not (#241 review round 3).
+		"null in the state, a prefix":  {types.ListNull(types.StringType), strs("a", "b"), strs("a"), false, true},
+		"null in the state, reordered": {types.ListNull(types.StringType), strs("a", "b"), strs("b", "a"), true, false},
+		"null in the plan, a prefix":   {strs("a", "b"), types.ListNull(types.StringType), strs("a"), false, true},
+		"null in the plan, reordered":  {strs("a", "b"), types.ListNull(types.StringType), strs("b", "a"), true, false},
+		"null in the plan, a third":    {strs("a", "b"), types.ListNull(types.StringType), strs("c"), true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := isStaleInOrder(ctx, tc.before, tc.planned, tc.now); got != tc.stale {

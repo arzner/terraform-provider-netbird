@@ -388,7 +388,7 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 		}[kind]
 		expand := func(s string) []string {
 			var out []string
-			for _, v := range s {
+			for _, v := range strings.TrimPrefix(s, "-") {
 				out = append(out, values[v-'a'])
 			}
 			return out
@@ -403,8 +403,11 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 		for _, tc := range []struct {
 			title, start, config, beforePlan, afterPlan string
 			ignore                                      bool
-			// want is the server's list after the apply; "" when the
-			// apply stops with "changed after the plan" and leaves it.
+			// want is the server's list after the apply, "-" for none;
+			// "" when the apply stops with "changed after the plan" and
+			// leaves it. An empty start or config has no block (no
+			// process_check blocks for linux_path), and "-" after the plan
+			// removes the block on the server.
 			want string
 		}{
 			// Saved plans: the server changes between plan and apply.
@@ -421,18 +424,34 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 			{"reorder_then_update", "ac", "ca", "ca", "", false, "ca"},
 			{"adopt_swap", "ac", "ca", "ca", "", true, "ca"},
 			{"duplicate_changed", "cc", "cc", "ac", "", true, "ac"},
+			// A block added or removed by the plan, with the server holding
+			// part of it after the plan (#241 review round 3): each index
+			// holds the state's or the planned value, or none.
+			{"add_exact", "", "ab", "", "ab", false, "ab"},
+			{"add_prefix", "", "ab", "", "a", false, "ab"},
+			{"add_prefix_ignore", "", "ab", "", "a", true, "ab"},
+			{"add_swap", "", "ab", "", "ba", false, ""},
+			{"add_third", "", "ab", "", "c", false, ""},
+			{"remove_exact", "ab", "", "", "-", false, "-"},
+			{"remove_prefix", "ab", "", "", "a", false, "-"},
+			{"remove_prefix_ignore", "ab", "", "", "a", true, "-"},
+			{"remove_swap", "ab", "", "", "ba", false, ""},
+			{"remove_third", "ab", "", "", "c", false, ""},
 		} {
 			t.Run(kind+"/"+tc.title, func(t *testing.T) {
 				name := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 				var id string
 				config := func(s, description string) string {
-					var body string
-					switch kind {
-					case "ranges":
-						body = "  peer_network_range_check {\n    action = \"allow\"\n    ranges = " + quoted(s) + "\n  }\n"
-					case "ca_certificates":
-						body = "  certificate_check {\n    ca_certificates = " + quoted(s) + "\n  }\n"
-					case "country_code", "city_name":
+					// The version check keeps the posture check valid
+					// without the list's block.
+					body := "  netbird_version_check {\n    min_version = \"0.40.0\"\n  }\n"
+					switch {
+					case s == "" && kind != "linux_path":
+					case kind == "ranges":
+						body += "  peer_network_range_check {\n    action = \"allow\"\n    ranges = " + quoted(s) + "\n  }\n"
+					case kind == "ca_certificates":
+						body += "  certificate_check {\n    ca_certificates = " + quoted(s) + "\n  }\n"
+					case kind == "country_code" || kind == "city_name":
 						var ls []string
 						for _, v := range expand(s) {
 							l := fmt.Sprintf("{ country_code = %q }", v)
@@ -441,7 +460,7 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 							}
 							ls = append(ls, l)
 						}
-						body = "  geo_location_check {\n    action    = \"allow\"\n    locations = [" + strings.Join(ls, ", ") + "]\n  }\n"
+						body += "  geo_location_check {\n    action    = \"allow\"\n    locations = [" + strings.Join(ls, ", ") + "]\n  }\n"
 					default:
 						for _, v := range expand(s) {
 							body += fmt.Sprintf("  process_check {\n    linux_path = %q\n  }\n", v)
@@ -463,10 +482,17 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 					var list []string
 					switch kind {
 					case "ranges":
-						list = c.PeerNetworkRangeCheck.Ranges
+						if c.PeerNetworkRangeCheck != nil {
+							list = c.PeerNetworkRangeCheck.Ranges
+						}
 					case "ca_certificates":
-						list = c.CertificateCheck.CaCertificates
+						if c.CertificateCheck != nil {
+							list = c.CertificateCheck.CaCertificates
+						}
 					case "country_code", "city_name":
+						if c.GeoLocationCheck == nil {
+							break
+						}
 						for _, l := range c.GeoLocationCheck.Locations {
 							if kind == "country_code" {
 								list = append(list, l.CountryCode)
@@ -475,6 +501,9 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 							}
 						}
 					default:
+						if c.ProcessCheck == nil {
+							break
+						}
 						for _, p := range c.ProcessCheck.Processes {
 							list = append(list, valOr(p.LinuxPath, ""))
 						}
@@ -489,11 +518,21 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 					c := pc.Checks
 					switch kind {
 					case "ranges":
-						c.PeerNetworkRangeCheck.Ranges = expand(s)
+						c.PeerNetworkRangeCheck = &api.PeerNetworkRangeCheck{Action: api.PeerNetworkRangeCheckActionAllow, Ranges: expand(s)}
+						if s == "-" {
+							c.PeerNetworkRangeCheck = nil
+						}
 					case "ca_certificates":
-						c.CertificateCheck.CaCertificates = expand(s)
+						c.CertificateCheck = &api.CertificateCheck{CaCertificates: expand(s)}
+						if s == "-" {
+							c.CertificateCheck = nil
+						}
 					case "country_code", "city_name":
-						c.GeoLocationCheck.Locations = nil
+						c.GeoLocationCheck = &api.GeoLocationCheck{Action: api.GeoLocationCheckActionAllow}
+						if s == "-" {
+							c.GeoLocationCheck = nil
+							break
+						}
 						for _, v := range expand(s) {
 							l := api.Location{CountryCode: v}
 							if kind == "city_name" {
@@ -502,7 +541,11 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 							c.GeoLocationCheck.Locations = append(c.GeoLocationCheck.Locations, l)
 						}
 					default:
-						c.ProcessCheck.Processes = nil
+						c.ProcessCheck = &api.ProcessCheck{}
+						if s == "-" {
+							c.ProcessCheck = nil
+							break
+						}
 						for _, v := range expand(s) {
 							c.ProcessCheck.Processes = append(c.ProcessCheck.Processes, api.Process{LinuxPath: &v})
 						}
