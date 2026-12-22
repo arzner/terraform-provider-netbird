@@ -655,3 +655,20 @@ func Test_postureCheck_versionLike(t *testing.T) {
 		}
 	}
 }
+
+// Test_postureCheck_postureCountryCode: a country code that is not two letters is
+// refused without showing the value, which may be sensitive.
+func Test_postureCheck_postureCountryCode(t *testing.T) {
+	for value, wantErr := range map[string]bool{"DE": false, "de": false, "D§": true, "DEU§": true, "": true} {
+		var resp validator.StringResponse
+		postureCountryCode{}.ValidateString(context.Background(), validator.StringRequest{
+			Path: path.Root("geo_location_check").AtName("locations").AtListIndex(0).AtName("country_code"), ConfigValue: types.StringValue(value),
+		}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
+		if got := diagText(resp.Diagnostics); wantErr && value != "" && strings.Contains(got, value) {
+			t.Errorf("%q: the message shows the value: %s", value, got)
+		}
+	}
+}

@@ -117,7 +117,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
 									Required:   true,
-									Validators: []validator.String{stringvalidator.RegexMatches(regexp.MustCompile("^[a-zA-Z]{2}$"), "country code must be 2 letters (ISO 3166-1 alpha-2 format)")},
+									Validators: []validator.String{postureCountryCode{}},
 								},
 								"city_name": schema.StringAttribute{
 									MarkdownDescription: "Left out of the configuration, the location covers the whole country.",
@@ -769,6 +769,30 @@ func (versionLike) ValidateString(_ context.Context, req validator.StringRequest
 	}
 	resp.Diagnostics.AddAttributeError(req.Path, "Invalid NetBird Version",
 		fmt.Sprintf("Attribute %s must contain a version.", req.Path))
+}
+
+// countryCodeRegexp is two letters, ISO 3166-1 alpha-2.
+var countryCodeRegexp = regexp.MustCompile("^[a-zA-Z]{2}$")
+
+// postureCountryCode refuses a country code that is not two letters, like the
+// stringvalidator.RegexMatches it replaces, without showing the value, which
+// may be sensitive.
+type postureCountryCode struct{}
+
+func (postureCountryCode) Description(context.Context) string {
+	return "country code must be 2 letters (ISO 3166-1 alpha-2 format)"
+}
+
+func (v postureCountryCode) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (postureCountryCode) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || countryCodeRegexp.MatchString(req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid country code",
+		fmt.Sprintf("Attribute %s must be 2 letters (ISO 3166-1 alpha-2 format).", req.Path))
 }
 
 // certificateCheckTypes are the attributes of certificate_check.

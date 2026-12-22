@@ -428,9 +428,11 @@ func Test_PostureCheck_RequiredFieldsRefusedBeforeWrite(t *testing.T) {
 		{"1.§", "  netbird_version_check {\n    min_version = var.secret\n  }", `netbird_version_check.min_version`},
 		{"10.§", "  os_version_check {\n    windows_min_kernel_version = var.secret\n  }", `os_version_check.windows_min_kernel_version`},
 		{"10.0.0.§/8", "  peer_network_range_check {\n    action = \"deny\"\n    ranges = [var.secret]\n  }", `peer_network_range_check.ranges\[0\]`},
-		// No version in it at all: the schema validator, which fails the
-		// plan, does not show it either.
+		// No version in it at all, and a country code that is not two
+		// letters: the schema validators, which fail the plan, do not show
+		// them either.
 		{"§", "  netbird_version_check {\n    min_version = var.secret\n  }", `Invalid NetBird Version`},
+		{"D§", "  geo_location_check {\n    action    = \"allow\"\n    locations = [{ country_code = var.secret }]\n  }", `Invalid country code`},
 	} {
 		steps = append(steps, resource.TestStep{PreConfig: noneNamed, Config: sensitive(tc.value, tc.body),
 			ExpectError: regexp.MustCompile(`(?s)^[^§]*` + tc.want + `[^§]*$`)})

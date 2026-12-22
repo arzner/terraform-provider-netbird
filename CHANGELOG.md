@@ -287,8 +287,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   a create for a replaced, tainted, deleted or not yet imported posture check; the provider cannot
   tell either from a real update or create. So a replacement and a destroy are never blocked by
   them. A value known only at apply passes. The attributes stay optional in the schema. The
-  messages, and the existing version check of the schema, name the attribute, not its value,
-  which may be sensitive. As before, `ca_certificates` in `certificate_check` is checked on the
+  messages, and the existing version and `country_code` checks of the schema, name the
+  attribute, not its value, which may be sensitive. As before, `ca_certificates` in `certificate_check` is checked on the
   configuration, so `certificate_check {}` fails every plan, also with `ignore_changes` or
   `count = 0`.
 
