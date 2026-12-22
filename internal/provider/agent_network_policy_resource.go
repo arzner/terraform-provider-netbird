@@ -237,6 +237,19 @@ func (r *AgentNetworkPolicy) ModifyPlan(ctx context.Context, req resource.Modify
 	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }
 
+// agentNetworkPolicyDataSourceAPIToTerraform is agentNetworkPolicyAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func agentNetworkPolicyDataSourceAPIToTerraform(ctx context.Context, v *api.AgentNetworkPolicy, data *AgentNetworkPolicyModel) diag.Diagnostics {
+	ret := agentNetworkPolicyAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.SourceGroups:           types.ListNull(types.StringType),
+		&data.DestinationProviderIds: types.ListNull(types.StringType),
+		&data.GuardrailIds:           types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPolicy, data *AgentNetworkPolicyModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
@@ -245,11 +258,11 @@ func agentNetworkPolicyAPIToTerraform(ctx context.Context, p *api.AgentNetworkPo
 	data.Description = types.StringValue(p.Description)
 	data.Enabled = types.BoolValue(p.Enabled)
 
-	data.SourceGroups, d = sortedStringList(ctx, data.SourceGroups, p.SourceGroups)
+	data.SourceGroups, d = apiOrderStringList(ctx, data.SourceGroups, p.SourceGroups)
 	ret.Append(d...)
-	data.DestinationProviderIds, d = sortedStringList(ctx, data.DestinationProviderIds, p.DestinationProviderIds)
+	data.DestinationProviderIds, d = apiOrderStringList(ctx, data.DestinationProviderIds, p.DestinationProviderIds)
 	ret.Append(d...)
-	data.GuardrailIds, d = sortedStringList(ctx, data.GuardrailIds, p.GuardrailIds)
+	data.GuardrailIds, d = apiOrderStringList(ctx, data.GuardrailIds, p.GuardrailIds)
 	ret.Append(d...)
 
 	data.TokenLimit, data.BudgetLimit, d = agentNetworkLimitsToTerraform(ctx, p.Limits)
@@ -307,6 +320,7 @@ func (r *AgentNetworkPolicy) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p))...)
 }
 
 func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -329,6 +343,7 @@ func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p))...)
 }
 
 func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -341,6 +356,10 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 		p, err := r.client.GetPolicy(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "Agent Network policy", agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, live), &d) {
+			return d, nil
 		}
 		return agentNetworkPolicyAPIToTerraform(ctx, p, live), nil
 	}) {
@@ -361,6 +380,7 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p))...)
 }
 
 func (r *AgentNetworkPolicy) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -378,4 +398,21 @@ func (r *AgentNetworkPolicy) Delete(ctx context.Context, req resource.DeleteRequ
 
 func (r *AgentNetworkPolicy) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	importPassthrough(ctx, req, resp)
+}
+
+// agentNetworkPolicyIDLists are the policy's ID lists NetBird keeps in the
+// order given, at their attributes.
+func agentNetworkPolicyIDLists(p *api.AgentNetworkPolicy) []idListOrder {
+	return []idListOrder{
+		{path.Root("source_groups"), p.SourceGroups}, {path.Root("destination_provider_ids"), p.DestinationProviderIds},
+		{path.Root("guardrail_ids"), p.GuardrailIds},
+	}
+}
+
+// agentNetworkPolicyPriorIDLists are those lists as the state holds them.
+func agentNetworkPolicyPriorIDLists(ctx context.Context, m *AgentNetworkPolicyModel) []idListOrder {
+	return []idListOrder{
+		{path.Root("source_groups"), listIDs(ctx, m.SourceGroups)}, {path.Root("destination_provider_ids"), listIDs(ctx, m.DestinationProviderIds)},
+		{path.Root("guardrail_ids"), listIDs(ctx, m.GuardrailIds)},
+	}
 }

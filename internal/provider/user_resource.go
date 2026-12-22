@@ -120,7 +120,7 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 				Computed:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user. Left out, a new user gets none and an existing one keeps its groups. The update sends the whole list: with `ignore_changes` on some of its elements, an element the server changed after the plan is written back when the planned list equals the configured one, since the provider cannot tell the two apart.",
+				MarkdownDescription: "Group IDs to auto-assign to peers registered by this user. Left out, a new user gets none and an existing one keeps its groups. The update sends the whole list. NetBird keeps it in the order given, and an update compares NetBird's order with the one the refresh before the plan read, position by position, so an element changed on the server after the plan, also one under `ignore_changes`, stops the update (\"User changed after the plan\") instead of being written back.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -251,6 +251,17 @@ func withCallerPermissions(ctx context.Context, client *netbird.Client, user *ap
 	}
 }
 
+// userDataSourceAPIToTerraform is userAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func userDataSourceAPIToTerraform(ctx context.Context, v *api.User, data *UserModel) diag.Diagnostics {
+	ret := userAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.AutoGroups: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 // userAPIToTerraform copies an API user into the Terraform model, mapping absent optional fields to null.
 func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) diag.Diagnostics {
 	var ret diag.Diagnostics
@@ -272,7 +283,7 @@ func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) di
 	data.Issued = types.StringPointerValue(user.Issued)
 	data.Role = types.StringValue(user.Role)
 	data.Status = types.StringValue(string(user.Status))
-	l, diag := sortedStringList(ctx, data.AutoGroups, user.AutoGroups)
+	l, diag := apiOrderStringList(ctx, data.AutoGroups, user.AutoGroups)
 	ret.Append(diag...)
 	data.AutoGroups = l
 	data.IdpId = types.StringPointerValue(user.IdpId)
@@ -343,6 +354,13 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups))...)
+}
+
+// userIDLists are the user's ID lists NetBird keeps in the order given, at
+// their attributes.
+func userIDLists(autoGroups []string) []idListOrder {
+	return []idListOrder{{path.Root("auto_groups"), autoGroups}}
 }
 
 func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -371,6 +389,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 
 			// Save updated data into Terraform state
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(u.AutoGroups))...)
 			return
 		}
 	}
@@ -447,7 +466,8 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 	resp.Diagnostics.Append(staleUserPlan(ctx, data, config, state, current)...)
-	if resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() ||
+		idListsChangedAfterPlan(ctx, req.Private, "user", userIDLists(live.AutoGroups), userIDLists(listIDs(ctx, state.AutoGroups)), &resp.Diagnostics) {
 		return
 	}
 	// Values not known at plan time are checked now, before any write.
@@ -512,6 +532,8 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	// stored either way, so the state takes the answer and the mismatch is
 	// reported.
 	planned := data
+	// The answer comes from a listing after the write: what NetBird stores.
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, userIDLists(user.AutoGroups))...)
 	withCallerPermissions(ctx, r.client, user)
 	resp.Diagnostics.Append(userResourceAPIToTerraform(ctx, user, &data)...)
 	if resp.Diagnostics.HasError() {

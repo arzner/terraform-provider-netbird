@@ -125,7 +125,7 @@ func (d *GroupDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	resp.Diagnostics.Append(groupAPIToTerraform(ctx, group, &data)...)
+	resp.Diagnostics.Append(groupDataSourceAPIToTerraform(ctx, group, &data)...)
 
 	if resp.Diagnostics.HasError() {
 		return

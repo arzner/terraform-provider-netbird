@@ -79,7 +79,7 @@ func (d *DNSSettingsDataSource) Read(ctx context.Context, req datasource.ReadReq
 		return
 	}
 
-	resp.Diagnostics.Append(dnsSettingsAPIToTerraform(ctx, dnsSettings, &data)...)
+	resp.Diagnostics.Append(dnsSettingsDataSourceAPIToTerraform(ctx, dnsSettings, &data)...)
 
 	if resp.Diagnostics.HasError() {
 		return

@@ -875,8 +875,10 @@ func Test_missingPolicyIDs(t *testing.T) {
 }
 
 // A list the server stored with some planned IDs left out keeps the planned
-// order of the others; any other list maps as sortedStringList does.
-func Test_sortedSubsetList(t *testing.T) {
+// order of the others; any other list maps as apiOrderStringList does, in the
+// server's order. IDs match in Unicode normal form C and keep the server's
+// spelling.
+func Test_apiOrderSubsetList(t *testing.T) {
 	ctx := context.Background()
 	list := func(v ...string) types.List {
 		l, d := types.ListValueFrom(ctx, types.StringType, v)
@@ -890,17 +892,19 @@ func Test_sortedSubsetList(t *testing.T) {
 		values []string
 		want   types.List
 	}{
-		"subset keeps the order":   {list("b", "gone", "a"), []string{"b", "a"}, list("b", "a")},
-		"server order ignored":     {list("b", "gone", "a"), []string{"a", "b"}, list("b", "a")},
-		"duplicates counted":       {list("a", "a", "b"), []string{"a", "b"}, list("a", "b")},
-		"same elements":            {list("b", "a"), []string{"a", "b"}, list("b", "a")},
-		"new element sorts":        {list("b", "a"), []string{"c", "b"}, list("b", "c")},
-		"no prior sorts":           {types.ListNull(types.StringType), []string{"b", "a"}, list("a", "b")},
-		"unknown prior sorts":      {types.ListUnknown(types.StringType), []string{"b", "a"}, list("a", "b")},
-		"nil stays null":           {list("a"), nil, types.ListNull(types.StringType)},
-		"all left out stays empty": {list("gone"), []string{}, types.ListValueMust(types.StringType, []attr.Value{})},
+		"subset keeps the order":    {list("b", "gone", "a"), []string{"b", "a"}, list("b", "a")},
+		"server order ignored":      {list("b", "gone", "a"), []string{"a", "b"}, list("b", "a")},
+		"duplicates counted":        {list("a", "a", "b"), []string{"a", "b"}, list("a", "b")},
+		"same elements":             {list("b", "a"), []string{"a", "b"}, list("b", "a")},
+		"new element, server order": {list("b", "a"), []string{"c", "b"}, list("c", "b")},
+		"no prior, server order":    {types.ListNull(types.StringType), []string{"b", "a"}, list("b", "a")},
+		"unknown prior":             {types.ListUnknown(types.StringType), []string{"b", "a"}, list("b", "a")},
+		"other normal form":         {list("x\u00e9", "gone", "a"), []string{"a", "xe\u0301"}, list("xe\u0301", "a")},
+		"same bytes first":          {list("\u00e9", "e\u0301"), []string{"e\u0301", "\u00e9"}, list("\u00e9", "e\u0301")},
+		"nil stays null":            {list("a"), nil, types.ListNull(types.StringType)},
+		"all left out stays empty":  {list("gone"), []string{}, types.ListValueMust(types.StringType, []attr.Value{})},
 	} {
-		got, d := sortedSubsetList(ctx, tc.prior, tc.values)
+		got, d := apiOrderSubsetList(ctx, tc.prior, tc.values)
 		if d.HasError() {
 			t.Fatalf("%s: %v", name, d)
 		}

@@ -170,6 +170,18 @@ func (r *NameserverGroup) Configure(ctx context.Context, req resource.ConfigureR
 	r.client = client
 }
 
+// nameserverGroupDataSourceAPIToTerraform is nameserverGroupAPIToTerraform for the data
+// sources, which keep the lists the resource reads in the server's order
+// sorted (keepSorted).
+func nameserverGroupDataSourceAPIToTerraform(ctx context.Context, v *api.NameserverGroup, data *NameserverGroupModel) diag.Diagnostics {
+	ret := nameserverGroupAPIToTerraform(ctx, v, data)
+	ret.Append(keepSorted(ctx, map[*types.List]types.List{
+		&data.Groups:  types.ListNull(types.StringType),
+		&data.Domains: types.ListNull(types.StringType),
+	})...)
+	return ret
+}
+
 func nameserverGroupAPIToTerraform(ctx context.Context, nameserverGroup *api.NameserverGroup, data *NameserverGroupModel) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
@@ -179,9 +191,9 @@ func nameserverGroupAPIToTerraform(ctx context.Context, nameserverGroup *api.Nam
 	data.Enabled = types.BoolValue(nameserverGroup.Enabled)
 	data.SearchDomainsEnabled = types.BoolValue(nameserverGroup.SearchDomainsEnabled)
 	data.Primary = types.BoolValue(nameserverGroup.Primary)
-	data.Groups, d = sortedStringList(ctx, data.Groups, nameserverGroup.Groups)
+	data.Groups, d = apiOrderStringList(ctx, data.Groups, nameserverGroup.Groups)
 	ret.Append(d...)
-	data.Domains, d = sortedStringList(ctx, data.Domains, nameserverGroup.Domains)
+	data.Domains, d = apiOrderStringList(ctx, data.Domains, nameserverGroup.Domains)
 	ret.Append(d...)
 	// The type as planned or stored where it names the server's in another
 	// case: NetBird reads the type regardless of case and answers "udp".
@@ -318,6 +330,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
 }
 
 func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -349,6 +362,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
 }
 
 func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -377,6 +391,10 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 		if err != nil {
 			return nil, err
 		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "nameserver group", nameserverGroupIDLists(group), nameserverGroupPriorIDLists(ctx, live), &d) {
+			return d, nil
+		}
 		return nameserverGroupAPIToTerraform(ctx, group, live), nil
 	}) {
 		return
@@ -401,6 +419,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
 }
 
 func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -457,6 +476,17 @@ func nameserverDomainProblem(d string) string {
 		return fmt.Sprintf("%q is not a valid domain: %s.", d, err) // not an API error: parsing a configured domain
 	}
 	return ""
+}
+
+// nameserverGroupIDLists are the nameserver group's ID lists NetBird keeps
+// in the order given, at their attributes.
+func nameserverGroupIDLists(g *api.NameserverGroup) []idListOrder {
+	return []idListOrder{{path.Root("groups"), g.Groups}, {path.Root("domains"), g.Domains}}
+}
+
+// nameserverGroupPriorIDLists are those lists as the state holds them.
+func nameserverGroupPriorIDLists(ctx context.Context, m *NameserverGroupModel) []idListOrder {
+	return []idListOrder{{path.Root("groups"), listIDs(ctx, m.Groups)}, {path.Root("domains"), listIDs(ctx, m.Domains)}}
 }
 
 // ModifyPlan may warn at plan time about a nameserver type NetBird refuses,

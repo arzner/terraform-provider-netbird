@@ -200,6 +200,24 @@ func Test_groupAPIToTerraform_listOrder(t *testing.T) {
 	if !configured.Peers.Equal(stringList("p2", "p3", "p1")) {
 		t.Errorf("configured peer order should be kept, got %s", configured.Peers)
 	}
+
+	// NetBird keeps the order of a group's resources (Group.Resources, JSON,
+	// v0.85.2): an import reads it, and the data sources sort them.
+	group.Resources = []api.Resource{{Id: "r2", Type: api.ResourceTypeHost}, {Id: "r1", Type: api.ResourceTypeHost}}
+	var withResources GroupModel
+	if d := groupAPIToTerraform(context.Background(), group, &withResources); d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	if !withResources.Resources.Equal(stringList("r2", "r1")) {
+		t.Errorf("resources should keep the server's order, got %s", withResources.Resources)
+	}
+	var read GroupModel
+	if d := groupDataSourceAPIToTerraform(context.Background(), group, &read); d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	if !read.Resources.Equal(stringList("r1", "r2")) || !read.Peers.Equal(stringList("p1", "p2", "p3")) {
+		t.Errorf("the data source should sort, got %s and %s", read.Resources, read.Peers)
+	}
 }
 
 func Test_policyAPIToTerraform_listOrder(t *testing.T) {
@@ -221,19 +239,32 @@ func Test_policyAPIToTerraform_listOrder(t *testing.T) {
 		SourcePostureChecks: []string{"pc2", "pc1"},
 	}
 
+	// Without prior state (import) the resource reads the order NetBird
+	// stores the IDs in; ports, which are not IDs, stay sorted.
 	var imported PolicyModel
 	if d := policyAPIToTerraform(context.Background(), policy, &imported); d.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", d)
 	}
-	if !imported.SourcePostureChecks.Equal(stringList("pc1", "pc2")) {
-		t.Errorf("posture checks should be sorted, got %s", imported.SourcePostureChecks)
+	if !imported.SourcePostureChecks.Equal(stringList("pc2", "pc1")) {
+		t.Errorf("posture checks should keep the server's order, got %s", imported.SourcePostureChecks)
 	}
 	rule := listElementObject(imported.Rules, 0)
-	if got := objectListAttr(rule, "sources"); !got.Equal(stringList("s1", "s2")) {
-		t.Errorf("rule sources should be sorted, got %s", got)
+	if got := objectListAttr(rule, "sources"); !got.Equal(stringList("s2", "s1")) {
+		t.Errorf("rule sources should keep the server's order, got %s", got)
 	}
 	if got := objectListAttr(rule, "ports"); !got.Equal(stringList("443", "80")) {
 		t.Errorf("rule ports should be sorted, got %s", got)
+	}
+
+	// The data sources sort them.
+	var read PolicyModel
+	if d := policyDataSourceAPIToTerraform(context.Background(), policy, &read); d.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", d)
+	}
+	readRule := listElementObject(read.Rules, 0)
+	if !read.SourcePostureChecks.Equal(stringList("pc1", "pc2")) || !objectListAttr(readRule, "sources").Equal(stringList("s1", "s2")) ||
+		!objectListAttr(readRule, "destinations").Equal(stringList("d1", "d2")) {
+		t.Errorf("the data source should sort the IDs, got %s and %s", read.SourcePostureChecks, readRule)
 	}
 
 	// Mapping again with the state as prior must keep the destinations order a user configured
@@ -311,6 +342,10 @@ func Test_apiOrderStringList(t *testing.T) {
 		"changed elements":      {list("g1", "g3"), []string{"g2", "g1"}, list("g2", "g1")},
 		"null from the server":  {list("g1"), nil, types.ListNull(types.StringType)},
 		"empty from the server": {list("g1"), []string{}, types.ListValueMust(types.StringType, []attr.Value{})},
+		// NetBird holds a value in another normal form than the configured
+		// one: the configured order stays and the server's spelling shows.
+		"other normal form": {list("x\u00e9", "a"), []string{"a", "xe\u0301"}, list("xe\u0301", "a")},
+		"same bytes first":  {list("\u00e9", "e\u0301"), []string{"e\u0301", "\u00e9"}, list("\u00e9", "e\u0301")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, d := apiOrderStringList(ctx, tc.prior, tc.api)
@@ -321,5 +356,65 @@ func Test_apiOrderStringList(t *testing.T) {
 	}
 	if got, _ := apiOrderStringListPointer(ctx, list("g1"), nil); !got.IsNull() {
 		t.Errorf("expected a nil slice to map to null, found %v", got)
+	}
+}
+
+// Test_sortedList_otherNormalForm: a sorted list NetBird holds in another
+// normal form keeps the prior order with the server's spelling, so a plan
+// shows the spelling and not a reorder.
+func Test_sortedList_otherNormalForm(t *testing.T) {
+	ctx := context.Background()
+	prior := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("z"), types.StringValue("\u00e9")})
+	current := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("e\u0301"), types.StringValue("z")})
+	want := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("z"), types.StringValue("e\u0301")})
+	if got, d := sortedList(ctx, prior, current); d.HasError() || !got.Equal(want) {
+		t.Errorf("expected %v, found %v (%v)", want, got, d)
+	}
+	other := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("y"), types.StringValue("z")})
+	if got, _ := sortedList(ctx, prior, other); !got.Equal(other) {
+		t.Errorf("expected changed elements to sort, found %v", got)
+	}
+}
+
+// Test_keepSortedIn: the data sources sort lists nested in objects and in
+// lists of objects, and leave the other attributes and null values alone.
+func Test_keepSortedIn(t *testing.T) {
+	ctx := context.Background()
+	strs := func(v ...string) types.List {
+		l, _ := types.ListValueFrom(ctx, types.StringType, v)
+		return l
+	}
+	ruleType := map[string]attr.Type{"name": types.StringType, "sources": types.ListType{ElemType: types.StringType}}
+	rule := func(name string, sources types.List) attr.Value {
+		return types.ObjectValueMust(ruleType, map[string]attr.Value{"name": types.StringValue(name), "sources": sources})
+	}
+	rules := types.ListValueMust(types.ObjectType{AttrTypes: ruleType}, []attr.Value{
+		rule("r2", strs("b", "a")), rule("r1", types.ListNull(types.StringType)),
+	})
+	got, d := keepSortedIn(ctx, rules, "sources")
+	want := types.ListValueMust(types.ObjectType{AttrTypes: ruleType}, []attr.Value{
+		rule("r2", strs("a", "b")), rule("r1", types.ListNull(types.StringType)),
+	})
+	if d.HasError() || !got.Equal(want) {
+		t.Errorf("expected %v, found %v (%v)", want, got, d)
+	}
+
+	bearerType := map[string]attr.Type{"distribution_groups": types.ListType{ElemType: types.StringType}}
+	authType := map[string]attr.Type{"bearer_auth": types.ObjectType{AttrTypes: bearerType}}
+	auth := func(groups types.List) types.Object {
+		return types.ObjectValueMust(authType, map[string]attr.Value{
+			"bearer_auth": types.ObjectValueMust(bearerType, map[string]attr.Value{"distribution_groups": groups}),
+		})
+	}
+	gotAuth, d := keepSortedIn(ctx, auth(strs("g2", "g1")), "bearer_auth", "distribution_groups")
+	if d.HasError() || !gotAuth.Equal(auth(strs("g1", "g2"))) {
+		t.Errorf("expected the nested list sorted, found %v (%v)", gotAuth, d)
+	}
+	nullAuth := types.ObjectNull(authType)
+	if gotNull, _ := keepSortedIn(ctx, nullAuth, "bearer_auth", "distribution_groups"); !gotNull.Equal(nullAuth) {
+		t.Errorf("expected a null object to stay null, found %v", gotNull)
+	}
+	if gotMissing, _ := keepSortedIn(ctx, auth(strs("g2", "g1")), "other"); !gotMissing.Equal(auth(strs("g2", "g1"))) {
+		t.Errorf("expected an unknown attribute to change nothing, found %v", gotMissing)
 	}
 }
