@@ -712,3 +712,50 @@ func Test_policyAPIToTerraform_localUsersInNFC(t *testing.T) {
 		t.Errorf("expected the stored map %v, found %v", stored, got)
 	}
 }
+
+// Test_policyAPIToTerraform_localUsersRaw (#234 review): NFC is only how the
+// names are compared with the prior list. Otherwise the state takes the names
+// as NetBird holds them, sorted by their bytes: a name the provider's Unicode
+// tables would compose and Terraform's do not (as for U+105D2 U+0307, which
+// Unicode 16 composes, between a provider built with Go 1.27 and a Terraform
+// built with Go 1.26) stays as configured, and a data source, which has no
+// prior list, lists the names in the order older versions did, so an index
+// into it keeps naming the same user. A decomposed name stands in for the
+// table difference, which no single Go version shows.
+func Test_policyAPIToTerraform_localUsersRaw(t *testing.T) {
+	ctx := context.Background()
+	policy := func(users ...string) *api.Policy {
+		groups := map[string][]string{"g1": users}
+		return &api.Policy{Id: ptr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
+			Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolNetbirdSsh,
+			Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g2"}}, AuthorizedGroups: &groups,
+		}}}
+	}
+	for name, tc := range map[string]struct {
+		prior *map[string][]string
+		live  []string
+		want  []string
+	}{
+		"prior not composed by Terraform": {prior: &map[string][]string{"g1": {"zed", "Jose\u0301"}}, live: []string{"Jose\u0301", "zed"}, want: []string{"zed", "Jose\u0301"}},
+		"no prior keeps the bytes sorted": {live: []string{"\u212Aate", "root"}, want: []string{"root", "\u212Aate"}},
+		"no prior, one name":              {live: []string{"Jose\u0301"}, want: []string{"Jose\u0301"}},
+		"prior with other names":          {prior: &map[string][]string{"g1": {"admin"}}, live: []string{"\u212Aate", "root"}, want: []string{"root", "\u212Aate"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				if tc.prior != nil {
+					r.AuthorizedGroups = testAuthorizedGroups(*tc.prior)
+				}
+			}))
+			if d := policyAPIToTerraform(ctx, policy(tc.live...), &data); d.HasError() {
+				t.Fatal(d)
+			}
+			got, _ := listElementObject(data.Rules, 0).Attributes()["authorized_groups"].(types.Map)
+			want := testAuthorizedGroups(map[string][]string{"g1": tc.want})
+			if !got.Equal(want) {
+				t.Errorf("expected %+q, found %v", tc.want, got)
+			}
+		})
+	}
+}

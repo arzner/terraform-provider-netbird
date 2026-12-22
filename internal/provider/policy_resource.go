@@ -778,12 +778,24 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				}
 				// Compared in NFC, the form Terraform keeps the names in: a
 				// name NetBird holds in another form (localUserNameWarnings)
-				// keeps the planned or stored order.
+				// keeps the planned or stored list. Only the comparison uses
+				// NFC. Otherwise the list is the names as NetBird holds them,
+				// sorted by their bytes: the provider's Unicode tables may
+				// compose what Terraform's do not (Go 1.27 has Unicode 17,
+				// Terraform may be built with an older Go), and a data
+				// source, without a prior list, keeps the order older
+				// versions read.
 				nfc := make([]string, len(v))
 				for j, u := range v {
 					nfc[j] = norm.NFC.String(u)
 				}
-				listVal, d := sortedStringList(ctx, priorList, nfc)
+				compared, d := types.ListValueFrom(ctx, types.StringType, nfc)
+				ret.Append(d...)
+				if sameElements(priorList, compared) {
+					mapValues[k] = priorList
+					continue
+				}
+				listVal, d := sortedStringList(ctx, priorList, v)
 				ret.Append(d...)
 				mapValues[k] = listVal
 			}

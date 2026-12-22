@@ -337,8 +337,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   update now stops before writing anything ("Local user name not in NFC"), as does one that meets
   two names under one group that differ only in their Unicode form ("Local user name not
   representable"); correct the spelling in NetBird, then plan again. An update that drops the
-  name writes. A refresh, also an import's, warns about such a name. The diagnostics name the rule
-  and never a name, also not through the configuration line Terraform would print. The other
+  name writes. A refresh, also an import's, warns about such a name. NFC is only how the names
+  are compared with the stored or planned ones: a list that matches keeps them, and otherwise the
+  state, like a data source, takes the names as NetBird holds them, sorted by their bytes as before. The provider's diagnostics name the rule and never
+  a name. With them, Terraform prints the line that declares the resource, which in a single-line
+  `.tf.json` file is the whole configuration, `sensitive()` values included. The other
   strings of a policy that NetBird matches by their bytes are IDs, which were already checked
   (#232).
 - `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
