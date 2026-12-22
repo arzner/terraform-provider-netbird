@@ -292,27 +292,24 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   part elsewhere cannot hide one. This covers every attribute the provider declares as holding
   IDs, in every resource that runs the check, `netbird_user` and `netbird_account_settings`
   included (#204).
-- `netbird_reverse_proxy_service` follows the same rule: an in-place update stops before writing
-  when a setting changed on the server after the plan, checked against the read the update is
-  built from. Every value of a target is compared on its own, each option and each custom
-  header too. Targets are matched by their endpoint (target, type, protocol, port and path);
-  targets that share one are matched by one search: prior and planned members pair with the
-  fewest values changed, and every live member must hold its prior or planned values with the
-  target serving the path unchanged. A target the plan removes must still hold its values while
-  it is there, and one already gone is the plan's own result. An access action the plan leaves
-  out may change only on the target NetBird hands the path's action to (the first planned
-  target on the path, when it leaves its own out); on any other target, kept or removed, it must
-  be the prior one. And for each path the target that serves it (the
-  last enabled one) must be the prior or the planned one, so a reversed order on one path counts
-  and one across paths does not. More than six targets on one endpoint stop the update, as no
-  match is proven. Durations compare by length (`2m` and `2m0s`), an option left out as NetBird's
-  default, and the `mode` an older version stored as `""` as HTTP. The `domain` and each target's
-  `path` and `host` compare by their bytes, as NetBird routes by them: Terraform keeps state
-  strings in Unicode normal form C, so the provider keeps the bytes NetBird returned in its
-  private state while one is in another form, and a refresh warns about it ("Value not in
-  Unicode normal form C"); the next update writes the configured form. The host of a `peer`, `host` or
-  `domain` target, which NetBird looks up, `meta` and the auth secrets NetBird does not return
-  are left out (#204).
+- `netbird_reverse_proxy_service`: an in-place update stops before writing when the service
+  changed on the server after the plan. The rule is strict: the live service must still be the
+  one the plan was made from on every compared field, exactly and byte by byte (targets in their
+  order with all their values, options and custom headers; paths, hosts and the domain; auth
+  rules by presence, name and enabled; access groups; the real listen port), or it must already
+  be the planned result, in which case the update writes nothing new (a planned value not known
+  yet, such as an `access_action` left out, proves nothing there). Anything else, a change
+  that matches the plan only in part included, refuses the update with "Reverse proxy service
+  changed after the plan", which lists the changed fields by path and never their values; a new
+  plan starts from the service as it is. The provider keeps the service as a refresh read it in
+  its private state, as Terraform keeps state strings in Unicode normal form C and an
+  auto-assigned port as 0; a refresh warns about a value NetBird holds in another form ("Value
+  not in Unicode normal form C"), which the next update writes in the configured form. Without
+  such a read (the first update after an apply with `-refresh=false`) the state stands for it.
+  Never compared: the auth secrets NetBird answers with `""`, and what the server computes and
+  the update does not send (`id`, `meta`, `proxy_cluster`, `terminated`, the host NetBird looks
+  up for a `peer`, `host` or `domain` target). The error for a changed `private` or
+  `access_groups` no longer shows their values (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after

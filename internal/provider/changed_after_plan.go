@@ -50,18 +50,6 @@ type changedAfterPlanOptions struct {
 	// and uses (an agent network provider's models: the first model per id
 	// wins): they are compared by index, every element, ids or not.
 	ordered []string
-	// normalize maps the values of a top-level attribute, by its name, to
-	// the form the resource and the server compare them in (a duration by
-	// its length, a legacy spelling as what it stands for), after the
-	// canonical form and before any comparison.
-	normalize map[string]func(attr.Value) attr.Value
-	// pair matches the elements of a top-level list, by its name, for one
-	// whose elements the server identifies in its own way: it returns which
-	// prior, planned and live elements belong together, each pair then
-	// compared leaf by leaf as any other value, and stale paths it finds
-	// itself (such as an order that matters). fits reports whether a
-	// candidate pair holds no stale leaf, for a search among candidates.
-	pair map[string]func(ctx context.Context, before, planned, now attr.Value, fits func(before, planned, now attr.Value) bool) ([]elementPair, []string)
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -123,27 +111,6 @@ func changedAfterPlan(ctx context.Context, typeName string, prior tfsdk.State, p
 			return nil, diags
 		}
 		if isNullOrMissing(now) && slices.Contains(opts.unreported, name) {
-			continue
-		}
-		if f := opts.normalize[name]; f != nil {
-			before, planned, configured, now = normalized(f, before), normalized(f, planned), normalized(f, configured), normalized(f, now)
-		}
-		if f := opts.pair[name]; f != nil {
-			if planned != nil && planned.IsUnknown() {
-				continue
-			}
-			fits := func(b, pl, n attr.Value) bool {
-				probe := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered}
-				probe.walk(p.AtListIndex(0), b, pl, nil, n)
-				return len(probe.stale) == 0
-			}
-			pairs, stale := f(ctx, before, planned, now, fits)
-			for _, s := range stale {
-				w.stale = append(w.stale, staleAttribute{path: s})
-			}
-			for _, e := range pairs {
-				w.walk(p.AtListIndex(e.index), e.before, e.planned, nil, e.now)
-			}
 			continue
 		}
 		w.walk(p, before, planned, configured, now)
@@ -346,7 +313,7 @@ func canonical(ctx context.Context, typeName string, p path.Path, v attr.Value, 
 	declared := idDeclarationAt(typeName, p)
 	switch tv := v.(type) {
 	case types.String:
-		if declared == idValues || byteExactAttributes[schemaKey(typeName, p)] {
+		if declared == idValues {
 			return tv, ambiguous
 		}
 		return types.StringValue(norm.NFC.String(tv.ValueString())), ambiguous
@@ -638,21 +605,6 @@ func diagSummaries(diags diag.Diagnostics) string {
 	return strings.Join(parts, "; ")
 }
 
-// normalized applies f to a value that is there.
-func normalized(f func(attr.Value) attr.Value, v attr.Value) attr.Value {
-	if v == nil {
-		return nil
-	}
-	return f(v)
-}
-
-// elementPair is a prior, a planned and a live element that belong
-// together (nil where one is not there), reported at index.
-type elementPair struct {
-	index                int
-	before, planned, now attr.Value
-}
-
 // idDeclarationAt is how idAttributes declares the attribute at p for the
 // resource type typeName: by its attribute names, without list indices or
 // map keys.
@@ -661,29 +613,20 @@ func idDeclarationAt(typeName string, p path.Path) idDeclaration {
 }
 
 // schemaKey names the attribute at p for the resource type typeName as
-// idAttributes and byteExactAttributes do: by its attribute names, without
+// idAttributes does: by its attribute names, without
 // list indices or map keys.
 func schemaKey(typeName string, p path.Path) string {
-	parts := []string{typeName}
+	return typeName + "." + attributeKey(p)
+}
+
+// attributeKey names the attribute at p by its attribute names, without list
+// indices or map keys.
+func attributeKey(p path.Path) string {
+	var parts []string
 	for _, step := range p.Steps() {
 		if name, ok := step.(path.PathStepAttributeName); ok {
 			parts = append(parts, string(name))
 		}
 	}
 	return strings.Join(parts, ".")
-}
-
-// byteExactAttributes are strings besides IDs that NetBird uses by their
-// bytes, so one in another Unicode form behaves differently, and the guard
-// compares them as it does IDs; other text compares in NFC. The plan holds
-// them as Read maps them, byte for byte, so a refresh shows such a change.
-//   - A reverse proxy service's domain: the proxy finds the service by the
-//     request's host in a map (servicemapping.go, v0.85.2).
-//   - A target's path: the proxy matches request paths by prefix, byte by
-//     byte (target_resolver.go findTargetInMapping, v0.85.2).
-//   - A target's host: the address the proxy dials.
-var byteExactAttributes = map[string]bool{
-	"netbird_reverse_proxy_service.domain":       true,
-	"netbird_reverse_proxy_service.targets.path": true,
-	"netbird_reverse_proxy_service.targets.host": true,
 }
