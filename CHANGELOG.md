@@ -383,8 +383,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   exactly as NetBird holds them, byte for byte and in its order, which repeated refreshes keep,
   also for names NFC makes one. An update compares NetBird's order with the record by position
   too, so a reorder made after the plan, also with `-refresh=false`, stops it ("Policy changed
-  after the plan") without writing anything. The refusals for names NetBird holds in another
-  form than the state (#234) stay; the data sources still sort the names by their bytes.
+  after the plan") without writing anything. Terraform keeps these records across a provider
+  version that does not know them, such as v0.2.0, which may change the state meanwhile, so a
+  third record holds a digest of each rule's map as written to the state (in NFC, as Terraform
+  may hold other bytes), and the records of a rule count only while the prior state holds that
+  map: otherwise a refresh reads NetBird's order, and an update without a refresh stops ("Policy
+  not recorded"). Records an unreleased build wrote without it count as absent. The refusals for
+  names NetBird holds in another form than the state (#234) stay; the data sources still sort the
+  names by their bytes.
 - The ID lists NetBird keeps in the order given, and a policy rule's `ports` and `port_ranges`,
   are read in NetBird's order unless the record of the last refresh or verified write (#242) backs
   the state's order (#243). The read kept the state's order whenever NetBird held the same

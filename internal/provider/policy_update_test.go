@@ -488,7 +488,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			if refreshed != nil {
 				readRule.AuthorizedGroups = &refreshed
 			}
-			if d := saveLocalUsersRead(ctx, private, &api.Policy{Rules: []api.PolicyRule{readRule}}); d.HasError() {
+			if d := saveLocalUsersRead(ctx, private, &api.Policy{Rules: []api.PolicyRule{readRule}}, prior.Rules); d.HasError() {
 				t.Fatal(d)
 			}
 			resp := resource.UpdateResponse{State: state}
@@ -934,7 +934,9 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 		request  map[string][]string
 		want     string
 		recorded bool
-		unknown  bool // the plan leaves the map unknown
+		unknown  bool                // the plan leaves the map unknown
+		boundTo  map[string][]string // the state the record was written with, if not the prior one
+		unbound  bool                // the record was written by a build that did not bind it
 	}{
 		"unknown, changed on the server": {read: &map[string][]string{"g1": {"root"}}, live: map[string][]string{"g1": {"admin"}}, recorded: true, unknown: true},
 		"unchanged":                      {read: &map[string][]string{"g1": {"root", "Kate"}}, live: map[string][]string{"g1": {"root", "Kate"}}, recorded: true},
@@ -949,25 +951,41 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 		"no record, live map":       {live: map[string][]string{"g1": {"root"}}, want: "Policy not recorded"},
 		"no record, stored map":     {stored: map[string][]string{"g1": {"root"}}, want: "Policy not recorded"},
 		"no record, no map":         {},
+		// A provider that does not know the records changed the state, as
+		// a downgrade to v0.2.0 does: the record no longer describes it.
+		"recorded for another state": {read: &map[string][]string{"g1": {"root", "Kate"}}, stored: map[string][]string{"g1": {"Kate", "root"}},
+			boundTo: map[string][]string{"g1": {"root", "Kate"}}, live: map[string][]string{"g1": {"root", "Kate"}}, recorded: true, want: "Policy not recorded"},
+		"recorded without the state": {read: &map[string][]string{"g1": {"root"}}, stored: map[string][]string{"g1": {"root"}},
+			live: map[string][]string{"g1": {"root"}}, recorded: true, unbound: true, want: "Policy not recorded"},
+		// Terraform holds the state in its own NFC: the record still counts.
+		"recorded with NetBird's bytes": {read: &map[string][]string{"g1": {"\u212Aate"}}, stored: map[string][]string{"g1": {"Kate"}},
+			boundTo: map[string][]string{"g1": {"\u212Aate"}}, live: map[string][]string{"g1": {"\u212Aate"}}, recorded: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			private := fakePrivate{}
-			if tc.recorded {
-				if d := saveLocalUsersRead(ctx, private, policy(*tc.read)); d.HasError() {
-					t.Fatal(d)
-				}
-			}
-			record, d := localUsersReadOf(ctx, private)
-			if d.HasError() {
-				t.Fatal(d)
-			}
 			prior := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
 				if tc.stored != nil {
 					r.AuthorizedGroups = testAuthorizedGroups(tc.stored)
 				}
 			}))
+			if tc.recorded {
+				written := prior
+				if tc.boundTo != nil {
+					written = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.boundTo) }))
+				}
+				if d := saveLocalUsersRead(ctx, private, policy(*tc.read), written.Rules); d.HasError() {
+					t.Fatal(d)
+				}
+				if tc.unbound {
+					delete(private, policyLocalUsersStateKey)
+				}
+			}
+			record, d := localUsersReadOf(ctx, private, prior.Rules)
+			if d.HasError() {
+				t.Fatal(d)
+			}
 			rules := []api.PolicyRuleUpdate{{Protocol: api.PolicyRuleUpdateProtocolNetbirdSsh}}
 			if tc.request != nil {
 				rules[0].AuthorizedGroups = &tc.request
@@ -996,13 +1014,18 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 	}
 	// The record holds digests, not names.
 	private := fakePrivate{}
-	if d := saveLocalUsersRead(context.Background(), private, policy(map[string][]string{"g1": {"Kate"}})); d.HasError() {
+	written := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"Kate"}})
+	}))
+	if d := saveLocalUsersRead(context.Background(), private, policy(map[string][]string{"g1": {"Kate"}}), written.Rules); d.HasError() {
 		t.Fatal(d)
 	}
-	if raw := string(private[policyLocalUsersReadKey]); strings.Contains(raw, "Kate") || strings.Contains(raw, "g1") {
-		t.Errorf("the record shows a name or a group: %s", raw)
+	for _, key := range []string{policyLocalUsersReadKey, policyLocalUsersOrderKey, policyLocalUsersStateKey} {
+		if raw := string(private[key]); raw == "" || strings.Contains(raw, "Kate") || strings.Contains(raw, "g1") {
+			t.Errorf("the record %s is missing or shows a name or a group: %s", key, raw)
+		}
 	}
-	if d := saveLocalUsersRead(context.Background(), private, nil); d.HasError() || len(private[policyLocalUsersReadKey]) != 0 {
+	if d := saveLocalUsersRead(context.Background(), private, nil, written.Rules); d.HasError() || len(private[policyLocalUsersReadKey]) != 0 || len(private[policyLocalUsersStateKey]) != 0 {
 		t.Errorf("expected the record removed, found %q (%v)", private[policyLocalUsersReadKey], d)
 	}
 }
@@ -1088,10 +1111,13 @@ func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 			defer srv.Close()
 			r := &Policy{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
 			private := fakePrivate{policyLocalUsersReadKey: []byte(`{"r1":"old"}`)}
-			if d := r.recordLocalUsersWritten(ctx, private, written); d.HasError() {
+			state := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"root", "admin"}})
+			}))
+			if d := r.recordLocalUsersWritten(ctx, private, written, state.Rules); d.HasError() {
 				t.Fatal(d)
 			}
-			record, _ := localUsersReadOf(ctx, private)
+			record, _ := localUsersReadOf(ctx, private, state.Rules)
 			if tc.wantRecord != (record != nil) || tc.wantRecord && record["r1"] != localUsersDigest(tc.stored) {
 				t.Errorf("expected a record %v, found %v", tc.wantRecord, record)
 			}
@@ -1204,20 +1230,34 @@ func Test_policyLocalUsersReadInNetBirdOrder(t *testing.T) {
 			Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g2"}}, AuthorizedGroups: &groups,
 		}}}
 	}
+	state := func(users ...string) types.List {
+		return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": users})
+		})).Rules
+	}
 	for name, tc := range map[string]struct {
-		record *api.Policy
-		want   []string
+		record  *api.Policy
+		boundTo types.List // the state the record was written with, if not the prior one
+		want    []string
 	}{
 		// "Order not stored": the record holds NetBird's order.
 		"record of NetBird's order": {record: live("bob", "alice"), want: []string{"alice", "bob"}},
 		// Another client reordered the names after the last refresh.
 		"reordered outside": {record: live("alice", "bob"), want: []string{"bob", "alice"}},
 		"no record":         {want: []string{"bob", "alice"}},
+		// A provider that does not know the record changed the state after
+		// it was written, as a downgrade does: it no longer backs the
+		// state's order.
+		"record of another state": {record: live("bob", "alice"), boundTo: state("bob", "alice"), want: []string{"bob", "alice"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			private := fakePrivate{}
 			if tc.record != nil {
-				saveLocalUsersRead(ctx, private, tc.record)
+				bound := tc.boundTo
+				if bound.IsNull() {
+					bound = state("alice", "bob")
+				}
+				saveLocalUsersRead(ctx, private, tc.record, bound)
 			}
 			data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 				r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"alice", "bob"}})
@@ -1262,11 +1302,11 @@ func Test_policyLocalUsersReadInNetBirdOrder_byGroup(t *testing.T) {
 	private := fakePrivate{}
 	// The last write: g1 reordered to [a, b], which NetBird did not store;
 	// g2 as written.
-	saveLocalUsersRead(ctx, private, policy(map[string][]string{"g1": {"b", "a"}, "g2": {"x", "y"}}))
 	data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 		r.Sources = testStringList("g1", "g2")
 		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"a", "b"}, "g2": {"x", "y"}})
 	}))
+	saveLocalUsersRead(ctx, private, policy(map[string][]string{"g1": {"b", "a"}, "g2": {"x", "y"}}), data.Rules)
 	// Since then another client reordered g2.
 	live := policy(map[string][]string{"g1": {"b", "a"}, "g2": {"y", "x"}})
 	if d := policyLocalUsersReadInNetBirdOrder(ctx, private, live, &data); d.HasError() {
@@ -1310,5 +1350,49 @@ func Test_reorderedLocalUsers(t *testing.T) {
 	// A rule without an ID (a new one) or a map is left out.
 	if got := reorderedLocalUsers([]api.PolicyRuleUpdate{{AuthorizedGroups: sent[0].AuthorizedGroups}, {Id: ptr("r1")}}, live); len(got) != 0 {
 		t.Errorf("expected nothing, found %+v", got)
+	}
+}
+
+// Test_localUsersStateDigest (#243): the digest binding the records to the
+// state holds the order of keys' names and survives Terraform's NFC, also
+// by other tables, but not a reorder or another name.
+func Test_localUsersStateDigest(t *testing.T) {
+	ctx := context.Background()
+	digest := func(groups map[string][]string) string {
+		t.Helper()
+		d, ok := localUsersStateDigest(ctx, testAuthorizedGroups(groups))
+		if !ok {
+			t.Fatal("expected a digest")
+		}
+		return d
+	}
+	long := "e" + strings.Repeat("\u0301", 31)
+	same := [][2]map[string][]string{
+		{{"g1": {"\u212Aate", "root"}}, {"g1": {"Kate", "root"}}},
+		{{"g1": {"e\u0301"}}, {"g1": {"\u00e9"}}},
+		// A CLI with other tables may change these: only their position counts.
+		{{"g1": {"dev\u0378", "root"}}, {"g1": {"dev\u0379", "root"}}},
+		{{"g1": {long}}, {"g1": {"x\u0379"}}},
+		{{"\u212Aey": {"root"}}, {"Key": {"root"}}},
+	}
+	for _, c := range same {
+		if digest(c[0]) != digest(c[1]) {
+			t.Errorf("expected one digest for %+q and %+q", c[0], c[1])
+		}
+	}
+	differ := [][2]map[string][]string{
+		{{"g1": {"alice", "bob"}}, {"g1": {"bob", "alice"}}},
+		{{"g1": {"dev\u0378", "root"}}, {"g1": {"root", "dev\u0378"}}},
+		{{"g1": {"alice"}}, {"g1": {"bob"}}},
+		{{"g1": {"alice"}}, {"g2": {"alice"}}},
+		{{"g1": {}}, nil},
+	}
+	for _, c := range differ {
+		if digest(c[0]) == digest(c[1]) {
+			t.Errorf("expected other digests for %+q and %+q", c[0], c[1])
+		}
+	}
+	if _, ok := localUsersStateDigest(ctx, types.MapUnknown(types.ListType{ElemType: types.StringType})); ok {
+		t.Error("expected no digest of an unknown map")
 	}
 }

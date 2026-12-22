@@ -408,7 +408,7 @@ func policyLocalUsersReadInNetBirdOrder(ctx context.Context, private privateGett
 	if data.Rules.IsNull() || data.Rules.IsUnknown() {
 		return nil
 	}
-	record, diags := localUsersOrderOf(ctx, private)
+	record, diags := localUsersOrderOf(ctx, private, data.Rules)
 	rules := slices.Clone(data.Rules.Elements())
 	changed := false
 	for i := range min(len(rules), len(policy.Rules)) {
@@ -495,20 +495,22 @@ func sortedLocalUsers(ctx context.Context, rules types.List) (types.List, diag.D
 	return l, diags
 }
 
-// saveLocalUsersRead records p, as a GET answered it, in the private state;
+// saveLocalUsersRead records p, as a GET answered it, in the private state,
+// bound to the rules written to the state with it (policyLocalUsersStateKey);
 // without p (a read back that failed or answered something else than the
 // write) it removes the record, and the next update refuses until a refresh
 // records it again.
-func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Policy) diag.Diagnostics {
+func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Policy, state types.List) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
-	var raw, order []byte
+	var raw, order, bound []byte
 	if p != nil {
-		var err, orderErr error
+		var err, orderErr, boundErr error
 		raw, err = json.Marshal(localUsersRecord(p))
 		order, orderErr = json.Marshal(localUsersOrderRecord(p))
-		if err != nil || orderErr != nil {
+		bound, boundErr = json.Marshal(localUsersStateRecord(ctx, state))
+		if err != nil || orderErr != nil || boundErr != nil {
 			var diags diag.Diagnostics
 			addAPIError(&diags, "Provider error", providerError("cannot record the policy in the private state"))
 			return diags
@@ -516,7 +518,100 @@ func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Polic
 	}
 	diags := private.SetKey(ctx, policyLocalUsersReadKey, raw)
 	diags.Append(private.SetKey(ctx, policyLocalUsersOrderKey, order)...)
+	diags.Append(private.SetKey(ctx, policyLocalUsersStateKey, bound)...)
 	return diags
+}
+
+// policyLocalUsersStateKey is the private state key of a digest of each
+// rule's authorized_groups as written to the state with the records, by
+// rule ID. Terraform keeps the private state of a resource across a provider
+// version that does not know these keys, which may change the state, as a
+// downgrade to v0.2.0 does: the records then describe another state than
+// the prior one, and a record would back an order the state no longer
+// holds, or pass an update whose plan another state made. Each record of a
+// rule counts only while the prior state holds the map it was written with;
+// otherwise the rule is not recorded: a refresh reads NetBird's order, and
+// an update without a refresh refuses ("Policy not recorded").
+const policyLocalUsersStateKey = "policy_local_users_state"
+
+// localUsersStateRecord is localUsersStateDigest of each rule of rules with
+// an ID, by rule ID.
+func localUsersStateRecord(ctx context.Context, rules types.List) map[string]string {
+	record := map[string]string{}
+	if rules.IsNull() || rules.IsUnknown() {
+		return record
+	}
+	for i := range rules.Elements() {
+		rule := listElementObject(rules, i)
+		id := objectStringAttr(rule, "id")
+		if id.IsNull() || id.IsUnknown() {
+			continue
+		}
+		if digest, ok := localUsersStateDigest(ctx, rule.Attributes()["authorized_groups"]); ok {
+			record[id.ValueString()] = digest
+		}
+	}
+	return record
+}
+
+// localUsersStateDigest is a digest of a rule's authorized_groups in the
+// state, keys and names in order. Terraform keeps each string in NFC by its
+// own tables, so the state the next call gets may hold another form of the
+// bytes written: each string is taken in NFC by the provider's, which
+// canonically equivalent forms share, and one the CLI may change otherwise
+// (characters the provider's tables do not assign, a run of non-starters the
+// stream-safe format breaks up) counts only as such a string, by its
+// position. It reports false for a value not known.
+func localUsersStateDigest(ctx context.Context, v attr.Value) (string, bool) {
+	groups, ok := v.(types.Map)
+	if !ok || groups.IsUnknown() {
+		return "", false
+	}
+	if groups.IsNull() {
+		return "null", true
+	}
+	canonical := map[string][]string{}
+	for key, value := range groups.Elements() {
+		list, ok := value.(types.List)
+		var names []string
+		if !ok || list.IsUnknown() || list.ElementsAs(ctx, &names, false).HasError() {
+			return "", false
+		}
+		out := make([]string, len(names))
+		for i, name := range names {
+			out[i] = localUsersStateString(name)
+		}
+		canonical[localUsersStateString(key)] = out
+	}
+	raw, _ := json.Marshal(canonical) // map keys marshal sorted
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), true
+}
+
+// localUsersStateString is s as localUsersStateDigest compares it.
+func localUsersStateString(s string) string {
+	if unknownToTables(s) || longNonStarterRun(s) {
+		return "\x00"
+	}
+	return norm.NFC.String(s)
+}
+
+// localUsersBound is the IDs of the rules whose map in prior is the one the
+// records were written with (policyLocalUsersStateKey); none without that
+// record, as a build before it wrote.
+func localUsersBound(ctx context.Context, private privateGetter, prior types.List) (map[string]bool, diag.Diagnostics) {
+	raw, diags := private.GetKey(ctx, policyLocalUsersStateKey)
+	var record map[string]string
+	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &record) != nil {
+		return nil, diags
+	}
+	bound := map[string]bool{}
+	for id, digest := range localUsersStateRecord(ctx, prior) {
+		if recorded, ok := record[id]; ok && recorded == digest {
+			bound[id] = true
+		}
+	}
+	return bound, diags
 }
 
 // policyLocalUsersOrderKey is the private state key of a digest of each
@@ -553,9 +648,10 @@ func localUsersNamesDigest(names []string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// localUsersOrderOf is the order record of the private state, nil when it
-// holds none or one it cannot read.
-func localUsersOrderOf(ctx context.Context, private privateGetter) (map[string]map[string]string, diag.Diagnostics) {
+// localUsersOrderOf is the order record of the private state for the rules
+// prior holds as it was written with (localUsersBound), nil when it holds
+// none or one it cannot read.
+func localUsersOrderOf(ctx context.Context, private privateGetter, prior types.List) (map[string]map[string]string, diag.Diagnostics) {
 	if isNilPrivate(private) {
 		return nil, nil
 	}
@@ -567,12 +663,16 @@ func localUsersOrderOf(ctx context.Context, private privateGetter) (map[string]m
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return nil, diags
 	}
+	bound, d := localUsersBound(ctx, private, prior)
+	diags.Append(d...)
+	maps.DeleteFunc(record, func(id string, _ map[string]string) bool { return !bound[id] })
 	return record, diags
 }
 
-// localUsersReadOf is the record of the private state, nil when it holds
-// none or one it cannot read.
-func localUsersReadOf(ctx context.Context, private privateGetter) (map[string]string, diag.Diagnostics) {
+// localUsersReadOf is the record of the private state for the rules prior
+// holds as it was written with (localUsersBound), nil when it holds none or
+// one it cannot read.
+func localUsersReadOf(ctx context.Context, private privateGetter, prior types.List) (map[string]string, diag.Diagnostics) {
 	if isNilPrivate(private) {
 		return nil, nil
 	}
@@ -584,6 +684,9 @@ func localUsersReadOf(ctx context.Context, private privateGetter) (map[string]st
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return nil, diags
 	}
+	bound, d := localUsersBound(ctx, private, prior)
+	diags.Append(d...)
+	maps.DeleteFunc(record, func(id string, _ string) bool { return !bound[id] })
 	return record, diags
 }
 
@@ -616,7 +719,8 @@ func localUsersChangedAfterPlan(record map[string]string, rules []api.PolicyRule
 			}
 			diags.AddError("Policy not recorded",
 				fmt.Sprintf("The state holds no record of rule[%d].authorized_groups as NetBird last returned them, which a "+
-					"state written by an older provider version lacks, so the update cannot check whether they changed "+
+					"state written by an older provider version lacks, or one for another state, as after an apply by "+
+					"such a version, so the update cannot check whether they changed "+
 					"after the plan. Nothing was changed. Run plan again with refresh (without -refresh=false): the "+
 					"refresh records them.", i))
 			return true
