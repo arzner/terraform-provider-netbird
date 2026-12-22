@@ -232,6 +232,25 @@ through the shared harness in `e2e_harness_test.go`.
   rather than standing up your own fixtures: `testPeerID`, `testRequireProxyCluster`,
   `testRecordID`/`testIDChanged`, `testCheckGone`, `e2eGroupAllID`/`e2eGroupNotAllID`,
   `e2eNetworkID`, `mustE2E`.
+- **Acceptance tests run in parallel unless they are serial.** `testE2E` calls
+  `t.Parallel` for every top-level test that is not in `e2eSerialTests`
+  (`e2e_parallel_test.go`). Go runs the serial tests first, one at a time, and
+  starts the parallel ones only once every serial one has finished. Do not call
+  `t.Parallel` or `resource.ParallelTest` yourself. Name everything a test
+  creates at random and assert on its own objects, and a new test can run in
+  parallel as it is. Add it to `e2eSerialTests`, with the reason, when it:
+  - sets an environment variable (`t.Setenv` panics in a parallel test);
+  - writes an account-wide singleton (`netbird_account_settings`,
+    `netbird_dns_settings`, `netbird_agent_network_settings`);
+  - changes, registers or removes a fixture peer, or deregisters a device;
+  - asserts on every object of a kind (a list, a count, a query, the "All"
+    group's members) rather than on the objects it created;
+  - changes the deployment itself.
+
+  Call `testE2E(t)` before the first `t.Run` in a test with subtests: subtests
+  are never made parallel, so the parent is the one that runs in parallel.
+  `NB_E2E_SERIAL=1` runs every test serially, which tells a failure caused by
+  another test from one that is not.
 - **A resource test must include `CheckDestroy`** that asserts the object is gone
   from the server (list or get returns not-found), not merely dropped from state.
 - **Include an `ImportState` step** with `ImportStateVerify: true`, and use

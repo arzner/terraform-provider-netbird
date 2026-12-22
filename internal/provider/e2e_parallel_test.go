@@ -1,0 +1,163 @@
+// Copyright (c) HashiCorp, Inc.
+
+//go:build e2e
+
+package provider
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// The acceptance tests share one deployment, and most of their time is spent
+// in Terraform rather than in NetBird, so they run in parallel: testE2E calls
+// t.Parallel for every top-level test except those listed here. `go test`
+// runs the serial ones first, one at a time and in source order, and starts
+// the parallel ones only once every serial one has finished, so a serial test
+// never runs next to another acceptance test.
+//
+// A test is serial when it
+//
+//   - sets an environment variable (t.Setenv panics in a parallel test, and
+//     the provider under test reads its connection settings from there);
+//   - writes an account-wide singleton: netbird_account_settings,
+//     netbird_dns_settings, netbird_agent_network_settings;
+//   - changes, registers or removes a fixture peer, or deregisters a device,
+//     since the "All" group and the peer lists change with it;
+//   - asserts on every object of a kind (a list, a count, a query, or a
+//     generated configuration) rather than on the objects it created;
+//   - changes the deployment itself (stops or reconfigures a container).
+//
+// A test that creates its own objects, under random names, and reads them
+// back is parallel; that is nearly all of them, and it is the default, so a
+// new test needs nothing. A test that only reads a singleton is parallel too:
+// every writer has finished by the time it runs.
+//
+// An entry is a test name, or a prefix ending in "*" for a family of tests
+// that all touch the same singleton. NB_E2E_SERIAL=1 runs every test serially,
+// which is how a failure that might be an interaction is told from one that
+// is not.
+var e2eSerialTests = map[string]string{
+	// Environment.
+	"Test_Provider_RevokedToken":                          "sets NB_PAT",
+	"Test_Provider_UnknownManagementURL":                  "sets NB_MANAGEMENT_URL",
+	"Test_Provider_AccountID":                             "sets NB_ACCOUNT_ID",
+	"Test_User_ServiceUserReadsItself":                    "sets NB_PAT to a service user's token",
+	"Test_ReverseProxyService_LegacyDisabledHeaderValues": "sets TF_CLI_CONFIG_FILE",
+	"Test_ReverseProxyService_LegacyReentry":              "sets TF_CLI_CONFIG_FILE",
+	"Test_ReverseProxyService_LegacyHeaderValues":         "sets TF_CLI_CONFIG_FILE",
+
+	// Account-wide singletons.
+	"Test_Account_*":                                "writes the account settings",
+	"Test_AccountSettings_*":                        "writes the account settings (the data source tests declare the resource)",
+	"Test_DNSSettings_*":                            "writes the DNS settings (the data source test declares the resource)",
+	"Test_Import_AccountSettingsChecksTheID":        "writes the account settings",
+	"Test_Destroy_AccountSettings_KeepsTheSettings": "writes the account settings",
+	"Test_ChangedAfterPlan_ObjectAppears":           "writes the account settings",
+	"Test_ChangedAfterPlan_NullBaseline":            "writes the account settings",
+	"Test_Destroy_DNSSettings_KeepsTheSettings":     "writes the DNS settings",
+	"Test_AgentNetworkSettings_*":                   "writes the Agent Network settings",
+
+	// Fixture peers.
+	"Test_Peer_*":       "changes or removes a fixture peer; Test_Peer_IPv6 also writes the account settings",
+	"Test_Drift_Peer":   "renames a fixture peer and deregisters it",
+	"Test_Peers_Create": "compares the data source with every peer of an OS",
+
+	// Every object of a kind.
+	"Test_ListResources_*":     "lists every object of each kind and plans the generated configuration",
+	"Test_Users_DataSource":    "compares the data source with every user",
+	"Test_Users_InvitedStatus": "compares the data source with every user",
+}
+
+// e2eParallel holds the tests testParallelUnlessSerial has made parallel:
+// testE2E runs more than once in a test (in the test and in PreCheck), and a
+// second t.Parallel panics.
+var e2eParallel sync.Map
+
+// testParallelUnlessSerial makes t parallel unless it is a serial test (see
+// e2eSerialTests). A subtest stays as it is: its parent is the test that
+// shares the deployment, and a parent that calls testE2E itself, before
+// t.Run, is the one made parallel.
+func testParallelUnlessSerial(t *testing.T) {
+	t.Helper()
+	if strings.Contains(t.Name(), "/") || os.Getenv("NB_E2E_SERIAL") == "1" {
+		return
+	}
+	if _, serial := e2eSerialReason(t.Name()); serial {
+		return
+	}
+	if _, done := e2eParallel.LoadOrStore(t, struct{}{}); done {
+		return
+	}
+	t.Parallel()
+}
+
+// e2eSerialReason is why the test named name is serial, and whether it is.
+func e2eSerialReason(name string) (string, bool) {
+	if reason, ok := e2eSerialTests[name]; ok {
+		return reason, true
+	}
+	for pattern, reason := range e2eSerialTests {
+		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && strings.HasPrefix(name, prefix) {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+// Test_e2eSerialTests keeps the serial list honest without a deployment: each
+// entry names a test that exists, so a rename does not quietly make a serial
+// test parallel, and a test that calls Setenv is on the list, since it would
+// otherwise panic when it is made parallel. It reads the test sources, so a
+// test that reaches testE2E only through a helper is not seen.
+func Test_e2eSerialTests(t *testing.T) {
+	fset := token.NewFileSet()
+	files, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tests []string
+	for _, f := range files {
+		file, err := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") || fn.Body == nil {
+				continue
+			}
+			tests = append(tests, fn.Name.Name)
+			// Only a test that reaches testE2E is made parallel; a unit test
+			// may set what it likes.
+			setsEnv, acceptance := false, false
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.SelectorExpr:
+					setsEnv = setsEnv || n.Sel.Name == "Setenv"
+				case *ast.Ident:
+					acceptance = acceptance || n.Name == "testE2E" || n.Name == "testEnsureManagementRunning"
+				}
+				return true
+			})
+			if _, serial := e2eSerialReason(fn.Name.Name); setsEnv && acceptance && !serial {
+				t.Errorf("%s (%s) sets an environment variable but is not in e2eSerialTests", fn.Name.Name, f)
+			}
+		}
+	}
+	for pattern := range e2eSerialTests {
+		prefix, isPrefix := strings.CutSuffix(pattern, "*")
+		if !slices.ContainsFunc(tests, func(name string) bool {
+			return name == pattern || isPrefix && strings.HasPrefix(name, prefix)
+		}) {
+			t.Errorf("e2eSerialTests entry %q matches no test", pattern)
+		}
+	}
+}

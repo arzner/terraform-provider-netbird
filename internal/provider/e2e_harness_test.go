@@ -132,13 +132,17 @@ var (
 
 // testEnsureManagementRunning boots the deployment once per test binary and
 // points the provider under test at it. Every acceptance test calls this from
-// PreCheck.
+// PreCheck. Like testE2E, it makes the test parallel unless it is serial (see
+// e2eSerialTests).
 func testEnsureManagementRunning(t *testing.T) {
 	t.Helper()
 	testE2E(t)
 }
 
-// testE2E returns the shared deployment, bootstrapping it on first use.
+// testE2E returns the shared deployment, bootstrapping it on first use, and
+// makes the calling test parallel unless it is serial (see e2eSerialTests). A
+// test calls it before it touches the deployment, so whatever it does there
+// happens while no serial test runs.
 func testE2E(t *testing.T) *e2eStack {
 	t.Helper()
 	if os.Getenv("TF_ACC") == "" {
@@ -146,10 +150,14 @@ func testE2E(t *testing.T) *e2eStack {
 	}
 	e2eOnce.Do(func() {
 		e2eEnv, e2eErr = bootstrapE2E(context.Background())
+		if e2eErr == nil {
+			e2eErr = e2eSetConnectionEnv(e2eEnv)
+		}
 	})
 	if e2eErr != nil {
 		t.Fatalf("e2e deployment unavailable: %v", e2eErr)
 	}
+	testParallelUnlessSerial(t)
 	// The containers are gone by the time a run reports its failures, so a test
 	// that fails takes the server's log with it. Without this a management error
 	// reaches the report as the one sentence the API returned, and the cause has
@@ -160,15 +168,30 @@ func testE2E(t *testing.T) *e2eStack {
 		}
 		t.Logf("netbird-server log (tail):\n%s", logTail(e2eEnv.srv.Logs(context.Background()), 60))
 	})
-	// A developer's credential or TLS settings would decide every test.
-	t.Setenv("NB_BEARER_TOKEN", "")
-	t.Setenv("NB_CA_CERTIFICATE", "")
-	t.Setenv("NB_INSECURE_SKIP_VERIFY", "")
-	t.Setenv("NB_PAT", e2eEnv.Token)
-	t.Setenv("NB_MANAGEMENT_URL", e2eEnv.ManagementURL)
-	// An account ID from the developer's environment would fail every test.
-	t.Setenv("NB_ACCOUNT_ID", "")
 	return e2eEnv
+}
+
+// e2eSetConnectionEnv points the provider under test at the deployment, for
+// the whole test binary and once: t.Setenv would do it per test, but a test
+// that calls t.Setenv cannot run in parallel. The values are the same for
+// every test; a test that needs another one sets it with t.Setenv and is
+// serial (see e2eSerialTests), so no parallel test runs while it is changed.
+func e2eSetConnectionEnv(env *e2eStack) error {
+	for k, v := range map[string]string{
+		// A developer's credential or TLS settings would decide every test.
+		"NB_BEARER_TOKEN":         "",
+		"NB_CA_CERTIFICATE":       "",
+		"NB_INSECURE_SKIP_VERIFY": "",
+		"NB_PAT":                  env.Token,
+		"NB_MANAGEMENT_URL":       env.ManagementURL,
+		// An account ID from the developer's environment would fail every test.
+		"NB_ACCOUNT_ID": "",
+	} {
+		if err := os.Setenv(k, v); err != nil {
+			return fmt.Errorf("set %s: %w", k, err)
+		}
+	}
+	return nil
 }
 
 // inviteToken matches the path segment after /api/users/invites/, which in

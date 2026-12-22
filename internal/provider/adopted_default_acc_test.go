@@ -167,9 +167,9 @@ func Test_Adopted_Route(t *testing.T) {
 			return fmt.Sprintf(`resource "netbird_route" %q {
   network_id  = %q
   groups      = [%q]
-  domains     = ["example.com"]
+  domains     = %s
   peer_groups = [%q]
-}`, rName, netID, e2eGroupAllID(), e2eGroupNotAllID())
+}`, rName, netID, e2eGroupAllID(), testRouteDomains(rName), e2eGroupNotAllID())
 		},
 		a: rName, b: rName + "b",
 		change: func(id string) error {
