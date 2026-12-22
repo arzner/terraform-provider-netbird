@@ -45,6 +45,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -132,13 +133,17 @@ var (
 
 // testEnsureManagementRunning boots the deployment once per test binary and
 // points the provider under test at it. Every acceptance test calls this from
-// PreCheck.
+// PreCheck. Like testE2E, it makes the test parallel unless it is serial (see
+// e2eSerialTests).
 func testEnsureManagementRunning(t *testing.T) {
 	t.Helper()
 	testE2E(t)
 }
 
-// testE2E returns the shared deployment, bootstrapping it on first use.
+// testE2E returns the shared deployment, bootstrapping it on first use, and
+// makes the calling test parallel unless it is serial (see e2eSerialTests). A
+// test calls it before it touches the deployment, so whatever it does there
+// happens while no serial test runs.
 func testE2E(t *testing.T) *e2eStack {
 	t.Helper()
 	if os.Getenv("TF_ACC") == "" {
@@ -146,10 +151,14 @@ func testE2E(t *testing.T) *e2eStack {
 	}
 	e2eOnce.Do(func() {
 		e2eEnv, e2eErr = bootstrapE2E(context.Background())
+		if e2eErr == nil {
+			e2eErr = e2eSetConnectionEnv(e2eEnv)
+		}
 	})
 	if e2eErr != nil {
 		t.Fatalf("e2e deployment unavailable: %v", e2eErr)
 	}
+	testParallelUnlessSerial(t)
 	// The containers are gone by the time a run reports its failures, so a test
 	// that fails takes the server's log with it. Without this a management error
 	// reaches the report as the one sentence the API returned, and the cause has
@@ -160,15 +169,30 @@ func testE2E(t *testing.T) *e2eStack {
 		}
 		t.Logf("netbird-server log (tail):\n%s", logTail(e2eEnv.srv.Logs(context.Background()), 60))
 	})
-	// A developer's credential or TLS settings would decide every test.
-	t.Setenv("NB_BEARER_TOKEN", "")
-	t.Setenv("NB_CA_CERTIFICATE", "")
-	t.Setenv("NB_INSECURE_SKIP_VERIFY", "")
-	t.Setenv("NB_PAT", e2eEnv.Token)
-	t.Setenv("NB_MANAGEMENT_URL", e2eEnv.ManagementURL)
-	// An account ID from the developer's environment would fail every test.
-	t.Setenv("NB_ACCOUNT_ID", "")
 	return e2eEnv
+}
+
+// e2eSetConnectionEnv points the provider under test at the deployment, for
+// the whole test binary and once: t.Setenv would do it per test, but a test
+// that calls t.Setenv cannot run in parallel. The values are the same for
+// every test; a test that needs another one sets it with t.Setenv and is
+// serial (see e2eSerialTests), so no parallel test runs while it is changed.
+func e2eSetConnectionEnv(env *e2eStack) error {
+	for k, v := range map[string]string{
+		// A developer's credential or TLS settings would decide every test.
+		"NB_BEARER_TOKEN":         "",
+		"NB_CA_CERTIFICATE":       "",
+		"NB_INSECURE_SKIP_VERIFY": "",
+		"NB_PAT":                  env.Token,
+		"NB_MANAGEMENT_URL":       env.ManagementURL,
+		// An account ID from the developer's environment would fail every test.
+		"NB_ACCOUNT_ID": "",
+	} {
+		if err := os.Setenv(k, v); err != nil {
+			return fmt.Errorf("set %s: %w", k, err)
+		}
+	}
+	return nil
 }
 
 // inviteToken matches the path segment after /api/users/invites/, which in
@@ -193,6 +217,11 @@ func logTail(log string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
+// e2eProxyPortMin is the lowest port NetBird auto-assigns to an L4 service in
+// the test deployment; every port a test fixes is below it
+// (Test_e2eFixedPortsBelowAutoAssign).
+const e2eProxyPortMin = 20000
+
 // e2eStoreEncryptionKey is the management store's field encryption key in the
 // test deployment: 32 bytes, base64-encoded, and only ever used there.
 const e2eStoreEncryptionKey = "bmItZTJlLXN0b3JlLWtleS0wMTIzNDU2Nzg5YWJjZGU="
@@ -216,7 +245,16 @@ func bootstrapE2E(ctx context.Context) (*e2eStack, error) {
 	// A known store encryption key lets the write-only tests decrypt the
 	// Agent Network API key the server seals at rest and check it is the one
 	// configured; the server otherwise generates one into its config.
-	opts = append(opts, harness.WithServerEnv(map[string]string{"NB_STORE_ENCRYPTION_KEY": e2eStoreEncryptionKey}))
+	//
+	// NetBird auto-assigns an L4 service's listen port from 10000 up, and a
+	// test fixes ports of its own below e2eProxyPortMin: with the range moved
+	// above them, a port assigned to one test's service never takes the port
+	// another test, running in parallel, asks for (NB_PROXY_PORT_MIN, v0.85.2
+	// and v0.84.1, reverseproxy/service/manager).
+	opts = append(opts, harness.WithServerEnv(map[string]string{
+		"NB_STORE_ENCRYPTION_KEY": e2eStoreEncryptionKey,
+		"NB_PROXY_PORT_MIN":       strconv.Itoa(e2eProxyPortMin),
+	}))
 	srv, err := harness.StartCombined(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("start the netbird deployment "+
@@ -336,6 +374,22 @@ func (env *e2eStack) ensureFixtureNetwork(ctx context.Context, client *netbird.C
 		*r.into = created.Id
 	}
 	return nil
+}
+
+// testDeviceGroup creates a group of the test's own, deleted after it, for
+// a device the test registers to join: NetBird puts a new peer in the key's
+// auto groups and in All, and a peer in a shared fixture group would change
+// what tests running in parallel see. A peer in both All and NotAll makes
+// NetBird refuse a route that has both groups as peer groups and the same
+// network, for one.
+func testDeviceGroup(t *testing.T, name string) string {
+	t.Helper()
+	g, err := testClient().Groups.Create(context.Background(), api.GroupRequest{Name: name})
+	if err != nil {
+		t.Fatalf("create the device's group: %v", err)
+	}
+	t.Cleanup(func() { _ = testClient().Groups.Delete(context.Background(), g.Id) })
+	return g.Id
 }
 
 // testPeerID returns the management-assigned ID of the agent registered under

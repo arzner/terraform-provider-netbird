@@ -232,6 +232,45 @@ through the shared harness in `e2e_harness_test.go`.
   rather than standing up your own fixtures: `testPeerID`, `testRequireProxyCluster`,
   `testRecordID`/`testIDChanged`, `testCheckGone`, `e2eGroupAllID`/`e2eGroupNotAllID`,
   `e2eNetworkID`, `mustE2E`.
+- **Acceptance tests run in parallel unless they are serial.** `testE2E` calls
+  `t.Parallel` for every top-level test that is not in `e2eSerialTests`
+  (`e2e_parallel_test.go`). Go runs the serial tests first, one at a time, and
+  starts the parallel ones only once every serial one has finished. Do not call
+  `t.Parallel` or `resource.ParallelTest` yourself.
+
+  A new test can run in parallel as it is when it isolates whatever NetBird
+  keeps unique in the account. Everything it creates gets a name of its own,
+  drawn at random. So does every value NetBird refuses twice: a route's
+  network or domains for a peer group, a DNS zone's domain, a listen port.
+  Fix a listen port below `e2eProxyPortMin`, since NetBird auto-assigns from
+  there up, and pick one no other test uses. A device a test registers joins
+  a group of its own (`testDeviceGroup`), never a fixture group: a peer in
+  both "All" and "NotAll" makes NetBird refuse another test's route. Assert on
+  the test's own objects only.
+
+  Add a test to `e2eSerialTests`, with the reason, when it:
+  - sets an environment variable (`t.Setenv` panics in a parallel test);
+  - writes an account-wide singleton (`netbird_account_settings`,
+    `netbird_dns_settings`, `netbird_agent_network_settings`);
+  - changes or removes a fixture peer;
+  - asserts on every object of a kind (a list, a count, a query, the "All"
+    group's members) rather than on the objects it created;
+  - changes the deployment itself.
+
+  Call `testE2E(t)` before the first `t.Run` in a test with subtests: subtests
+  are never made parallel, so the parent is the one that runs in parallel.
+  `NB_E2E_SERIAL=1` runs every test serially, which tells a failure caused by
+  another test from one that is not.
+
+  The source checks in `e2e_parallel_test.go` catch only part of this.
+  `Test_e2eSerialTests` fails for an entry that matches no test, and for a
+  test that calls `Setenv` and `testE2E` in its own body without being on the
+  list. It misses a test that does either through a helper. A prefix entry
+  (`Test_Peer_*`) covers every test the prefix names, those added later too.
+  `Test_e2eFixedPortsBelowAutoAssign` reads the lines that name a port, so
+  it misses a port computed at run time. Nothing detects a write to a
+  singleton, a registered device, or a value shared with another test; a new
+  test is checked for these by reading it.
 - **A resource test must include `CheckDestroy`** that asserts the object is gone
   from the server (list or get returns not-found), not merely dropped from state.
 - **Include an `ImportState` step** with `ImportStateVerify: true`, and use

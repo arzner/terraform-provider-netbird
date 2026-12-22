@@ -5,6 +5,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -24,7 +25,7 @@ func Test_Route_Create(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
-				Config:       testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, `["example.com"]`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`),
+				Config:       testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, testRouteDomains(rName), fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
@@ -35,7 +36,7 @@ func Test_Route_Create(t *testing.T) {
 					resource.TestCheckResourceAttr(rNameFull, "description", "desc"),
 					resource.TestCheckNoResourceAttr(rNameFull, "network"),
 					resource.TestCheckResourceAttr(rNameFull, "domains.#", "1"),
-					resource.TestCheckResourceAttr(rNameFull, "domains.0", "example.com"),
+					resource.TestCheckResourceAttr(rNameFull, "domains.0", testRouteDomain(rName)),
 					resource.TestCheckResourceAttr(rNameFull, "peer_groups.#", "1"),
 					resource.TestCheckResourceAttr(rNameFull, "peer_groups.0", e2eGroupNotAllID()),
 					resource.TestCheckNoResourceAttr(rNameFull, "peer"),
@@ -53,7 +54,7 @@ func Test_Route_Create(t *testing.T) {
 							"access_control_groups": {nil, route.AccessControlGroups},
 							"description":           {"desc", route.Description},
 							"domains.#":             {int(1), len(*route.Domains)},
-							"domains.0":             {"example.com", (*route.Domains)[0]},
+							"domains.0":             {testRouteDomain(rName), (*route.Domains)[0]},
 							"peer_groups.#":         {int(1), len(*route.PeerGroups)},
 							"peer_groups.0":         {e2eGroupNotAllID(), (*route.PeerGroups)[0]},
 						})
@@ -87,7 +88,7 @@ func Test_Route_Update(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				ResourceName: rName,
-				Config:       testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, `["example.com"]`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`),
+				Config:       testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, testRouteDomains(rName), fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					testRecordID(rNameFull, &createdID),
 					resource.TestCheckResourceAttrSet(rNameFull, "id"),
@@ -133,6 +134,18 @@ func Test_Route_Update(t *testing.T) {
 	})
 }
 
+// testRouteDomain is a domain only the route rName routes. NetBird refuses a
+// second route to the same domains for a peer group, and the tests run in
+// parallel.
+func testRouteDomain(rName string) string {
+	return strings.ToLower(rName) + ".example.com"
+}
+
+// testRouteDomains is testRouteDomain as the HCL list domains takes.
+func testRouteDomains(rName string) string {
+	return fmt.Sprintf("[%q]", testRouteDomain(rName))
+}
+
 func testRouteResource(rName, groups, aclGroups, description, network, domains, peerGroups, peer string) string {
 	return fmt.Sprintf(`resource "netbird_route" "%s" {
   network_id            = "%s"
@@ -155,7 +168,7 @@ func Test_Route_EmptyAccessControlGroups(t *testing.T) {
 	rName := "r" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_route." + rName
 	config := func(aclGroups string) string {
-		return testRouteResource(rName, e2eGroupAllID(), aclGroups, "", "null", `["example.com"]`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), "null")
+		return testRouteResource(rName, e2eGroupAllID(), aclGroups, "", "null", testRouteDomains(rName), fmt.Sprintf("[%q]", e2eGroupNotAllID()), "null")
 	}
 	var id string
 	resource.Test(t, resource.TestCase{

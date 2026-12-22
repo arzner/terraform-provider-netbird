@@ -151,7 +151,7 @@ func Test_Drift_NameserverGroup(t *testing.T) {
 func Test_Drift_Route(t *testing.T) {
 	testE2E(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-	cfg := testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, `["example.com"]`,
+	cfg := testRouteResource(rName, e2eGroupAllID(), `null`, `desc`, `null`, testRouteDomains(rName),
 		fmt.Sprintf("[%q]", e2eGroupNotAllID()), `null`)
 	driftCase(t, "netbird_route."+rName, cfg,
 		func(id string) error {
