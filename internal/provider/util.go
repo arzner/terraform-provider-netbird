@@ -719,31 +719,18 @@ func atPriorIndex(ctx context.Context, prior types.List, ids []string) (types.Li
 	if prior.IsNull() || prior.IsUnknown() {
 		return sortedStringList(ctx, prior, ids)
 	}
-	before := make([]*string, len(prior.Elements()))
-	for i, e := range prior.Elements() {
-		if s, ok := e.(types.String); ok && !s.IsNull() && !s.IsUnknown() {
-			v := s.ValueString()
-			before[i] = &v
-		}
-	}
-	return types.ListValueFrom(ctx, types.StringType, stringsAtPriorIndex(before, ids))
-}
-
-// stringsAtPriorIndex is the rule of atPriorIndex on strings: each of ids
-// that before holds, byte for byte, at an index that still exists keeps
-// that index, and the other indexes take, sorted by their bytes, the rest.
-// A nil element of before holds nothing.
-func stringsAtPriorIndex(before []*string, ids []string) []string {
 	left := map[string]int{}
 	for _, id := range ids {
 		left[id]++
 	}
+	before := prior.Elements()
 	slots := make([]*string, len(ids))
 	for i := range min(len(before), len(ids)) {
-		if before[i] == nil || left[*before[i]] == 0 {
+		s, ok := before[i].(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() || left[s.ValueString()] == 0 {
 			continue
 		}
-		v := *before[i]
+		v := s.ValueString()
 		left[v]--
 		slots[i] = &v
 	}
@@ -763,5 +750,5 @@ func stringsAtPriorIndex(before []*string, ids []string) []string {
 		}
 		out[i], rest = rest[0], rest[1:]
 	}
-	return out
+	return types.ListValueFrom(ctx, types.StringType, out)
 }
