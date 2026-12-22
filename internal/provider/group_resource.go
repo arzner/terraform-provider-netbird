@@ -26,6 +26,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &Group{}
 var _ resource.ResourceWithImportState = &Group{}
+var _ resource.ResourceWithModifyPlan = &Group{}
 
 func NewGroup() resource.Resource {
 	return &Group{}
@@ -71,7 +72,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"peers": schema.ListAttribute{
-				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird returns the peers in an order of its own, so an import reads them sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird.",
+				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird keeps a group's peers as memberships and returns them in an order of its own, so the read keeps each peer at its index in the state while that index exists, and puts the other peers, sorted, at the indexes left: `ignore_changes` on one index then keeps the peer the group holds there, also after a peer is added or removed outside Terraform. An import reads the peers sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird. A peer listed twice is the provider's own rule, as NetBird keeps one membership per peer: it checks the final plan, after `ignore_changes`, so a plan that lists one peer twice, also through `ignore_changes`, may warn, and the apply stops before writing such a group; it never fails the plan, so a replacement or a destroy is not blocked by it. For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new group lists a peer twice destroys the current one before the create is refused. Set `lifecycle { create_before_destroy = true }` on a group whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two groups with one name, so with it a replacement also needs a new `name`.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -131,9 +132,9 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 		peers[i] = v.Id
 	}
 	// NetBird stores a group's peers in a join table and returns them in an
-	// order of its own (v0.85.2), so they stay sorted; its resources it keeps
-	// in the order given.
-	l, diag := sortedStringList(ctx, data.Peers, peers)
+	// order of its own (v0.84.1, v0.85.2), so each keeps its index in the
+	// prior list (atPriorIndex); its resources it keeps in the order given.
+	l, diag := atPriorIndex(ctx, data.Peers, peers)
 	ret.Append(diag...)
 	data.Peers = l
 	resources := make([]string, len(group.Resources))
@@ -281,6 +282,11 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 		return
 	}
 
+	// The plan only warned about these (ModifyPlan); nothing is created.
+	if resp.Diagnostics.Append(groupPlanProblems(data)...); resp.Diagnostics.HasError() {
+		return
+	}
+
 	resources, diags := r.groupRequestResources(ctx, data.Resources, nil)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -357,6 +363,11 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		return
 	}
 
+	// The plan only warned about these (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(groupPlanProblems(data)...); resp.Diagnostics.HasError() {
+		return
+	}
+
 	// The live group already knows the types of its resources, which spares a scan of
 	// every network on the common update that leaves them unchanged.
 	currentGroup, err := r.client.Groups.Get(ctx, data.Id.ValueString())
@@ -416,8 +427,65 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists))...)
 }
 
+// ModifyPlan may warn at plan time about a peer the planned group lists more
+// than once, and Create and Update refuse it before any API call. NetBird
+// keeps one membership per peer and answers with each peer once, so such a
+// list cannot be read back; ignore_changes on one index can plan it, when
+// the peer the state holds there is also configured at another index. It
+// checks the final plan, after ignore_changes, which is what the request
+// sends. The plan never fails on it: Terraform plans a -replace or
+// replace_triggered_by first as an update, and the provider cannot tell that
+// from a real one. So such a replacement may show no warning, and, unless
+// create_before_destroy is set, destroys the current group before Create
+// refuses the new one. A destroy is not checked, and a value known only at
+// apply passes.
+func (r *Group) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var data GroupModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Not tied to the attribute: Terraform would print the configuration
+	// line, which holds the peer IDs, also inside sensitive().
+	for _, d := range groupPlanProblems(data) {
+		resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+" The provider stops the apply before writing this group. A replacement that creates such a group destroys the current one first unless create_before_destroy is set.")
+	}
+}
+
+// groupPlanProblems lists what a planned group cannot hold: a peer listed
+// more than once, reported at its later index. The diagnostics are
+// resource-level, and the message names indexes, never the peer.
+func groupPlanProblems(data GroupModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if data.Peers.IsNull() || data.Peers.IsUnknown() {
+		return diags
+	}
+	first := map[string]int{}
+	for i, e := range data.Peers.Elements() {
+		s, ok := e.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() {
+			continue
+		}
+		if j, seen := first[s.ValueString()]; seen {
+			diags.AddError(duplicatePeer,
+				fmt.Sprintf("peers[%d] is the peer at peers[%d]: list each peer once. NetBird keeps one membership per peer, so the group would not read back as planned. With ignore_changes on an index, the peer the state holds there counts too.", i, j))
+			continue
+		}
+		first[s.ValueString()] = i
+	}
+	return diags
+}
+
+// duplicatePeer is the summary of the provider's rule for a peer listed twice.
+const duplicatePeer = "Peer listed twice"
+
 // groupResourceIDLists are the IDs of a group's resources, at resources. The
-// peers are left out: they stay sorted.
+// peers are left out: NetBird keeps no order of them, so there is none to
+// record, and the check for changes after the plan compares them as a set,
+// which is what NetBird holds (guardChangedAfterPlan).
 func groupResourceIDLists(resources *[]api.Resource) []idListOrder {
 	if resources == nil {
 		return nil

@@ -361,6 +361,25 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   NetBird holds there, so `sources`, `destinations` and `source_posture_checks` no longer plan a
   neighbour's ID twice; `destinations` and `source_posture_checks` may still repeat an ID, which
   NetBird keeps as given (#243).
+- `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
+  after a change outside Terraform, instead of planning the peer at another index twice (#243).
+  NetBird keeps a group's peers as memberships and returns them in an order of its own, so the
+  read sorted them whenever they differed from the state: with `[C, A]` configured, `peers[0]`
+  ignored and the server changed to `[B, A]`, a refresh read `[A, B]`, the plan proposed `[A, A]`,
+  and the apply ended with "Provider produced inconsistent result" after NetBird stored one
+  membership. The read now keeps each peer at its index in the state while that index exists, and
+  puts the other peers, sorted, at the indexes left, so a peer added, removed or deleted outside
+  Terraform moves no peer that keeps its index; an import and the data sources still read the
+  peers sorted. A planned peer listed twice, also through `ignore_changes`, now stops the apply
+  before the provider sends a create or update, and the plan may warn: NetBird keeps one
+  membership per peer. The warning and the error name indexes, not the configuration line, which
+  holds the peer IDs. Like the rules from #218, this checks the plan after `ignore_changes`, and a
+  destroy and an import work as before. The plan never fails on it, so for a `-replace` or
+  `replace_triggered_by` the plan may not warn, and a replacement whose new group lists a peer
+  twice destroys the current one before the create is refused; set `lifecycle {
+  create_before_destroy = true }` (with a new `name`, as NetBird refuses two groups with one name)
+  to keep the current one. The check for changes after the plan compares the peers as the set
+  NetBird holds.
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird
