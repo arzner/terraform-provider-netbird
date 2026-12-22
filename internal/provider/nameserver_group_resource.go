@@ -331,7 +331,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	if guardFromRead(ctx, "nameserver group", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NameserverGroupModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_nameserver_group", "nameserver group", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NameserverGroupModel) (diag.Diagnostics, error) {
 		group, err := r.client.DNS.GetNameserverGroup(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

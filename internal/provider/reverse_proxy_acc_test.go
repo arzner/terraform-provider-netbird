@@ -1419,7 +1419,7 @@ resource "netbird_reverse_proxy_service" "other" {
 				// on the server before the apply, so the apply stops.
 				Config:           config(svc{private: "true", groups: group, port: 8081}),
 				ConfigPlanChecks: outside(func(r *api.ServiceRequest) { off := false; r.Private = &off }),
-				ExpectError:      regexp.MustCompile(`(?s)changed after the plan.*private: true when planned, now false`),
+				ExpectError:      regexp.MustCompile(`(?s)changed after the plan.*- private\n`),
 			},
 			{
 				// The outside change was kept; a new plan restores the configuration.
@@ -1433,7 +1433,7 @@ resource "netbird_reverse_proxy_service" "other" {
 				ConfigPlanChecks: outside(func(r *api.ServiceRequest) {
 					r.AccessGroups = &[]string{groupID}
 				}),
-				ExpectError: regexp.MustCompile(`(?s)changed after the plan.*access_groups: `),
+				ExpectError: regexp.MustCompile(`(?s)changed after the plan.*- access_groups\n`),
 			},
 			{
 				PreConfig: onServerBefore(true, []string{groupID}, 8080),
@@ -1477,7 +1477,7 @@ resource "netbird_reverse_proxy_service" "other" {
 					on := true
 					r.Private, r.AccessGroups = &on, &[]string{groupID}
 				}),
-				ExpectError: regexp.MustCompile(`(?s)changed after the plan.*private: false when planned, now true`),
+				ExpectError: regexp.MustCompile(`(?s)changed after the plan.*- private\n`),
 			},
 			{
 				// A new plan adopts the live settings.
@@ -4057,6 +4057,197 @@ resource "netbird_reverse_proxy_service" %[1]q {
 	})
 }
 
+// Test_ReverseProxyService_ChangedAfterPlan: an update stops before it
+// writes when a setting changed on the server after the plan (#204), here
+// pass_host_header, changed outside Terraform between plan and apply of a
+// rename: the rename would overwrite it. Left out of the configuration,
+// pass_host_header keeps NetBird's value (#212), so the next plan keeps the
+// change made outside. The planned result made outside Terraform loses
+// nothing, and the update goes ahead; a change that matches the plan in part
+// stops it.
+func Test_ReverseProxyService_ChangedAfterPlan(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[2]q
+  domain = "%[1]s.%[3]s"
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+    # Set, so that the plan knows the result: an action left out is
+    # NetBird's to decide, and no change made outside can be proven to be
+    # the planned result.
+    access_action = "inherit"
+  }]
+
+  auth = {}
+}`, rName, name, cluster.Address, peerID)
+	}
+	onServer := func(name string, passHostHeader bool) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if svc.Name != name || svc.PassHostHeader == nil || *svc.PassHostHeader != passHostHeader {
+			return fmt.Errorf("expected name %s and pass_host_header %t on the server, found %s and %v", name, passHostHeader, svc.Name, svc.PassHostHeader)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{Config: config(rName), Check: testRecordID(rNameFull, &createdID)},
+			{
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					serviceChangedOutside{id: &createdID, change: func(req *api.ServiceRequest) {
+						on := true
+						req.PassHostHeader = &on
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Reverse proxy service changed after the plan.*pass_host_header`),
+			},
+			{
+				// Nothing was written: the name is the old one, and the
+				// change made outside is still there.
+				PreConfig: func() {
+					if err := onServer(rName, true); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					// The planned result, made outside: the rename, with
+					// pass_host_header kept at true, which this plan, made
+					// after the first change, adopts. The update loses
+					// nothing and goes ahead.
+					serviceChangedOutside{id: &createdID, change: func(req *api.ServiceRequest) {
+						req.Name = rName + "-renamed"
+					}},
+				}},
+				Check: func(*terraform.State) error { return onServer(rName+"-renamed", true) },
+			},
+			{
+				// The rename made outside, with pass_host_header changed
+				// too: the plan is done in part, and the update stops.
+				Config: config(rName + "-again"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					serviceChangedOutside{id: &createdID, change: func(req *api.ServiceRequest) {
+						off := false
+						req.Name, req.PassHostHeader = rName+"-again", &off
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Reverse proxy service changed after the plan.*- name\n.*- pass_host_header\n`),
+			},
+			{
+				// The next plan starts from the service as it is now and
+				// keeps the pass_host_header set outside.
+				PreConfig: func() {
+					if err := onServer(rName+"-again", false); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(rName + "-again"),
+				Check:  func(*terraform.State) error { return onServer(rName+"-again", false) },
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+		},
+	})
+}
+
+// Test_ReverseProxyService_PathChangedAfterPlanByBytes: the proxy matches
+// request paths by their bytes, so a target path changed on the server to
+// another Unicode form (/café composed → decomposed) between plan and apply
+// routes other requests, and a rename must not overwrite it (#204, round 5).
+// The next plan, after a refresh, shows the path change and applies it, and
+// the plan after that is empty: the plan holds the path as NetBird does.
+func Test_ReverseProxyService_PathChangedAfterPlanByBytes(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	peerID := testPeerID(t, "peer1")
+	rNameFull := "netbird_reverse_proxy_service." + rName
+	var createdID string
+	const composed, decomposed = "/caf\u00e9", "/cafe\u0301"
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %[1]q {
+  name   = %[2]q
+  domain = "%[1]s.%[3]s"
+
+  targets = [{
+    target_id   = %[4]q
+    target_type = "peer"
+    path        = %[5]q
+    port        = 8080
+    protocol    = "http"
+  }]
+
+  auth = {}
+}`, rName, name, cluster.Address, peerID, composed)
+	}
+	onServer := func(name, targetPath string) error {
+		svc, err := testClient().ReverseProxyServices.Get(context.Background(), createdID)
+		if err != nil {
+			return err
+		}
+		if svc.Name != name || len(svc.Targets) != 1 || svc.Targets[0].Path == nil || *svc.Targets[0].Path != targetPath {
+			return fmt.Errorf("expected name %s and path %q on the server, found %s and %+v", name, targetPath, svc.Name, svc.Targets)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &createdID),
+		Steps: []resource.TestStep{
+			{Config: config(rName), Check: testRecordID(rNameFull, &createdID)},
+			{
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					serviceChangedOutside{id: &createdID, change: func(req *api.ServiceRequest) {
+						p := decomposed
+						(*req.Targets)[0].Path = &p
+					}},
+				}},
+				ExpectError: regexp.MustCompile(`(?s)Reverse proxy service changed after the plan.*targets\[0\]\.path`),
+			},
+			{
+				// Nothing was written; the refreshed plan shows the path
+				// going back to the configured spelling, with the rename.
+				PreConfig: func() {
+					if err := onServer(rName, decomposed); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionUpdate),
+					plancheck.ExpectKnownValue(rNameFull, tfjsonpath.New("targets").AtSliceIndex(0).AtMapKey("path"), knownvalue.StringExact(composed)),
+				}},
+				Check: func(*terraform.State) error { return onServer(rName+"-renamed", composed) },
+			},
+			{
+				Config:           config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
+		},
+	})
+}
+
 // Test_ReverseProxyService_HostUpdateStopsBeforeWrite: on a plan against the
 // current service, a host problem that depends on a value the current target
 // has too is a warning, since that plan may be the first one of a -replace
@@ -4262,6 +4453,106 @@ resource "netbird_reverse_proxy_service" "%s" {
 				Config: config(`{ custom_headers = {} }`),
 				Check:  resource.TestCheckResourceAttr(rNameFull, "targets.0.options.custom_headers.%", "0"),
 			},
+		},
+	})
+}
+
+// Test_ReverseProxyService_AdoptedChangedAfterPlan: enabled, pass_host_header
+// and rewrite_redirects left out of the configuration keep NetBird's values
+// (#212), and the guard covers them: a rename planned, then one of them
+// changed through the API before the apply, stops the apply with nothing
+// written. Adopted values the server still holds pass: the rename applies
+// and keeps what was set outside Terraform.
+func Test_ReverseProxyService_AdoptedChangedAfterPlan(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	domain := rName + "." + cluster.Address
+	address := "netbird_reverse_proxy_service." + rName
+	peerID := testPeerID(t, "peer1")
+	var id string
+	config := func(name string) string {
+		return fmt.Sprintf(`
+resource "netbird_reverse_proxy_service" %q {
+  name   = %q
+  domain = %q
+  mode   = "http"
+  auth   = {}
+  targets = [{
+    target_id   = %q
+    target_type = "peer"
+    port        = 8080
+    protocol    = "http"
+  }]
+}`, rName, name, domain, peerID)
+	}
+	onServer := func(name string, enabled, pass, rewrite bool) func() error {
+		return func() error {
+			svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			gotPass := svc.PassHostHeader != nil && *svc.PassHostHeader
+			gotRewrite := svc.RewriteRedirects != nil && *svc.RewriteRedirects
+			if svc.Name != name || svc.Enabled != enabled || gotPass != pass || gotRewrite != rewrite {
+				return fmt.Errorf("on the server: name %q enabled %t pass_host_header %t rewrite_redirects %t, expected %q %t %t %t",
+					svc.Name, svc.Enabled, gotPass, gotRewrite, name, enabled, pass, rewrite)
+			}
+			return nil
+		}
+	}
+	stale := func(change func(*api.ServiceRequest)) resource.TestStep {
+		return resource.TestStep{
+			Config: config(rName + "-renamed"),
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+				testExpectUpdateInPlace(address), serviceChangedOutside{id: &id, change: change},
+			}},
+			ExpectError: regexp.MustCompile(`(?i)changed\s+after\s+the\s+plan`),
+		}
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(rName), Check: testRecordID(address, &id)},
+			stale(func(req *api.ServiceRequest) { req.Enabled = false }),
+			func() resource.TestStep {
+				s := stale(func(req *api.ServiceRequest) { req.PassHostHeader = ptr(true) })
+				s.PreConfig = func() {
+					if err := onServer(rName, false, false, false)(); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				}
+				return s
+			}(),
+			func() resource.TestStep {
+				s := stale(func(req *api.ServiceRequest) { req.RewriteRedirects = ptr(true) })
+				s.PreConfig = func() {
+					if err := onServer(rName, false, true, false)(); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				}
+				return s
+			}(),
+			{
+				// Nothing changed since this plan: the adopted values the
+				// server holds are no reason to stop, and the rename keeps them.
+				PreConfig: func() {
+					if err := onServer(rName, false, true, true)(); err != nil {
+						t.Fatalf("the stopped update wrote: %v", err)
+					}
+				},
+				Config: config(rName + "-renamed"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "enabled", "false"),
+					resource.TestCheckResourceAttr(address, "pass_host_header", "true"),
+					resource.TestCheckResourceAttr(address, "rewrite_redirects", "true"),
+					func(*terraform.State) error { return onServer(rName+"-renamed", false, true, true)() },
+				),
+			},
+			{Config: config(rName + "-renamed"), PlanOnly: true},
 		},
 	})
 }

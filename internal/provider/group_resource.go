@@ -299,7 +299,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	var live GroupModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &live)...)
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, currentGroup, &live)...)
-	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) {
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) {
 		return
 	}
 

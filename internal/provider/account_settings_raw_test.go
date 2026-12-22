@@ -532,3 +532,42 @@ func Test_updateAccountSettings_modeChangedAfterThePlan(t *testing.T) {
 		}
 	})
 }
+
+// Test_settingsChangedSincePlan_idsByBytes: a group ID in peer_expose_groups
+// is compared on its bytes, as NetBird keeps IDs as they come: changed to
+// another Unicode form on the server before a login expiration update, it
+// names another group, and the update stops.
+func Test_settingsChangedSincePlan_idsByBytes(t *testing.T) {
+	ctx := context.Background()
+	var stub []api.Account
+	if err := json.Unmarshal([]byte(stubAccountsWithMode(t, "off")), &stub); err != nil {
+		t.Fatal(err)
+	}
+	stub[0].Settings.PeerExposeGroups = []string{"caf\u00e9"}
+	prior := pqMlkemPlan(types.StringValue("off"))
+	if d := accountAPIToTerraform(ctx, &stub[0], &prior); d.HasError() {
+		t.Fatal(d)
+	}
+	plan := prior
+	plan.PeerLoginExpiration = types.Int32Value(7200)
+	for name, tc := range map[string]struct {
+		live string
+		want []string
+	}{
+		"same bytes":             {live: "caf\u00e9"},
+		"another Unicode form":   {live: "cafe\u0301", want: []string{"peer_expose_groups"}},
+		"another group entirely": {live: "tea", want: []string{"peer_expose_groups"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			live := stub[0]
+			live.Settings.PeerExposeGroups = []string{tc.live}
+			got, err := settingsChangedSincePlan(ctx, settingsBaseline{prior: prior, planned: plan, config: plan}, &live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}

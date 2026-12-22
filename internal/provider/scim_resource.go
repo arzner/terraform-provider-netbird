@@ -294,7 +294,7 @@ func (r *Scim) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "SCIM integration", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *ScimModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_scim", "SCIM integration", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *ScimModel) (diag.Diagnostics, error) {
 		scim, err := r.client.SCIM.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

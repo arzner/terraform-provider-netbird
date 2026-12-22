@@ -680,7 +680,7 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
-	if guardFromRead(ctx, "posture check", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *PostureCheckModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_posture_check", "posture check", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *PostureCheckModel) (diag.Diagnostics, error) {
 		check, err := r.client.PostureChecks.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

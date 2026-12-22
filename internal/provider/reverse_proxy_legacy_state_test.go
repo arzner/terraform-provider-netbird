@@ -4,6 +4,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
@@ -244,5 +249,104 @@ func Test_ReverseProxyService_legacyStatePlan(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Test_ReverseProxyService_legacyStateApply applies a rename through the
+// provider's server, as Terraform does, from a state without the record of
+// the service (written by an older provider version) and a plan made with
+// -refresh=false: the update refuses before the PUT and asks for a plan with
+// refresh. After a refresh, which records the service, it goes through and
+// records the service again.
+func Test_ReverseProxyService_legacyStateApply(t *testing.T) {
+	ctx := context.Background()
+	p := newHostPlanner(t)
+	puts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/accounts" {
+			_, _ = io.WriteString(w, `[{"id":"a1"}]`)
+			return
+		}
+		name := "svc"
+		if r.Method == http.MethodPut {
+			puts++
+		}
+		if puts > 0 {
+			name = "svc2"
+		}
+		_, _ = io.WriteString(w, `{"id":"s1","name":"`+name+`","domain":"svc.example","enabled":true,"mode":"http","terminated":false,`+
+			`"pass_host_header":false,"rewrite_redirects":false,"private":false,"listen_port":0,"port_auto_assigned":false,"proxy_cluster":"example",`+
+			`"targets":[{"target_id":"peer1","target_type":"peer","port":8080,"protocol":"http","enabled":true,"access_action":"inherit",`+
+			`"host":"100.64.0.5","path":"/","options":{}}],"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
+	}))
+	defer srv.Close()
+	server, _ := configuredServer(t, srv.URL)
+	dynamic := func(v tftypes.Value) *tfprotov6.DynamicValue {
+		d, err := tfprotov6.NewDynamicValue(p.typ, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &d
+	}
+	target := hostTarget{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5"), path: hostOf("/")}
+	prior := p.service("http", true, target)
+	config := p.set(p.service("http", false, hostTarget{id: "peer1", targetType: "peer", path: hostOf("/"), action: "inherit"}),
+		"name", tftypes.NewValue(tftypes.String, "svc2"))
+	apply := func(prior tftypes.Value, private []byte) *tfprotov6.ApplyResourceChangeResponse {
+		t.Helper()
+		plan, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName: "netbird_reverse_proxy_service", PriorState: dynamic(prior), PriorPrivate: private,
+			ProposedNewState: dynamic(p.proposed(prior, config)), Config: dynamic(config),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range plan.Diagnostics {
+			if d.Severity == tfprotov6.DiagnosticSeverityError {
+				t.Fatalf("plan: %s: %s", d.Summary, d.Detail)
+			}
+		}
+		resp, err := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+			TypeName: "netbird_reverse_proxy_service", PriorState: dynamic(prior), PlannedState: plan.PlannedState,
+			Config: dynamic(config), PlannedPrivate: plan.PlannedPrivate,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// -refresh=false from the older state: refused, nothing written.
+	resp := apply(prior, nil)
+	if puts != 0 || len(resp.Diagnostics) == 0 || resp.Diagnostics[0].Summary != "Reverse proxy service not recorded" ||
+		!strings.Contains(resp.Diagnostics[0].Detail, "refresh") {
+		t.Fatalf("expected a refusal asking for a refresh before any write, found %d PUTs and %v", puts, resp.Diagnostics)
+	}
+
+	// A refresh records the service; the plan made from it applies.
+	read, err := server.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "netbird_reverse_proxy_service", CurrentState: dynamic(prior)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(read.Private), serviceReadKey) {
+		t.Fatalf("expected the refresh to record the service, found %s and %v", read.Private, read.Diagnostics)
+	}
+	refreshed, err := read.NewState.Unmarshal(p.typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = apply(refreshed, read.Private)
+	for _, d := range resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("apply: %s: %s", d.Summary, d.Detail)
+		}
+	}
+	var private map[string][]byte // the framework's private state: keys to base64 values
+	if err := json.Unmarshal(resp.Private, &private); err != nil {
+		t.Fatal(err)
+	}
+	if puts != 1 || !strings.Contains(string(private[serviceReadKey]), `"name":"svc2"`) {
+		t.Errorf("expected one PUT and the service read back after it recorded, found %d PUTs and %s", puts, private[serviceReadKey])
 	}
 }

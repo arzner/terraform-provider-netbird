@@ -483,7 +483,7 @@ func sameText(a, b string) bool {
 // sameCanonical is sameText for any value: both are put in the canonical form
 // the changed-after-plan guard compares (canonical), then compared.
 func sameCanonical(ctx context.Context, a, b attr.Value) bool {
-	ca, _ := canonical(ctx, path.Empty(), a, nil)
-	cb, _ := canonical(ctx, path.Empty(), b, nil)
+	ca, _ := canonical(ctx, "", path.Empty(), a, nil)
+	cb, _ := canonical(ctx, "", path.Empty(), b, nil)
 	return sameValue(ctx, ca, cb)
 }
