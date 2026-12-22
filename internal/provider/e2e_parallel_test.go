@@ -72,6 +72,7 @@ var e2eSerialTests = map[string]string{
 
 	// Every object of a kind.
 	"Test_ListResources_*":     "lists every object of each kind and plans the generated configuration",
+	"Test_Groups_DataSource":   "compares the data source with every group of an issuer",
 	"Test_Users_DataSource":    "compares the data source with every user",
 	"Test_Users_InvitedStatus": "compares the data source with every user",
 }
@@ -90,7 +91,7 @@ func testParallelUnlessSerial(t *testing.T) {
 	if strings.Contains(t.Name(), "/") || os.Getenv("NB_E2E_SERIAL") == "1" {
 		return
 	}
-	if _, serial := e2eSerialReason(t.Name()); serial {
+	if e2eSerial(t.Name()) {
 		return
 	}
 	if _, done := e2eParallel.LoadOrStore(t, struct{}{}); done {
@@ -99,17 +100,17 @@ func testParallelUnlessSerial(t *testing.T) {
 	t.Parallel()
 }
 
-// e2eSerialReason is why the test named name is serial, and whether it is.
-func e2eSerialReason(name string) (string, bool) {
-	if reason, ok := e2eSerialTests[name]; ok {
-		return reason, true
+// e2eSerial is whether the test named name is serial.
+func e2eSerial(name string) bool {
+	if _, ok := e2eSerialTests[name]; ok {
+		return true
 	}
-	for pattern, reason := range e2eSerialTests {
+	for pattern := range e2eSerialTests {
 		if prefix, ok := strings.CutSuffix(pattern, "*"); ok && strings.HasPrefix(name, prefix) {
-			return reason, true
+			return true
 		}
 	}
-	return "", false
+	return false
 }
 
 // Test_e2eSerialTests keeps the serial list honest without a deployment: each
@@ -147,7 +148,7 @@ func Test_e2eSerialTests(t *testing.T) {
 				}
 				return true
 			})
-			if _, serial := e2eSerialReason(fn.Name.Name); setsEnv && acceptance && !serial {
+			if setsEnv && acceptance && !e2eSerial(fn.Name.Name) {
 				t.Errorf("%s (%s) sets an environment variable but is not in e2eSerialTests", fn.Name.Name, f)
 			}
 		}
