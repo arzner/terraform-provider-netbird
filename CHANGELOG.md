@@ -450,6 +450,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   restrictions stay under its stricter check, which applies only when the whole service is still
   as last read or already as planned.
 
+- `netbird_policy`: a rule's `ports` and `port_ranges` follow the rule of the policy's ID lists
+  (#242), as NetBird keeps them in the order given too (#243). The read sorted them whenever they
+  held other elements than the state, so after an import a configuration in an order that does
+  not sort planned an update NetBird then skipped, and after a change outside Terraform an index
+  under `ignore_changes` could name another port. Now a state with the same elements keeps its
+  order, and otherwise, as after an import or a change in NetBird, the lists are read in NetBird's
+  order; the data sources still sort them. Each refresh, create and write records NetBird's order
+  of both lists, a range as its bounds, and an update compares it with the record by position, so
+  a reorder after the plan stops the update ("... changed after the plan") instead of a saved plan
+  writing the element kept by `ignore_changes` over another one. NetBird does not store an update
+  that only reorders them (`Policy.Equal`); the apply warns about it ("Order not stored"), as for
+  the ID lists, and changing another attribute in the same apply stores the new order.
+
 - `netbird_group`: an update no longer rewrites the type of a network resource that NetBird holds
   in the group more than once with different types (#239). NetBird accepts such a group, and the
   update sent one type per ID, so changing only the name turned a `host` and a `domain` entry into
