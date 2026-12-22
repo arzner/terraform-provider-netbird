@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -331,6 +332,13 @@ func Test_Policy_ReorderOnlyNotStored(t *testing.T) {
 					return nil
 				},
 			},
+			{
+				// The advice of the warning: changed with another attribute,
+				// the new order is stored.
+				Config: strings.Replace(testPolicyIDListsConfig(rName, reordered), "  enabled               = true\n",
+					"  enabled               = true\n  description           = \"reordered\"\n", 1),
+				Check: serverOrder(second, first),
+			},
 		},
 	})
 }
@@ -379,6 +387,26 @@ data "netbird_group" "read" {
 }
 `, rName),
 				Check: checkAscending("data.netbird_group.read", "resources"),
+			},
+			// The advice of the warning: changed with the name, the new
+			// order is stored.
+			resource.TestStep{
+				Config: strings.Replace(group(fmt.Sprintf("sort([netbird_network_resource.%[1]s_a.id, netbird_network_resource.%[1]s_b.id])", rName)),
+					fmt.Sprintf("name      = %q", rName), fmt.Sprintf("name      = %q", rName+"-renamed"), 1),
+				Check: func(*terraform.State) error {
+					stored, err := testClient().Groups.Get(context.Background(), createdID)
+					if err != nil {
+						return err
+					}
+					var got []string
+					for _, res := range stored.Resources {
+						got = append(got, res.Id)
+					}
+					if !slices.IsSorted(got) || len(got) != 2 {
+						return fmt.Errorf("NetBird holds the resources in another order than the configured ascending one")
+					}
+					return nil
+				},
 			},
 			// NetBird refuses to delete a group that holds resources.
 			resource.TestStep{Config: group("[]")}),

@@ -20,24 +20,50 @@ import (
 )
 
 // Test_reorderedIDLists: only a list that holds the same IDs, as often each,
-// in another order at the same path counts as reordered.
+// in another order at the same path counts as reordered, and the list NetBird
+// holds there is returned.
 func Test_reorderedIDLists(t *testing.T) {
 	a, b := path.Root("a"), path.Root("b")
 	for name, tc := range map[string]struct {
 		sent, stored []idListOrder
-		want         []path.Path
+		want         []idListOrder
 	}{
-		"reordered":         {[]idListOrder{{a, []string{"2", "1"}}}, []idListOrder{{a, []string{"1", "2"}}}, []path.Path{a}},
+		"reordered":         {[]idListOrder{{a, []string{"2", "1"}}}, []idListOrder{{a, []string{"1", "2"}}}, []idListOrder{{a, []string{"1", "2"}}}},
 		"same order":        {[]idListOrder{{a, []string{"1", "2"}}}, []idListOrder{{a, []string{"1", "2"}}}, nil},
 		"other members":     {[]idListOrder{{a, []string{"2", "1"}}}, []idListOrder{{a, []string{"1", "3"}}}, nil},
 		"other counts":      {[]idListOrder{{a, []string{"2", "1"}}}, []idListOrder{{a, []string{"1", "2", "2"}}}, nil},
 		"other path":        {[]idListOrder{{a, []string{"2", "1"}}}, []idListOrder{{b, []string{"1", "2"}}}, nil},
 		"stored left out":   {[]idListOrder{{a, []string{"2", "1"}}}, nil, nil},
-		"each path checked": {[]idListOrder{{a, []string{"1", "2"}}, {b, []string{"2", "1"}}}, []idListOrder{{b, []string{"1", "2"}}, {a, []string{"1", "2"}}}, []path.Path{b}},
+		"each path checked": {[]idListOrder{{a, []string{"1", "2"}}, {b, []string{"2", "1"}}}, []idListOrder{{b, []string{"1", "2"}}, {a, []string{"1", "2"}}}, []idListOrder{{b, []string{"1", "2"}}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := reorderedIDLists(tc.sent, tc.stored)
-			if !slices.EqualFunc(got, tc.want, path.Path.Equal) {
+			if !slices.EqualFunc(got, tc.want, func(x, y idListOrder) bool { return x.at.Equal(y.at) && slices.Equal(x.ids, y.ids) }) {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_keptPreviousOrder: a path counts only when NetBird still holds the
+// order it held before the update there, not a third one, and only for the
+// paths the update reordered.
+func Test_keptPreviousOrder(t *testing.T) {
+	a, b := path.Root("a"), path.Root("b")
+	for name, tc := range map[string]struct {
+		previous, stored []idListOrder
+		want             []path.Path
+	}{
+		"kept":           {[]idListOrder{{a, []string{"1", "2"}}}, []idListOrder{{a, []string{"1", "2"}}}, []path.Path{a}},
+		"stored":         {[]idListOrder{{a, []string{"1", "2"}}}, []idListOrder{{a, []string{"2", "1"}}}, nil},
+		"third order":    {[]idListOrder{{a, []string{"1", "2", "3"}}}, []idListOrder{{a, []string{"2", "3", "1"}}}, nil},
+		"members gone":   {[]idListOrder{{a, []string{"1", "2"}}}, []idListOrder{{a, []string{"1"}}}, nil},
+		"path not kept":  {[]idListOrder{{a, []string{"1", "2"}}}, nil, nil},
+		"untouched path": {[]idListOrder{{a, []string{"1", "2"}}}, []idListOrder{{b, []string{"4", "3"}}, {a, []string{"2", "1"}}}, nil},
+		"each path":      {[]idListOrder{{a, []string{"1", "2"}}, {b, []string{"3", "4"}}}, []idListOrder{{a, []string{"2", "1"}}, {b, []string{"3", "4"}}}, []path.Path{b}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := keptPreviousOrder(tc.previous, tc.stored); !slices.EqualFunc(got, tc.want, path.Path.Equal) {
 				t.Errorf("expected %v, found %v", tc.want, got)
 			}
 		})
@@ -80,23 +106,36 @@ func reorderServer(t *testing.T, before, after any, put func(body map[string]any
 	return srv, &reads
 }
 
-// orderWarnings are the paths of the "Order not stored" warnings, which
-// quote no ID.
-func orderWarnings(t *testing.T, diags diag.Diagnostics, ids ...string) []path.Path {
+// orderWarnings returns the candidate paths the "Order not stored" warning
+// lists. There is at most one, without a path, and it quotes no ID.
+func orderWarnings(t *testing.T, diags diag.Diagnostics, candidates []path.Path, ids ...string) []path.Path {
 	t.Helper()
 	var paths []path.Path
+	n := 0
 	for _, d := range diags.Warnings() {
 		if d.Summary() != "Order not stored" {
 			continue
+		}
+		n++
+		if wp, ok := d.(diag.DiagnosticWithPath); ok {
+			t.Errorf("the warning has the path %s, want none", wp.Path())
 		}
 		for _, id := range ids {
 			if strings.Contains(d.Detail(), id) {
 				t.Errorf("the warning quotes an ID: %q", d.Detail())
 			}
 		}
-		if wp, ok := d.(diag.DiagnosticWithPath); ok {
-			paths = append(paths, wp.Path())
+		for _, at := range candidates {
+			if strings.Contains(d.Detail(), "- "+at.String()+"\n") {
+				paths = append(paths, at)
+			}
 		}
+	}
+	if n > 1 {
+		t.Errorf("expected at most one warning, found %d", n)
+	}
+	if n == 1 && len(paths) == 0 {
+		t.Error("the warning lists no path")
 	}
 	return paths
 }
@@ -147,6 +186,15 @@ func Test_policy_reorderWarning(t *testing.T) {
 				path.Root("source_posture_checks"), path.Root("rule").AtListIndex(0).AtName("sources"),
 				path.Root("rule").AtListIndex(0).AtName("destinations"),
 			},
+		},
+		"third order": {
+			state: lists{[]string{"c1"}, []string{"g1", "g2", "g4"}, []string{"g3"}}, plan: lists{[]string{"c1"}, []string{"g4", "g2", "g1"}, []string{"g3"}},
+			stored: &lists{[]string{"c1"}, []string{"g2", "g4", "g1"}, []string{"g3"}}, wantRead: true,
+		},
+		"untouched list reordered in between": {
+			state: lists{[]string{"c1"}, []string{"g1", "g2"}, []string{"g3", "g4"}}, plan: lists{[]string{"c1"}, []string{"g2", "g1"}, []string{"g3", "g4"}},
+			stored: &lists{[]string{"c1"}, []string{"g1", "g2"}, []string{"g4", "g3"}}, wantRead: true,
+			want: []path.Path{path.Root("rule").AtListIndex(0).AtName("sources")},
 		},
 		"stored": {
 			state: lists{[]string{"c1"}, []string{"g1", "g2"}, []string{"g3"}}, plan: lists{[]string{"c1"}, []string{"g2", "g1"}, []string{"g3"}},
@@ -218,7 +266,10 @@ func Test_policy_reorderWarning(t *testing.T) {
 			if (*reads > 0) != tc.wantRead {
 				t.Errorf("expected a read back %v, found %d reads", tc.wantRead, *reads)
 			}
-			if got := orderWarnings(t, resp.Diagnostics, "g1", "g2", "g3", "g4", "c1", "c2"); !slices.EqualFunc(got, tc.want, path.Path.Equal) {
+			if got := orderWarnings(t, resp.Diagnostics, []path.Path{
+				path.Root("source_posture_checks"), path.Root("rule").AtListIndex(0).AtName("sources"),
+				path.Root("rule").AtListIndex(0).AtName("destinations"),
+			}, "g1", "g2", "g3", "g4", "c1", "c2"); !slices.EqualFunc(got, tc.want, path.Path.Equal) {
 				t.Errorf("expected warnings at %v, found %v", tc.want, got)
 			}
 			var saved PolicyModel
@@ -253,6 +304,7 @@ func Test_group_reorderWarning(t *testing.T) {
 		wantWarning bool
 	}{
 		"resources not stored": {state: lists{[]string{}, []string{"r1", "r2"}}, plan: lists{[]string{}, []string{"r2", "r1"}}, stored: &lists{[]string{}, []string{"r1", "r2"}}, wantRead: true, wantWarning: true},
+		"third order":          {state: lists{[]string{}, []string{"r1", "r2", "r3"}}, plan: lists{[]string{}, []string{"r3", "r2", "r1"}}, stored: &lists{[]string{}, []string{"r2", "r3", "r1"}}, wantRead: true},
 		"resources stored":     {state: lists{[]string{}, []string{"r1", "r2"}}, plan: lists{[]string{}, []string{"r2", "r1"}}, stored: &lists{[]string{}, []string{"r2", "r1"}}, wantRead: true},
 		"read fails":           {state: lists{[]string{}, []string{"r1", "r2"}}, plan: lists{[]string{}, []string{"r2", "r1"}}, wantRead: true},
 		"resources changed":    {state: lists{[]string{}, []string{"r1", "r2"}}, plan: lists{[]string{}, []string{"r1"}}, stored: &lists{[]string{}, []string{"r1", "r2"}}},
@@ -300,7 +352,7 @@ func Test_group_reorderWarning(t *testing.T) {
 			if (*reads > 0) != tc.wantRead {
 				t.Errorf("expected a read back %v, found %d reads", tc.wantRead, *reads)
 			}
-			got := orderWarnings(t, resp.Diagnostics, "r1", "r2", "p1", "p2")
+			got := orderWarnings(t, resp.Diagnostics, []path.Path{path.Root("resources"), path.Root("peers")}, "r1", "r2", "p1", "p2")
 			if want := tc.wantWarning; (len(got) == 1 && got[0].Equal(path.Root("resources"))) != want || (!want && len(got) > 0) {
 				t.Errorf("expected the warning %v, found %v", want, got)
 			}

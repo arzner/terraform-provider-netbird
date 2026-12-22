@@ -624,36 +624,61 @@ type idListOrder struct {
 	ids []string
 }
 
-// reorderedIDLists returns the paths at which sent holds the IDs stored holds
-// at the same path, the same number of times each, in another order.
-func reorderedIDLists(sent, stored []idListOrder) []path.Path {
-	var paths []path.Path
+// reorderedIDLists returns the lists stored holds at the paths at which sent
+// holds the same IDs, the same number of times each, in another order.
+func reorderedIDLists(sent, stored []idListOrder) []idListOrder {
+	var previous []idListOrder
 	for _, s := range sent {
 		for _, st := range stored {
 			if !s.at.Equal(st.at) {
 				continue
 			}
 			if !slices.Equal(s.ids, st.ids) && sameStrings(s.ids, st.ids) {
-				paths = append(paths, s.at)
+				previous = append(previous, st)
 			}
 			break
+		}
+	}
+	return previous
+}
+
+// keptPreviousOrder returns the paths of previous, the lists an update
+// reordered as NetBird held them before it, at which NetBird still holds that
+// order after the update. A list the update did not reorder, or one another
+// client changed in between, is none of them.
+func keptPreviousOrder(previous, stored []idListOrder) []path.Path {
+	var paths []path.Path
+	for _, p := range previous {
+		for _, st := range stored {
+			if p.at.Equal(st.at) {
+				if slices.Equal(p.ids, st.ids) {
+					paths = append(paths, p.at)
+				}
+				break
+			}
 		}
 	}
 	return paths
 }
 
-// orderNotStored warns at each path that NetBird kept the previous order of
-// the IDs there. NetBird compares a group's or a policy's ID lists ignoring
-// their order and skips a write that changes nothing else, answering with the
-// request (Group.Equal, Policy.Equal; v0.85.2 and v0.84.1), so only a read
-// after the write shows it. The state keeps the planned order, which the plan
-// promised; the warning says why an import reads another.
-func orderNotStored(diags *diag.Diagnostics, paths []path.Path, object string) {
-	for _, at := range paths {
-		diags.AddAttributeWarning(at, "Order not stored",
-			fmt.Sprintf("NetBird does not store a change of the order of a %[1]s's IDs alone, so it keeps the "+
-				"previous order. The state holds the configured order and plans nothing; an import reads "+
-				"NetBird's order. To store the new order, change another attribute of the %[1]s with it, or "+
-				"replace the %[1]s.", object))
+// orderNotStored warns once, without a path, that NetBird kept the previous
+// order of the IDs at paths, and lists them. NetBird compares a group's or a
+// policy's ID lists ignoring their order and skips a write that changes
+// nothing else, answering with the request (Group.Equal, Policy.Equal;
+// v0.85.2 and v0.84.1), so only a read after the write shows it. The state
+// keeps the planned order, which the plan promised; the warning says why an
+// import reads another. It has no path, so Terraform prints no configuration
+// line, which would quote the IDs, and merges no warnings.
+func orderNotStored(diags *diag.Diagnostics, paths []path.Path, object, advice string) {
+	if len(paths) == 0 {
+		return
 	}
+	lines := make([]string, len(paths))
+	for i, at := range paths {
+		lines[i] = "  - " + at.String()
+	}
+	diags.AddWarning("Order not stored",
+		fmt.Sprintf("NetBird does not store a change of the order of a %[1]s's IDs alone, so it keeps the "+
+			"previous order of:\n%[2]s\nThe state holds the configured order and plans nothing; an import reads "+
+			"NetBird's order. %[3]s", object, strings.Join(lines, "\n"), advice))
 }

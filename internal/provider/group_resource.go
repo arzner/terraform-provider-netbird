@@ -79,7 +79,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -399,7 +399,8 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	// not store. A failed read adds nothing: the update itself succeeded.
 	if len(reordered) > 0 {
 		if stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString()); getErr == nil {
-			orderNotStored(&resp.Diagnostics, reorderedIDLists(groupResourceIDLists(groupReq.Resources), groupResourceIDLists(&stored.Resources)), "group")
+			orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, groupResourceIDLists(&stored.Resources)), "group",
+				"To store the new order, change another attribute of the group, such as its name, in the same apply.")
 		}
 	}
 }
