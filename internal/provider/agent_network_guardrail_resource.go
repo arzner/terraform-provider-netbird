@@ -240,7 +240,7 @@ func (r *AgentNetworkGuardrail) Update(ctx context.Context, req resource.UpdateR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "Agent Network guardrail", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkGuardrailModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_agent_network_guardrail", "Agent Network guardrail", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkGuardrailModel) (diag.Diagnostics, error) {
 		g, err := r.client.GetGuardrail(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

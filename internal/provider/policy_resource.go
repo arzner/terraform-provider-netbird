@@ -1094,7 +1094,7 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 		guardReq := req
 		guardReq.Plan, d = policyPlanAsSent(ctx, req.Plan, data)
 		resp.Diagnostics.Append(d...)
-		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
+		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_policy", "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
 			return
 		}
 		resp.Diagnostics.Append(keepLiveAuthorizedGroups(netbirdSSHRules(rules), rules, data, prior, live)...)

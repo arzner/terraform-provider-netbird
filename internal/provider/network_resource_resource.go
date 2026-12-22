@@ -242,7 +242,7 @@ func (r *NetworkResource) Update(ctx context.Context, req resource.UpdateRequest
 	// the server holds neither as planned nor as it was.
 	liveModel := prior
 	resp.Diagnostics.Append(networkResourceAPIToTerraform(ctx, live, &liveModel)...)
-	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "network resource", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
+	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_network_resource", "network resource", req, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) {
 		return
 	}
 	if unmanaged {

@@ -162,46 +162,6 @@ func Test_reverseProxyService_emptyAccessGroupsKept(t *testing.T) {
 	}
 }
 
-func Test_serviceAccessChangedSincePlan(t *testing.T) {
-	on, off := true, false
-	list := func(v ...string) types.List {
-		elems := []attr.Value{}
-		for _, e := range v {
-			elems = append(elems, types.StringValue(e))
-		}
-		return types.ListValueMust(types.StringType, elems)
-	}
-	model := func(private bool, groups ...string) ReverseProxyServiceModel {
-		return ReverseProxyServiceModel{Private: types.BoolValue(private), AccessGroups: list(groups...)}
-	}
-	for name, tc := range map[string]struct {
-		prior, plan ReverseProxyServiceModel
-		live        *api.Service
-		want        []string
-	}{
-		"nothing changed":       {model(true, "g1", "g2"), model(true, "g1", "g2"), &api.Service{Private: &on, AccessGroups: &[]string{"g2", "g1"}}, nil},
-		"closed outside":        {model(false), model(false), &api.Service{Private: &on, AccessGroups: &[]string{"g1"}}, []string{"private", "access_groups"}},
-		"opened outside":        {model(true, "g1"), model(true, "g1"), &api.Service{Private: &off, AccessGroups: &[]string{"g1"}}, []string{"private"}},
-		"group revoked":         {model(true, "g1", "g2"), model(true, "g2", "g1"), &api.Service{Private: &on, AccessGroups: &[]string{"g1"}}, []string{"access_groups"}},
-		"all groups removed":    {model(false, "g1"), model(false, "g1"), &api.Service{}, []string{"access_groups"}},
-		"no groups, nil live":   {model(false), model(false), &api.Service{}, nil},
-		"planned change wins":   {model(true, "g1"), model(false, "g3"), &api.Service{Private: &on, AccessGroups: &[]string{"g2"}}, nil},
-		"unknown is no promise": {model(true, "g1"), ReverseProxyServiceModel{Private: types.BoolUnknown(), AccessGroups: types.ListUnknown(types.StringType)}, &api.Service{Private: &off}, nil},
-	} {
-		t.Run(name, func(t *testing.T) {
-			got := serviceAccessChangedSincePlan(tc.prior, tc.plan, tc.live)
-			if len(got) != len(tc.want) {
-				t.Fatalf("expected %v, found %v", tc.want, got)
-			}
-			for i, w := range tc.want {
-				if !strings.HasPrefix(got[i], "- "+w+":") {
-					t.Errorf("expected %s at %d, found %q", w, i, got[i])
-				}
-			}
-		})
-	}
-}
-
 func Test_reverseProxyService_modifyPlanPrivate(t *testing.T) {
 	ctx := context.Background()
 	r := &ReverseProxyService{}

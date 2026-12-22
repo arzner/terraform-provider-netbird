@@ -5,11 +5,13 @@ package provider
 import (
 	"context"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -99,7 +101,7 @@ func Test_changedAfterPlan(t *testing.T) {
 					f.fn(f.m)
 				}
 			}
-			stale, diags := changedAfterPlan(ctx, testStaleState(t, prior), tfsdk.Plan(testStaleState(t, plan)),
+			stale, diags := changedAfterPlan(ctx, "netbird_test", testStaleState(t, prior), tfsdk.Plan(testStaleState(t, plan)),
 				tfsdk.Config(testStaleState(t, config)), testStaleState(t, live), tc.opts)
 			if diags.HasError() {
 				t.Fatal(diags)
@@ -454,7 +456,7 @@ func Test_changedAfterPlan_leaves(t *testing.T) {
 			if tc.prior != nil && tc.live == nil {
 				live = prior
 			}
-			stale, diags := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, plan)),
+			stale, diags := changedAfterPlan(ctx, "netbird_test", testLeafState(t, prior), tfsdk.Plan(testLeafState(t, plan)),
 				tfsdk.Config(testLeafState(t, config)), testLeafState(t, live), changedAfterPlanOptions{})
 			if diags.HasError() {
 				t.Fatal(diags)
@@ -472,7 +474,7 @@ func Test_changedAfterPlanDetail_noValues(t *testing.T) {
 	ctx := context.Background()
 	prior, live := testLeafBase(), testLeafBase()
 	live.Description = types.StringValue("literal-from-sensitive")
-	stale, _ := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, prior)),
+	stale, _ := changedAfterPlan(ctx, "netbird_test", testLeafState(t, prior), tfsdk.Plan(testLeafState(t, prior)),
 		tfsdk.Config(testLeafState(t, prior)), testLeafState(t, live), changedAfterPlanOptions{})
 	detail := changedAfterPlanDetail("thing", stale)
 	if strings.Contains(detail, "literal-from-sensitive") || strings.Contains(detail, `"d"`) || !strings.Contains(detail, "- description") {
@@ -538,7 +540,7 @@ func Test_changedAfterPlan_ambiguous(t *testing.T) {
 	ctx := context.Background()
 	prior, live := testLeafBase(), testLeafBase()
 	live.Extra = testMap("caf\u00e9", "1", "cafe\u0301", "2")
-	_, diags := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, prior)),
+	_, diags := changedAfterPlan(ctx, "netbird_test", testLeafState(t, prior), tfsdk.Plan(testLeafState(t, prior)),
 		tfsdk.Config(testLeafState(t, prior)), testLeafState(t, live), changedAfterPlanOptions{})
 	if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "differ only in Unicode form") {
 		t.Fatalf("expected the ambiguity refused, found %v", diags)
@@ -580,7 +582,7 @@ func Test_changedAfterPlan_orderedList(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			prior, plan, live := testLeafBase(), testLeafBase(), testLeafBase()
 			prior.Rules, plan.Rules, live.Rules = tc.prior, tc.plan, tc.live
-			stale, diags := changedAfterPlan(ctx, testLeafState(t, prior), tfsdk.Plan(testLeafState(t, plan)),
+			stale, diags := changedAfterPlan(ctx, "netbird_test", testLeafState(t, prior), tfsdk.Plan(testLeafState(t, plan)),
 				tfsdk.Config(testLeafState(t, plan)), testLeafState(t, live), opts)
 			if diags.HasError() {
 				t.Fatal(diags)
@@ -589,5 +591,136 @@ func Test_changedAfterPlan_orderedList(t *testing.T) {
 				t.Errorf("expected %v, found %v", tc.want, got)
 			}
 		})
+	}
+}
+
+// Test_changedAfterPlan_idsByBytes: an ID registered in idAttributes is
+// compared on its bytes, before the guard normalizes strings to NFC: an ID
+// in another Unicode form names another object for NetBird, so a group's
+// peer ID changed to one is a change, while a name in another form is not.
+func Test_changedAfterPlan_idsByBytes(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	group := func(name string, peers ...string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "g1")
+		values["name"] = tftypes.NewValue(tftypes.String, name)
+		list := make([]tftypes.Value, len(peers))
+		for i, p := range peers {
+			list[i] = tftypes.NewValue(tftypes.String, p)
+		}
+		values["peers"] = tftypes.NewValue(typ.AttributeTypes["peers"], list)
+		return tftypes.NewValue(typ, values)
+	}
+	state := func(v tftypes.Value) tfsdk.State { return tfsdk.State{Schema: sch.Schema, Raw: v} }
+	for name, tc := range map[string]struct {
+		live tftypes.Value
+		want []string
+	}{
+		"a peer ID in another Unicode form": {live: group("caf\u00e9", "p\u00e9er"), want: []string{"peers"}},
+		"the name in another Unicode form":  {live: group("cafe\u0301", "p\u00e9er")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := group("caf\u00e9", "p\u00e9er")
+			plan := group("caf\u00e9-renamed", "p\u00e9er")
+			if name == "a peer ID in another Unicode form" {
+				tc.live = group("caf\u00e9", "pe\u0301er")
+			}
+			stale, diags := changedAfterPlan(ctx, "netbird_group", state(prior), tfsdk.Plan(state(plan)), tfsdk.Config(state(plan)), state(tc.live),
+				changedAfterPlanOptions{})
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := staleNames(stale); !slices.Equal(got, tc.want) {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_changedAfterPlan_idsByBytesPerLeaf: IDs are compared on their bytes
+// at the leaf the guard matched, not as a collection. Models [café, B, C]
+// are planned as [café, B2, C2]; on the server the first ID is then in
+// another Unicode form and the second already B2. As a collection the
+// live IDs read like neither the prior nor the planned ones only in NFC,
+// so only the leaf shows that the first model is another one now.
+func Test_changedAfterPlan_idsByBytesPerLeaf(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&AgentNetworkProvider{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ, ok := sch.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatal("schema type is not an object")
+	}
+	modelsType, ok := typ.AttributeTypes["models"].(tftypes.List)
+	if !ok {
+		t.Fatal("models is not a list")
+	}
+	modelType, ok := modelsType.ElementType.(tftypes.Object)
+	if !ok {
+		t.Fatal("a model is not an object")
+	}
+	provider := func(ids ...string) tftypes.Value {
+		values := map[string]tftypes.Value{}
+		for n, at := range typ.AttributeTypes {
+			values[n] = tftypes.NewValue(at, nil)
+		}
+		values["id"] = tftypes.NewValue(tftypes.String, "p1")
+		models := make([]tftypes.Value, len(ids))
+		for i, id := range ids {
+			m := map[string]tftypes.Value{}
+			for n, at := range modelType.AttributeTypes {
+				m[n] = tftypes.NewValue(at, nil)
+			}
+			m["id"] = tftypes.NewValue(tftypes.String, id)
+			m["input_per_1k"] = tftypes.NewValue(tftypes.Number, 1)
+			m["output_per_1k"] = tftypes.NewValue(tftypes.Number, 2)
+			models[i] = tftypes.NewValue(modelType, m)
+		}
+		values["models"] = tftypes.NewValue(modelsType, models)
+		return tftypes.NewValue(typ, values)
+	}
+	state := func(v tftypes.Value) tfsdk.State { return tfsdk.State{Schema: sch.Schema, Raw: v} }
+	prior := provider("caf\u00e9", "B", "C")
+	plan := provider("caf\u00e9", "B2", "C2")
+	for name, tc := range map[string]struct {
+		live tftypes.Value
+		want []string
+	}{
+		"first ID in another form, second already planned": {live: provider("cafe\u0301", "B2", "C"), want: []string{"models[0].id"}},
+		"partly applied, same bytes":                       {live: provider("caf\u00e9", "B2", "C")},
+		"third model already planned":                      {live: provider("caf\u00e9", "B2", "C2")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stale, diags := changedAfterPlan(ctx, "netbird_agent_network_provider", state(prior), tfsdk.Plan(state(plan)), tfsdk.Config(state(plan)), state(tc.live),
+				changedAfterPlanOptions{ordered: []string{"models"}})
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+			if got := staleNames(stale); !slices.Equal(got, tc.want) {
+				t.Errorf("expected %v, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_changedAfterPlan_needsTypeName: the guard compares IDs by the
+// resource type's declarations (idAttributes), so a caller without a type
+// is refused rather than silently comparing IDs in NFC.
+func Test_changedAfterPlan_needsTypeName(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	s := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+	if _, diags := changedAfterPlan(ctx, "", s, tfsdk.Plan(s), tfsdk.Config(s), s, changedAfterPlanOptions{}); !diags.HasError() {
+		t.Error("expected an error for a guard without a resource type")
 	}
 }

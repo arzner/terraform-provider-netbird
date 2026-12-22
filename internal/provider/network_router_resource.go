@@ -224,7 +224,7 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
-	if guardFromRead(ctx, "network router", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NetworkRouterModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_network_router", "network router", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *NetworkRouterModel) (diag.Diagnostics, error) {
 		router, err := r.client.Networks.Routers(live.NetworkId.ValueString()).Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
