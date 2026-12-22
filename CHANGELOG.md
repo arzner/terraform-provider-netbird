@@ -356,6 +356,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `resources` as many times as NetBird holds it, so a generated configuration keeps the types too.
   Looking up the type of a newly listed network resource no longer replaces the type of an entry
   the group holds already, duplicated or not.
+- `netbird_posture_check`: a `process_check` path that is `""` in the final plan is refused before
+  the write, and the plan may warn about it; leave the path out for no path. NetBird stores a
+  path as a string and reports `""` for a path left out as well, so `""` next to another path
+  ended with "Provider produced inconsistent result after apply". Like the rules from #218, this
+  checks the plan after `ignore_changes`: a `""` that `ignore_changes` keeps out of the request,
+  a destroy, an import and `count = 0` work as before. A location in `geo_location_check.locations` that is a whole object not known yet
+  (`locations = [terraform_data.x.output]`) still fails validation with "Missing Configuration
+  for Required Attribute" for `country_code`
+  ([hashicorp/terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346));
+  the `locations` docs name it, and setting the location attribute by attribute works (#227).
+
 - `netbird_posture_check`: the apply stops before writing what NetBird's validation refuses,
   instead of NetBird refusing the request, and the plan may warn about it (#218): a posture check
   without any check, a present `netbird_version_check` without `min_version`, an
