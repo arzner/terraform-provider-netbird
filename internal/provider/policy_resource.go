@@ -609,14 +609,14 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators:          []validator.String{stringvalidator.OneOf("tcp", "udp", "icmp", "all", "netbird-ssh")},
 						},
 						"ports": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Ports (mutually exclusive with port_ranges). Left out, together with `port_ranges`, the rule applies to every port; ports set in NetBird are removed by the next update of the policy.",
+							MarkdownDescription: "Policy Rule Ports (mutually exclusive with port_ranges). Left out, together with `port_ranges`, the rule applies to every port; ports set in NetBird are removed by the next update of the policy. NetBird keeps the ports in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("port_ranges")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(portStringRegex), "Port outside range 0 to 65535"))},
 						},
 						"port_ranges": schema.ListNestedAttribute{
-							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports). Left out, together with `ports`, the rule applies to every port; port ranges set in NetBird are removed by the next update of the policy.",
+							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports). Left out, together with `ports`, the rule applies to every port; port ranges set in NetBird are removed by the next update of the policy. NetBird keeps the ranges in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"start": schema.Int32Attribute{
@@ -772,6 +772,10 @@ func policyDataSourceAPIToTerraform(ctx context.Context, v *api.Policy, data *Po
 	ret.Append(d...)
 	data.Rules, d = keepSortedIn(ctx, data.Rules, "destinations")
 	ret.Append(d...)
+	data.Rules, d = keepSortedIn(ctx, data.Rules, "ports")
+	ret.Append(d...)
+	data.Rules, d = keepSortedIn(ctx, data.Rules, "port_ranges")
+	ret.Append(d...)
 	return ret
 }
 
@@ -835,7 +839,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 		// The server stores an empty ports or port_ranges list as none and
 		// leaves it out (policies_handler.go, v0.85.2).
 		if r.Ports != nil && len(*r.Ports) > 0 {
-			ruleModel.Ports, diag = sortedStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
+			ruleModel.Ports, diag = apiOrderStringList(ctx, objectListAttr(prior, "ports"), *r.Ports)
 			ret.Append(diag...)
 		} else {
 			ruleModel.Ports = emptyListAsPrior(objectListAttr(prior, "ports"), types.StringType)
@@ -850,7 +854,7 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 			}
 			ruleModel.PortRanges, diag = types.ListValueFrom(ctx, PolicyRulePortRangeModel{}.TFType(), portRanges)
 			ret.Append(diag...)
-			ruleModel.PortRanges, diag = sortedList(ctx, objectListAttr(prior, "port_ranges"), ruleModel.PortRanges)
+			ruleModel.PortRanges, diag = apiOrderList(ctx, objectListAttr(prior, "port_ranges"), ruleModel.PortRanges)
 			ret.Append(diag...)
 		} else {
 			ruleModel.PortRanges = emptyListAsPrior(objectListAttr(prior, "port_ranges"), PolicyRulePortRangeModel{}.TFType())
@@ -1264,7 +1268,9 @@ func policyPriorIDLists(ctx context.Context, m PolicyModel) []idListOrder {
 		rule := listElementObject(m.Rules, i)
 		at := path.Root("rule").AtListIndex(i)
 		lists = append(lists, idListOrder{at.AtName("sources"), listIDs(ctx, objectListAttr(rule, "sources"))},
-			idListOrder{at.AtName("destinations"), listIDs(ctx, objectListAttr(rule, "destinations"))})
+			idListOrder{at.AtName("destinations"), listIDs(ctx, objectListAttr(rule, "destinations"))},
+			idListOrder{at.AtName("ports"), listIDs(ctx, objectListAttr(rule, "ports"))},
+			idListOrder{at.AtName("port_ranges"), statePortRanges(ctx, objectListAttr(rule, "port_ranges"))})
 	}
 	return lists
 }
@@ -1283,6 +1289,12 @@ func policyRequestIDLists(req api.PolicyUpdate) []idListOrder {
 		}
 		if rule.Destinations != nil {
 			lists = append(lists, idListOrder{at.AtName("destinations"), *rule.Destinations})
+		}
+		if rule.Ports != nil {
+			lists = append(lists, idListOrder{at.AtName("ports"), *rule.Ports})
+		}
+		if rule.PortRanges != nil {
+			lists = append(lists, idListOrder{at.AtName("port_ranges"), apiPortRangeList(rule.PortRanges)})
 		}
 	}
 	return lists
@@ -1303,8 +1315,46 @@ func policyStoredIDLists(p *api.Policy) []idListOrder {
 	for i, rule := range p.Rules {
 		at := path.Root("rule").AtListIndex(i)
 		lists = append(lists, idListOrder{at.AtName("sources"), groupIDs(rule.Sources)}, idListOrder{at.AtName("destinations"), groupIDs(rule.Destinations)})
+		var ports []string
+		if rule.Ports != nil {
+			ports = *rule.Ports
+		}
+		lists = append(lists, idListOrder{at.AtName("ports"), ports}, idListOrder{at.AtName("port_ranges"), apiPortRangeList(rule.PortRanges)})
 	}
 	return lists
+}
+
+// A rule's ports and port ranges are kept in the order given as well and
+// recorded with the ID lists (#243); a range is recorded as start-end.
+
+// apiPortRangeList is the port ranges of a request or a policy NetBird
+// holds, each as start-end, nil for none.
+func apiPortRangeList(ranges *[]api.RulePortRange) []string {
+	if ranges == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range *ranges {
+		out = append(out, fmt.Sprintf("%d-%d", r.Start, r.End))
+	}
+	return out
+}
+
+// statePortRanges is apiPortRangeList for the port ranges the state holds,
+// nil for a null or unknown list.
+func statePortRanges(ctx context.Context, l types.List) []string {
+	if l.IsNull() || l.IsUnknown() {
+		return nil
+	}
+	var ranges []PolicyRulePortRangeModel
+	if l.ElementsAs(ctx, &ranges, false).HasError() {
+		return nil
+	}
+	out := make([]string, 0, len(ranges))
+	for _, r := range ranges {
+		out = append(out, fmt.Sprintf("%d-%d", r.Start.ValueInt32(), r.End.ValueInt32()))
+	}
+	return out
 }
 
 // missingPolicyIDs reports the group and posture check IDs a request sent that
