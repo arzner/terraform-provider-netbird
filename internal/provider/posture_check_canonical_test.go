@@ -21,15 +21,6 @@ func rangeList(values ...string) types.List {
 	return types.ListValueMust(types.StringType, elems)
 }
 
-func listStrings(l types.List) []string {
-	var out []string
-	for _, e := range l.Elements() {
-		s, _ := e.(types.String)
-		out = append(out, s.ValueString())
-	}
-	return out
-}
-
 // Test_postureCheck_keepPrefixSpelling: NetBird returns a range in its
 // canonical form, and the read keeps, index by index, the prior spelling of
 // the same prefix (#244).
