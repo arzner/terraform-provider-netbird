@@ -19,12 +19,15 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - List resources `netbird_group`, `netbird_peer`, `netbird_policy`, `netbird_setup_key` and
   `netbird_user` for `terraform query` (Terraform 1.14 and later) (#210). Each result carries the
   resource identity, and `terraform query -generate-config-out` writes resource and import blocks
-  as an import of the object reads it. The provider warns where that file would not import the
-  object unchanged: a string holding JSON, which Terraform writes as `jsonencode(...)` of another
-  string (replace it with the literal the warning gives), and an attribute it leaves out because
-  NetBird holds a value the resource's validation refuses (left out, it keeps NetBird's value). An
-  object that cannot be listed (an ID outside Unicode normal form C, a value refused in an
-  attribute that cannot be left out) is left out with a warning, and the query goes on. Filters:
+  as an import of the object reads it. Where the provider cannot tell that the generated
+  configuration of an object is safe to apply, it leaves the object out of the results with a
+  warning that names it, to import by hand, and the query goes on: an object the resource's own
+  validation refuses (a role NetBird holds that the resource does not know, a port `00080`), a
+  string that forces replacement and is valid JSON (Terraform writes `null ` as
+  `jsonencode(null)`), an attribute Terraform would write so that it does not read back (a map
+  key `for`), an ID outside Unicode normal form C. Another JSON string that Terraform would
+  re-encode is listed with a warning, which gives the literal to write. Two list blocks that find
+  the same object import it under two addresses. Filters:
   `name` (a literal substring), `ip` and `mac` (exact) for peers, sent to the NetBird API as far
   as it matches them and checked by the provider; `is_service_user` for users; `name` and
   `issued` for groups. The group `All`, which NetBird refuses to change, is not listed. Policies

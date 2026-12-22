@@ -92,10 +92,13 @@ func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListRe
 	resp.Schema = listschema.Schema{
 		MarkdownDescription: l.description + " Available in Terraform 1.14 and later: `terraform query " +
 			"-generate-config-out` writes a `netbird_" + l.typeName + "` resource and an import block by identity for each " +
-			"object found, as an import of it reads it. Review the generated configuration and the plan before applying: " +
-			"the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, " +
-			"it keeps that value), and of a string Terraform writes as `jsonencode(...)` of a different value, which would " +
-			"change the object or replace it. A list block returns 100 objects unless its `limit` says otherwise, the " +
+			"object found, as an import of it reads it. Review the generated configuration and the plan before applying. " +
+			"Where the provider cannot tell that the generated configuration of an object is safe to apply (a value " +
+			"the resource's validation refuses, a JSON string Terraform would re-encode in an attribute that forces " +
+			"replacement, a value that would not read back), it leaves the object out with a warning that names it: " +
+			"import that object by hand. Another JSON string Terraform would re-encode is listed with a warning that " +
+			"gives the literal to write. Two list blocks that find the same object import it under two addresses, so " +
+			"write list blocks whose filters do not overlap. A list block returns 100 objects unless its `limit` says otherwise, the " +
 			"first by ID. OpenTofu has no list resources: find the objects with the [`netbird_" + l.plural + "`](../data-sources/" +
 			l.plural + ".md) data source, which needs at least one filter, and import them with import blocks.",
 		Attributes: l.filters,
@@ -175,7 +178,7 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 					mapped.Append(res.Set(ctx, model)...)
 				}
 				if mapped.HasError() {
-					result = list.ListResult{Diagnostics: skippedResult(typeName, f.display, mapped)}
+					result = list.ListResult{Diagnostics: skippedResult(typeName, f.id, f.display, mapped)}
 				} else {
 					result.Resource = res
 					result.Diagnostics.Append(mapped...)
@@ -189,17 +192,18 @@ func (l *listResource) List(ctx context.Context, req list.ListRequest, stream *l
 }
 
 // skippedResult turns the errors of an object that cannot be listed into
-// warnings: Terraform stops a query at the first error, and the other
-// objects are still listed. A result of warnings only is skipped.
-func skippedResult(typeName, display string, diags diag.Diagnostics) diag.Diagnostics {
+// warnings that name it: Terraform stops a query at the first error, and the
+// other objects are still listed. A result of warnings only is skipped.
+func skippedResult(typeName, id, display string, diags diag.Diagnostics) diag.Diagnostics {
 	var out diag.Diagnostics
+	label := objectLabel(typeName, id, display)
 	for _, d := range diags {
 		if d.Severity() != diag.SeverityError {
 			out.Append(d)
 			continue
 		}
-		out.AddWarning("Listed "+typeName+" left out: "+d.Summary(),
-			fmt.Sprintf("The %s named %q is left out of the results. %s", typeName, display, d.Detail()))
+		out.AddWarning("Listed "+label+" left out: "+d.Summary(),
+			d.Detail()+" The object is left out of the results. Import it by hand, with a resource block you write and an import block.")
 	}
 	return out
 }

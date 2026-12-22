@@ -3,31 +3,24 @@
 page_title: "netbird_peer List Resource - netbird"
 subcategory: ""
 description: |-
-  Find peers, as netbird_peer resources. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_peer resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as jsonencode(...) of a different value, which would change the object or replace it. A list block returns 100 objects unless its limit says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the netbird_peers ../data-sources/peers.md data source, which needs at least one filter, and import them with import blocks.
+  Find peers, as netbird_peer resources. Available in Terraform 1.14 and later: terraform query -generate-config-out writes a netbird_peer resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying. Where the provider cannot tell that the generated configuration of an object is safe to apply (a value the resource's validation refuses, a JSON string Terraform would re-encode in an attribute that forces replacement, a value that would not read back), it leaves the object out with a warning that names it: import that object by hand. Another JSON string Terraform would re-encode is listed with a warning that gives the literal to write. Two list blocks that find the same object import it under two addresses, so write list blocks whose filters do not overlap. A list block returns 100 objects unless its limit says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the netbird_peers ../data-sources/peers.md data source, which needs at least one filter, and import them with import blocks.
 ---
 
 # netbird_peer (List Resource)
 
-Find peers, as netbird_peer resources. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_peer` resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying: the provider warns of an attribute it leaves out because the resource would refuse NetBird's value (left out, it keeps that value), and of a string Terraform writes as `jsonencode(...)` of a different value, which would change the object or replace it. A list block returns 100 objects unless its `limit` says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the [`netbird_peers`](../data-sources/peers.md) data source, which needs at least one filter, and import them with import blocks.
+Find peers, as netbird_peer resources. Available in Terraform 1.14 and later: `terraform query -generate-config-out` writes a `netbird_peer` resource and an import block by identity for each object found, as an import of it reads it. Review the generated configuration and the plan before applying. Where the provider cannot tell that the generated configuration of an object is safe to apply (a value the resource's validation refuses, a JSON string Terraform would re-encode in an attribute that forces replacement, a value that would not read back), it leaves the object out with a warning that names it: import that object by hand. Another JSON string Terraform would re-encode is listed with a warning that gives the literal to write. Two list blocks that find the same object import it under two addresses, so write list blocks whose filters do not overlap. A list block returns 100 objects unless its `limit` says otherwise, the first by ID. OpenTofu has no list resources: find the objects with the [`netbird_peers`](../data-sources/peers.md) data source, which needs at least one filter, and import them with import blocks.
 
 ## Example Usage
 
 ```terraform
 # Peers whose name holds "office", as written (Terraform 1.14 and later).
+# A peer two list blocks find is imported under two addresses: write list
+# blocks whose filters do not overlap, such as one per naming scheme.
 list "netbird_peer" "office" {
   provider = netbird
 
   config {
     name = "office"
-  }
-}
-
-# The peer with this NetBird address.
-list "netbird_peer" "gateway" {
-  provider = netbird
-
-  config {
-    ip = "100.64.0.1"
   }
 }
 ```

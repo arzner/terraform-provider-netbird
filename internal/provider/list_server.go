@@ -6,11 +6,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
+	"math/big"
+	"regexp"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/convert"
+	"github.com/zclconf/go-cty/cty/function"
+	"github.com/zclconf/go-cty/cty/function/stdlib"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
+	"golang.org/x/text/unicode/norm"
 )
 
 var _ tfprotov6.ListResourceServer = &nfcIDServer{}
@@ -83,11 +92,13 @@ func (s *nfcIDServer) ListResource(ctx context.Context, req *tfprotov6.ListResou
 }
 
 // checkListResult checks a list result as a read is checked: its identity
-// and its resource object for IDs not in NFC (#203). A refused result keeps
-// only warnings, so Terraform leaves it out and lists the others, and no
-// part of it reaches a generated configuration. A resource object is then
-// reviewed for what the configuration generated from it does (see
-// reviewListed).
+// and its resource object for IDs not in NFC (#203). A resource object is
+// then reviewed for what the configuration generated from it does (see
+// reviewListed). Where the provider cannot tell that the generated
+// configuration is safe, the object is left out: the result keeps only
+// warnings, which name the object, so Terraform skips it and lists the
+// others, and no part of it reaches a generated configuration. The provider
+// does not repair an object for the user.
 func (s *nfcIDServer) checkListResult(ctx context.Context, typeName string, result tfprotov6.ListResourceResult) tfprotov6.ListResourceResult {
 	if hasError(result.Diagnostics) {
 		return result
@@ -95,19 +106,20 @@ func (s *nfcIDServer) checkListResult(ctx context.Context, typeName string, resu
 	var diags []*tfprotov6.Diagnostic
 	identity := s.emitIdentity(typeName, result.Identity, &diags)
 	if result.Identity != nil && identity == nil {
-		return leftOut(result, diags)
+		// The ID is not shown: it is not in NFC.
+		return leftOut(result, objectLabel(typeName, "", result.DisplayName), diags)
 	}
+	label := objectLabel(typeName, identityID(typeName, result.Identity), result.DisplayName)
 	if result.Resource == nil {
 		return result
 	}
 	if diags := s.check(ctx, "resource", typeName, result.Resource, false); len(diags) > 0 {
-		return leftOut(result, diags)
+		return leftOut(result, objectLabel(typeName, "", result.DisplayName), diags)
 	}
-	resource, warnings, keep := s.reviewListed(ctx, typeName, result.DisplayName, result.Resource)
-	if !keep {
-		return leftOut(result, warnings)
+	warnings, refusal := s.reviewListed(ctx, typeName, label, result.Resource)
+	if refusal != nil {
+		return leftOut(result, label, append(warnings, refusal))
 	}
-	result.Resource = resource
 	result.Diagnostics = append(result.Diagnostics, warnings...)
 	return result
 }
@@ -121,8 +133,34 @@ func hasError(diags []*tfprotov6.Diagnostic) bool {
 	return false
 }
 
-// leftOut is a result that keeps only its diagnostics, as warnings.
-func leftOut(result tfprotov6.ListResourceResult, diags []*tfprotov6.Diagnostic) tfprotov6.ListResourceResult {
+// identityID is the id part of an identity, or "".
+func identityID(typeName string, identity *tfprotov6.ResourceIdentityData) string {
+	if identity == nil || identity.IdentityData == nil {
+		return ""
+	}
+	value, err := identity.IdentityData.Unmarshal(identityType(typeName))
+	var parts map[string]tftypes.Value
+	var id string
+	if err != nil || value.As(&parts) != nil || parts["id"].As(&id) != nil {
+		return ""
+	}
+	return id
+}
+
+// objectLabel names a listed object in a warning: its type, its name and,
+// when it is in NFC, its ID. Terraform merges warnings with the same
+// summary, so each summary names its object.
+func objectLabel(typeName, id, display string) string {
+	label := fmt.Sprintf("%s %q", typeName, display)
+	if id != "" && norm.NFC.IsNormalString(id) {
+		label += " (" + id + ")"
+	}
+	return label
+}
+
+// leftOut is a result that keeps only its diagnostics, as warnings that
+// name the object and say to import it by hand.
+func leftOut(result tfprotov6.ListResourceResult, label string, diags []*tfprotov6.Diagnostic) tfprotov6.ListResourceResult {
 	out := result.Diagnostics
 	for _, d := range diags {
 		w := *d
@@ -131,98 +169,322 @@ func leftOut(result tfprotov6.ListResourceResult, diags []*tfprotov6.Diagnostic)
 		w.Attribute = nil
 		if w.Severity == tfprotov6.DiagnosticSeverityError {
 			w.Severity = tfprotov6.DiagnosticSeverityWarning
-			w.Summary = "Listed object left out: " + w.Summary
+			w.Summary = "Listed " + label + " left out: " + w.Summary
+			w.Detail += " The object is left out of the results, as the provider cannot tell that a configuration " +
+				"generated for it would be safe to apply. Import it by hand, with a resource block you write and an " +
+				"import block."
 		}
 		out = append(out, &w)
 	}
 	return tfprotov6.ListResourceResult{Diagnostics: out}
 }
 
-// maxReviews bounds how often a listed object is validated again after an
-// attribute is left out.
-const maxReviews = 16
+// replacingStrings are the string attributes whose change replaces the
+// object, by resource type, an element of a list written [0]
+// (Test_replacingStrings keeps it complete).
+var elementIndex = regexp.MustCompile(`\[\d+\]`)
+
+var replacingStrings = map[string]map[string]bool{
+	"netbird_setup_key": {"name": true, "type": true},
+}
 
 // reviewListed reviews the configuration Terraform generates from a listed
-// object, which is the object without its read-only attributes:
-//   - It runs the resource's own validation on it. NetBird can hold values
-//     the resource refuses (a role it does not know, a port written "00080").
-//     An optional attribute that fails is left out of the object, and so of
-//     the generated configuration, with a warning: left out, it keeps
-//     NetBird's value (#214). One that cannot be left out (a required
-//     attribute, a block) leaves the object out of the results (keep false).
-//   - It warns of a string Terraform writes as jsonencode(...) of another
-//     string (see jsonWrittenAlike): planned, the import would change it.
-func (s *nfcIDServer) reviewListed(ctx context.Context, typeName, display string, resource *tfprotov6.DynamicValue) (*tfprotov6.DynamicValue, []*tfprotov6.Diagnostic, bool) {
-	refuse := func(reason string) (*tfprotov6.DynamicValue, []*tfprotov6.Diagnostic, bool) {
-		return nil, []*tfprotov6.Diagnostic{uncheckedResult("resource", typeName, reason)}, false
+// object: the object without its read-only attributes, each attribute
+// written as hclwrite writes its value, and a string that is valid JSON as
+// jsonencode() of the decoded value. It returns warnings, and a refusal
+// (an error) when the object is to be left out:
+//   - when the resource's own validation refuses the object: NetBird can
+//     hold values the resource refuses (a role it does not know, a port
+//     written "00080"), and the generated configuration would be invalid;
+//   - when an attribute would be written so that it does not parse back to
+//     its value (a map key "for" opens a for expression);
+//   - when a string that forces replacement is valid JSON, which Terraform
+//     may write as jsonencode() of another string ("null " as null).
+//
+// Another string that is valid JSON, which jsonencode() would give back as
+// another string, is listed with a warning that gives the literal to write
+// instead: re-encoded, it only plans an update.
+func (s *nfcIDServer) reviewListed(ctx context.Context, typeName, label string, resource *tfprotov6.DynamicValue) ([]*tfprotov6.Diagnostic, *tfprotov6.Diagnostic) {
+	refuse := func(summary, detail string) *tfprotov6.Diagnostic {
+		return &tfprotov6.Diagnostic{Severity: tfprotov6.DiagnosticSeverityError, Summary: summary, Detail: detail}
 	}
 	sch, err := s.resourceSchema(ctx, typeName)
 	if err != nil || sch == nil || sch.Block == nil {
-		return refuse("the provider could not read its schema")
+		return nil, uncheckedResult("resource", typeName, "the provider could not read its schema")
 	}
 	typ := sch.ValueType()
 	value, err := resource.Unmarshal(typ)
 	if err != nil {
-		return refuse("the result does not decode against its schema")
+		return nil, uncheckedResult("resource", typeName, "the result does not decode against its schema")
 	}
-	var warnings []*tfprotov6.Diagnostic
-	leftOutPaths := map[string]bool{}
-	for review := 0; ; review++ {
-		if review == maxReviews {
-			return refuse("the validation of the object did not settle")
-		}
-		config, err := tfprotov6.NewDynamicValue(typ, generatedConfig(sch.Block, value))
-		if err != nil {
-			return refuse("the object could not be encoded")
-		}
-		resp, err := s.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: typeName, Config: &config})
-		if err != nil || resp == nil {
-			return refuse("the object could not be validated")
-		}
-		failed := false
-		for _, d := range resp.Diagnostics {
-			if d.Severity != tfprotov6.DiagnosticSeverityError {
-				continue
-			}
-			failed = true
-			path := attributePrefix(d.Attribute)
-			attr := schemaAttributeAt(sch.Block, path)
-			if attr == nil || !attr.Optional {
-				where := "the object"
-				if path != nil {
-					where = attributePathText(path)
-				}
-				return nil, append(warnings, &tfprotov6.Diagnostic{
-					Severity: tfprotov6.DiagnosticSeverityWarning,
-					Summary:  "Listed object left out: NetBird holds a value the resource refuses",
-					Detail: fmt.Sprintf("The %s named %q holds a value in %s that the resource refuses (%s: %s), and it "+
-						"cannot be left out of the configuration, so the object is left out of the results. Correct the "+
-						"value in NetBird to import it.", typeName, display, where, d.Summary, d.Detail),
-				}), false
-			}
-			if leftOutPaths[path.String()] {
-				continue
-			}
-			leftOutPaths[path.String()] = true
-			value = nullAt(value, path)
-			warnings = append(warnings, &tfprotov6.Diagnostic{
-				Severity: tfprotov6.DiagnosticSeverityWarning,
-				Summary:  "Generated configuration leaves out " + attributePathText(path),
-				Detail: fmt.Sprintf("The %s named %q holds a value in %s that the resource refuses (%s: %s). The listed "+
-					"object, and so the configuration generated from it, leaves the attribute out; left out of the "+
-					"configuration, the attribute keeps the value NetBird holds.", typeName, display, attributePathText(path), d.Summary, d.Detail),
-			})
-		}
-		if !failed {
-			break
-		}
-	}
-	warnings = append(warnings, jsonWarnings(sch.Block, typeName, display, generatedConfig(sch.Block, value))...)
-	out, err := tfprotov6.NewDynamicValue(typ, value)
+	config := generatedConfig(sch.Block, value)
+	encoded, err := tfprotov6.NewDynamicValue(typ, config)
 	if err != nil {
-		return refuse("the object could not be encoded")
+		return nil, uncheckedResult("resource", typeName, "the object could not be encoded")
 	}
-	return &out, warnings, true
+	resp, err := s.ValidateResourceConfig(ctx, &tfprotov6.ValidateResourceConfigRequest{TypeName: typeName, Config: &encoded})
+	if err != nil || resp == nil {
+		return nil, uncheckedResult("resource", typeName, "the object could not be validated")
+	}
+	for _, d := range resp.Diagnostics {
+		if d.Severity != tfprotov6.DiagnosticSeverityError {
+			continue
+		}
+		where := "the object"
+		if path := attributePrefix(d.Attribute); path != nil {
+			where = attributePathText(path)
+		}
+		return nil, refuse("NetBird holds a value in "+where+" the resource refuses",
+			fmt.Sprintf("NetBird holds a value in %s of the %s that the resource's validation refuses (%s: %s), so the "+
+				"configuration generated for it would be invalid. Correct the value in NetBird and list it again.",
+				where, label, d.Summary, d.Detail))
+	}
+
+	var warnings []*tfprotov6.Diagnostic
+	var refusal *tfprotov6.Diagnostic
+	_ = tftypes.Walk(config, func(path *tftypes.AttributePath, v tftypes.Value) (bool, error) {
+		if refusal != nil {
+			return false, nil
+		}
+		steps := path.Steps()
+		if len(steps) == 0 {
+			return true, nil
+		}
+		if _, ok := steps[len(steps)-1].(tftypes.AttributeName); !ok {
+			// An element of a block or a nested attribute: an attribute
+			// is reviewed whole, and its elements are not walked.
+			return true, nil
+		}
+		attr := schemaAttributeAt(sch.Block, path)
+		if attr == nil || attr.NestedType != nil {
+			return true, nil // a block or a nested attribute: each attribute in it
+		}
+		if attr.Sensitive || v.IsNull() || !v.IsKnown() {
+			return false, nil
+		}
+		warning, refused := attributeReview(typeName, label, attributePathText(path), v)
+		if warning != nil {
+			warnings = append(warnings, warning)
+		}
+		refusal = refused
+		return false, nil
+	})
+	return warnings, refusal
+}
+
+// attributeReview reviews the value of one attribute as Terraform's
+// generator writes it: a warning, or a refusal that leaves the object out.
+func attributeReview(typeName, label, where string, v tftypes.Value) (*tfprotov6.Diagnostic, *tfprotov6.Diagnostic) {
+	val, err := ctyValueOf(v)
+	if err != nil {
+		return nil, uncheckedResult("resource", typeName, "an attribute could not be converted")
+	}
+	if val.Type() == cty.String && json.Valid([]byte(val.AsString())) {
+		return jsonStringReview(typeName, label, where, val.AsString())
+	}
+	if !writtenAlike(hclwrite.TokensForValue(val).Bytes(), val) {
+		return nil, &tfprotov6.Diagnostic{
+			Severity: tfprotov6.DiagnosticSeverityError,
+			Summary:  "Terraform would write " + where + " so that it does not read back",
+			Detail: fmt.Sprintf("Terraform's generator would write %s of the %s so that it does not parse, or parses to "+
+				"another value (as a map key \"for\" opens a for expression).", where, label),
+		}
+	}
+	return nil, nil
+}
+
+// jsonStringReview reviews a string attribute that is valid JSON, which
+// Terraform's generator writes as jsonencode() of the decoded value unless
+// that value is a lone number, bool or string.
+func jsonStringReview(typeName, label, where, str string) (*tfprotov6.Diagnostic, *tfprotov6.Diagnostic) {
+	literal := string(hclwrite.TokensForValue(cty.StringVal(str)).Bytes())
+	if replacingStrings[typeName][elementIndex.ReplaceAllString(where, "[0]")] {
+		return nil, &tfprotov6.Diagnostic{
+			Severity: tfprotov6.DiagnosticSeverityError,
+			Summary:  where + " is JSON, and a changed " + where + " replaces the object",
+			Detail: fmt.Sprintf("The %s of the %s is valid JSON, which Terraform's generator can write as jsonencode(...) "+
+				"of another string (\"null \" as null), and a changed %s replaces the object. In the resource block "+
+				"you write, set %s = %s.", where, label, where, where, literal),
+		}
+	}
+	var decoded ctyjson.SimpleJSONValue
+	if err := decoded.UnmarshalJSON([]byte(str)); err != nil {
+		return nil, &tfprotov6.Diagnostic{
+			Severity: tfprotov6.DiagnosticSeverityError,
+			Summary:  where + " is JSON Terraform cannot read",
+			Detail:   fmt.Sprintf("Terraform's generator would leave %s of the %s out. In the resource block you write, set %s = %s.", where, label, where, literal),
+		}
+	}
+	if decoded.Type().IsPrimitiveType() {
+		return nil, nil // written as the string itself
+	}
+	expression := []byte("jsonencode(" + string(hclwrite.TokensForValue(decoded.Value).Bytes()) + ")")
+	if writtenAlike(expression, cty.StringVal(str)) {
+		return nil, nil // jsonencode() gives the string back
+	}
+	if back, ok := evaluated(expression); !ok || back.Type() != cty.String {
+		return nil, &tfprotov6.Diagnostic{
+			Severity: tfprotov6.DiagnosticSeverityError,
+			Summary:  "Terraform would write " + where + " so that it does not parse",
+			Detail: fmt.Sprintf("Terraform's generator would write %s of the %s as an expression that does not parse "+
+				"or evaluate (as a key \"for\" opens a for expression). In the resource block you write, set %s = %s.", where, label, where, literal),
+		}
+	}
+	return &tfprotov6.Diagnostic{
+		Severity: tfprotov6.DiagnosticSeverityWarning,
+		Summary:  "Generated configuration of " + label + ": write " + where + " as a string",
+		Detail: fmt.Sprintf("The %s of the %s is valid JSON, which Terraform's generator writes as jsonencode(...): "+
+			"it may encode another string, and the import would then plan to change it. In the generated "+
+			"configuration, replace the expression with the string itself: %s = %s", where, label, where, literal),
+	}, nil
+}
+
+// writtenAlike reports whether written, an HCL expression, parses and
+// evaluates to want.
+func writtenAlike(written []byte, want cty.Value) bool {
+	got, ok := evaluated(written)
+	if !ok {
+		return false
+	}
+	converted, err := convert.Convert(got, want.Type())
+	if err != nil {
+		return false
+	}
+	eq := converted.Equals(want)
+	return eq.IsKnown() && eq.True()
+}
+
+// evaluated is the value of an HCL expression, with jsonencode as
+// Terraform defines it.
+func evaluated(expression []byte) (cty.Value, bool) {
+	expr, diags := hclsyntax.ParseExpression(expression, "generated.tf", hcl.InitialPos)
+	if diags.HasErrors() {
+		return cty.NilVal, false
+	}
+	got, diags := expr.Value(&hcl.EvalContext{Functions: map[string]function.Function{"jsonencode": stdlib.JSONEncodeFunc}})
+	if diags.HasErrors() || !got.IsWhollyKnown() {
+		return cty.NilVal, false
+	}
+	return got, true
+}
+
+// ctyValueOf converts a protocol value into the cty value Terraform holds.
+func ctyValueOf(v tftypes.Value) (cty.Value, error) {
+	typ, err := ctyTypeOf(v.Type())
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if v.IsNull() {
+		return cty.NullVal(typ), nil
+	}
+	switch t := v.Type().(type) {
+	case tftypes.List, tftypes.Set, tftypes.Tuple:
+		var elems []tftypes.Value
+		if err := v.As(&elems); err != nil {
+			return cty.NilVal, err
+		}
+		vals := make([]cty.Value, 0, len(elems))
+		for _, e := range elems {
+			c, err := ctyValueOf(e)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			vals = append(vals, c)
+		}
+		switch t.(type) {
+		case tftypes.List:
+			if len(vals) == 0 {
+				return cty.ListValEmpty(typ.ElementType()), nil
+			}
+			return cty.ListVal(vals), nil
+		case tftypes.Set:
+			if len(vals) == 0 {
+				return cty.SetValEmpty(typ.ElementType()), nil
+			}
+			return cty.SetVal(vals), nil
+		default:
+			return cty.TupleVal(vals), nil
+		}
+	case tftypes.Map, tftypes.Object:
+		var elems map[string]tftypes.Value
+		if err := v.As(&elems); err != nil {
+			return cty.NilVal, err
+		}
+		vals := make(map[string]cty.Value, len(elems))
+		for k, e := range elems {
+			c, err := ctyValueOf(e)
+			if err != nil {
+				return cty.NilVal, err
+			}
+			vals[k] = c
+		}
+		if _, ok := t.(tftypes.Map); ok {
+			if len(vals) == 0 {
+				return cty.MapValEmpty(typ.ElementType()), nil
+			}
+			return cty.MapVal(vals), nil
+		}
+		return cty.ObjectVal(vals), nil
+	}
+	switch {
+	case v.Type().Is(tftypes.String):
+		var str string
+		err := v.As(&str)
+		return cty.StringVal(str), err
+	case v.Type().Is(tftypes.Bool):
+		var b bool
+		err := v.As(&b)
+		return cty.BoolVal(b), err
+	case v.Type().Is(tftypes.Number):
+		n := new(big.Float)
+		err := v.As(&n)
+		return cty.NumberVal(n), err
+	}
+	return cty.NilVal, fmt.Errorf("unsupported type %s", v.Type())
+}
+
+// ctyTypeOf converts a protocol type.
+func ctyTypeOf(t tftypes.Type) (cty.Type, error) {
+	switch t := t.(type) {
+	case tftypes.List:
+		e, err := ctyTypeOf(t.ElementType)
+		return cty.List(e), err
+	case tftypes.Set:
+		e, err := ctyTypeOf(t.ElementType)
+		return cty.Set(e), err
+	case tftypes.Map:
+		e, err := ctyTypeOf(t.ElementType)
+		return cty.Map(e), err
+	case tftypes.Tuple:
+		elems := make([]cty.Type, 0, len(t.ElementTypes))
+		for _, et := range t.ElementTypes {
+			e, err := ctyTypeOf(et)
+			if err != nil {
+				return cty.NilType, err
+			}
+			elems = append(elems, e)
+		}
+		return cty.Tuple(elems), nil
+	case tftypes.Object:
+		attrs := make(map[string]cty.Type, len(t.AttributeTypes))
+		for name, at := range t.AttributeTypes {
+			a, err := ctyTypeOf(at)
+			if err != nil {
+				return cty.NilType, err
+			}
+			attrs[name] = a
+		}
+		return cty.Object(attrs), nil
+	}
+	switch {
+	case t.Is(tftypes.String):
+		return cty.String, nil
+	case t.Is(tftypes.Bool):
+		return cty.Bool, nil
+	case t.Is(tftypes.Number):
+		return cty.Number, nil
+	}
+	return cty.NilType, fmt.Errorf("unsupported type %s", t)
 }
 
 // resourceSchema is the protocol schema of a resource.
@@ -318,113 +580,4 @@ func generatedConfig(block *tfprotov6.SchemaBlock, value tftypes.Value) tftypes.
 		return value
 	}
 	return out
-}
-
-// nullAt is a value with the value at path null.
-func nullAt(value tftypes.Value, target *tftypes.AttributePath) tftypes.Value {
-	out, err := tftypes.Transform(value, func(path *tftypes.AttributePath, v tftypes.Value) (tftypes.Value, error) {
-		if path.Equal(target) {
-			return tftypes.NewValue(v.Type(), nil), nil
-		}
-		return v, nil
-	})
-	if err != nil {
-		return value
-	}
-	return out
-}
-
-// jsonWarnings warns of every string attribute of a generated configuration
-// that Terraform writes as jsonencode(...) of another string.
-func jsonWarnings(block *tfprotov6.SchemaBlock, typeName, display string, config tftypes.Value) []*tfprotov6.Diagnostic {
-	var out []*tfprotov6.Diagnostic
-	_ = tftypes.Walk(config, func(path *tftypes.AttributePath, v tftypes.Value) (bool, error) {
-		steps := path.Steps()
-		if len(steps) == 0 || !v.Type().Is(tftypes.String) || !v.IsKnown() || v.IsNull() {
-			return true, nil
-		}
-		name, ok := steps[len(steps)-1].(tftypes.AttributeName)
-		if !ok {
-			return true, nil
-		}
-		attr := schemaAttributeAt(block, path)
-		if attr == nil || attr.Sensitive {
-			return true, nil
-		}
-		var str string
-		if err := v.As(&str); err != nil {
-			return false, err // a known string is one; never so
-		}
-		if jsonWrittenAlike(str) {
-			return true, nil
-		}
-		out = append(out, &tfprotov6.Diagnostic{
-			Severity: tfprotov6.DiagnosticSeverityWarning,
-			Summary:  "Generated configuration changes " + attributePathText(path),
-			Detail: fmt.Sprintf("The %s of the %s named %q is JSON, which Terraform's generator writes as jsonencode(...) "+
-				"of another string: the import would plan to change it, and where a change forces replacement (as "+
-				"netbird_setup_key's name does) to replace the object. In the generated configuration, replace the "+
-				"expression with the string itself: %s = %s", attributePathText(path), typeName, display, string(name), hclString(str)),
-		})
-		return true, nil
-	})
-	return out
-}
-
-// jsonWrittenAlike reports whether Terraform's generator writes a string
-// back as it is. A string that holds a JSON array or object is written as
-// jsonencode() of its value, which is the string only if it is in
-// jsonencode's form: no spaces, object keys sorted and once each, numbers
-// as integers, and <, > and & escaped. A number in another form is taken as
-// written otherwise.
-func jsonWrittenAlike(s string) bool {
-	if !json.Valid([]byte(s)) {
-		return true
-	}
-	dec := json.NewDecoder(strings.NewReader(s))
-	dec.UseNumber()
-	var v any
-	if dec.Decode(&v) != nil {
-		return false
-	}
-	switch v.(type) {
-	case map[string]any, []any:
-	default:
-		return true // a lone number, string, bool or null is written as the string
-	}
-	if !integersOnly(v) {
-		return false
-	}
-	encoded, err := json.Marshal(v)
-	return err == nil && string(encoded) == s
-}
-
-// integersOnly reports whether every number in a decoded JSON value is an
-// integer as jsonencode writes it.
-func integersOnly(v any) bool {
-	switch v := v.(type) {
-	case map[string]any:
-		for _, e := range v {
-			if !integersOnly(e) {
-				return false
-			}
-		}
-	case []any:
-		for _, e := range v {
-			if !integersOnly(e) {
-				return false
-			}
-		}
-	case json.Number:
-		i, err := strconv.ParseInt(string(v), 10, 64)
-		return err == nil && strconv.FormatInt(i, 10) == string(v)
-	}
-	return true
-}
-
-// hclString is a string as an HCL literal.
-func hclString(s string) string {
-	q := strconv.Quote(s)
-	q = strings.ReplaceAll(q, "${", "$${")
-	return strings.ReplaceAll(q, "%{", "%%{")
 }

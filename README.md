@@ -112,15 +112,24 @@ the objects with `terraform query`, and `terraform query -generate-config-out=ge
 writes a resource block and an import block by identity for each, as an import of the object
 reads it. A list block returns the first 100 objects by ID unless its `limit` says otherwise.
 Review the generated file and the plan before applying, and do not apply a plan that replaces
-an imported object. The provider warns of what the file would not import unchanged:
+an imported object. Where the provider cannot tell that the generated configuration of an object
+is safe to apply, it leaves the object out of the results with a warning that names it (type,
+name and ID): import such an object by hand, with a resource block you write and an import
+block. The provider does not repair an object for you. It leaves out an object
 
-- a string that holds JSON, which Terraform writes as `jsonencode(...)` of another string
-  (a setup key named `["api", "prod"]` would be replaced): write the string itself instead, as
-  the warning shows;
-- an attribute left out because NetBird holds a value the resource refuses, such as a role it
-  does not know or a port written `00080`; left out, the attribute keeps NetBird's value;
-- an object left out of the results, because it holds an ID outside Unicode normal form C or a
-  value the resource refuses in an attribute it cannot leave out.
+- that the resource's own validation refuses, as NetBird can hold values the resource does not
+  accept (a role it does not know, a port written `00080` or `+80`);
+- with a string that forces replacement and is valid JSON, which Terraform writes as
+  `jsonencode(...)` of another string (a setup key named `null ` would be replaced by one named
+  `null`);
+- with an attribute Terraform would write so that it does not read back, such as a map key or
+  JSON object key `for`;
+- holding an ID outside Unicode normal form C.
+
+Another string that is valid JSON, which `jsonencode(...)` would write as a different string, is
+listed with a warning that gives the string to write instead; left as generated, the import plans
+an update. Two list blocks that find the same object import it under two addresses: write list
+blocks whose filters do not overlap.
 
 OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
 above, which need at least one filter each, and import them with `import` blocks.

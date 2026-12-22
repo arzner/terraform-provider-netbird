@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	resourceschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -348,7 +351,7 @@ func Test_listResources_refusesDecomposedID(t *testing.T) {
 			server, schema := configuredServer(t, listStub(t, map[string]any{"/api/groups": tc.groups}).URL)
 			results := listAll(t, server, schema, "netbird_group", nil, tc.includeResource)
 			ids, errs, left := resultIDs(t, "netbird_group", results)
-			if ids != "g1" || errs != "" || !strings.Contains(left, "Listed object left out: ID not in Unicode normal form C") || !strings.Contains(left, tc.want) {
+			if ids != "g1" || errs != "" || !strings.Contains(left, " left out: ID not in Unicode normal form C") || !strings.Contains(left, tc.want) {
 				t.Fatalf("expected g1 listed and %q left out, found %q (%s) (%s)", tc.want, ids, errs, left)
 			}
 			for _, r := range results {
@@ -465,30 +468,6 @@ func Test_listResources_groupAll(t *testing.T) {
 	}
 }
 
-// listedResource is a result's resource object.
-func listedResource(t *testing.T, schema *tfprotov6.GetProviderSchemaResponse, typeName string, r tfprotov6.ListResourceResult) tftypes.Value {
-	t.Helper()
-	v, err := r.Resource.Unmarshal(schema.ResourceSchemas[typeName].ValueType())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return v
-}
-
-// valueAt is the value at a path of an object.
-func valueAt(t *testing.T, v tftypes.Value, path *tftypes.AttributePath) tftypes.Value {
-	t.Helper()
-	got, _, err := tftypes.WalkAttributePath(v, path)
-	if err != nil {
-		t.Fatalf("%s: %v", path, err)
-	}
-	value, ok := got.(tftypes.Value)
-	if !ok {
-		t.Fatalf("%s: %T", path, got)
-	}
-	return value
-}
-
 func warningTexts(r tfprotov6.ListResourceResult) string {
 	var out []string
 	for _, d := range r.Diagnostics {
@@ -499,123 +478,219 @@ func warningTexts(r tfprotov6.ListResourceResult) string {
 	return strings.Join(out, "; ")
 }
 
-// Test_listResources_validated: NetBird can hold values the resource's own
-// validation refuses, which would make the generated configuration invalid.
-// An optional attribute that fails is left out of the listed object with a
-// warning (left out, it keeps NetBird's value, #214); an object whose
-// required attribute fails is left out of the results.
-func Test_listResources_validated(t *testing.T) {
+// Test_listResources_leftOut: where the provider cannot tell that the
+// configuration generated for a listed object is safe, the object is left
+// out with a warning that names it and says to import it by hand. It is not
+// repaired: an optional attribute nulled would clear a value NetBird holds
+// (policy ports, #214). Left out are objects the resource's own validation
+// refuses (a role NetBird does not know, a port "00080" or "+80"), objects
+// with an attribute written so that it does not read back (a map key "for"),
+// and objects whose name, which forces replacement, is valid JSON.
+func Test_listResources_leftOut(t *testing.T) {
 	str := func(s string) *string { return &s }
 	no := false
-	ssh := map[string][]string{"g1": {"root"}, "": {"nobody"}}
+	policy := func(id string, ports []string, groups map[string][]string) api.Policy {
+		rule := api.PolicyRule{Id: str("r" + id), Name: id, Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolTcp,
+			Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g1"}}}
+		if ports != nil {
+			rule.Ports = &ports
+		}
+		if groups != nil {
+			rule.Protocol = api.PolicyRuleProtocolNetbirdSsh
+			rule.AuthorizedGroups = &groups
+		}
+		return api.Policy{Id: str(id), Name: id, Enabled: true, SourcePostureChecks: []string{}, Rules: []api.PolicyRule{rule}}
+	}
+	key := func(id, name string) api.SetupKey {
+		return api.SetupKey{Id: id, Name: name, Type: "reusable", AutoGroups: []string{}, State: "valid", Valid: true}
+	}
+	user := func(id, role string) api.User {
+		return api.User{Id: id, Name: id, Email: id + "@example.com", Role: role, Status: api.UserStatusActive, IsServiceUser: &no, IsCurrent: &no, Issued: str("api"), AutoGroups: []string{}}
+	}
 	fixtures := map[string]any{
-		"/api/users": []api.User{
-			{Id: "u1", Name: "Ann", Email: "ann@example.com", Role: "unknown", Status: api.UserStatusActive, IsServiceUser: &no, IsCurrent: &no, Issued: str("api"), AutoGroups: []string{}},
-		},
+		"/api/users": []api.User{user("u1", "unknown"), user("u2", "admin")},
 		"/api/policies": []api.Policy{
-			{Id: str("pol1"), Name: "web", Enabled: true, SourcePostureChecks: []string{}, Rules: []api.PolicyRule{{
-				Id: str("r1"), Name: "web", Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolTcp,
-				Ports: &[]string{"00080"}, Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g1"}},
-			}}},
-			{Id: str("pol2"), Name: "ssh", Enabled: false, SourcePostureChecks: []string{}, Rules: []api.PolicyRule{{
-				Id: str("r2"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: false, Protocol: api.PolicyRuleProtocolNetbirdSsh,
-				AuthorizedGroups: &ssh, Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g1"}},
-			}}},
+			policy("pol1", []string{"00080"}, nil),
+			policy("pol2", []string{"+80"}, nil),
+			policy("pol3", nil, map[string][]string{"": {"nobody"}}),
+			policy("pol4", nil, map[string][]string{"for": {"root"}}),
+			policy("pol5", []string{"80"}, nil),
+			policy("pol6", nil, map[string][]string{"in": {"root"}, "g1": {"root"}}),
 		},
 		"/api/setup-keys": []api.SetupKey{
-			{Id: "k1", Name: "", Type: "reusable", AutoGroups: []string{}, State: "valid", Valid: true},
-			{Id: "k2", Name: "ci", Type: "reusable", AutoGroups: []string{}, State: "valid", Valid: true},
+			key("k1", ""), key("k2", "null "), key("k3", " 42"), key("k4", `{"for":1}`), key("k5", "ci"),
 		},
 	}
 	server, schema := configuredServer(t, listStub(t, fixtures).URL)
-	attr := tftypes.NewAttributePath
-
-	t.Run("an optional attribute left out", func(t *testing.T) {
-		for _, tc := range []struct {
-			typeName, id string
-			path         *tftypes.AttributePath
-			warning      string
-		}{
-			{"netbird_user", "u1", attr().WithAttributeName("role"), "Generated configuration leaves out role"},
-			{"netbird_policy", "pol1", attr().WithAttributeName("rule").WithElementKeyInt(0).WithAttributeName("ports"), "Generated configuration leaves out rule[0].ports"},
-			{"netbird_policy", "pol2", attr().WithAttributeName("rule").WithElementKeyInt(0).WithAttributeName("authorized_groups"), "Generated configuration leaves out rule[0].authorized_groups"},
-		} {
-			found := false
-			for _, r := range listAll(t, server, schema, tc.typeName, nil, true) {
-				if errorDiags(r.Diagnostics) != "" {
-					t.Fatal(errorDiags(r.Diagnostics))
-				}
-				if r.Identity == nil || r.DisplayName == "" {
-					continue
-				}
-				v := listedResource(t, schema, tc.typeName, r)
-				if id := valueAt(t, v, attr().WithAttributeName("id")); !id.Equal(tftypes.NewValue(tftypes.String, tc.id)) {
-					continue
-				}
-				found = true
-				if got := valueAt(t, v, tc.path); !got.IsNull() {
-					t.Errorf("%s: expected %s left out, found %v", tc.id, tc.path, got)
-				}
-				if w := warningTexts(r); !strings.Contains(w, tc.warning) || !strings.Contains(w, "keeps the value NetBird holds") {
-					t.Errorf("%s: expected a warning %q, found %q", tc.id, tc.warning, w)
+	for _, tc := range []struct {
+		typeName, wantIDs string
+		wantLeft          []string
+	}{
+		{"netbird_user", "u2", []string{`Listed netbird_user "u1" (u1) left out: NetBird holds a value in role the resource refuses`}},
+		{"netbird_policy", "pol5,pol6", []string{
+			`Listed netbird_policy "pol1" (pol1) left out: NetBird holds a value in rule[0].ports the resource refuses`,
+			`Listed netbird_policy "pol2" (pol2) left out: NetBird holds a value in rule[0].ports the resource refuses`,
+			`Listed netbird_policy "pol3" (pol3) left out: NetBird holds a value in rule[0].authorized_groups the resource refuses`,
+			`Listed netbird_policy "pol4" (pol4) left out: Terraform would write rule[0].authorized_groups so that it does not read back`,
+		}},
+		{"netbird_setup_key", "k5", []string{
+			`Listed netbird_setup_key "" (k1) left out: NetBird holds a value in name the resource refuses`,
+			`Listed netbird_setup_key "null " (k2) left out: name is JSON, and a changed name replaces the object`,
+			`Listed netbird_setup_key " 42" (k3) left out: name is JSON, and a changed name replaces the object`,
+			`Listed netbird_setup_key "{\"for\":1}" (k4) left out: name is JSON, and a changed name replaces the object`,
+		}},
+	} {
+		t.Run(tc.typeName, func(t *testing.T) {
+			results := listAll(t, server, schema, tc.typeName, nil, true)
+			ids, errs, left := resultIDs(t, tc.typeName, results)
+			if ids != tc.wantIDs || errs != "" {
+				t.Errorf("expected %q, found %q (%s)", tc.wantIDs, ids, errs)
+			}
+			for _, w := range tc.wantLeft {
+				if !strings.Contains(left, w) {
+					t.Errorf("expected the warning %q, found %q", w, left)
 				}
 			}
-			if !found {
-				t.Errorf("%s not listed", tc.id)
+			if n := strings.Count(left, "Import it by hand"); n != len(tc.wantLeft) {
+				t.Errorf("expected %d objects left out, found %d: %s", len(tc.wantLeft), n, left)
 			}
-		}
-	})
-
-	t.Run("a required attribute leaves the object out", func(t *testing.T) {
-		ids, errs, left := resultIDs(t, "netbird_setup_key", listAll(t, server, schema, "netbird_setup_key", nil, true))
-		if ids != "k2" || errs != "" || !strings.Contains(left, "Listed object left out: NetBird holds a value the resource refuses") || !strings.Contains(left, "in name") {
-			t.Errorf("expected k1 left out by its name, found %q (%s) (%s)", ids, errs, left)
-		}
-	})
-
-	t.Run("identities alone are not validated", func(t *testing.T) {
-		ids, errs, left := resultIDs(t, "netbird_setup_key", listAll(t, server, schema, "netbird_setup_key", nil, false))
-		if ids != "k1,k2" || errs != "" || left != "" {
-			t.Errorf("expected k1,k2, found %q (%s) (%s)", ids, errs, left)
-		}
-	})
+			for _, r := range results {
+				if r.Identity == nil && (r.Resource != nil || r.DisplayName != "") {
+					t.Error("a left out result keeps what it named")
+				}
+				if w := warningTexts(r); r.Identity != nil && w != "" {
+					t.Errorf("a listed object with warnings: %s", w)
+				}
+			}
+			ids, errs, left = resultIDs(t, tc.typeName, listAll(t, server, schema, tc.typeName, nil, false))
+			if strings.Count(ids, ",")+1 != len(strings.Split(tc.wantIDs, ","))+len(tc.wantLeft) || errs != "" || left != "" {
+				t.Errorf("expected every identity listed without the resource, found %q (%s) (%s)", ids, errs, left)
+			}
+		})
+	}
 }
 
 // Test_listResources_jsonNames: Terraform's generator writes a string that
-// holds a JSON array or object as jsonencode(...), which re-encodes it. A
-// listed object whose string would change so is listed with a warning that
-// gives the literal to write instead.
+// is valid JSON, other than a lone number, bool or string, as jsonencode()
+// of its value, which can encode another string. A listed object whose
+// string would change so, where a change only updates it, is listed with a
+// warning that gives the literal to write instead. Terraform merges
+// warnings that share a summary, so each names its object and attribute.
 func Test_listResources_jsonNames(t *testing.T) {
-	keys := []api.SetupKey{
-		{Id: "k1", Name: `["api", "prod"]`, Type: "reusable", AutoGroups: []string{}, State: "valid", Valid: true},
-		{Id: "k2", Name: `["api","prod"]`, Type: "reusable", AutoGroups: []string{}, State: "valid", Valid: true},
-		{Id: "k3", Name: `ci`, Type: "reusable", AutoGroups: []string{}, State: "valid", Valid: true},
+	group := func(id, name string) api.Group {
+		return api.Group{Id: id, Name: name, Peers: []api.PeerMinimum{}, Resources: []api.Resource{}}
 	}
-	server, schema := configuredServer(t, listStub(t, map[string]any{"/api/setup-keys": keys}).URL)
-	warned := map[string]string{}
-	for _, r := range listAll(t, server, schema, "netbird_setup_key", nil, true) {
-		if errorDiags(r.Diagnostics) != "" {
-			t.Fatal(errorDiags(r.Diagnostics))
+	groups := []api.Group{
+		group("g1", `["api", "prod"]`), group("g2", `{"b": 1, "a": [2]}`), group("g3", `["api","prod"]`),
+		group("g4", `42`), group("g5", `"quoted"`), group("g6", `web`), group("g7", `{"for":1}`), group("g8", `{"null":1}`),
+	}
+	server, schema := configuredServer(t, listStub(t, map[string]any{"/api/groups": groups}).URL)
+	results := listAll(t, server, schema, "netbird_group", nil, true)
+	ids, errs, left := resultIDs(t, "netbird_group", results)
+	if ids != "g1,g2,g3,g4,g5,g6,g8" || errs != "" {
+		t.Errorf("expected all but g7 listed, found %q (%s)", ids, errs)
+	}
+	if w := `Listed netbird_group "{\"for\":1}" (g7) left out: Terraform would write name so that it does not parse`; !strings.Contains(left, w) || strings.Count(left, "Import it by hand") != 1 {
+		t.Errorf("expected the warning %q alone, found %q", w, left)
+	}
+	warned := map[string][]*tfprotov6.Diagnostic{}
+	summaries := map[string]bool{}
+	for _, r := range results {
+		if r.Identity == nil {
+			continue
 		}
-		warned[r.DisplayName] = warningTexts(r)
+		for _, d := range r.Diagnostics {
+			warned[r.DisplayName] = append(warned[r.DisplayName], d)
+			if summaries[d.Summary] {
+				t.Errorf("two warnings share the summary %q", d.Summary)
+			}
+			summaries[d.Summary] = true
+		}
 	}
-	if w := warned[`["api", "prod"]`]; !strings.Contains(w, "Generated configuration changes name") || !strings.Contains(w, `name = "[\"api\", \"prod\"]"`) {
-		t.Errorf("expected a warning with the literal, found %q", w)
+	for name, want := range map[string]string{
+		`["api", "prod"]`:    `name = "[\"api\", \"prod\"]"`,
+		`{"b": 1, "a": [2]}`: `name = "{\"b\": 1, \"a\": [2]}"`,
+	} {
+		w := warned[name]
+		if len(w) != 1 || !strings.Contains(w[0].Summary, `netbird_group "`) || !strings.Contains(w[0].Summary, "write name as a string") || !strings.Contains(w[0].Detail, want) {
+			t.Errorf("%s: expected one warning with the literal %s, found %+v", name, want, w)
+		}
 	}
-	if w := warned[`["api","prod"]`] + warned["ci"]; w != "" {
-		t.Errorf("expected no warning for names written as they are, found %q", w)
+	for _, name := range []string{`["api","prod"]`, `42`, `"quoted"`, `web`, `{"null":1}`} {
+		if w := warned[name]; len(w) != 0 {
+			t.Errorf("%s: expected no warning for a name written as it is, found %+v", name, w)
+		}
 	}
 }
 
-func Test_jsonWrittenAlike(t *testing.T) {
-	for s, want := range map[string]bool{
-		`ci`: true, `"ci"`: true, `42`: true, `null`: true, `true`: true, `{`: true,
-		`["api","prod"]`: true, `{"a":1,"b":[2]}`: true, `[]`: true, `{}`: true,
-		`["api", "prod"]`: false, `{"b":1,"a":2}`: false, `{"a":1,"a":2}`: false,
-		`[1.0]`: false, `[1e3]`: false, `[-0]`: false, `["<"]`: false, `["\u003c"]`: true, ` []`: false,
-	} {
-		if got := jsonWrittenAlike(s); got != want {
-			t.Errorf("%s: expected %v, found %v", s, want, got)
+// Test_replacingStrings: replacingStrings names every string attribute
+// whose change replaces the object, of the resources listed, so a JSON
+// string there leaves the object out.
+func Test_replacingStrings(t *testing.T) {
+	ctx := context.Background()
+	p := New("test")()
+	lp, ok := p.(provider.ProviderWithListResources)
+	if !ok {
+		t.Fatal("the provider has no list resources")
+	}
+	listed := map[string]bool{}
+	for _, newList := range lp.ListResources(ctx) {
+		var meta resource.MetadataResponse
+		newList().Metadata(ctx, resource.MetadataRequest{ProviderTypeName: "netbird"}, &meta)
+		listed[meta.TypeName] = true
+	}
+	for _, newResource := range p.Resources(ctx) {
+		r := newResource()
+		var meta resource.MetadataResponse
+		r.Metadata(ctx, resource.MetadataRequest{ProviderTypeName: "netbird"}, &meta)
+		if !listed[meta.TypeName] {
+			continue
+		}
+		var sch resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &sch)
+		found := map[string]bool{}
+		replacingStringsIn(ctx, "", sch.Schema.Attributes, sch.Schema.Blocks, found)
+		for name := range found {
+			if !replacingStrings[meta.TypeName][name] {
+				t.Errorf("%s: %s replaces the object, and is not in replacingStrings", meta.TypeName, name)
+			}
+		}
+		for name := range replacingStrings[meta.TypeName] {
+			if !found[name] {
+				t.Errorf("%s: %s is in replacingStrings, and does not replace the object", meta.TypeName, name)
+			}
+		}
+	}
+}
+
+// replacingStringsIn collects the string attributes with a plan modifier
+// that replaces the object, by their path as attributePathText writes it
+// (the elements of a list as [0]: only the first ones are compared).
+func replacingStringsIn(ctx context.Context, prefix string, attrs map[string]resourceschema.Attribute, blocks map[string]resourceschema.Block, found map[string]bool) {
+	for name, a := range attrs {
+		switch a := a.(type) {
+		case resourceschema.StringAttribute:
+			for _, m := range a.PlanModifiers {
+				if strings.Contains(m.Description(ctx), "destroy and recreate") || strings.Contains(m.Description(ctx), "replace") {
+					found[prefix+name] = true
+				}
+			}
+		case resourceschema.SingleNestedAttribute:
+			replacingStringsIn(ctx, prefix+name+".", a.Attributes, nil, found)
+		case resourceschema.ListNestedAttribute:
+			replacingStringsIn(ctx, prefix+name+"[0].", a.NestedObject.Attributes, nil, found)
+		case resourceschema.SetNestedAttribute, resourceschema.MapNestedAttribute:
+			panic("Test_replacingStrings does not walk " + name)
+		}
+	}
+	for name, b := range blocks {
+		switch b := b.(type) {
+		case resourceschema.ListNestedBlock:
+			replacingStringsIn(ctx, prefix+name+"[0].", b.NestedObject.Attributes, b.NestedObject.Blocks, found)
+		case resourceschema.SingleNestedBlock:
+			replacingStringsIn(ctx, prefix+name+".", b.Attributes, b.Blocks, found)
+		default:
+			panic("Test_replacingStrings does not walk " + name)
 		}
 	}
 }
@@ -647,8 +722,8 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 		leftOut       int
 	}{
 		"identities, unmapped":     {false, 100, "p1,p2,p3", "", 0},
-		"one left out, one listed": {true, 1, "p2", "Listed netbird_policy left out", 1},
-		"two left out, one listed": {true, 100, "p2", "Listed netbird_policy left out", 2},
+		"one left out, one listed": {true, 1, "p2", `Listed netbird_policy "p1" (p1) left out: Ambiguous`, 1},
+		"two left out, one listed": {true, 100, "p2", `Listed netbird_policy "p3" (p3) left out: Ambiguous`, 2},
 		"a limit of 0, no listing": {true, 0, "", "", 0},
 		"identities to the limit":  {false, 2, "p1,p2", "", 0},
 	} {
@@ -661,7 +736,7 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 			if tc.limit == 0 && requests != 0 {
 				t.Errorf("a limit of 0 listed policies %d times", requests)
 			}
-			if strings.Count(left, "Listed netbird_policy left out") != tc.leftOut {
+			if strings.Count(left, "left out: Ambiguous authorized_groups keys") != tc.leftOut {
 				t.Errorf("expected the objects left out one each, found %s", left)
 			}
 		})
