@@ -191,9 +191,11 @@ server computes (`id`, `meta`, `proxy_cluster`, `terminated`, the address it
 looks up for a `peer`, `host` or `domain` target) are left out. A state
 without that record stops the update with "Reverse proxy service not
 recorded": run plan again with refresh (without `-refresh=false`), which
-records the service. That state is one written by an older provider version,
-or one whose record was dropped because the service changed while the
-provider was writing it.
+records the service. Such a state was written by an older provider version,
+or its record was cleared after a write. That happens when the service
+changed while the provider was writing it, or when the read after a
+successful POST or PUT failed. In each case the next update with
+`-refresh=false` asks for a plan with refresh.
 
 `netbird_token`, `netbird_reverse_proxy_domain`,
 `netbird_reverse_proxy_token` and `netbird_user_invite` have nothing to
