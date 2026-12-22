@@ -304,6 +304,31 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_posture_check`: the apply stops before writing what NetBird's validation refuses,
+  instead of NetBird refusing the request, and the plan may warn about it (#218): a posture check
+  without any check, a present `netbird_version_check` without `min_version`, an
+  `os_version_check` without an OS, a `geo_location_check` without `action` or `locations`, a
+  `peer_network_range_check` without `action` or `ranges`, a `process_check` without a path
+  (`""` counts as none), a version NetBird does not parse (such as `"bad!1"`) and a range that is
+  not a CIDR range (such as `""`). The rules check the planned object, after `ignore_changes`: a
+  check or a field left to the state with `ignore_changes` keeps working, also for import and
+  `count = 0`. They never fail the plan, because Terraform plans a `-replace` or
+  `replace_triggered_by` first as an update, and the refresh before `terraform destroy` may plan
+  a create for a replaced, tainted, deleted or not yet imported posture check; the provider cannot
+  tell either from a real update or create. So a replacement and a destroy are never blocked by
+  them. For a replacement, Terraform may show only the diagnostics of the update it plans first,
+  so there may be no warning, and a replacement whose new posture check NetBird would refuse (a
+  check left to `ignore_changes` and removed from the configuration) destroys the current one
+  before the create is refused. This was so before as well, with NetBird refusing the create;
+  set `lifecycle { create_before_destroy = true }` on a posture check whose configuration relies
+  on `ignore_changes`, and the current one stays; NetBird refuses two posture checks with one
+  name, so a replacement then also needs a new `name`. A value known only at apply passes. The
+  attributes stay optional in the schema. The messages, and the schema's existing checks of the
+  versions, `country_code` and `action`, name the attribute (and the allowed values), not the
+  value given, which may be sensitive. As before, `ca_certificates` in `certificate_check` is
+  checked on the configuration, so `certificate_check {}` fails every plan, also with
+  `ignore_changes` or `count = 0`.
+
 - `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
   `distribution_groups = []` no longer end with "Provider produced inconsistent result after
   apply" or a plan that never settles. NetBird stores no empty list and answers without them, and
