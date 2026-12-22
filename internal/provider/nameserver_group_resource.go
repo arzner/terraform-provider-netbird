@@ -6,7 +6,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -32,22 +31,6 @@ import (
 var _ resource.Resource = &NameserverGroup{}
 var _ resource.ResourceWithImportState = &NameserverGroup{}
 var _ resource.ResourceWithModifyPlan = &NameserverGroup{}
-
-// acceptedStrings is a rule for a string checked at the final plan rather
-// than with a validator: the values it accepts, and whether in any case.
-// Test_SpecConformance compares the same table with the spec's enum.
-type acceptedStrings struct {
-	values   []string
-	foldCase bool
-}
-
-// accepts reports whether the rule accepts v.
-func (a acceptedStrings) accepts(v string) bool {
-	if a.foldCase {
-		return slices.ContainsFunc(a.values, func(s string) bool { return strings.EqualFold(s, v) })
-	}
-	return slices.Contains(a.values, v)
-}
 
 // nameserverTypes are the nameserver types NetBird v0.85.2 supports
 // (dns.ToNameServerType, which ParseNameServerURL calls with the type in

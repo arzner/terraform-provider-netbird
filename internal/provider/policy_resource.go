@@ -139,6 +139,15 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
 		return
 	}
+	// What Create and Update refuse only warns here: the plan never fails
+	// on it, so a replacement or a destroy is not blocked. The diagnostics
+	// are not tied to the attribute, so Terraform does not print the
+	// configuration line, which holds the resource ID, and does not point
+	// at a value ignore_changes leaves out of the plan.
+	for _, d := range policyPlanProblems(rules) {
+		resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+" The apply stops before writing such a policy.")
+	}
+	resp.Diagnostics.Append(policyResourceTypeWarnings(rules)...)
 	for i, e := range rules.Elements() {
 		obj, ok := e.(types.Object)
 		if !ok || obj.IsNull() || obj.IsUnknown() {
@@ -167,6 +176,90 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 		// map, so the source entries are checked already.
 		resp.Diagnostics.Append(checkAuthorizedSources(attrs, at)...)
 	}
+}
+
+// policyResourceTypes are the types NetBird v0.85.2 and v0.84.1 know for
+// the resource selector of a rule (ResourceType.Valid). NetBird stores a
+// selector of any type as given. A destination of another type can work by
+// its network resource ID (ResourcePoliciesMap), but may be ignored: when
+// another policy selects the same network resource, NetBird replaces the
+// restored entry (decode.go), and a peer ID with another type reaches no
+// peer. So the plan warns about it, without refusing it. Test_SpecConformance compares the table with
+// the spec's enum.
+var policyResourceTypes = acceptedStrings{values: []string{"domain", "host", "peer", "subnet"}}
+
+// policySourceResourceTypes are the types NetBird uses a source resource
+// with: only a peer. For a source resource of another type it looks the
+// source up in the rule's source groups, which a rule with a source
+// resource has none of, so the plan warns about it.
+var policySourceResourceTypes = acceptedStrings{values: []string{"peer"}}
+
+// policyResourceTypeRule is how the resource types are checked, for the
+// schema descriptions.
+const policyResourceTypeRule = "A `type` left null in a configured resource would be sent as `\"\"`, so the final plan, after `ignore_changes`, is checked: the plan may warn about it, and the apply stops before writing such a policy; it never fails the plan, so a replacement or a destroy is not blocked by it. " +
+	"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new policy has a null `type` destroys the current one before the create is refused; set `lifecycle { create_before_destroy = true }` on a policy whose configuration relies on `ignore_changes` to keep the current one."
+
+// policySelectorTypes calls visit with the path and the known type of each
+// known resource selector of the planned rules: null for a type left null.
+func policySelectorTypes(rules types.List, visit func(at string, side string, t types.String)) {
+	if rules.IsNull() || rules.IsUnknown() {
+		return
+	}
+	for i, e := range rules.Elements() {
+		rule, ok := e.(types.Object)
+		if !ok || rule.IsNull() || rule.IsUnknown() {
+			continue
+		}
+		for _, side := range []string{"source_resource", "destination_resource"} {
+			selector, ok := rule.Attributes()[side].(types.Object)
+			if !ok || selector.IsNull() || selector.IsUnknown() {
+				continue
+			}
+			t, ok := selector.Attributes()["type"].(types.String)
+			if !ok || t.IsUnknown() {
+				continue
+			}
+			visit(fmt.Sprintf("rule[%d].%s.type", i, side), side, t)
+		}
+	}
+}
+
+// policyPlanProblems lists what the request would send wrongly in the
+// planned rules: a resource selector whose type is null, which the request
+// sends as "" and the state then reads back as "" instead of null. The
+// diagnostics name the attribute in the text and are not tied to it, so
+// Terraform does not print the configuration line, which holds the
+// resource ID. Unknown values pass.
+func policyPlanProblems(rules types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	policySelectorTypes(rules, func(at, _ string, t types.String) {
+		if t.IsNull() {
+			diags.AddError("Resource type required",
+				fmt.Sprintf("%s is null: the request would send it as an empty type, which NetBird stores; set the type of the resource.", at))
+		}
+	})
+	return diags
+}
+
+// policyResourceTypeWarnings warns about a resource selector of a type
+// NetBird does not use it with, without repeating the value: a destination
+// of a type it does not know, and a source of a type other than a peer.
+// Neither is refused: NetBird stores both, and a destination of another type
+// works by its resource ID.
+func policyResourceTypeWarnings(rules types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	policySelectorTypes(rules, func(at, side string, t types.String) {
+		switch {
+		case t.IsNull():
+		case side == "source_resource" && !policySourceResourceTypes.accepts(t.ValueString()):
+			diags.AddWarning("Source resource not used as a resource",
+				fmt.Sprintf("%s is not %q: NetBird uses a source resource only as a peer, and for another type looks the source up in the rule's source groups, which a rule with a source resource has none of, so the rule may match no source.", at, policySourceResourceTypes.values[0]))
+		case side == "destination_resource" && !policyResourceTypes.accepts(t.ValueString()):
+			diags.AddWarning("Unknown resource type",
+				fmt.Sprintf("%s is not one of the resource types %q. NetBird stores this type without checking it. A destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type. A future NetBird version may reject an unknown type.", at, policyResourceTypes.values))
+		}
+	})
+	return diags
 }
 
 // ruleSides pairs the two selectors of each side of a rule.
@@ -561,7 +654,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector.",
+							MarkdownDescription: "Policy Rule Source Resource (mutually exclusive with sources). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. NetBird uses a source resource only of `type` `peer`: for another type it looks the source up in the rule's source groups, which a rule with a source resource has none of, so the plan warns about it. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
@@ -580,7 +673,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector.",
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
@@ -993,6 +1086,10 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Refused before any API call, as ModifyPlan warned.
+	if resp.Diagnostics.Append(policyPlanProblems(data.Rules)...); resp.Diagnostics.HasError() {
+		return
+	}
 
 	rules, d := policyRulesTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
@@ -1071,6 +1168,10 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Refused before any API call, as ModifyPlan warned.
+	if resp.Diagnostics.Append(policyPlanProblems(data.Rules)...); resp.Diagnostics.HasError() {
 		return
 	}
 
