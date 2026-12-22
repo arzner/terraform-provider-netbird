@@ -705,3 +705,51 @@ func orderNotStored(diags *diag.Diagnostics, paths []path.Path, typeName, object
 			"previous order of:\n%[2]s\nThe state holds the configured order and plans nothing; an import reads "+
 			"NetBird's order. %[3]s", object, strings.Join(lines, "\n"), advice))
 }
+
+// atPriorIndex maps a list of IDs the server keeps as a set and returns in an
+// order of its own, such as a group's peers (#243): an ID the prior list
+// holds keeps its index there, an ID new to it takes, sorted, the index of
+// one the server no longer holds, or goes to the end, and an index left
+// free is dropped. ignore_changes on one index then names the element the
+// server holds at that index after a change outside Terraform too, instead
+// of the one sorting puts there. Without a prior list (an import, a data
+// source) the IDs are sorted.
+func atPriorIndex(ctx context.Context, prior types.List, ids []string) (types.List, diag.Diagnostics) {
+	if prior.IsNull() || prior.IsUnknown() {
+		return sortedStringList(ctx, prior, ids)
+	}
+	left := map[string]int{}
+	for _, id := range ids {
+		left[id]++
+	}
+	before := prior.Elements()
+	slots := make([]*string, len(before))
+	for i, e := range before {
+		s, ok := e.(types.String)
+		if !ok || s.IsNull() || s.IsUnknown() || left[s.ValueString()] == 0 {
+			continue
+		}
+		v := s.ValueString()
+		left[v]--
+		slots[i] = &v
+	}
+	var added []string
+	for _, id := range ids {
+		if left[id] > 0 {
+			left[id]--
+			added = append(added, id)
+		}
+	}
+	slices.Sort(added)
+	out := make([]string, 0, len(ids))
+	for _, slot := range slots {
+		switch {
+		case slot != nil:
+			out = append(out, *slot)
+		case len(added) > 0:
+			out = append(out, added[0])
+			added = added[1:]
+		}
+	}
+	return types.ListValueFrom(ctx, types.StringType, append(out, added...))
+}
