@@ -822,7 +822,19 @@ func targetOptionsTerraformToAPI(ctx context.Context, opts types.Object) (*api.S
 	return result, ret
 }
 
+// reverseProxyServiceAPIToTerraform maps a service as the resource reads it.
+// NetBird stores the access restriction lists in the order it was given, also
+// a reorder only, and returns them in that order, so they are read in that
+// order exactly (#243): an index names the entry NetBird holds there, which
+// ignore_changes on that index keeps, and a reorder on the server is a change.
 func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, data *ReverseProxyServiceModel) diag.Diagnostics {
+	return reverseProxyServiceAPIToTerraformOrdered(ctx, svc, data, serverOrderList)
+}
+
+// reverseProxyServiceAPIToTerraformOrdered is reverseProxyServiceAPIToTerraform
+// with the access restriction lists ordered against their prior value by
+// order: serverOrderList for the resource, sortedList for the data source.
+func reverseProxyServiceAPIToTerraformOrdered(ctx context.Context, svc *api.Service, data *ReverseProxyServiceModel, order func(ctx context.Context, prior, current types.List) (types.List, diag.Diagnostics)) diag.Diagnostics {
 	var ret diag.Diagnostics
 	var d diag.Diagnostics
 
@@ -990,25 +1002,33 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 	if svc.AccessRestrictions != nil {
 		arModel := ReverseProxyAccessRestrictionsModel{}
 		if svc.AccessRestrictions.AllowedCidrs != nil {
-			arModel.AllowedCidrs, d = sortedStringList(ctx, objectListAttr(data.AccessRestrictions, "allowed_cidrs"), *svc.AccessRestrictions.AllowedCidrs)
+			arModel.AllowedCidrs, d = types.ListValueFrom(ctx, types.StringType, *svc.AccessRestrictions.AllowedCidrs)
+			ret.Append(d...)
+			arModel.AllowedCidrs, d = order(ctx, objectListAttr(data.AccessRestrictions, "allowed_cidrs"), arModel.AllowedCidrs)
 			ret.Append(d...)
 		} else {
 			arModel.AllowedCidrs = emptyOrNull(objectListAttr(data.AccessRestrictions, "allowed_cidrs"))
 		}
 		if svc.AccessRestrictions.BlockedCidrs != nil {
-			arModel.BlockedCidrs, d = sortedStringList(ctx, objectListAttr(data.AccessRestrictions, "blocked_cidrs"), *svc.AccessRestrictions.BlockedCidrs)
+			arModel.BlockedCidrs, d = types.ListValueFrom(ctx, types.StringType, *svc.AccessRestrictions.BlockedCidrs)
+			ret.Append(d...)
+			arModel.BlockedCidrs, d = order(ctx, objectListAttr(data.AccessRestrictions, "blocked_cidrs"), arModel.BlockedCidrs)
 			ret.Append(d...)
 		} else {
 			arModel.BlockedCidrs = emptyOrNull(objectListAttr(data.AccessRestrictions, "blocked_cidrs"))
 		}
 		if svc.AccessRestrictions.AllowedCountries != nil {
-			arModel.AllowedCountries, d = sortedStringList(ctx, objectListAttr(data.AccessRestrictions, "allowed_countries"), *svc.AccessRestrictions.AllowedCountries)
+			arModel.AllowedCountries, d = types.ListValueFrom(ctx, types.StringType, *svc.AccessRestrictions.AllowedCountries)
+			ret.Append(d...)
+			arModel.AllowedCountries, d = order(ctx, objectListAttr(data.AccessRestrictions, "allowed_countries"), arModel.AllowedCountries)
 			ret.Append(d...)
 		} else {
 			arModel.AllowedCountries = emptyOrNull(objectListAttr(data.AccessRestrictions, "allowed_countries"))
 		}
 		if svc.AccessRestrictions.BlockedCountries != nil {
-			arModel.BlockedCountries, d = sortedStringList(ctx, objectListAttr(data.AccessRestrictions, "blocked_countries"), *svc.AccessRestrictions.BlockedCountries)
+			arModel.BlockedCountries, d = types.ListValueFrom(ctx, types.StringType, *svc.AccessRestrictions.BlockedCountries)
+			ret.Append(d...)
+			arModel.BlockedCountries, d = order(ctx, objectListAttr(data.AccessRestrictions, "blocked_countries"), arModel.BlockedCountries)
 			ret.Append(d...)
 		} else {
 			arModel.BlockedCountries = emptyOrNull(objectListAttr(data.AccessRestrictions, "blocked_countries"))

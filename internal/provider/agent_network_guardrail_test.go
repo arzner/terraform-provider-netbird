@@ -39,8 +39,9 @@ func Test_agentNetworkGuardrailAPIToTerraform(t *testing.T) {
 				Description: types.StringValue("tight allowlist"),
 				ModelAllowlist: types.ObjectValueMust(AgentNetworkModelAllowlistModel{}.TFType().AttrTypes, map[string]attr.Value{
 					"enabled": types.BoolValue(true),
+					// In NetBird's order (#243).
 					"models": types.ListValueMust(types.StringType, []attr.Value{
-						types.StringValue("gpt-4o"), types.StringValue("gpt-4o-mini"),
+						types.StringValue("gpt-4o-mini"), types.StringValue("gpt-4o"),
 					}),
 				}),
 				PromptCapture: types.ObjectValueMust(AgentNetworkPromptCaptureModel{}.TFType().AttrTypes, map[string]attr.Value{
