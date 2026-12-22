@@ -126,7 +126,7 @@ func Test_reverseProxyService_updateClusterTarget(t *testing.T) {
 			state := p.service(tc.mode, true)
 			plan := p.service(tc.mode, true, tc.target)
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			recordedUpdate(t, r, ctx, resource.UpdateRequest{
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)
@@ -441,7 +441,7 @@ func Test_reverseProxyService_updateRefusesAmbiguousHost(t *testing.T) {
 			puts = 0
 			state, config, plan := tc.state, tc.config, tc.plan
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-			r.Update(ctx, resource.UpdateRequest{
+			recordedUpdate(t, r, ctx, resource.UpdateRequest{
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: config},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)

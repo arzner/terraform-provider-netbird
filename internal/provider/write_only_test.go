@@ -429,7 +429,7 @@ func Test_writeOnlyNotGuarded(t *testing.T) {
 	config := tfsdk.Config(set(model(types.StringValue("new-secret"), 2)))
 	// A live value no plan or state can hold.
 	live := set(model(types.StringValue("other-secret"), 1))
-	stale, diags := changedAfterPlan(ctx, prior, plan, config, live, changedAfterPlanOptions{})
+	stale, diags := changedAfterPlan(ctx, "netbird_test", prior, plan, config, live, changedAfterPlanOptions{})
 	if diags.HasError() {
 		t.Fatal(diags)
 	}

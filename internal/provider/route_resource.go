@@ -309,7 +309,7 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		return
 	}
 
-	if guardFromRead(ctx, "route", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *RouteModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_route", "route", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *RouteModel) (diag.Diagnostics, error) {
 		route, err := r.client.Routes.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

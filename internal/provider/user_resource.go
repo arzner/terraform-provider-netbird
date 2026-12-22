@@ -807,7 +807,7 @@ func staleUserPlan(ctx context.Context, plan, config, state, current UserModel) 
 	if diags.HasError() {
 		return diags
 	}
-	stale, d := changedAfterPlan(ctx, priorState, planned, tfsdk.Config{Schema: sch.Schema, Raw: configured.Raw}, liveState, userChangedAfterPlanOptions)
+	stale, d := changedAfterPlan(ctx, "netbird_user", priorState, planned, tfsdk.Config{Schema: sch.Schema, Raw: configured.Raw}, liveState, userChangedAfterPlanOptions)
 	diags.Append(d...)
 	if len(stale) > 0 {
 		diags.AddError(changedAfterPlanSummary("user"), changedAfterPlanDetail("user", stale))

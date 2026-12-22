@@ -307,6 +307,36 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   again. An Agent Network settings update whose gateway was released after
   the plan asks for a new plan. The NetBird API has no conditional updates, so a change made
   while an apply is writing is still not detected (#74).
+- The check for a change made on the server after the plan compares IDs on their bytes, while
+  it compares other strings in Unicode normal form C: NetBird keeps an ID as it was given, so one
+  changed to another Unicode form names another object, and the update would have put the old
+  one back. Each ID is compared on its own, at the element it belongs to, so a plan applied in
+  part elsewhere cannot hide one. This covers every attribute the provider declares as holding
+  IDs, in every resource that runs the check, `netbird_user` and `netbird_account_settings`
+  included (#204).
+- `netbird_reverse_proxy_service`: an in-place update stops before writing when the service
+  changed on the server after the plan. The rule is strict and compares NetBird's own answers,
+  not the resource's state: the live service must still be the one recorded when the plan's
+  state was written, exactly (every field byte by byte, every list in NetBird's order, the real
+  listen port, durations as NetBird spells them), or it must already be what the update sends,
+  in which case it writes nothing new. What the update sends is compared in the shape NetBird
+  stores and answers with (empty lists, `link_auth` and option defaults left out). A field the
+  update leaves to NetBird (an `access_action` left out) or sends in another spelling than
+  NetBird answers with (`2m` for `2m0s`) does not count as already sent. Anything else, a change that matches the plan only in part included,
+  refuses the update with "Reverse proxy service changed after the plan", which lists the changed
+  fields by path and never their values; a new plan starts from the service as it is. The
+  provider records the service in its private state on every refresh, create and update (one
+  more read of the service after each write). After a write it records the service only when
+  the read back is what the write stores; otherwise someone else changed it in the meantime, and
+  the apply warns with "Reverse proxy service changed while it was written" and keeps no record,
+  so the next update needs a plan with refresh, which shows the change; a refresh also warns about a value NetBird holds in
+  another Unicode form ("Value not in Unicode normal form C"), which the next update writes in
+  the configured form. A state without the record (written by an older provider version) and a
+  plan made with `-refresh=false` refuse with "Reverse proxy service not recorded": plan again
+  with refresh, which records it. Never compared: the auth secrets NetBird answers with `""`,
+  and what the server computes and the update does not send (`id`, `meta`, `proxy_cluster`,
+  `terminated`, the host NetBird looks up for a `peer`, `host` or `domain` target). The error for
+  a changed `private` or `access_groups` no longer shows their values (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after

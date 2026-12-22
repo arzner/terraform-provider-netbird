@@ -443,7 +443,7 @@ func (r *SetupKey) Update(ctx context.Context, req resource.UpdateRequest, resp 
 		return
 	}
 
-	if guardFromRead(ctx, "setup key", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *SetupKeyModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_setup_key", "setup key", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *SetupKeyModel) (diag.Diagnostics, error) {
 		key, err := r.client.SetupKeys.Get(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

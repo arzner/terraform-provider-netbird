@@ -208,7 +208,7 @@ func settingsChangedSincePlan(ctx context.Context, base settingsBaseline, live *
 	if diags.HasError() {
 		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}
-	stale, diags := changedAfterPlan(ctx, prior, plan, config, liveState, changedAfterPlanOptions{})
+	stale, diags := changedAfterPlan(ctx, "netbird_account_settings", prior, plan, config, liveState, changedAfterPlanOptions{})
 	if diags.HasError() {
 		return nil, providerError("compare the account settings with the plan: " + diagSummaries(diags))
 	}

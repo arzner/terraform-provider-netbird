@@ -448,7 +448,7 @@ func (r *AgentNetworkProvider) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 	var liveModels []api.AgentNetworkProviderModel
-	if guardFromRead(ctx, "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{ordered: []string{"models"}}, func(live *agentNetworkProviderResourceModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_agent_network_provider", "Agent Network provider", req, &resp.Diagnostics, changedAfterPlanOptions{ordered: []string{"models"}}, func(live *agentNetworkProviderResourceModel) (diag.Diagnostics, error) {
 		p, err := r.client.GetProvider(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
