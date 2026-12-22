@@ -350,16 +350,44 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244).
   NetBird leaves an empty city out when it answers, so an empty city now stops the apply before
-  anything is written, and the plan may warn, as an empty process path does (#227): leave the
-  city out for the whole country. Like the rules from #218, this checks the plan after
-  `ignore_changes`, so a city that `ignore_changes` keeps out of the request, a destroy, an import
-  and `count = 0` work as before. NetBird returns each range in its canonical form, which for
+  the provider sends a create or update, and the plan may warn, as an empty process path does
+  (#227): leave the city out for the whole country. Like the rules from #218, this checks the
+  plan after `ignore_changes`, so a city that `ignore_changes` keeps out of the request, a
+  destroy, an import and `count = 0` work as before. NetBird returns each range in its canonical form, which for
   IPv6 is lower case and compressed (`2001:0DB8:0000::/48` as `2001:db8::/48`); the read now keeps
   the configured spelling of a range the server holds in that form, index by index, so the next
   plan is empty, and an import reads the canonical form. The check for changes after the plan
   compares ranges as prefixes. IPv4 ranges round-trip as given: NetBird keeps host bits
   (`10.1.2.3/16`) and refuses leading zeros, which the plan already reports.
-
+- `netbird_policy`: a `source_resource` or `destination_resource` whose `type` is left null stops
+  the apply before writing such a policy, and the plan may warn about it (#238). The request sent
+  it as `""`, which NetBird stored, so the apply ended with "Provider produced inconsistent
+  result". Like the rules from #218, this checks the plan after `ignore_changes`, also for a type
+  known only at apply: a type `ignore_changes` keeps out of the request, a destroy and an import
+  work as before. The plan never fails on it, so for a `-replace` or `replace_triggered_by` the
+  plan may not warn, and a replacement whose new policy has a null type destroys the current one
+  before the create is refused; set `lifecycle { create_before_destroy = true }` to keep the
+  current one. The plan also warns, without refusing it, about a `destination_resource` whose
+  `type` is not one of `domain`, `host`, `peer` and `subnet`, the types NetBird knows: NetBird
+  stores this type without checking it. A destination with an unknown type can work by network
+  resource ID, but may be ignored, including when another policy selects the same resource. Set
+  the resource's actual type; a future NetBird version may reject an unknown type. It warns as
+  well about a `source_resource` whose `type` is not `peer`: NetBird uses a source resource only
+  as a peer, and for another type looks the source up in the rule's source groups, which such a
+  rule has none of.
+- `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
+  supports, in any case, stops the apply before writing such a nameserver group, instead of
+  NetBird refusing the request, and the plan may warn about it. NetBird reads the type regardless
+  of case and answers `udp`, so `UDP` or `Udp` ended the apply with "Provider produced
+  inconsistent result"; the request now sends `udp`, and the state keeps the configured spelling.
+  Like the rules from #218, this checks the plan after `ignore_changes`: a group whose type
+  `ignore_changes` keeps out of the request, a destroy and an import work as before. The plan
+  never fails on it, so for a `-replace` or `replace_triggered_by` the plan may not warn, and a
+  replacement whose new group has another type destroys the current one before the create is
+  refused, as it did before with NetBird refusing the create; set
+  `lifecycle { create_before_destroy = true }` (with a new `name`, as NetBird refuses two groups
+  with one name) to keep the current one. A new check compares the values of every enum in
+  NetBird's API spec with what the provider accepts, and found this one (#211).
 - `netbird_posture_check`: processes, locations, ranges and CA certificates are read in exactly
   the order NetBird holds them. NetBird stores these lists in the order it was given, but the read
   sorted them whenever they differed from the state, so `ignore_changes` on one element
@@ -378,21 +406,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   a saved plan applies when every index holds the value the plan was made from or the planned
   one, and stops when an index holds neither, as after a reorder or a third value on the
   server (#237).
-
-- `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
-  supports, in any case, stops the apply before anything is written, instead of NetBird refusing
-  the request, and the plan may warn about it. NetBird reads the type regardless of case and
-  answers `udp`, so `UDP` or `Udp` ended the apply with "Provider produced inconsistent result";
-  the request now sends `udp`, and the state keeps the configured spelling. Like the rules from
-  #218, this checks the plan after `ignore_changes`: a group whose type `ignore_changes` keeps out
-  of the request, a destroy and an import work as before. The plan never fails on it, so for a
-  `-replace` or `replace_triggered_by` the plan may not warn, and a replacement whose new group
-  has another type destroys the current one before the create is refused, as it did before with
-  NetBird refusing the create; set `lifecycle { create_before_destroy = true }` (with a new
-  `name`, as NetBird refuses two groups with one name) to keep the current one. A new check
-  compares the values of every enum in NetBird's API spec with what the provider accepts, and
-  found this one (#211).
-
 - `netbird_group`: an update no longer rewrites the type of a network resource that NetBird holds
   in the group more than once with different types (#239). NetBird accepts such a group, and the
   update sent one type per ID, so changing only the name turned a `host` and a `domain` entry into
