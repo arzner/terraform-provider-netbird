@@ -157,7 +157,7 @@ func (d *NameserverGroupDataSource) Read(ctx context.Context, req datasource.Rea
 		return
 	}
 
-	resp.Diagnostics.Append(nameserverGroupAPIToTerraform(ctx, nameserverGroup, &data)...)
+	resp.Diagnostics.Append(nameserverGroupDataSourceAPIToTerraform(ctx, nameserverGroup, &data)...)
 
 	if resp.Diagnostics.HasError() {
 		return

@@ -339,7 +339,7 @@ func usersAPIToTerraform(ctx context.Context, users []api.User, data *UsersModel
 	data.Users = make([]UserModel, len(users))
 	for i := range users {
 		ids[i] = users[i].Id
-		ret.Append(userAPIToTerraform(ctx, &users[i], &data.Users[i])...)
+		ret.Append(userDataSourceAPIToTerraform(ctx, &users[i], &data.Users[i])...)
 	}
 	l, diag := types.ListValueFrom(ctx, types.StringType, ids)
 	ret.Append(diag...)

@@ -69,6 +69,7 @@ var e2eSerialTests = map[string]string{
 	"Test_ChangedAfterPlan_ObjectAppears":           "writes the account settings",
 	"Test_ChangedAfterPlan_NullBaseline":            "writes the account settings",
 	"Test_Destroy_DNSSettings_KeepsTheSettings":     "writes the DNS settings",
+	"Test_IDListOrder_DNSSettingsReorderAfterPlan":  "writes the DNS settings",
 	"Test_AgentNetworkSettings_*":                   "writes the Agent Network settings",
 
 	// Fixture peers.

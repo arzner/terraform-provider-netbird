@@ -366,7 +366,9 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 				return
 			}
 			var m ReverseProxyServiceModel
-			resp.Diagnostics.Append(reverseProxyServiceAPIToTerraform(ctx, &svc, &m)...)
+			// The access restriction lists sorted: a data source has no
+			// prior order to keep, and an index keeps its meaning sorted.
+			resp.Diagnostics.Append(reverseProxyServiceAPIToTerraformOrdered(ctx, &svc, &m, sortedList)...)
 			if resp.Diagnostics.HasError() {
 				return
 			}
@@ -411,6 +413,9 @@ func (d *ReverseProxyServiceDataSource) Read(ctx context.Context, req datasource
 	// The resource keeps the server's order; a data source has no prior
 	// order to keep, and an index into the list keeps its meaning sorted.
 	resp.Diagnostics.Append(keepSorted(ctx, map[*types.List]types.List{&result.AccessGroups: types.ListNull(types.StringType)})...)
+	var sortDiags diag.Diagnostics
+	result.Auth, sortDiags = keepSortedIn(ctx, result.Auth, "bearer_auth", "distribution_groups")
+	resp.Diagnostics.Append(sortDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}

@@ -226,7 +226,9 @@ with a result that contradicts the plan. That holds for values the plan
 keeps and for ones it changes: a plan from A to B applies when the server
 holds A or B, and stops when it holds C. Nested values are compared one by
 one (a map key by key, list elements by their ID where it is unique, and the
-lists of a posture check, which NetBird keeps in the order given, by index), names
+lists of a posture check and a guardrail's models, which NetBird keeps in
+the order given, by index, so each index may hold its prior or its planned
+value), names
 in any Unicode normalization form are the same name, and the error names
 the changed attributes, never their values or map keys. The change can come
 from another resource in the same apply: a new network range moves the
@@ -239,15 +241,28 @@ next plan and apply set it. This applies to the updates of
 `netbird_peer`, `netbird_policy`, `netbird_posture_check`, `netbird_route`,
 `netbird_scim`, `netbird_setup_key` and `netbird_user`.
 
+One exception: the ID lists NetBird keeps in the order it was given
+(`auto_groups` of `netbird_setup_key` and `netbird_user`, `groups` and
+`domains` of `netbird_nameserver_group`, `disabled_management_groups` of
+`netbird_dns_settings`, the lists of `netbird_policy`, `resources` of
+`netbird_group`, and the lists of `netbird_agent_network_policy`) are
+compared with NetBird's order as the refresh before the plan read it,
+position by position, since the state keeps its own order of the same
+elements. A plan from A to B stops there also when the server already
+holds B, writing nothing. The next plan shows no change, or, when the state
+holds the same IDs in another order than NetBird, one update of the order.
+
 `netbird_reverse_proxy_service` is checked as a whole and more strictly. The
 provider records the service as NetBird last returned it, on every refresh
 and after each of its own writes. An update goes ahead only when the live
 service is still exactly that record, or is already exactly what the update
 sends. The comparison covers every field byte by byte, every list in
-NetBird's order, the real listen port, and durations as NetBird spells them.
+NetBird's order (the access restrictions' CIDRs and countries index by
+index), the real listen port, and durations as NetBird spells them.
 Anything else stops the update, including a change that matches the plan
-only in part, and the error names the changed fields by path, never their
-values. Only the auth secrets, which NetBird does not return, and what the
+only in part, such as a list that holds the planned value at one index and
+the prior one at another, and the error names the changed fields by path,
+never their values. Only the auth secrets, which NetBird does not return, and what the
 server computes (`id`, `meta`, `proxy_cluster`, `terminated`, the address it
 looks up for a `peer`, `host` or `domain` target) are left out. A state
 without that record stops the update with "Reverse proxy service not
