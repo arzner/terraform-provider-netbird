@@ -56,10 +56,15 @@ var specEnumExtra = map[string]string{
 
 // specEnumUnvalidated lists configurable attributes for an enum property
 // whose accepted values the check cannot read.
-var specEnumUnvalidated = map[string]string{
-	// The allOf of NetworkResourceType and enum [peer] allows no value as
-	// written; NetBird's ResourceType has domain, host, peer and subnet.
-	"Resource.type": "a member of the object attributes source_resource and destination_resource, which carry no validators of their own; the spec's enum allows no value as written (allOf of NetworkResourceType and [peer]), and NetBird v0.85.2 does not validate the type either (\"TODO: validate the resource id and type\", management/server/http/handlers/policies/policies_handler.go)",
+var specEnumUnvalidated = map[string]string{}
+
+// specEnumAllOfUnion lists enum properties whose allOf of enums allows no
+// value as written, while NetBird means the values of any part; the check
+// compares the union of the parts' values instead. A listed property whose
+// keywords allow a value as written fails, so the entry goes once the spec
+// is fixed.
+var specEnumAllOfUnion = map[string]string{
+	"Resource.type": "ResourceType is the allOf of NetworkResourceType (domain, host, subnet) and [peer]; NetBird's generated api.ResourceType and ResourceType.Valid take any of the four",
 }
 
 // specEnumFoldCase lists enum properties whose attribute accepts the spec's
@@ -100,6 +105,8 @@ type planEnum struct {
 var specEnumPlanChecked = map[string]planEnum{
 	"Nameserver.ns_type": {rule: nameserverTypes,
 		reason: "netbird_nameserver_group checks the final plan (nameserverGroupPlanProblems), so a type under ignore_changes keeps working"},
+	"Resource.type": {rule: policyResourceTypes,
+		reason: "netbird_policy checks the final plan (policyPlanProblems), so a type under ignore_changes keeps working; Test_policyResourceTypes compares the table with NetBird's ResourceType.Valid"},
 }
 
 // specEnumFoldBeside lists enum properties whose attribute has a
@@ -123,6 +130,9 @@ func planCheckedReasons() map[string]string {
 type specEnum struct {
 	set    bool
 	values []string
+	// union are the values any applying keyword allows, for
+	// specEnumAllOfUnion.
+	union []string
 	// nonString is set when a value is not a string.
 	nonString bool
 }
@@ -136,10 +146,15 @@ func (e specEnum) and(o specEnum) specEnum {
 	case !e.set:
 		return o
 	}
-	out := specEnum{set: true, values: []string{}, nonString: e.nonString || o.nonString}
+	out := specEnum{set: true, values: []string{}, union: slices.Clone(e.union), nonString: e.nonString || o.nonString}
 	for _, v := range e.values {
 		if slices.Contains(o.values, v) {
 			out.values = append(out.values, v)
+		}
+	}
+	for _, v := range o.union {
+		if !slices.Contains(out.union, v) {
+			out.union = append(out.union, v)
 		}
 	}
 	return out
@@ -168,6 +183,7 @@ func ownEnum(d schemaDoc) specEnum {
 			out.values[len(out.values)-1] = sc.Value
 		}
 	}
+	out.union = slices.Clone(out.values)
 	return out
 }
 
@@ -403,6 +419,14 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 		w.t.Errorf("%s: cannot compare the enum of %s (NetBird %s): a value is not a string", typeName, key, w.spec.version)
 		return
 	}
+	if reason, listed := specEnumAllOfUnion[key]; listed {
+		w.enums["union:"+key] = true
+		if len(enum.values) > 0 {
+			w.t.Errorf("%s: %s is listed in specEnumAllOfUnion (%s), but its enum keywords allow %q as written (NetBird %s); remove it from the list", typeName, key, reason, enum.values, w.spec.version)
+			return
+		}
+		enum.values = enum.union
+	}
 	if len(enum.values) == 0 {
 		w.t.Errorf("%s: the enum keywords of %s allow no value in the spec (NetBird %s); list it in specEnumUnvalidated with what NetBird accepts", typeName, key, w.spec.version)
 		return
@@ -530,6 +554,7 @@ func (w *specWalk) staleEnumEntries() {
 		{"specEnumFoldCase", "fold:", foldReasons()},
 		{"specEnumPlanChecked", "plan:", planCheckedReasons()},
 		{"specEnumFoldBeside", "foldBeside:", specEnumFoldBeside},
+		{"specEnumAllOfUnion", "union:", specEnumAllOfUnion},
 	} {
 		for _, entry := range sortedKeys(list.entries) {
 			if strings.TrimSpace(list.entries[entry]) == "" {
@@ -571,13 +596,15 @@ schemas:
       kinds: {type: array, items: {$ref: '#/components/schemas/Kind'}}
       free: {type: string}
 `
-	run := func(attrs map[string]attrInfo, notAccepted, extra, unvalidated, foldBeside map[string]string, fold map[string]foldRule, plan map[string]planEnum) []string {
+	run := func(attrs map[string]attrInfo, notAccepted, extra, unvalidated, foldBeside, union map[string]string, fold map[string]foldRule, plan map[string]planEnum) []string {
 		t.Helper()
-		saved := [4]map[string]string{specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside}
+		saved := [5]map[string]string{specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside, specEnumAllOfUnion}
 		savedFold, savedPlan := specEnumFoldCase, specEnumPlanChecked
 		specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside, specEnumFoldCase, specEnumPlanChecked = notAccepted, extra, unvalidated, foldBeside, fold, plan
+		specEnumAllOfUnion = union
 		defer func() {
 			specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside = saved[0], saved[1], saved[2], saved[3]
+			specEnumAllOfUnion = saved[4]
 			specEnumFoldCase, specEnumPlanChecked = savedFold, savedPlan
 		}()
 		var doc struct {
@@ -609,7 +636,7 @@ schemas:
 	for name, tc := range map[string]struct {
 		attrs                          map[string]attrInfo
 		notAccepted, extra, unvalidate map[string]string
-		foldBeside                     map[string]string
+		foldBeside, union              map[string]string
 		fold                           map[string]foldRule
 		plan                           map[string]planEnum
 		want                           []string // substrings, one per finding, in order
@@ -682,7 +709,15 @@ schemas:
 			want: []string{`cannot follow Request.kind: it is listed in specEnumPlanChecked, but "kind" has validators too`}},
 		// Only the values OneOf names are tried, and NoneOf refuses z.
 		"a value beyond the spec another validator refuses": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), stringvalidator.NoneOf("z")))), unvalidate: unvalidated},
-		"two validators accept what both do":                {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), oneOfQuiet{"a", "b"}))), unvalidate: unvalidated},
+		// An allOf whose parts allow no common value, read as either part.
+		"an empty allOf read as the union of its parts": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))),
+			unvalidate: map[string]string{"Request.kinds": "fixture"},
+			union:      map[string]string{"Request.contradiction": "fixture"},
+			want:       []string{`Request.contradiction allows only ["a" "b" "c"] in the spec (NetBird test), but "contradiction" has no OneOf validator`}},
+		"an allOf read as a union that allows a value as written": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))), unvalidate: unvalidated,
+			union: map[string]string{"Request.narrowed": "fixture"},
+			want:  []string{`Request.narrowed is listed in specEnumAllOfUnion (fixture), but its enum keywords allow ["b"] as written`}},
+		"two validators accept what both do": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), oneOfQuiet{"a", "b"}))), unvalidate: unvalidated},
 		"no validator": {attrs: withKinds(base(str("kind", false, stringvalidator.LengthAtLeast(1)))), unvalidate: unvalidated,
 			want: []string{`Request.kind allows only ["a" "b"] in the spec (NetBird test), but "kind" has no OneOf validator`}},
 		"a computed attribute sends nothing": {attrs: withKinds(base(str("kind", true))), unvalidate: unvalidated},
@@ -718,7 +753,7 @@ schemas:
 		if tc.fold == nil {
 			tc.fold = map[string]foldRule{}
 		}
-		got := run(tc.attrs, tc.notAccepted, tc.extra, tc.unvalidate, tc.foldBeside, tc.fold, tc.plan)
+		got := run(tc.attrs, tc.notAccepted, tc.extra, tc.unvalidate, tc.foldBeside, tc.union, tc.fold, tc.plan)
 		if len(got) != len(tc.want) {
 			t.Errorf("%s: expected %d findings %q, found %q", name, len(tc.want), tc.want, got)
 			continue
