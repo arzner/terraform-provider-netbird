@@ -672,3 +672,22 @@ func Test_postureCheck_postureCountryCode(t *testing.T) {
 		}
 	}
 }
+
+// Test_postureCheck_oneOfQuiet: a value that is not allowed is refused, and
+// the message names the allowed values but not the given one, which may be
+// sensitive.
+func Test_postureCheck_oneOfQuiet(t *testing.T) {
+	for value, wantErr := range map[string]bool{"allow": false, "deny": false, "secret§": true, "Allow": true, "": true} {
+		var resp validator.StringResponse
+		oneOfQuiet{"allow", "deny"}.ValidateString(context.Background(), validator.StringRequest{
+			Path: path.Root("geo_location_check").AtName("action"), ConfigValue: types.StringValue(value),
+		}, &resp)
+		if resp.Diagnostics.HasError() != wantErr {
+			t.Errorf("%q: expected an error %v, found %v", value, wantErr, resp.Diagnostics)
+		}
+		got := diagText(resp.Diagnostics)
+		if wantErr && (value != "" && strings.Contains(got, value) || !strings.Contains(got, `"allow" "deny"`)) {
+			t.Errorf("%q: expected the allowed values and not the value, found %s", value, got)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"github.com/netbirdio/netbird/shared/management/certposture"
 	"net/netip"
 	"regexp"
+	"slices"
 
 	"github.com/hashicorp/go-version"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -131,7 +132,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 					"action": schema.StringAttribute{
 						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan warns and the apply stops before writing.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
+						Validators:          []validator.String{oneOfQuiet{"allow", "deny"}},
 					},
 				},
 			},
@@ -146,7 +147,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 					"action": schema.StringAttribute{
 						MarkdownDescription: "`allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan warns and the apply stops before writing.",
 						Optional:            true,
-						Validators:          []validator.String{stringvalidator.OneOf("allow", "deny")},
+						Validators:          []validator.String{oneOfQuiet{"allow", "deny"}},
 					},
 				},
 			},
@@ -793,6 +794,25 @@ func (postureCountryCode) ValidateString(_ context.Context, req validator.String
 	}
 	resp.Diagnostics.AddAttributeError(req.Path, "Invalid country code",
 		fmt.Sprintf("Attribute %s must be 2 letters (ISO 3166-1 alpha-2 format).", req.Path))
+}
+
+// oneOfQuiet accepts one of the given values, like stringvalidator.OneOf,
+// whose message shows the value given; this one names only the attribute
+// and the allowed values, as the value may be sensitive.
+type oneOfQuiet []string
+
+func (v oneOfQuiet) Description(context.Context) string {
+	return fmt.Sprintf("value must be one of: %q", []string(v))
+}
+
+func (v oneOfQuiet) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+
+func (v oneOfQuiet) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() || slices.Contains(v, req.ConfigValue.ValueString()) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid Attribute Value Match",
+		fmt.Sprintf("Attribute %s value must be one of: %q.", req.Path, []string(v)))
 }
 
 // certificateCheckTypes are the attributes of certificate_check.
