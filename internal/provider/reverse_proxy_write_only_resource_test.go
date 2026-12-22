@@ -278,10 +278,10 @@ func (p hostPlanner) planPin(enabled bool, wo any, version any) tftypes.Value {
 // versions the state records each time:
 //   - a header list reordered while ignore_changes keeps the header names is
 //     refused before any write: the plan holds the versions by position;
-//   - a rename sends no secret;
-//   - a version bump sends that header's secret only;
-//   - a version that ignore_changes keeps sends nothing;
-//   - a version removed (header, password, pin) sends nothing.
+//   - every update sends the configured secrets, whatever the versions:
+//     a rename, a version bump, a version ignore_changes keeps, a version
+//     removed;
+//   - a disabled header sends "".
 func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
@@ -347,8 +347,6 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		password, pin string
 		headers       []string
 	}
-	// written is the private state's record, carried from update to update.
-	written := writtenSecrets{Password: ptr(writeOnlyWritten(types.Int64Value(1))), Pin: ptr(writeOnlyWritten(types.Int64Value(1))), Headers: map[string]writtenSecret{"X-A": writeOnlyWritten(types.Int64Value(1)), "X-B": writeOnlyWritten(types.Int64Value(1))}}
 	for _, step := range []struct {
 		name     string
 		service  string
@@ -384,28 +382,28 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			service:  "renamed",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{stored("X-B", "b-cred"), stored("X-A", "a-cred")}},
 			plan:     &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 1), row("X-B", nil, 1)}},
-			want:     sent{headers: []string{"", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-cred", "b-cred"}},
 			versions: []any{int64(1), int64(1)},
 		},
 		{
 			name:     "rename",
 			service:  "renamed",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-1", 1), row("X-B", "b-1", 1)}},
-			want:     sent{headers: []string{"", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-1", "b-1"}},
 			versions: []any{int64(1), int64(1)},
 		},
 		{
 			name:     "genuine bump",
 			service:  "renamed",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-2", 2), row("X-B", "b-1", 1)}},
-			want:     sent{headers: []string{"a-2", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-2", "b-1"}},
 			versions: []any{int64(2), int64(1)},
 		},
 		{
 			name:     "rename again",
 			service:  "svc",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-2", 2), row("X-B", "b-1", 1)}},
-			want:     sent{headers: []string{"", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-2", "b-1"}},
 			versions: []any{int64(2), int64(1)},
 		},
 		{
@@ -413,7 +411,7 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			service:  "renamed",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", "a-3", 3), row("X-B", "b-1", 1)}},
 			plan:     &secrets{pwVer: 1, pinVer: 1, headers: []headerRow{row("X-A", nil, 2), row("X-B", nil, 1)}},
-			want:     sent{headers: []string{"", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-3", "b-1"}},
 			versions: []any{int64(2), int64(1)},
 		},
 		{
@@ -427,35 +425,32 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		},
 		{
 			// A write-only value without its version is refused at plan;
-			// planned anyway, nothing proves NetBird holds the secrets of
-			// the versions removed, so they are sent. X-A keeps version 2.
+			// planned anyway, the secrets are sent as always.
 			name:     "versions removed",
 			service:  "svc",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-3", 2), row("X-B", "b-1", nil)}},
-			want:     sent{password: "pw-1", pin: "111111", headers: []string{"", "b-1"}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-3", "b-1"}},
 			versions: []any{int64(2), nil},
 		},
 		{
 			name:     "header disabled",
 			service:  "svc",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{off("X-A", "a-3", 2), row("X-B", "b-1", nil)}},
-			want:     sent{headers: []string{"", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"", "b-1"}},
 			versions: []any{int64(2), nil},
 		},
 		{
-			// Disabled, X-A lost its record: enabled again, its value is
-			// sent whatever the version.
 			name:     "enabled again, same version",
 			service:  "svc",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-4", 2), row("X-B", "b-1", nil)}},
-			want:     sent{headers: []string{"a-4", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-4", "b-1"}},
 			versions: []any{int64(2), nil},
 		},
 		{
 			name:     "enabled again, new version",
 			service:  "svc",
 			config:   secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{row("X-A", "a-4", 3), row("X-B", "b-1", nil)}},
-			want:     sent{headers: []string{"a-4", ""}},
+			want:     sent{password: "pw-1", pin: "111111", headers: []string{"a-4", "b-1"}},
 			versions: []any{int64(3), nil},
 		},
 		{
@@ -464,14 +459,14 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			name:      "headers removed, empty list",
 			service:   "svc",
 			config:    secrets{pwWo: "pw-1", pinWo: "111111", headers: []headerRow{}},
-			want:      sent{},
+			want:      sent{password: "pw-1", pin: "111111"},
 			emptyList: true,
 		},
 		{
 			name:    "headers left out",
 			service: "renamed",
 			config:  secrets{pwWo: "pw-1", pinWo: "111111"},
-			want:    sent{},
+			want:    sent{password: "pw-1", pin: "111111"},
 		},
 		{
 			// auth.header_auths ignored with none in the state: a header
@@ -496,11 +491,11 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		next := r.update(ctx, resource.UpdateRequest{
+		r.Update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, plan)},
 			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, step.config)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated, written)
+		}, &updated)
 		text := diagText(updated.Diagnostics)
 		if step.refused != "" {
 			if !strings.Contains(text, step.refused) {
@@ -551,9 +546,6 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			t.Errorf("%s: expected the state's versions %v, found %v", step.name, step.versions, versions)
 		}
 		state = updated.State.Raw
-		if next != nil {
-			written = *next
-		}
 	}
 }
 
@@ -577,14 +569,15 @@ func Test_requestHeaderAuthProblems(t *testing.T) {
 	}
 }
 
-// Test_reverseProxyService_headerKeepsAcrossUpdates runs successive updates
-// of a stored header auth X-A and a write-only X-B against a fake NetBird:
+// Test_reverseProxyService_headerSecretsAcrossUpdates runs successive
+// updates of a stored header auth X-A and a write-only X-B against a fake
+// NetBird:
 //   - a disabled header carries no value, also on the next rename;
-//   - X-A enabled again sends its stored value;
-//   - X-B's rotation is refused when X-A was disabled on the server after
-//     the plan, or when a second enabled x-a appeared there;
-//   - then X-B rotates, and a rename sends nothing.
-func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
+//   - every enabled header carries its configured value on every update,
+//     whatever its version and whatever the server holds;
+//   - an update is refused when X-A was disabled on the server after the
+//     plan, or when a second enabled x-a appeared there.
+func Test_reverseProxyService_headerSecretsAcrossUpdates(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
 	mode := api.ServiceMode("http")
@@ -612,8 +605,6 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 		return headerRow{enabled: true, header: "X-B", wo: wo, woVer: version}
 	}
 	state := service("svc", a(true), b(nil, 1))
-	// written is the private state's record, carried from update to update.
-	written := writtenSecrets{Headers: map[string]writtenSecret{"X-A": storedWritten("a-cred"), "X-B": writeOnlyWritten(types.Int64Value(1))}}
 	for _, step := range []struct {
 		name    string
 		service string
@@ -626,9 +617,9 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 		c    bool
 		cVer any
 	}{
-		{name: "X-A disabled", service: "svc", a: a(false), version: 1, want: []string{"", ""}},
-		{name: "rename, X-A disabled", service: "renamed", a: a(false), version: 1, want: []string{"", ""}},
-		{name: "X-A enabled again", service: "renamed", a: a(true), version: 1, want: []string{"a-cred", ""}},
+		{name: "X-A disabled", service: "svc", a: a(false), version: 1, want: []string{"", "b-1"}},
+		{name: "rename, X-A disabled", service: "renamed", a: a(false), version: 1, want: []string{"", "b-1"}},
+		{name: "X-A enabled again", service: "renamed", a: a(true), version: 1, want: []string{"a-cred", "b-1"}},
 		{
 			name: "X-B rotates, X-A disabled on the server", service: "renamed", a: a(true), version: 2,
 			live: func(s *api.Service) {
@@ -648,31 +639,31 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 			live: func(s *api.Service) {
 				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}}
 			},
-			want: []string{"", "b-2"},
+			want: []string{"a-cred", "b-2"},
 		},
-		{name: "rename", service: "svc", a: a(true), version: 2, want: []string{"", ""}},
-		{name: "X-A disabled again", service: "svc", a: a(false), version: 2, want: []string{"", ""}},
+		{name: "rename", service: "svc", a: a(true), version: 2, want: []string{"a-cred", "b-2"}},
+		{name: "X-A disabled again", service: "svc", a: a(false), version: 2, want: []string{"", "b-2"}},
 		{
 			// Someone enabled X-A on the server with another value after
-			// the plan: the plan's enable sends X-A's own value, not a keep.
+			// the plan: the plan's enable sends X-A's own value.
 			name: "X-A enabled, swapped on the server", service: "svc", a: a(true), version: 2,
 			live: func(s *api.Service) {
 				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}}
 			},
-			want: []string{"a-cred", ""},
+			want: []string{"a-cred", "b-2"},
 		},
 		{
 			// X-C added with value_wo but no version, and on the server
-			// too after the plan: there is no record of X-C, so its value
-			// is sent rather than the server's kept.
+			// too after the plan: its value is sent rather than the
+			// server's kept.
 			name: "X-C added without a version", service: "svc", a: a(true), version: 2, c: true,
 			live: func(s *api.Service) {
 				s.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: true, Header: "X-A"}, {Enabled: true, Header: "X-B"}, {Enabled: true, Header: "X-C"}}
 			},
-			want: []string{"", "", "c-1"},
+			want: []string{"a-cred", "b-2", "c-1"},
 		},
-		{name: "X-C added with a version", service: "svc", a: a(true), version: 2, c: true, cVer: 1, want: []string{"", "", "c-1"}},
-		{name: "rename with X-C", service: "renamed", a: a(true), version: 2, c: true, cVer: 1, want: []string{"", "", ""}},
+		{name: "X-C added with a version", service: "svc", a: a(true), version: 2, c: true, cVer: 1, want: []string{"a-cred", "b-2", "c-1"}},
+		{name: "rename with X-C", service: "renamed", a: a(true), version: 2, c: true, cVer: 1, want: []string{"a-cred", "b-2", "c-1"}},
 	} {
 		if step.live != nil {
 			step.live(&fake.live)
@@ -695,11 +686,11 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		next := r.update(ctx, resource.UpdateRequest{
+		r.Update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, rows(false)...)},
 			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, rows(true)...)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated, written)
+		}, &updated)
 		text := diagText(updated.Diagnostics)
 		if step.refused != "" {
 			if !strings.Contains(text, step.refused) || len(fake.bodies) != before {
@@ -721,9 +712,6 @@ func Test_reverseProxyService_headerKeepsAcrossUpdates(t *testing.T) {
 			t.Errorf("%s: expected %q sent, found %q", step.name, step.want, got)
 		}
 		state = updated.State.Raw
-		if next != nil {
-			written = *next
-		}
 	}
 }
 
@@ -760,8 +748,6 @@ func Test_reverseProxyService_disabledMethodsSendNothing(t *testing.T) {
 		}))
 	}
 	state := service("svc", nil, nil, 1)
-	// written is the private state's record, carried from update to update.
-	written := writtenSecrets{}
 	for _, step := range []struct{ name, service string }{
 		{name: "rename", service: "renamed"},
 		{name: "password moved to a stored one", service: "renamed"},
@@ -773,11 +759,11 @@ func Test_reverseProxyService_disabledMethodsSendNothing(t *testing.T) {
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		next := r.update(ctx, resource.UpdateRequest{
+		r.Update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
 			Config: tfsdk.Config{Schema: p.schema, Raw: config},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated, written)
+		}, &updated)
 		if updated.Diagnostics.HasError() || len(fake.bodies) != before+1 {
 			t.Fatalf("%s: expected one write, found %s", step.name, diagText(updated.Diagnostics))
 		}
@@ -786,9 +772,6 @@ func Test_reverseProxyService_disabledMethodsSendNothing(t *testing.T) {
 			t.Errorf("%s: expected no secret sent for the disabled methods, found %q", step.name, got)
 		}
 		state = updated.State.Raw
-		if next != nil {
-			written = *next
-		}
 	}
 }
 
@@ -810,11 +793,36 @@ func Test_reverseProxyService_unknownHeaderAuthValidates(t *testing.T) {
 	}
 }
 
+// Test_reverseProxyService_methodWithoutSecretValidates: validation refuses
+// an enabled password method with no secret in the configuration, and takes
+// one with a write-only password.
+func Test_reverseProxyService_methodWithoutSecretValidates(t *testing.T) {
+	p := newHostPlanner(t)
+	for name, tc := range map[string]struct {
+		wo, version any
+		refused     bool
+	}{
+		"no secret":  {refused: true},
+		"write-only": {wo: "pw", version: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			config := p.withAuth(p.public(p.service("http", false, hostTarget{id: "peer1", targetType: "peer"})), "password_auth", p.planPassword(true, nil, tc.wo, tc.version))
+			var refused bool
+			for _, d := range p.validate(config) {
+				refused = refused || d.Summary == "Secret required"
+			}
+			if refused != tc.refused {
+				t.Errorf("expected refused %v, found %v", tc.refused, refused)
+			}
+		})
+	}
+}
+
 // Test_reverseProxyService_methodsEnabledAcrossUpdates: a password or pin
-// method that is new or enabled again carries its own write-only secret,
-// since the server may hold one set after the plan. Enabled again with the
-// state's version, or added without one, the update is refused before the
-// write; with a new version it sends the secret, and a rename then keeps it.
+// method carries its configured write-only secret on every update: enabled
+// again with the state's version or a new one, added with or without a
+// version, while the server holds another one, and on a rename.
 func Test_reverseProxyService_methodsEnabledAcrossUpdates(t *testing.T) {
 	ctx := context.Background()
 	p := newHostPlanner(t)
@@ -846,8 +854,6 @@ func Test_reverseProxyService_methodsEnabledAcrossUpdates(t *testing.T) {
 		return p.withAuth(v, "pin_auth", p.planPin(true, pinWo, pinVersion))
 	}
 	state := service("svc", false, 1, false, false, nil)
-	// written is the private state's record, carried from update to update.
-	written := writtenSecrets{}
 	for _, step := range []struct {
 		name           string
 		service        string
@@ -869,22 +875,22 @@ func Test_reverseProxyService_methodsEnabledAcrossUpdates(t *testing.T) {
 		{
 			// A pin added without a version while the server has one.
 			name: "pin added without a version", service: "svc", version: 2, pin: true,
-			live: func(s *api.Service) { s.Auth.PinAuth = &api.PINAuthConfig{Enabled: true} },
-			pin2: "123456",
+			live:     func(s *api.Service) { s.Auth.PinAuth = &api.PINAuthConfig{Enabled: true} },
+			password: "pw-svc", pin2: "123456",
 		},
-		{name: "pin added with a version", service: "svc", version: 2, pin: true, pinVersion: 1, pin2: "123456"},
-		{name: "rename", service: "renamed", version: 2, pin: true, pinVersion: 1},
+		{name: "pin added with a version", service: "svc", version: 2, pin: true, pinVersion: 1, password: "pw-svc", pin2: "123456"},
+		{name: "rename", service: "renamed", version: 2, pin: true, pinVersion: 1, password: "pw-renamed", pin2: "123456"},
 	} {
 		if step.live != nil {
 			step.live(&fake.live)
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		next := r.update(ctx, resource.UpdateRequest{
+		r.Update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, true, step.version, false, step.pin, step.pinVersion)},
 			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, true, step.version, true, step.pin, step.pinVersion)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated, written)
+		}, &updated)
 		text := diagText(updated.Diagnostics)
 		if step.refused != "" {
 			if !strings.Contains(text, step.refused) || len(fake.bodies) != before {
@@ -904,8 +910,5 @@ func Test_reverseProxyService_methodsEnabledAcrossUpdates(t *testing.T) {
 			t.Errorf("%s: expected password %q and pin %q sent, found %q and %q", step.name, step.password, step.pin2, body.Auth.PasswordAuth.Password, pinSent)
 		}
 		state = updated.State.Raw
-		if next != nil {
-			written = *next
-		}
 	}
 }

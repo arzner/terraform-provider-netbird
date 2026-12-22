@@ -237,11 +237,11 @@ func testStoredSecrets(t *testing.T, env *e2eStack, id *string, want map[string]
 // Test_ReverseProxyService_WriteOnlySecrets creates a service whose password,
 // pin and header auth values are write-only, from ephemeral variables, and
 // checks what NetBird stores and that neither the saved plan nor the state
-// holds a secret. Changed secrets alone plan nothing; an update for another
-// attribute keeps every stored secret; a version bump sends that secret
-// only, also with the header list reordered; a method enabled again sends
-// its secret only with a new version, since NetBird holds none to keep;
-// a replacement sends every secret from the configuration.
+// holds a secret. Changed secrets alone plan nothing; every update, for
+// another attribute or a version bump, also with the header list reordered,
+// sends every configured secret; a method enabled again sends its secret
+// whatever its version; a replacement sends every secret from the
+// configuration.
 func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -306,8 +306,8 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 				Check: testStoredSecrets(t, env, &id, nil, []string{"password", "pin", "X-Key", "X-Other"}, hashes),
 			},
 			{
-				// A rename is a real update; with the versions unchanged it
-				// sends no secret, and NetBird keeps every one.
+				// A rename is a real update: with the versions unchanged it
+				// sends every configured secret.
 				Config:          renamed.String(),
 				ConfigVariables: second.variables(),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -315,14 +315,16 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(address, "id", &id),
-					testStoredSecrets(t, env, &id, nil, []string{"password", "pin", "X-Key", "X-Other"}, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": second.password, "pin": second.pin, "X-Key": second.key, "X-Other": second.other,
+					}, nil, hashes),
 				),
 			},
 			{
 				// The password's and X-Key's versions change, and the headers
-				// swap places: X-Other keeps its version, so its value stays.
+				// swap places: each value goes with its header name.
 				Config:          bumped.String(),
-				ConfigVariables: second.variables(),
+				ConfigVariables: third.variables(),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					testExpectUpdateInPlace(address), testPlanLacks(every...),
 				}},
@@ -330,23 +332,22 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 					resource.TestCheckResourceAttrPtr(address, "id", &id),
 					resource.TestCheckResourceAttr(address, "auth.header_auths.0.header", "x-other"),
 					testStateLacks(every...),
-					testStoredSecrets(t, env, &id, map[string]string{"password": second.password, "X-Key": second.key},
-						[]string{"pin", "X-Other"}, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": third.password, "pin": third.pin, "X-Key": third.key, "X-Other": third.other,
+					}, nil, hashes),
 				),
 			},
 			{
 				Config:          pinOff.String(),
-				ConfigVariables: second.variables(),
+				ConfigVariables: third.variables(),
 				Check:           resource.TestCheckResourceAttr(address, "auth.pin_auth.enabled", "false"),
 			},
 			{
-				// Enabled again with the version unchanged: disabled, the pin
-				// lost its record (NetBird holds none), so the configured pin
+				// Enabled again with the version unchanged: the configured pin
 				// is sent.
 				Config:          bumped.String(),
 				ConfigVariables: third.variables(),
-				Check: testStoredSecrets(t, env, &id, map[string]string{"pin": third.pin},
-					[]string{"password", "X-Key", "X-Other"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"pin": third.pin}, nil, hashes),
 			},
 			{
 				// Enabled with a new version: the configured pin is sent again.
@@ -355,8 +356,9 @@ func Test_ReverseProxyService_WriteOnlySecrets(t *testing.T) {
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					testExpectUpdateInPlace(address), testPlanLacks(every...),
 				}},
-				Check: testStoredSecrets(t, env, &id, map[string]string{"pin": third.pin},
-					[]string{"password", "X-Key", "X-Other"}, hashes),
+				Check: testStoredSecrets(t, env, &id, map[string]string{
+					"password": third.password, "pin": third.pin, "X-Key": third.key, "X-Other": third.other,
+				}, nil, hashes),
 			},
 			{
 				// A replacement creates the service anew from the
@@ -689,22 +691,22 @@ resource "netbird_reverse_proxy_service" %q {
 					resource.TestCheckResourceAttrPtr(address, "id", &thirdID),
 					resource.TestCheckResourceAttr(address, "auth.password_auth.enabled", "true"),
 					testStateLacks(secrets.all()...),
-					testStoredSecrets(t, env, &id, map[string]string{"password": secrets.password}, []string{"X-Key", "X-Other"}, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{"password": secrets.password, "X-Key": secrets.key, "X-Other": secrets.other}, nil, hashes),
 				),
 			},
 		},
 	})
 }
 
-// Test_ReverseProxyService_WriteOnlyVersions: the planned versions decide
-// the rotations, and the state records what was sent, through follow-up
-// applies. Partial ignore_changes inside header_auths is refused before any
-// write: a reorder under ignored header names, stored values swapped under
-// ignored names, a reorder under ignored versions. Ignoring the list as a
-// whole keeps it. A rename then sends nothing, and a real bump of X-A
-// rotates X-A only. ignore_changes on a version keeps the secret over two
-// updates, a write-only value without a version is refused at plan, and a
-// header enabled again sends its value, also with the same version.
+// Test_ReverseProxyService_WriteOnlyVersions: a version only plans an
+// update; every update sends the configured secrets, and the state records
+// the versions, through follow-up applies. Partial ignore_changes inside
+// header_auths is refused before any write: a reorder under ignored header
+// names, stored values swapped under ignored names, a reorder under ignored
+// versions. Ignoring the list as a whole keeps it, and its values are the
+// configuration's by name. A rename, a bump, a version that ignore_changes
+// keeps and a header enabled again all send the configured secrets; a
+// write-only value without a version is refused at plan.
 func Test_ReverseProxyService_WriteOnlyVersions(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -762,7 +764,6 @@ resource "netbird_reverse_proxy_service" %q {
 	bumpA.key = second.key
 	enableA := first
 	enableA.key = fourth.key
-	all := []string{"password", "pin", "X-A", "X-B"}
 	ones := versions{"1", "1"}
 	names := "auth.header_auths[0].header, auth.header_auths[1].header"
 	// Stored values, in the other order; their own secrets.
@@ -815,13 +816,16 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 			{
 				// The same with auth.header_auths ignored as a whole: the
-				// state's list is kept.
+				// state's list is kept, with the configuration's values by
+				// name.
 				Config:          service(rName+"-renamed", ones, swapped, "auth.header_auths"),
 				ConfigVariables: second.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("1", "1"),
 					testStateLacks(append(every, aCred, bCred)...),
-					testStoredSecrets(t, env, &id, nil, all, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": second.password, "pin": second.pin, "X-A": aCred, "X-B": bCred,
+					}, nil, hashes),
 				),
 			},
 			{
@@ -833,7 +837,9 @@ resource "netbird_reverse_proxy_service" %q {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(address, "id", &id),
 					versionsAre("1", "1"),
-					testStoredSecrets(t, env, &id, nil, all, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": first.password, "pin": first.pin, "X-A": first.key, "X-B": first.other,
+					}, nil, hashes),
 				),
 			},
 			{
@@ -841,25 +847,32 @@ resource "netbird_reverse_proxy_service" %q {
 				ConfigVariables: bumpA.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
-					testStoredSecrets(t, env, &id, map[string]string{"X-A": second.key}, []string{"password", "pin", "X-B"}, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": bumpA.password, "pin": bumpA.pin, "X-A": bumpA.key, "X-B": bumpA.other,
+					}, nil, hashes),
 				),
 			},
 			{
-				// The version ignore_changes keeps: nothing rotates, also on
-				// the next update.
+				// The version ignore_changes keeps: the state keeps it, and
+				// the update sends the configured secrets all the same, also
+				// on the next update.
 				Config:          service(rName, ones, list(wo("X-A", "key", "3", false), wo("X-B", "other", "1", false)), "auth.header_auths[0].value_wo_version"),
 				ConfigVariables: third.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
-					testStoredSecrets(t, env, &id, nil, all, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": third.password, "pin": third.pin, "X-A": third.key, "X-B": third.other,
+					}, nil, hashes),
 				),
 			},
 			{
 				Config:          service(rName+"-renamed", ones, list(wo("X-A", "key", "3", false), wo("X-B", "other", "1", false)), "auth.header_auths[0].value_wo_version"),
-				ConfigVariables: third.variables(),
+				ConfigVariables: fourth.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
-					testStoredSecrets(t, env, &id, nil, all, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": fourth.password, "pin": fourth.pin, "X-A": fourth.key, "X-B": fourth.other,
+					}, nil, hashes),
 				),
 			},
 			{
@@ -884,14 +897,15 @@ resource "netbird_reverse_proxy_service" %q {
 				Check:           resource.TestCheckResourceAttr(address, "auth.header_auths.0.enabled", "false"),
 			},
 			{
-				// Enabled again with the same version: disabled, X-A lost the
-				// record of its value (NetBird holds none), so the configured
-				// one is sent.
+				// Enabled again with the same version: the configured value is
+				// sent.
 				Config:          service(rName, ones, list(wo("X-A", "key", "2", false), wo("X-B", "other", "1", false)), ""),
 				ConfigVariables: enableA.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("2", "1"),
-					testStoredSecrets(t, env, &id, map[string]string{"X-A": fourth.key}, []string{"password", "pin", "X-B"}, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": enableA.password, "pin": enableA.pin, "X-A": enableA.key, "X-B": enableA.other,
+					}, nil, hashes),
 				),
 			},
 			{
@@ -899,21 +913,23 @@ resource "netbird_reverse_proxy_service" %q {
 				ConfigVariables: bumpA.variables(),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					versionsAre("3", "1"),
-					testStoredSecrets(t, env, &id, map[string]string{"X-A": second.key}, []string{"password", "pin", "X-B"}, hashes),
+					testStoredSecrets(t, env, &id, map[string]string{
+						"password": bumpA.password, "pin": bumpA.pin, "X-A": bumpA.key, "X-B": bumpA.other,
+					}, nil, hashes),
 				),
 			},
 		},
 	})
 }
 
-// Test_ReverseProxyService_HeaderAuthKeeps: a stored header value is sent
-// only when the configuration changes it, so a value rotated on the server
-// survives an update that keeps the header auths (unchanged, or ignored as a
-// whole). With the list ignored as a whole, the configuration's header auths
-// are matched to the kept ones by name for the stored-secret check. A header
+// Test_ReverseProxyService_HeaderAuthSecrets: every update sends each
+// enabled header auth's configured value, so a value rotated on the server is
+// reverted by the next update, also one that keeps the header auths
+// (unchanged, or ignored as a whole). With the list ignored as a whole, the
+// configuration's header auths are matched to the kept ones by name. A header
 // auth renamed (in letter case only) or added on the server after the plan
 // stops an update that keeps the list, and header_auths = [] stays [].
-func Test_ReverseProxyService_HeaderAuthKeeps(t *testing.T) {
+func Test_ReverseProxyService_HeaderAuthSecrets(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -1006,26 +1022,26 @@ resource "netbird_reverse_proxy_service" %q {
 				),
 			},
 			{
-				// X-A rotated on the server, then a rename: the stored value
-				// is unchanged in the configuration, so "" keeps the server's.
+				// X-A rotated on the server, then a rename: the configured
+				// value is sent again, the rotation reverted.
 				PreConfig:       rotate(aServer),
 				Config:          service(rName+"-renamed", storedA(aCred)+", "+woB, ""),
 				ConfigVariables: vars,
-				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aServer}, []string{"X-B"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred, "X-B": wo.other}, nil, hashes),
 			},
 			{
 				// The same with the list ignored as a whole.
 				PreConfig:       rotate(aServer2),
 				Config:          service(rName, storedA(aCred)+", "+woB, "auth.header_auths"),
 				ConfigVariables: vars,
-				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aServer2}, []string{"X-B"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred, "X-B": wo.other}, nil, hashes),
 			},
 			{
-				// Ignored as a whole and reordered: X-A is stored in the
-				// configuration too, matched by name.
+				// Ignored as a whole and reordered: the values are matched
+				// by name.
 				Config:          service(rName+"-renamed", woB+", "+storedA(aCred), "auth.header_auths"),
 				ConfigVariables: vars,
-				Check:           testStoredSecrets(t, env, &id, nil, []string{"X-A", "X-B"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred, "X-B": wo.other}, nil, hashes),
 			},
 			{
 				// X-A moved to value_wo while the list is ignored: its stored
@@ -1038,7 +1054,7 @@ resource "netbird_reverse_proxy_service" %q {
 				// A stored value changed in the configuration is sent.
 				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
 				ConfigVariables: vars,
-				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2}, []string{"X-B"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": wo.other}, nil, hashes),
 			},
 			{
 				// X-A renamed in letter case only on the server after the
@@ -1071,8 +1087,7 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 			{
 				// Enabled again while someone enabled it on the server with
-				// another value after the plan: its stored value is sent,
-				// not a keep.
+				// another value after the plan: its configured value is sent.
 				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
 				ConfigVariables: vars,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -1081,7 +1096,7 @@ resource "netbird_reverse_proxy_service" %q {
 						(*req.Auth.HeaderAuths)[0].Value = aSwapped
 					}},
 				}},
-				Check: testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2}, []string{"X-B"}, hashes),
+				Check: testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": wo.other}, nil, hashes),
 			},
 			{
 				// X-B rotates while X-A is disabled on the server after the
@@ -1097,7 +1112,7 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 			{
 				// X-B rotates while a second enabled x-a appears on the
-				// server after the plan: "" for X-A would keep either value.
+				// server after the plan: the two cannot be told apart.
 				Config:          service(rName, storedA(aCred2)+", "+woBv(2), ""),
 				ConfigVariables: vars,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -1108,13 +1123,12 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError: regexp.MustCompile(`Header auth names repeat`),
 			},
 			{
-				// The second x-a removed on the server, X-A's value set again
-				// there (NetBird would keep the last nonempty value of the
-				// name, x-a's): X-B rotates, X-A is kept.
+				// The second x-a removed on the server, X-A's value rotated
+				// there: X-B rotates, and X-A's configured value is sent.
 				PreConfig: func() {
 					if err := changeServiceOutside(context.Background(), id, func(req *api.ServiceRequest) {
 						*req.Auth.HeaderAuths = slices.DeleteFunc(*req.Auth.HeaderAuths, func(h api.HeaderAuthConfig) bool { return h.Header == "x-a" })
-						rotateA(aCred2)(req)
+						rotateA(aServer)(req)
 					}); err != nil {
 						t.Fatalf("remove x-a on the server: %v", err)
 					}
@@ -1132,8 +1146,7 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 			{
 				// With a version, while one appears on the server after the
-				// plan: there is no record of X-C, so its own value replaces
-				// the server's.
+				// plan: its own value replaces the server's.
 				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
 				ConfigVariables: rotated,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -1141,13 +1154,13 @@ resource "netbird_reverse_proxy_service" %q {
 						*req.Auth.HeaderAuths = append(*req.Auth.HeaderAuths, api.HeaderAuthConfig{Enabled: true, Header: "X-C", Value: cServer})
 					}},
 				}},
-				Check: testStoredSecrets(t, env, &id, map[string]string{"X-C": wo.key}, []string{"X-A", "X-B"}, hashes),
+				Check: testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated, "X-C": wo.key}, nil, hashes),
 			},
 			{
-				// A rename keeps each one.
+				// A rename sends each one again.
 				Config:          service(rName+"-renamed", storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
 				ConfigVariables: rotated,
-				Check:           testStoredSecrets(t, env, &id, nil, []string{"X-A", "X-B", "X-C"}, hashes),
+				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated, "X-C": wo.key}, nil, hashes),
 			},
 			{
 				Config:          service(rName, "", ""),
@@ -1261,12 +1274,12 @@ resource "netbird_reverse_proxy_service" %q {
 }
 
 // Test_ReverseProxyService_MethodsEnabledAfterPlan: a password or pin
-// method that is new or enabled again carries its own write-only secret,
-// since the server may hold one set after the plan (here, enabled through
-// the API between plan and apply with other secrets): the provider holds no
-// record of having sent one. Enabled again with the state's version, or
-// added with a version, the configured secrets are the ones NetBird holds;
-// added without a version, the configuration is refused at plan.
+// method that is new or enabled again carries its configured write-only
+// secret, also while the server holds another one set after the plan (here,
+// enabled through the API between plan and apply with other secrets).
+// Enabled again with the state's version, or added with a version, the
+// configured secrets are the ones NetBird holds; added without a version,
+// the configuration is refused at plan.
 func Test_ReverseProxyService_MethodsEnabledAfterPlan(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -1376,10 +1389,9 @@ resource "netbird_reverse_proxy_service" %q {
 
 // Test_ReverseProxyService_EnabledOutsideBeforePlan: the methods and header
 // auths of a service are disabled (NetBird holds no secret for them), then
-// enabled through the API with other secrets before the next plan. The
-// refresh does not carry the state's versions or stored value over to them,
-// so enabling them in the configuration with the same versions and value
-// sends the configured secrets, and the next plan is empty.
+// enabled through the API with other secrets before the next plan. Enabling
+// them in the configuration with the same versions and value sends the
+// configured secrets, as every update does, and the next plan is empty.
 func Test_ReverseProxyService_EnabledOutsideBeforePlan(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -1489,8 +1501,9 @@ func testStoredHeaderNot(t *testing.T, env *e2eStack, id *string, header, value 
 }
 
 // Test_ReverseProxyService_WriteOnlyValidation: a blank write-only secret,
-// a stored and a write-only secret together, and a header auth with neither
-// value are refused before anything is created.
+// an empty stored one, a stored and a write-only secret together, and a
+// method or header auth enabled with no secret are refused before anything
+// is created.
 func Test_ReverseProxyService_WriteOnlyValidation(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
@@ -1551,10 +1564,33 @@ resource "netbird_reverse_proxy_service" %q {
 				ExpectError: regexp.MustCompile(`Header auth names repeat`),
 			},
 			{
-				// A method enabled without any secret.
+				// A method enabled without any secret: every write sends the
+				// configured one.
 				Config:      service(`    password_auth = { enabled = true }`),
 				PlanOnly:    true,
-				ExpectError: regexp.MustCompile(`New secret required`),
+				ExpectError: regexp.MustCompile(`Secret required`),
+			},
+			{
+				Config:      service(`    pin_auth = { enabled = true }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Secret required`),
+			},
+			{
+				// An empty stored secret would be sent as "keep the one
+				// NetBird holds", and planned again on every run.
+				Config:      service(`    password_auth = { enabled = true, password = "" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)password.*at least 1`),
+			},
+			{
+				Config:      service(`    pin_auth = { enabled = false, pin = "" }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)pin.*at least 1`),
+			},
+			{
+				Config:      service(`    header_auths = [{ enabled = true, header = "X-Key", value = "" }]`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`(?s)value.*at least 1`),
 			},
 			{
 				Config:      service(`    password_auth = { enabled = true, password_wo_version = 1 }`),

@@ -189,14 +189,16 @@ and `Test_writeOnlySecrets` checks most of them:
 - A nested write-only attribute (`netbird_reverse_proxy_service`'s password,
   pin and header auth values) is listed in `writeOnlySecrets` by its path of
   attribute names; its stored attribute and version sit next to it, and the
-  two require each other. Where an update can leave a secret out so that the
-  server keeps it, never infer from the plan or the state what the server
-  holds: a refresh, `ignore_changes` or a left-out version can set any public
-  attribute. Record in private state what the provider sent (the write-only
-  kind with its version, or the stored one), keep only on an exact match while
-  the server holds it enabled, and otherwise send the secret or stop before
-  the write (`writtenSecrets`). In a list, key the record by what the server
-  matches elements by (the header name for header auths), not by index. A
+  two require each other. Where the server never returns a secret and reads
+  `""` as "keep the one stored", do not build a keep path on what the plan or
+  the state says the server holds: a refresh, `ignore_changes` or a left-out
+  version can set any public attribute. Send every enabled entry's configured
+  secret on every create and update (`reverseProxyWriteOnlySecrets`), refuse
+  an enabled entry without one before the write, and let the version only
+  plan the update. In a list, match the configuration's entries by what the
+  server matches elements by (the header name for header auths), not by
+  index. Compare names the server keeps unnormalized byte for byte with the
+  ones it answered (kept in private state), not with the state's NFC copy. A
   replacement is a create and sends every write-only value from the
   configuration. A data source that reads the resource's mapping drops the
   write-only attributes (`withoutWriteOnlyAttrs`).

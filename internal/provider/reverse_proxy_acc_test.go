@@ -256,33 +256,23 @@ func Test_ReverseProxyService_PasswordAuth(t *testing.T) {
 				ImportStateVerifyIgnore: []string{"auth.password_auth.password"},
 			},
 			{
-				// The password left out of the configuration: the server keeps
-				// it (an enabled block with a blank password keeps the stored
-				// one). The resource and the data source read no password.
-				Config: testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID) + fmt.Sprintf(`
+				// The password left out of the configuration: every update
+				// sends the configured password, so there has to be one.
+				Config:      testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Secret required`),
+			},
+			{
+				// The data source reads no password.
+				Config: testReverseProxyServicePasswordAuthUpdated(rName, domain, peerID, "newsecret456") + fmt.Sprintf(`
 data "netbird_reverse_proxy_service" "lookup" {
   id = netbird_reverse_proxy_service.%s.id
 }`, rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckNoResourceAttr(rNameFull, "auth.password_auth.password"),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.enabled", "true"),
 					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.password_auth.password"),
-					// The server kept the password: the stored hash is unchanged.
-					testStoredSecretKept(t, env, &createdID, "password_auth", &passwordHash),
 				),
 			},
-			{
-				// An import with the password left out plans no change.
-				Config:          testReverseProxyServicePasswordAuthNoPassword(rName, domain, peerID),
-				ResourceName:    rNameFull,
-				ImportState:     true,
-				ImportStateKind: resource.ImportBlockWithID,
-				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
-				}},
-			},
-			// With no password in the state, the import matches it in full.
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
@@ -324,34 +314,30 @@ func Test_ReverseProxyService_PinAuth(t *testing.T) {
 				),
 			},
 			{
-				// The pin left out of the configuration: the server keeps it
-				// (an enabled block with a blank pin keeps the stored one). The
-				// data source reports pin auth enabled and no pin.
-				Config: testReverseProxyServicePinAuthNoPin(rName, domain, peerID) + fmt.Sprintf(`
+				// The pin left out of the configuration: every update sends
+				// the configured pin, so there has to be one.
+				Config:      testReverseProxyServicePinAuthNoPin(rName, domain, peerID),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Secret required`),
+			},
+			{
+				// The data source reports pin auth enabled and no pin.
+				Config: testReverseProxyServicePinAuth(rName, domain, peerID, "9876") + fmt.Sprintf(`
 data "netbird_reverse_proxy_service" "lookup" {
   id = netbird_reverse_proxy_service.%s.id
 }`, rName),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckNoResourceAttr(rNameFull, "auth.pin_auth.pin"),
 					resource.TestCheckResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.enabled", "true"),
 					resource.TestCheckNoResourceAttr("data.netbird_reverse_proxy_service.lookup", "auth.pin_auth.pin"),
-					// The server kept the pin: the stored hash is unchanged.
-					testStoredSecretKept(t, env, &createdID, "pin_auth", &pinHash),
+					testStoredSecretIs(t, env, &createdID, "pin_auth", "9876", &pinHash),
 				),
 			},
 			{
-				// The API never returns the pin: an import with the pin left
-				// out plans no change.
-				Config:          testReverseProxyServicePinAuthNoPin(rName, domain, peerID),
-				ResourceName:    rNameFull,
-				ImportState:     true,
-				ImportStateKind: resource.ImportBlockWithID,
-				ImportPlanChecks: resource.ImportPlanChecks{PreApply: []plancheck.PlanCheck{
-					plancheck.ExpectResourceAction(rNameFull, plancheck.ResourceActionNoop),
-				}},
+				ResourceName:            rNameFull,
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"auth.pin_auth.pin"},
 			},
-			// With no pin in the state, the import matches it in full.
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }
@@ -2066,21 +2052,6 @@ func testStoredSecretIs(t *testing.T, env *e2eStack, id *string, block, plain st
 			return fmt.Errorf("the stored %s does not match the configured one: %w", block, err)
 		}
 		*hash = got
-		return nil
-	})
-}
-
-// testStoredSecretKept checks that the stored pin or password hash is the one
-// recorded before.
-func testStoredSecretKept(t *testing.T, env *e2eStack, id *string, block string, hash *string) resource.TestCheckFunc {
-	return testStoredRetry(func() error {
-		got, err := testStoredServiceSecret(t, env, *id, block)
-		if err != nil {
-			return err
-		}
-		if got != *hash {
-			return fmt.Errorf("the stored %s changed with the secret left out", block)
-		}
 		return nil
 	})
 }

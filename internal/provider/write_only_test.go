@@ -37,9 +37,9 @@ var writeOnlySecrets = map[string]map[string]string{
 }
 
 // storedAllowsBlank lists stored attributes that predate their write-only
-// variant and keep accepting "": left out or "", the reverse proxy
-// service's password and pin keep the one NetBird has, as documented, and
-// refusing "" now would break configurations that use it.
+// variant and refuse only "": NetBird takes any other value as the secret,
+// whitespace included, and refusing one now would break configurations that
+// use it.
 var storedAllowsBlank = map[string]bool{
 	"netbird_reverse_proxy_service.auth.password_auth.password": true,
 	"netbird_reverse_proxy_service.auth.pin_auth.pin":           true,
@@ -111,10 +111,11 @@ func Test_writeOnlySecrets(t *testing.T) {
 			// blank one fails only at apply: both are refused at plan, for the
 			// write-only value too, which validation sees.
 			for _, attr := range []string{leaf, stored} {
+				blanks := []string{"", " \t\u00a0"}
 				if attr == stored && storedAllowsBlank[meta.TypeName+"."+at.prefix+stored] {
-					continue
+					blanks = blanks[:1]
 				}
-				for _, blank := range []string{"", " \t\u00a0"} {
+				for _, blank := range blanks {
 					if !refusesString(ctx, at.siblings[attr], blank) {
 						t.Errorf("%s.%s%s: expected %q to be refused", meta.TypeName, at.prefix, attr, blank)
 					}
@@ -167,8 +168,11 @@ func refusesString(ctx context.Context, a rschema.Attribute, value string) bool 
 	if !ok {
 		return false
 	}
+	// The value checks: nonBlankString, and stringvalidator.LengthAtLeast(1)
+	// (by its description; its type is not exported). The others need a
+	// configuration.
 	for _, v := range sa.Validators {
-		if _, ok := v.(nonBlankString); !ok {
+		if _, ok := v.(nonBlankString); !ok && v.Description(ctx) != "string length must be at least 1" {
 			continue
 		}
 		var resp validator.StringResponse
