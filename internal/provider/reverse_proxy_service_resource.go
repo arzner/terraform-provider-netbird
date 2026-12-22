@@ -305,22 +305,22 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Computed:            true,
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the service is enabled",
+				MarkdownDescription: "Whether the service is enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"pass_host_header": schema.BoolAttribute{
-				MarkdownDescription: "When true, the original client Host header is passed through to the backend",
+				MarkdownDescription: "When true, the original client Host header is passed through to the backend. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"rewrite_redirects": schema.BoolAttribute{
-				MarkdownDescription: "When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain",
+				MarkdownDescription: "When true, Location headers in backend responses are rewritten to replace the backend address with the public-facing domain. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 			},
 			"proxy_cluster": schema.StringAttribute{
 				MarkdownDescription: "The proxy cluster handling this service (derived from domain)",
@@ -392,7 +392,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Computed:            true,
 						},
 						"enabled": schema.BoolAttribute{
-							MarkdownDescription: "Whether this target is enabled",
+							MarkdownDescription: "Whether this target is enabled. Left out of the configuration, it is `true`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             booldefault.StaticBool(true),
@@ -404,41 +404,41 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 							Validators:          []validator.String{stringvalidator.OneOf("inherit", "bypass", "block")},
 						},
 						"options": schema.SingleNestedAttribute{
-							MarkdownDescription: "Per-target options",
+							MarkdownDescription: "Per-target options. Left out of the configuration, the target has none: each option takes NetBird's behaviour described with it.",
 							Optional:            true,
 							Attributes: map[string]schema.Attribute{
 								"skip_tls_verify": schema.BoolAttribute{
-									MarkdownDescription: "Skip TLS certificate verification for this backend (HTTPS targets only)",
+									MarkdownDescription: "Skip TLS certificate verification for this backend (HTTPS targets only). Left out of the configuration, the certificate is verified.",
 									Optional:            true,
 								},
 								"request_timeout": schema.StringAttribute{
-									MarkdownDescription: "Per-target response timeout as a Go duration string (e.g. \"30s\", \"2m\"), not negative.",
+									MarkdownDescription: "Per-target response timeout as a Go duration string (e.g. \"30s\", \"2m\"), not negative. Left out of the configuration, NetBird's default timeout applies.",
 									Optional:            true,
 									Validators:          []validator.String{nonNegativeDuration{}},
 								},
 								"path_rewrite": schema.StringAttribute{
-									MarkdownDescription: "Controls how the request path is rewritten before forwarding. Default strips the matched prefix. \"preserve\" keeps the full original path. (HTTP only)",
+									MarkdownDescription: "Controls how the request path is rewritten before forwarding. Default strips the matched prefix. \"preserve\" keeps the full original path. (HTTP only). Left out of the configuration, the matched prefix is stripped.",
 									Optional:            true,
 									Validators:          []validator.String{stringvalidator.OneOf("preserve")},
 								},
 								"custom_headers": schema.MapAttribute{
-									MarkdownDescription: "Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 bytes without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode.",
+									MarkdownDescription: "Extra headers sent to the backend (HTTP only). Marked sensitive since values commonly carry credentials, e.g. an `Authorization` header. NetBird takes at most 16, with valid HTTP header names of up to 128 characters, values of up to 4096 bytes without line breaks, and no two names that differ only in case. It refuses `Host` (use `pass_host_header`), hop-by-hop headers (`Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`) and the headers the proxy sets (`Content-Length`, `Content-Type`, `Cookie`, `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Port`, `X-Forwarded-Proto`, `X-Real-IP`). The plan refuses them too, in every mode. Left out of the configuration, no extra headers are sent.",
 									Optional:            true,
 									ElementType:         types.StringType,
 									Sensitive:           true,
 									Validators:          []validator.Map{mapvalidator.NoNullValues(), customHeadersValidator{}},
 								},
 								"proxy_protocol": schema.BoolAttribute{
-									MarkdownDescription: "Send PROXY Protocol v2 header to this backend (TCP/TLS only)",
+									MarkdownDescription: "Send PROXY Protocol v2 header to this backend (TCP/TLS only). Left out of the configuration, no PROXY header is sent.",
 									Optional:            true,
 								},
 								"session_idle_timeout": schema.StringAttribute{
-									MarkdownDescription: "Idle timeout before a UDP session is reaped, as a Go duration string (e.g. \"30s\", \"2m\"), not negative. Maximum 10m. (UDP only)",
+									MarkdownDescription: "Idle timeout before a UDP session is reaped, as a Go duration string (e.g. \"30s\", \"2m\"), not negative. Maximum 10m. (UDP only). Left out of the configuration, NetBird's default idle timeout applies.",
 									Optional:            true,
 									Validators:          []validator.String{nonNegativeDuration{}},
 								},
 								"direct_upstream": schema.BoolAttribute{
-									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a TCP, UDP or TLS service: there a subnet target only needs a host, and a cluster target is not checked), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns (not for a cluster target, where NetBird requires the flag in every mode although the proxy does not use it there either). Defaults to false.",
+									MarkdownDescription: "Dial this target through the proxy host's own network stack instead of its embedded NetBird client, for upstreams reachable without WireGuard (public APIs, LAN services). The server refuses a loopback, multicast or link-local IP address as the host (except for a TCP, UDP or TLS service: there a subnet target only needs a host, and a cluster target is not checked), and a proxy started with `NB_PROXY_DIRECT_UPSTREAM_BLOCK_PRIVATE` refuses, when it connects, addresses in a fixed list of special-use ranges (private, CGNAT, loopback, link-local, unique local, documentation, multicast and similar); any other address is dialled, publicly reachable or not. Needs a proxy cluster whose every active proxy runs in private mode (`private` on the service does not satisfy it). Applies to HTTP services only: for TCP, UDP and TLS services NetBird stores the flag but does not pass it to the proxy, and the plan warns (not for a cluster target, where NetBird requires the flag in every mode although the proxy does not use it there either). Defaults to false. Left out of the configuration, it is `false`, also on an update.",
 									Optional:            true,
 									// The server omits false; reading it as false wherever
 									// options exist keeps an import or a refresh in line with
@@ -456,7 +456,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				Required:            true,
 				Attributes: map[string]schema.Attribute{
 					"password_auth": schema.SingleNestedAttribute{
-						MarkdownDescription: "Password authentication",
+						MarkdownDescription: "Password authentication. Left out of the configuration, password authentication is off.",
 						Optional:            true,
 						Attributes: map[string]schema.Attribute{
 							"enabled": schema.BoolAttribute{
@@ -470,7 +470,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						},
 					},
 					"pin_auth": schema.SingleNestedAttribute{
-						MarkdownDescription: "PIN authentication",
+						MarkdownDescription: "PIN authentication. Left out of the configuration, PIN authentication is off.",
 						Optional:            true,
 						Attributes: map[string]schema.Attribute{
 							"enabled": schema.BoolAttribute{
@@ -484,14 +484,14 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						},
 					},
 					"bearer_auth": schema.SingleNestedAttribute{
-						MarkdownDescription: "Bearer token authentication",
+						MarkdownDescription: "Bearer token authentication. Left out of the configuration, bearer token authentication is off.",
 						Optional:            true,
 						Attributes: map[string]schema.Attribute{
 							"enabled": schema.BoolAttribute{
 								Required: true,
 							},
 							"distribution_groups": schema.ListAttribute{
-								MarkdownDescription: "List of group IDs that can use bearer auth",
+								MarkdownDescription: "List of group IDs that can use bearer auth. Left out of the configuration, the list is empty.",
 								Optional:            true,
 								ElementType:         types.StringType,
 								Validators:          []validator.List{listvalidator.NoNullValues()},
@@ -499,7 +499,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						},
 					},
 					"link_auth": schema.SingleNestedAttribute{
-						MarkdownDescription: "Link authentication",
+						MarkdownDescription: "Link authentication. Left out of the configuration, link authentication is off.",
 						Optional:            true,
 						Attributes: map[string]schema.Attribute{
 							"enabled": schema.BoolAttribute{
@@ -508,7 +508,7 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						},
 					},
 					"header_auths": schema.ListNestedAttribute{
-						MarkdownDescription: "Static header-value authentication rules",
+						MarkdownDescription: "Static header-value authentication rules. Left out of the configuration, there are none.",
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.NoNullValues()},
 						NestedObject: schema.NestedAttributeObject{
@@ -552,29 +552,29 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
 			},
 			"access_restrictions": schema.SingleNestedAttribute{
-				MarkdownDescription: "Connection-level access restrictions based on IP or geography",
+				MarkdownDescription: "Connection-level access restrictions based on IP or geography. Left out of the configuration, the service has none.",
 				Optional:            true,
 				Attributes: map[string]schema.Attribute{
 					"allowed_cidrs": schema.ListAttribute{
-						MarkdownDescription: "CIDR allowlist",
+						MarkdownDescription: "CIDR allowlist. Left out of the configuration, the list is empty.",
 						Optional:            true,
 						ElementType:         types.StringType,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"blocked_cidrs": schema.ListAttribute{
-						MarkdownDescription: "CIDR blocklist",
+						MarkdownDescription: "CIDR blocklist. Left out of the configuration, the list is empty.",
 						Optional:            true,
 						ElementType:         types.StringType,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"allowed_countries": schema.ListAttribute{
-						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to allow",
+						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to allow. Left out of the configuration, the list is empty.",
 						Optional:            true,
 						ElementType:         types.StringType,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(countryCode{})},
 					},
 					"blocked_countries": schema.ListAttribute{
-						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to block",
+						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to block. Left out of the configuration, the list is empty.",
 						Optional:            true,
 						ElementType:         types.StringType,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(countryCode{})},

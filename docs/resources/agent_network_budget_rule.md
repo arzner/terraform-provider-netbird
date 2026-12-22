@@ -46,9 +46,9 @@ resource "netbird_agent_network_budget_rule" "contractors" {
 ### Optional
 
 - `budget_limit` (Attributes) USD spend cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with; a change made in NetBird between the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--budget_limit))
-- `enabled` (Boolean) Whether the rule is enforced
-- `target_groups` (List of String) NetBird group IDs the rule binds. NetBird does not check that they exist.
-- `target_users` (List of String) NetBird user IDs the rule binds directly. NetBird does not check that they exist.
+- `enabled` (Boolean) Whether the rule is enforced. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
+- `target_groups` (List of String) NetBird group IDs the rule binds. NetBird does not check that they exist. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.
+- `target_users` (List of String) NetBird user IDs the rule binds directly. NetBird does not check that they exist. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.
 - `token_limit` (Attributes) Token cap of the rule. Left out of the configuration, a new object gets a disabled cap and an existing one keeps the cap from the state the plan was made with; a change made in NetBird between the plan and the apply stops the apply before it writes anything (run plan again). Set `enabled = false` to turn it off. (see [below for nested schema](#nestedatt--token_limit))
 
 ### Read-Only
@@ -60,10 +60,10 @@ resource "netbird_agent_network_budget_rule" "contractors" {
 
 Optional:
 
-- `enabled` (Boolean) Whether the budget limit is enforced
-- `group_cap_usd` (Number) USD allowed per target group per window (0 = uncapped)
-- `user_cap_usd` (Number) USD allowed per user per window (0 = uncapped)
-- `window_seconds` (Number) Reset frequency in seconds (minimum 60 when enabled)
+- `enabled` (Boolean) Whether the budget limit is enforced. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
+- `group_cap_usd` (Number) USD allowed per target group per window (0 = uncapped). Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.
+- `user_cap_usd` (Number) USD allowed per user per window (0 = uncapped). Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.
+- `window_seconds` (Number) Reset frequency in seconds (minimum 60 when enabled). Left out of the configuration, a new object gets `2592000` and an existing one keeps the value it has.
 
 
 <a id="nestedatt--token_limit"></a>
@@ -71,10 +71,10 @@ Optional:
 
 Optional:
 
-- `enabled` (Boolean) Whether the token limit is enforced
-- `group_cap` (Number) Tokens allowed per target group per window (0 = uncapped)
-- `user_cap` (Number) Tokens allowed per individual user per window (0 = uncapped)
-- `window_seconds` (Number) Reset frequency in seconds (minimum 60 when enabled)
+- `enabled` (Boolean) Whether the token limit is enforced. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
+- `group_cap` (Number) Tokens allowed per target group per window (0 = uncapped). Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.
+- `user_cap` (Number) Tokens allowed per individual user per window (0 = uncapped). Left out of the configuration, a new object gets `0` and an existing one keeps the value it has.
+- `window_seconds` (Number) Reset frequency in seconds (minimum 60 when enabled). Left out of the configuration, a new object gets `2592000` and an existing one keeps the value it has.
 
 ## Import
 

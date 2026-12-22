@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -82,7 +81,7 @@ func (r *AgentNetworkGuardrail) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "Optional human-readable description",
+				MarkdownDescription: "Optional human-readable description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -92,10 +91,10 @@ func (r *AgentNetworkGuardrail) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 				Attributes: map[string]schema.Attribute{
 					"enabled": schema.BoolAttribute{
-						MarkdownDescription: "Whether the model allowlist check is active",
+						MarkdownDescription: "Whether the model allowlist check is active. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 						Optional:            true,
 						Computed:            true,
-						Default:             booldefault.StaticBool(false),
+						PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 					},
 					"models": schema.ListAttribute{
 						MarkdownDescription: "Allowed catalog model IDs",
@@ -110,16 +109,16 @@ func (r *AgentNetworkGuardrail) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 				Attributes: map[string]schema.Attribute{
 					"enabled": schema.BoolAttribute{
-						MarkdownDescription: "Whether prompt capture is enabled for this guardrail",
+						MarkdownDescription: "Whether prompt capture is enabled for this guardrail. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 						Optional:            true,
 						Computed:            true,
-						Default:             booldefault.StaticBool(false),
+						PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 					},
 					"redact_pii": schema.BoolAttribute{
-						MarkdownDescription: "Whether captured prompts have PII redacted",
+						MarkdownDescription: "Whether captured prompts have PII redacted. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.",
 						Optional:            true,
 						Computed:            true,
-						Default:             booldefault.StaticBool(false),
+						PlanModifiers:       []planmodifier.Bool{adoptBool(false)},
 					},
 				},
 			},

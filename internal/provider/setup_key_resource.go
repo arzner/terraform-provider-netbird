@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -15,11 +16,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int32planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -31,7 +30,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &SetupKey{}
 var _ resource.ResourceWithImportState = &SetupKey{}
-var _ resource.ResourceWithValidateConfig = &SetupKey{}
+var _ resource.ResourceWithModifyPlan = &SetupKey{}
 
 func NewSetupKey() resource.Resource {
 	return &SetupKey{}
@@ -88,11 +87,11 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"expiry_seconds": schema.Int32Attribute{
-				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says.",
+				MarkdownDescription: "Expiry time in seconds (0 is unlimited). The API reports an absolute expiry date and no creation date, so this value cannot be read back and an imported key adopts whatever the configuration says. A changed value replaces the key. Left out of the configuration, a new key gets `0` and an existing one keeps the value it has, so it is not replaced; an imported key has none. Must not be negative. A value set for an imported key is checked against its timestamps: one the key cannot have been created with (a lifetime for a key that never expires, `0` for one that does, or a lifetime shorter than the time from its `updated_at` or `last_used`, whichever is earlier, to its expiry) replaces the key, and any other is recorded as configured, since the provider cannot verify the exact lifetime. A value known only at apply replaces an imported key, as it cannot be checked at plan time.",
 				Optional:            true,
 				Computed:            true,
-				Default:             int32default.StaticInt32(0),
-				PlanModifiers:       []planmodifier.Int32{expirySecondsPlanModifier{}},
+				PlanModifiers:       []planmodifier.Int32{adoptInt32OnCreate(0), expirySecondsPlanModifier{}},
+				Validators:          []validator.Int32{int32validator.AtLeast(0)},
 			},
 			"updated_at": schema.StringAttribute{
 				MarkdownDescription: "Creation timestamp",
@@ -110,15 +109,14 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"type": schema.StringAttribute{
-				MarkdownDescription: "Setup Key type (one-off or reusable)",
+				MarkdownDescription: "Setup Key type (one-off or reusable). Left out of the configuration, a new object gets `one-off` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             stringdefault.StaticString("one-off"),
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				PlanModifiers:       []planmodifier.String{adoptString("one-off"), stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.OneOf("one-off", "reusable")},
 			},
 			"usage_limit": schema.Int32Attribute{
-				MarkdownDescription: "Maximum number of times SetupKey can be used (0 for unlimited). A one-off key is always limited to 1 by the server, so leave this unset for one-off keys.",
+				MarkdownDescription: "Maximum number of times SetupKey can be used (0 for unlimited). A one-off key is always limited to 1 by the server, so leave this unset for one-off keys. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers: []planmodifier.Int32{
@@ -136,7 +134,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"auto_groups": schema.ListAttribute{
-				MarkdownDescription: "List of groups to automatically assign to peers created through this setup key",
+				MarkdownDescription: "List of groups to automatically assign to peers created through this setup key. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				ElementType:         types.StringType,
@@ -144,7 +142,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"ephemeral": schema.BoolAttribute{
-				MarkdownDescription: "Indicate that the peer will be ephemeral or not, ephemeral peers are deleted after 10 minutes of inactivity",
+				MarkdownDescription: "Indicate that the peer will be ephemeral or not, ephemeral peers are deleted after 10 minutes of inactivity. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers: []planmodifier.Bool{
@@ -153,7 +151,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				},
 			},
 			"allow_extra_dns_labels": schema.BoolAttribute{
-				MarkdownDescription: "Allow extra DNS labels to be added to the peer",
+				MarkdownDescription: "Allow extra DNS labels to be added to the peer. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers: []planmodifier.Bool{
@@ -166,7 +164,7 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 				Computed:            true,
 			},
 			"revoked": schema.BoolAttribute{
-				MarkdownDescription: "Set to true to revoke setup key. NetBird creates a key unrevoked, so a key created with `revoked = true` is revoked by an update in the same apply",
+				MarkdownDescription: "Set to true to revoke setup key. NetBird creates a key unrevoked, so a key created with `revoked = true` is revoked by an update in the same apply. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Computed:            true,
 				Optional:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -176,20 +174,24 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 }
 
 // expirySecondsPlanModifier replaces the setup key when its configured lifetime
-// changes, except when there is no prior value to compare against.
+// changes, and when a lifetime configured for a key without one in state
+// contradicts the key's timestamps.
 //
 // The API has no field for the lifetime a key was created with. It reports an
 // absolute expiry date and no creation date, so nothing can be measured back
 // out of a read, and a key that was imported rather than created has no value
-// for it in state. Reading that absence as a change is what plain
-// RequiresReplace does, and it would destroy the key the user has just imported
-// and hand back a different secret. The configured value is adopted instead,
-// which costs one no-op update. A change between two known values still
-// replaces, because the server cannot move an expiry date.
+// for it in state. An update cannot send it either (NetBird's update takes
+// only auto_groups and revoked). So a configured value for such a key is
+// checked against the refreshed state: a value NetBird's key cannot have been
+// created with replaces the key, and any other value is recorded as
+// configured, which the provider cannot verify further. A value known only at
+// apply cannot be checked, so it replaces the key, which is right whatever it
+// turns out to be. A change between two known values replaces, because the
+// server cannot move an expiry date.
 type expirySecondsPlanModifier struct{}
 
 func (expirySecondsPlanModifier) Description(context.Context) string {
-	return "Replaces the setup key when the configured expiry changes, and adopts the configured value when state has none."
+	return "Replaces the setup key when the configured expiry changes, or when it contradicts the timestamps of a key that has none in state."
 }
 
 func (m expirySecondsPlanModifier) MarkdownDescription(ctx context.Context) string {
@@ -201,42 +203,100 @@ func (expirySecondsPlanModifier) PlanModifyInt32(ctx context.Context, req planmo
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
 	}
-	// Imported, so never recorded: take the planned value as it stands.
-	if req.StateValue.IsNull() {
+	if !req.StateValue.IsNull() {
+		if !req.PlanValue.Equal(req.StateValue) {
+			resp.RequiresReplace = true
+		}
 		return
 	}
-	if !req.PlanValue.Equal(req.StateValue) {
+	// Imported: nothing recorded. Left out it stays so (adoptInt32OnCreate).
+	if req.PlanValue.IsNull() {
+		return
+	}
+	if req.PlanValue.IsUnknown() {
+		resp.RequiresReplace = true
+		return
+	}
+	// The refreshed state: the plan holds last_used as unknown (#208).
+	var expires, updatedAt, lastUsed types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("expires"), &expires)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("updated_at"), &updatedAt)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("last_used"), &lastUsed)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	existed := earliest(parseStateTime(updatedAt), parseStateTime(lastUsed))
+	if expiryContradicts(parseStateTime(expires), existed, req.PlanValue.ValueInt32()) {
 		resp.RequiresReplace = true
 	}
 }
 
-// ValidateConfig rejects a usage limit a one-off key cannot honour. The server
-// pins a one-off key at a single use and ignores what the request asked for, so
-// a configuration naming anything else describes a key that will never exist.
-// Left alone, that surfaces at apply time as "Provider produced inconsistent
-// result after apply", which does not say what to change, and it leaves the
-// difference in state where it later forces the key to be recreated.
-func (r *SetupKey) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data SetupKeyModel
+// parseStateTime parses an RFC 3339 time from the state; zero when absent.
+func parseStateTime(v types.String) time.Time {
+	if v.IsNull() || v.IsUnknown() {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339, v.ValueString())
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
 
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+// earliest returns the earliest non-zero time, or zero if there is none.
+func earliest(times ...time.Time) time.Time {
+	var first time.Time
+	for _, t := range times {
+		if !t.IsZero() && (first.IsZero() || t.Before(first)) {
+			first = t
+		}
+	}
+	return first
+}
+
+// expiryContradicts reports whether a key expiring at expires (zero: never)
+// and known to exist at existed (zero: unknown) cannot have been created with
+// a lifetime of seconds (0: unlimited). A key is created no later than any
+// time NetBird reports it at (its updated_at, the last time a peer used it;
+// the API has no creation date), so its lifetime is at least
+// expires - existed. Both come from NetBird's clock, so no skew is allowed for.
+func expiryContradicts(expires, existed time.Time, seconds int32) bool {
+	if expires.IsZero() || seconds == 0 {
+		return expires.IsZero() != (seconds == 0)
+	}
+	return !existed.IsZero() && time.Duration(seconds)*time.Second < expires.Sub(existed)
+}
+
+// ModifyPlan refuses a usage limit a one-off key cannot honour. The server
+// pins a one-off key at a single use (and v0.85.2 refuses the request), so a
+// configuration naming anything else describes a key that will never exist.
+// It runs on the planned type, which a configuration leaving type out gets
+// from the state or, for a new key, as one-off. It is not a ValidateConfig
+// check, which would also refuse destroying the key under that configuration.
+func (r *SetupKey) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var typ types.String
+	var usageLimit types.Int32
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("type"), &typ)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("usage_limit"), &usageLimit)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	checkOneOffUsageLimit(typ, usageLimit, &resp.Diagnostics)
+}
 
-	if data.UsageLimit.IsNull() || data.UsageLimit.IsUnknown() || data.Type.IsUnknown() {
+// checkOneOffUsageLimit refuses a configured usage limit other than 1 for a
+// one-off key. Null or unknown values are not known to conflict.
+func checkOneOffUsageLimit(typ types.String, usageLimit types.Int32, diags *diag.Diagnostics) {
+	if typ.IsNull() || typ.IsUnknown() || usageLimit.IsNull() || usageLimit.IsUnknown() {
 		return
 	}
-	// An absent type is one-off, which is the schema default and is filled in
-	// after this runs.
-	if !data.Type.IsNull() && data.Type.ValueString() != "one-off" {
+	if typ.ValueString() != "one-off" || usageLimit.ValueInt32() == 1 {
 		return
 	}
-	if data.UsageLimit.ValueInt32() == 1 {
-		return
-	}
-
-	resp.Diagnostics.AddAttributeError(
+	diags.AddAttributeError(
 		path.Root("usage_limit"),
 		"Invalid Attribute Combination",
 		`A one-off setup key can be used once, and the server fixes its usage limit at 1 whatever the request asks for. Remove usage_limit, set it to 1, or set type to "reusable".`,

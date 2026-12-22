@@ -42,17 +42,17 @@ resource "netbird_route" "example" {
 
 ### Optional
 
-- `access_control_groups` (List of String) Access control group identifier associated with route.
-- `description` (String) Route description
-- `domains` (List of String) Domain list to be dynamically resolved. Max of 32 domains can be added per route configuration. Conflicts with network
-- `enabled` (Boolean) Route status
-- `keep_route` (Boolean) Indicate if the route should be kept after a domain doesn't resolve that IP anymore
-- `masquerade` (Boolean) Indicate if peer should masquerade traffic to this route's prefix
-- `metric` (Number) Route metric number. Lowest number has higher priority
-- `network` (String) Network range in CIDR format, Conflicts with domains
-- `peer` (String) Peer Identifier associated with route. This property can not be set together with peer_groups
-- `peer_groups` (List of String) Peers Group Identifier associated with route. This property can not be set together with peer
-- `skip_auto_apply` (Boolean) Indicate if this exit node route (0.0.0.0/0) should skip auto-application for client routing
+- `access_control_groups` (List of String) Access control group identifier associated with route. Left out of the configuration, a new route gets none and an existing one keeps the groups it has (an update rebuilds the route, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.
+- `description` (String) Route description. Left out of the configuration, a new object gets `""` and an existing one keeps the value it has.
+- `domains` (List of String) Domain list to be dynamically resolved. Max of 32 domains can be added per route configuration. Conflicts with network. Left out of the configuration, the route uses `network`; the two are exclusive.
+- `enabled` (Boolean) Route status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
+- `keep_route` (Boolean) Indicate if the route should be kept after a domain doesn't resolve that IP anymore. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
+- `masquerade` (Boolean) Indicate if peer should masquerade traffic to this route's prefix. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
+- `metric` (Number) Route metric number. Lowest number has higher priority. Left out of the configuration, a new object gets `9999` and an existing one keeps the value it has.
+- `network` (String) Network range in CIDR format, Conflicts with domains. Left out of the configuration, the route uses `domains`; the two are exclusive.
+- `peer` (String) Peer Identifier associated with route. This property can not be set together with peer_groups. Left out of the configuration, the route uses `peer_groups`; the two are exclusive.
+- `peer_groups` (List of String) Peers Group Identifier associated with route. This property can not be set together with peer. Left out of the configuration, the route uses `peer`; the two are exclusive.
+- `skip_auto_apply` (Boolean) Indicate if this exit node route (0.0.0.0/0) should skip auto-application for client routing. Left out of the configuration, a new route gets `false` and an existing one keeps the value it has (NetBird would reset it to `false`).
 
 ### Read-Only
 

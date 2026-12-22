@@ -498,32 +498,32 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Required:            true,
 						},
 						"description": schema.StringAttribute{
-							MarkdownDescription: "Policy description",
+							MarkdownDescription: "Policy description. Left out of the configuration, the rule has no description; one set in NetBird is removed by the next update of the policy.",
 							Optional:            true,
 						},
 						"action": schema.StringAttribute{
-							MarkdownDescription: "Policy Rule Action (accept|drop)",
+							MarkdownDescription: "Policy Rule Action (accept|drop). Left out of the configuration, it is `accept`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("accept"),
 							Validators:          []validator.String{stringvalidator.OneOf("accept", "drop")},
 						},
 						"protocol": schema.StringAttribute{
-							MarkdownDescription: "Policy Rule Protocol (tcp|udp|icmp|all|netbird-ssh)",
+							MarkdownDescription: "Policy Rule Protocol (tcp|udp|icmp|all|netbird-ssh). Left out of the configuration, it is `all`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("all"),
 							Validators:          []validator.String{stringvalidator.OneOf("tcp", "udp", "icmp", "all", "netbird-ssh")},
 						},
 						"ports": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Ports (mutually exclusive with port_ranges)",
+							MarkdownDescription: "Policy Rule Ports (mutually exclusive with port_ranges). Left out, together with `port_ranges`, the rule applies to every port; ports set in NetBird are removed by the next update of the policy.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("port_ranges")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(portStringRegex), "Port outside range 0 to 65535"))},
 						},
 						"port_ranges": schema.ListNestedAttribute{
-							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports)",
+							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports). Left out, together with `ports`, the rule applies to every port; port ranges set in NetBird are removed by the next update of the policy.",
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"start": schema.Int32Attribute{
@@ -541,13 +541,13 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators: []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("ports"))},
 						},
 						"enabled": schema.BoolAttribute{
-							MarkdownDescription: "Policy Rule Enabled",
+							MarkdownDescription: "Policy Rule Enabled. Left out of the configuration, it is `true`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             booldefault.StaticBool(true),
 						},
 						"bidirectional": schema.BoolAttribute{
-							MarkdownDescription: "Policy Rule Bidirectional",
+							MarkdownDescription: "Policy Rule Bidirectional. Left out of the configuration, it is `true`, also on an update.",
 							Optional:            true,
 							Computed:            true,
 							Default:             booldefault.StaticBool(true),
@@ -623,23 +623,23 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "Policy Description",
+				MarkdownDescription: "Policy Description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Policy enabled",
+				MarkdownDescription: "Policy enabled. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true), boolplanmodifier.UseStateForUnknown()},
 			},
 			"source_posture_checks": schema.ListAttribute{
-				MarkdownDescription: "Posture checks associated with policy",
+				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
+				PlanModifiers:       []planmodifier.List{adoptNull(types.ListType{ElemType: types.StringType})},
 				Validators:          []validator.List{listvalidator.NoNullValues()},
 			},
 		},

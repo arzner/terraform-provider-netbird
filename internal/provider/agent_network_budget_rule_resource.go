@@ -8,13 +8,10 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -25,7 +22,7 @@ import (
 
 var _ resource.Resource = &AgentNetworkBudgetRule{}
 var _ resource.ResourceWithImportState = &AgentNetworkBudgetRule{}
-var _ resource.ResourceWithValidateConfig = &AgentNetworkBudgetRule{}
+var _ resource.ResourceWithModifyPlan = &AgentNetworkBudgetRule{}
 
 func NewAgentNetworkBudgetRule() resource.Resource {
 	return &AgentNetworkBudgetRule{}
@@ -91,25 +88,25 @@ func (r *AgentNetworkBudgetRule) Schema(_ context.Context, _ resource.SchemaRequ
 				Validators:          []validator.String{nonBlankString{}},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the rule is enforced",
+				MarkdownDescription: "Whether the rule is enforced. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"target_groups": schema.ListAttribute{
-				MarkdownDescription: "NetBird group IDs the rule binds. NetBird does not check that they exist.",
+				MarkdownDescription: "NetBird group IDs the rule binds. NetBird does not check that they exist. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				PlanModifiers:       []planmodifier.List{adoptEmptyStringList()},
 				Validators:          targetIDs,
 			},
 			"target_users": schema.ListAttribute{
-				MarkdownDescription: "NetBird user IDs the rule binds directly. NetBird does not check that they exist.",
+				MarkdownDescription: "NetBird user IDs the rule binds directly. NetBird does not check that they exist. Left out of the configuration, a new object gets `[]` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Default:             listdefault.StaticValue(types.ListValueMust(types.StringType, []attr.Value{})),
+				PlanModifiers:       []planmodifier.List{adoptEmptyStringList()},
 				Validators:          targetIDs,
 			},
 			"token_limit": agentNetworkTokenLimitAttribute("Token cap of the rule",
@@ -133,15 +130,12 @@ func (r *AgentNetworkBudgetRule) Configure(_ context.Context, req resource.Confi
 	r.client = client.AgentNetwork
 }
 
-// ValidateConfig surfaces the server's limit rules at plan time instead of
-// letting them fail mid-apply.
-func (r *AgentNetworkBudgetRule) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data AgentNetworkBudgetRuleModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	validateAgentNetworkLimits(data.TokenLimit, data.BudgetLimit, &resp.Diagnostics)
+// ModifyPlan surfaces the server's limit rules at plan time instead of
+// letting them fail mid-apply. It checks the planned values, where a value
+// left out of the configuration holds what it is adopted as, and never
+// refuses a destroy, which a ValidateConfig check would.
+func (r *AgentNetworkBudgetRule) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	validatePlannedAgentNetworkLimits(ctx, req, resp)
 }
 
 // agentNetworkBudgetRuleAPIToTerraform maps a rule. NetBird stores the target

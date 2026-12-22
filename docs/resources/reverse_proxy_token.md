@@ -48,7 +48,7 @@ resource "netbird_reverse_proxy_token" "example" {
 
 ### Optional
 
-- `expires_in` (Number) Token lifetime in seconds, at most 2147483647 (about 68 years). Leave unset for a token that never expires.
+- `expires_in` (Number) Token lifetime in seconds, at most 2147483647 (about 68 years). Leave unset for a token that never expires. Left out of the configuration, the token never expires.
 
 ### Read-Only
 

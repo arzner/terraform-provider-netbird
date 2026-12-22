@@ -14,9 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -75,11 +73,10 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "NetworkResource Description",
+				MarkdownDescription: "NetworkResource Description. Left out of the configuration, a new object gets `\"\"` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-				Default:             stringdefault.StaticString(""),
+				PlanModifiers:       []planmodifier.String{adoptString(""), stringplanmodifier.UseStateForUnknown()},
 			},
 			"address": schema.StringAttribute{
 				MarkdownDescription: "Network resource address (either a direct host like 1.1.1.1 or 1.1.1.1/32, or a subnet like 192.168.178.0/24, or domains like example.com and *.example.com)",
@@ -87,10 +84,10 @@ func (r *NetworkResource) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "NetworkResource status",
+				MarkdownDescription: "NetworkResource status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.",
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"groups": schema.SetAttribute{
 				MarkdownDescription: "Group IDs containing the resource. Left out, the resource's groups are not managed here: a new resource starts without groups, and an update keeps the groups the resource has when it reads them just before writing (a group removed in NetBird between that read and the write comes back), including ones a `netbird_group`'s `resources` adds. `[]` removes it from every group. Groups the plan carries unchanged, as under `ignore_changes`, are checked against the resource's groups just before writing, and an update stops with nothing changed if they differ; plan again then. Removing the resource from a group that lists it more than once removes one entry per apply, and the apply reports the group still listing it (#113); an update that keeps that group, or leaves `groups` out, keeps every entry without a notice; a destroy is refused while a group lists it twice when it reads the resource just before deleting it, since the delete would leave that group pointing at a deleted resource. Both checks see the groups at one moment: a group attached in NetBird between that read and the write is detached by an update, and one listing the resource twice from then on is not caught by the destroy. A resource without groups is reached through policies that name it as `destination_resource`. The server refuses to delete a group that still holds resources, so to destroy a group that adds this resource through `resources`, apply `resources = []` on the group first. NetBird records the resource type (host, subnet or domain) in a group only when the resource joins it, so after `address` changes type, a group the resource stays in reports the old type until the resource leaves and rejoins it.",

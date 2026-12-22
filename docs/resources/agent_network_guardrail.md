@@ -40,7 +40,7 @@ resource "netbird_agent_network_guardrail" "strict" {
 
 ### Optional
 
-- `description` (String) Optional human-readable description
+- `description` (String) Optional human-readable description. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.
 
 ### Read-Only
 
@@ -55,7 +55,7 @@ Required:
 
 Optional:
 
-- `enabled` (Boolean) Whether the model allowlist check is active
+- `enabled` (Boolean) Whether the model allowlist check is active. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
 
 
 <a id="nestedatt--prompt_capture"></a>
@@ -63,8 +63,8 @@ Optional:
 
 Optional:
 
-- `enabled` (Boolean) Whether prompt capture is enabled for this guardrail
-- `redact_pii` (Boolean) Whether captured prompts have PII redacted
+- `enabled` (Boolean) Whether prompt capture is enabled for this guardrail. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
+- `redact_pii` (Boolean) Whether captured prompts have PII redacted. Left out of the configuration, a new object gets `false` and an existing one keeps the value it has.
 
 ## Import
 
