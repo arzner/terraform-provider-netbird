@@ -675,13 +675,13 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(200), listvalidator.ValueStringsAre(maskedPrefix{})},
 					},
 					"allowed_countries": schema.ListAttribute{
-						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to allow. Left out of the configuration, the list is empty.",
+						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to allow, in upper case (NetBird stores them so). Left out of the configuration, the list is empty.",
 						Optional:            true,
 						ElementType:         types.StringType,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(countryCode{})},
 					},
 					"blocked_countries": schema.ListAttribute{
-						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to block. Left out of the configuration, the list is empty.",
+						MarkdownDescription: "ISO 3166-1 alpha-2 country codes to block, in upper case (NetBird stores them so). Left out of the configuration, the list is empty.",
 						Optional:            true,
 						ElementType:         types.StringType,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtMost(50), listvalidator.ValueStringsAre(countryCode{})},
@@ -943,7 +943,9 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 			bearerModel.DistributionGroups, d = sortedStringList(ctx, objectListAttr(data.Auth, "bearer_auth", "distribution_groups"), *svc.Auth.BearerAuth.DistributionGroups)
 			ret.Append(d...)
 		} else {
-			bearerModel.DistributionGroups = types.ListNull(types.StringType)
+			// NetBird stores no empty list and reads [] back as null (the
+			// auth's JSON with omitempty, v0.85.2): a configured [] stays.
+			bearerModel.DistributionGroups = emptyOrNull(objectListAttr(data.Auth, "bearer_auth", "distribution_groups"))
 		}
 		authModel.BearerAuth, d = types.ObjectValueFrom(ctx, ReverseProxyBearerAuthModel{}.TFType().AttrTypes, bearerModel)
 		ret.Append(d...)
@@ -972,7 +974,14 @@ func reverseProxyServiceAPIToTerraform(ctx context.Context, svc *api.Service, da
 		authModel.HeaderAuths, d = types.ListValueFrom(ctx, ReverseProxyHeaderAuthModel{}.TFType(), headerAuthModels)
 		ret.Append(d...)
 	} else {
+		// NetBird answers without header auths when there are none
+		// (Service.ToAPIResponse, v0.85.2): a configured [] stays.
 		authModel.HeaderAuths = types.ListNull(ReverseProxyHeaderAuthModel{}.TFType())
+		if !data.Auth.IsNull() && !data.Auth.IsUnknown() {
+			if prior, ok := data.Auth.Attributes()["header_auths"].(types.List); ok && !prior.IsNull() && !prior.IsUnknown() && len(prior.Elements()) == 0 {
+				authModel.HeaderAuths = prior
+			}
+		}
 	}
 
 	data.Auth, d = types.ObjectValueFrom(ctx, ReverseProxyServiceAuthModel{}.TFType().AttrTypes, authModel)
