@@ -296,10 +296,12 @@ func (r *ReverseProxyService) Schema(ctx context.Context, req resource.SchemaReq
 			"supported: ignore `auth.header_auths` as a whole or not at all. The update stops before writing anything when the planned list is " +
 			"neither the configuration's nor the state's unchanged, since a value could be sent under another header auth's name. Ignored as a " +
 			"whole, the state's list is kept: each header auth sends its stored value from the state, or the write-only value of the " +
-			"configuration's header auth of the same name. A state written by v0.2.0, which restored stored values by position on refresh, " +
-			"is not trusted for this: until one apply without `ignore_changes` on `auth.header_auths` has sent the configured values, an " +
-			"update that would keep a stored value, enabled or disabled, that the configuration does not set for that name stops before " +
-			"writing anything. Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last " +
+			"configuration's header auth of the same name. v0.2.0 restored stored values by position on refresh, so a state it wrote or " +
+			"refreshed may pair a value with another header auth's name. So every create and update records in the private state, for each " +
+			"header auth with a stored value (enabled or disabled), its name and a SHA-256 hash of the value, and an update that would keep " +
+			"a stored value the configuration does not set for that name stops before writing anything unless it is the value recorded " +
+			"for that name (\"Header auth value not confirmed\"); one apply without `ignore_changes` on `auth.header_auths` sends the " +
+			"configured values. Header auth names that repeat (without regard to letter case) are refused, since NetBird keeps only the last " +
 			"nonempty value of a name; an update also stops when they repeat on the server, also when they differ only in Unicode form. " +
 			"Terraform keeps header auth names in Unicode normal form C (NFC), while NetBird keeps the bytes it was given: a disabled header " +
 			"auth's name is sent as NetBird answered it, so a name set outside Terraform in another form keeps its bytes, and an update " +
@@ -1814,7 +1816,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes), nil, true, &serviceReq)...)
+	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, types.ObjectNull(ReverseProxyServiceAuthModel{}.TFType().AttrTypes), nil, nil, &serviceReq)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1831,7 +1833,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		addAPIError(&resp.Diagnostics, "Error creating reverse proxy service", err)
 		return
 	}
-	resp.Diagnostics.Append(markHeaderValuesSent(ctx, resp.Private)...)
+	resp.Diagnostics.Append(recordHeaderValuesSent(ctx, data.Auth, resp.Private)...)
 
 	// Save plan values to preserve fields the API may override
 	planAuth := data.Auth
@@ -2087,8 +2089,7 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	valuesSent := headerValuesWereSent(ctx, private)
-	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, priorAuth, live, valuesSent, &serviceReq)...)
+	resp.Diagnostics.Append(reverseProxyWriteOnlySecrets(ctx, configAuth, data.Auth, priorAuth, live, headerValuesSent(ctx, private), &serviceReq)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -2141,9 +2142,7 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 		addAPIError(&resp.Diagnostics, "Error updating reverse proxy service", err)
 		return
 	}
-	if valuesSent || headerValuesConfirmed(ctx, configAuth, data.Auth) {
-		resp.Diagnostics.Append(markHeaderValuesSent(ctx, resp.Private)...)
-	}
+	resp.Diagnostics.Append(recordHeaderValuesSent(ctx, data.Auth, resp.Private)...)
 
 	// Save plan values to preserve fields the API may override
 	planAuth := data.Auth

@@ -5,6 +5,8 @@ package provider
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -202,7 +204,8 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 		prior     *auth        // the state's; default: the plan's
 		live      *api.Service // default: live; create: none
 		create    bool
-		legacy    bool // a state without the marker that the header values were sent
+		legacy    bool              // a state without a record of the header values sent
+		sent      headerValueHashes // the record; default: the state's stored values, unless legacy
 		wantError string
 		want      sentSecrets
 	}{
@@ -262,8 +265,8 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			want:    sentSecrets{headers: []string{"a-value", "b-value"}},
 		},
 		"legacy state, disabled row differs": {
-			// Not sent now, but the marker would trust the state's value
-			// after the header auth is enabled outside Terraform.
+			// Not sent now, but a record of it would trust the state's
+			// value after the header auth is enabled outside Terraform.
 			legacy:    true,
 			config:    auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
 			planned:   &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("b-value")}}},
@@ -275,10 +278,42 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 			planned: &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
 			want:    sentSecrets{headers: []string{""}},
 		},
-		"marked state, disabled row differs": {
+		"recorded, disabled row differs": {
 			config:  auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("a-value")}}},
 			planned: &auth{headers: []woHeader{{enabled: false, header: "X-Key", value: s("b-value")}}},
 			want:    sentSecrets{headers: []string{""}},
+		},
+		"recorded, values swapped by a v0.2.0 refresh": {
+			// v0.2.0 keeps the private state: the record names the values
+			// this version sent, which the refreshed state no longer pairs.
+			sent:      headerValueHashes{"X-Key": headerValueHash("a-value"), "X-Old": headerValueHash("b-value")},
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}, {enabled: true, header: "X-Old", value: s("new-value")}}},
+			planned:   &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("b-value")}, {enabled: true, header: "X-Old", value: s("a-value")}}},
+			wantError: "Header auth value not confirmed",
+		},
+		"recorded, disabled row swapped": {
+			sent:      headerValueHashes{"X-Key": headerValueHash("a-value"), "X-Old": headerValueHash("b-value")},
+			config:    auth{headers: []woHeader{{header: "X-Key", value: s("new-value")}}},
+			planned:   &auth{headers: []woHeader{{header: "X-Key", value: s("b-value")}}},
+			wantError: "Header auth value not confirmed",
+		},
+		"recorded, name not recorded": {
+			sent:      headerValueHashes{"X-Old": headerValueHash("a-value")},
+			config:    auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}}},
+			planned:   &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			wantError: "Header auth value not confirmed",
+		},
+		"recorded, by canonical NFC name": {
+			sent:    headerValueHashes{"X-Key": headerValueHash("a-value")},
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("new-value")}}},
+			planned: &auth{headers: []woHeader{{enabled: true, header: "x-\u212Aey", value: s("a-value")}}},
+			want:    sentSecrets{headers: []string{"a-value"}},
+		},
+		"recorded, value as configured needs no record": {
+			sent:    headerValueHashes{"X-Key": headerValueHash("other-value")},
+			config:  auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			planned: &auth{headers: []woHeader{{enabled: true, header: "X-Key", value: s("a-value")}}},
+			want:    sentSecrets{headers: []string{"a-value"}},
 		},
 		"legacy state, plan follows the configuration": {
 			legacy: true,
@@ -385,7 +420,14 @@ func Test_reverseProxyWriteOnlySecrets(t *testing.T) {
 				prior = types.ObjectNull(prior.AttributeTypes(context.Background()))
 			}
 			req := woRequest(planned.password, planned.pin, planned.headers)
-			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, !tc.legacy, &req)
+			sent := tc.sent
+			if sent == nil && !tc.legacy {
+				var d diag.Diagnostics
+				if sent, d = sentHeaderValues(context.Background(), prior); d.HasError() {
+					t.Fatal(d)
+				}
+			}
+			d := reverseProxyWriteOnlySecrets(context.Background(), config, plan, prior, l, sent, &req)
 			text := diagText(d)
 			for _, secret := range []string{"a-value", "b-value", "new-value", "old-value", "key-value", "new-password", "old-password", "123456", "654321"} {
 				if strings.Contains(text, secret) {
@@ -610,28 +652,64 @@ func Test_preserveAuthSecrets_emptyHeaderList(t *testing.T) {
 	}
 }
 
-// Test_headerValuesConfirmed: a write may mark the header values as sent only
-// when every planned stored value, of an enabled or a disabled header auth,
-// is the configuration's for the same header name.
-func Test_headerValuesConfirmed(t *testing.T) {
+// Test_headerValuesSent: a write records, for each header auth with a
+// stored value, enabled or disabled, its name (canonical, in NFC) and the
+// SHA-256 of the value; write-only values are not recorded. The record
+// round-trips through the private state, and a missing record or the earlier
+// "true" confirms nothing.
+func Test_headerValuesSent(t *testing.T) {
+	ctx := context.Background()
 	s := types.StringValue
 	v := types.Int64Value
-	for name, tc := range map[string]struct {
-		config, planned []woHeader
-		want            bool
-	}{
-		"as configured":        {config: []woHeader{{enabled: true, header: "X-A", value: s("a")}}, planned: []woHeader{{enabled: true, header: "x-a", value: s("a")}}, want: true},
-		"enabled differs":      {config: []woHeader{{enabled: true, header: "X-A", value: s("a")}}, planned: []woHeader{{enabled: true, header: "X-A", value: s("b")}}},
-		"disabled differs":     {config: []woHeader{{header: "X-A", value: s("a")}}, planned: []woHeader{{header: "X-A", value: s("b")}}},
-		"not configured":       {config: []woHeader{{header: "X-B", value: s("a")}}, planned: []woHeader{{header: "X-A", value: s("a")}}},
-		"write-only in config": {config: []woHeader{{header: "X-A", wo: s("a"), version: v(1)}}, planned: []woHeader{{header: "X-A", value: s("a")}}},
-		"no stored value":      {config: []woHeader{{header: "X-B", wo: s("a"), version: v(1)}}, planned: []woHeader{{header: "X-A", version: v(1)}}, want: true},
-		"no header auths":      {want: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if got := headerValuesConfirmed(context.Background(), woAuth(t, nil, nil, tc.config), woAuth(t, nil, nil, tc.planned)); got != tc.want {
-				t.Errorf("expected %v, found %v", tc.want, got)
-			}
-		})
+	plan := woAuth(t, nil, nil, []woHeader{
+		{enabled: true, header: "x-a", value: s("a-value")},
+		{header: "X-\u212Aey", value: s("b-value")},
+		{enabled: true, header: "X-Wo", wo: s("wo-value"), version: v(1)},
+	})
+	got, d := sentHeaderValues(ctx, plan)
+	if d.HasError() {
+		t.Fatal(d)
+	}
+	want := headerValueHashes{"X-A": headerValueHash("a-value"), "X-Key": headerValueHash("b-value")}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expected %v, found %v", want, got)
+	}
+	if headerValueHash("a-value") != fmt.Sprintf("%x", sha256.Sum256([]byte("a-value"))) {
+		t.Error("expected the hex SHA-256 of the value")
+	}
+	private := fakePrivate{}
+	if d := recordHeaderValuesSent(ctx, plan, private); d.HasError() {
+		t.Fatal(d)
+	}
+	raw, _ := private.GetKey(ctx, headerValuesSentKey)
+	for _, secret := range []string{"a-value", "b-value", "wo-value"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("the record holds a value: %s", raw)
+		}
+	}
+	read := headerValuesSent(ctx, private)
+	if !reflect.DeepEqual(read, want) {
+		t.Errorf("expected %v read back, found %v", want, read)
+	}
+	if !read.confirms(s("X-A"), s("a-value")) || read.confirms(s("X-A"), s("b-value")) || read.confirms(s("X-B"), s("a-value")) {
+		t.Error("expected only the recorded value confirmed under its name")
+	}
+	if read.confirms(s("X-Wo"), s("wo-value")) {
+		t.Error("expected a write-only value not confirmed")
+	}
+	if got := headerValuesSent(ctx, fakePrivate{}); got.confirms(s("X-A"), s("a-value")) {
+		t.Error("expected nothing confirmed without a record")
+	}
+	legacy := fakePrivate{}
+	_ = legacy.SetKey(ctx, headerValuesSentKey, []byte("true"))
+	if got := headerValuesSent(ctx, legacy); got.confirms(s("X-A"), s("a-value")) {
+		t.Error("expected nothing confirmed by the earlier \"true\"")
+	}
+	// A later write replaces the record: a header auth removed is gone.
+	if d := recordHeaderValuesSent(ctx, woAuth(t, nil, nil, []woHeader{{enabled: true, header: "X-A", value: s("c-value")}}), private); d.HasError() {
+		t.Fatal(d)
+	}
+	if got := headerValuesSent(ctx, private); !reflect.DeepEqual(got, headerValueHashes{"X-A": headerValueHash("c-value")}) {
+		t.Errorf("expected the record replaced, found %v", got)
 	}
 }

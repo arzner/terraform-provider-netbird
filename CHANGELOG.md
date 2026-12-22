@@ -71,11 +71,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   compared field (#198). A method or header auth enabled outside Terraform with nothing else
   changed is already what the plan applies, so the update goes ahead and replaces the secret set
   outside with the configured one; an outside change that also touches a compared field stops the
-  update. With `auth.header_auths` ignored, a state written by v0.2.0 (which restored stored
-  header values by position on refresh) is not trusted: until one apply without that
-  `ignore_changes` has sent the configured value of every header auth that keeps a stored value,
-  enabled or disabled, an update that would keep a stored value the configuration does not set
-  for that header name stops before writing anything.
+  update. v0.2.0 restored stored header values by position on refresh, so a state it wrote or
+  refreshed (also after this version) may pair a value with another name. Each create and update
+  records in the private state, for every header auth with a stored value (enabled or disabled),
+  its name and a SHA-256 hash of the value; with `auth.header_auths` ignored, an update that
+  would keep a stored value the configuration does not set for that name stops before writing
+  anything unless the value is the one recorded for the name. One apply without that
+  `ignore_changes` sends the configured values.
 - Write-only secrets: `netbird_identity_provider.client_secret_wo` and
   `netbird_agent_network_provider.api_key_wo` send the secret to NetBird without storing it in the
   plan or the state (Terraform 1.11+, OpenTofu 1.11+). Each is sent on create and, on update, only
