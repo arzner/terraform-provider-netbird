@@ -26,11 +26,11 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   target through its embedded client; the plan does not warn about `direct_upstream` there, since
   NetBird requires it). An imported
   cluster target of an L4 service is no longer held to the rules of a peer target. A `host` left
-  out of a cluster or subnet target keeps the stored one when the target at that index has the
-  same `target_type` and `target_id` and that pair occurs once among the current and once among
-  the configured targets, so an imported service plans no change and a rename or a port change
-  does not drop the host. Where several targets share the pair, a position does not tell them
-  apart, and leaving the host out of one stops an in-place update before it writes ("Host
+  out of a cluster or subnet target keeps the stored one of the current target with the same
+  `target_type` and `target_id`, at any index (#221), when that pair occurs once among the current
+  and once among the configured targets, so an imported service plans no change and a rename, a
+  port change or a reorder does not drop the host. Where several targets share the pair, nothing
+  tells them apart, and leaving the host out of one stops an in-place update before it writes ("Host
   needed") instead of moving a backend to another path; the plan only warns, as it may be the
   first plan of a replacement. An `ignore_changes` on `targets[N].host` keeps hosts by index, as
   Terraform defines it, so that check does not apply there. Any other target plans `""`, as NetBird stores, and never takes
@@ -214,6 +214,22 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Changed
 
+- **Behaviour change:** `netbird_reverse_proxy_service`: a refresh reads the targets in the order
+  NetBird holds them, so a reorder made outside Terraform shows in the plan, and the apply
+  restores the configured order (#221). Before, a refresh put the targets back in the stored order
+  whenever that routed alike (#50, #115), which hid such a reorder. NetBird loads targets without
+  an `ORDER BY`, but every write replaces a service's targets in the order sent, and a read
+  answers in that order. Values the state keeps beyond NetBird's answer stay on the target they
+  belong to, never on the one at the same index: a configured path or duration spelling stays on
+  a target whose endpoint (target ID, type, port, protocol and path as written) occurs once in
+  state and once on the server, and on any other target that means what a stored target says;
+  a target that shares its endpoint and means what no stored target says keeps the server's
+  spelling. A `host` left out of a cluster or subnet target keeps the one of the current target
+  with the same `target_type` and `target_id` wherever it moved; where several targets share that
+  pair, nothing tells them apart and an in-place update still stops before it writes ("Host
+  needed"), and an `ignore_changes` on `targets[N].host` still keeps hosts by index, as Terraform
+  defines it. Header auth secrets stay with their header name (#216). The first plan after upgrading shows a reorder where NetBird already holds
+  the targets in another order than the configuration; applying it writes the configured order.
 - **Behaviour change:** an Optional attribute left out of the configuration now keeps the value
   NetBird holds on an update, instead of being reset to the provider's default (#212). A new object
   still gets that default. Before, a `description` set in the dashboard was cleared by an
@@ -359,11 +375,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_reverse_proxy_service`: the last spurious diffs from reading targets back are gone.
   Targets that share a peer, port, protocol and path keep their configured duration spelling
   (`2m` for NetBird's `2m0s`) where they mean what the server has, so a plan no longer shows a
-  diff on every run. A stored target order is also kept when two HTTP targets differ only in
-  `options.session_idle_timeout` (NetBird does not send it to the proxy for HTTP; a target with
-  no options compares as one with only defaults) or in brackets around the `host` (`fd00::1` and
-  `[fd00::1]`, `backend` and `[backend]`), so no spurious reorder appears. Another spelling of
-  one IPv6 address is a change: NetBird keeps it and the proxy sends it as the Host header (#137).
+  diff on every run (#137).
 - `netbird_reverse_proxy_service`: a disabled header auth, password or PIN method carries no
   secret, which NetBird would store in plaintext. A header auth with attributes not known until
   apply, `value_wo` included, no longer fails validation with a value conversion error. A header

@@ -36,10 +36,10 @@ func orderTarget(id string, p *string, host string, enabled bool) ReverseProxySe
 	}
 }
 
-// A target changed outside Terraform keeps its stored position when the
-// pairing of stored and live targets is the only one possible, so the plan
-// shows the change and no reordering. A pairing with an alternative, or a
-// stored order that routes differently, keeps the server's order.
+// Targets read in NetBird's order, so the plan shows a reorder made outside
+// Terraform together with any other change (#221). A stored value stays only
+// on the target it belongs to; targets that cannot be told apart keep the
+// server's values.
 func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 	ctx := context.Background()
 	list := func(targets ...ReverseProxyServiceTargetModel) types.List {
@@ -62,24 +62,24 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 	for name, tc := range map[string]struct {
 		stored, live, want []ReverseProxyServiceTargetModel
 	}{
-		"a disabled target keeps its position": {
+		"a disabled and moved target reads where NetBird has it": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", a, "", true), orderTarget("b", b, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("b", b, "", false), orderTarget("a", a, "", true)},
-			[]ReverseProxyServiceTargetModel{orderTarget("a", a, "", true), orderTarget("b", b, "", false)},
+			[]ReverseProxyServiceTargetModel{orderTarget("b", b, "", false), orderTarget("a", a, "", true)},
 		},
-		// Each target keeps its position after a disable and a reorder: ""
-		// and "/" are different stored paths, so each pairs with its own.
-		// The host is the server's (#51).
-		"targets stay in place after a disable and a reorder": {
+		// A disable and a reorder both show: "" and "/" are different
+		// stored paths, so each pairs with its own. The host is the
+		// server's (#51).
+		"a disable and a reorder both show": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "one.example", true), orderTarget("a", root, "two.example", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", false)},
-			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", false)},
 		},
 		// A left-out path and "/" serve alike, but each keeps its spelling.
 		"a left-out path stays left out": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", nil, "", true), orderTarget("a", root, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "", true), orderTarget("a", nil, "", true)},
-			[]ReverseProxyServiceTargetModel{orderTarget("a", nil, "", true), orderTarget("a", root, "", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "", true), orderTarget("a", nil, "", true)},
 		},
 		// Two targets on one endpoint and one of them changed: either could
 		// be the changed one.
@@ -110,9 +110,9 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("b", root, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
 			},
 		},
-		// As above with B on its own path: the stored order now routes alike
-		// and is restored, but still no stored host lands on either A.
-		"ambiguous targets keep the server values when the stored order is restored": {
+		// As above with B on its own path: still no stored host lands on
+		// either A.
+		"ambiguous targets keep the server values with B on its own path": {
 			[]ReverseProxyServiceTargetModel{
 				orderTarget("a", root, "one.example", true), orderTarget("a", root, "two.example", false), orderTarget("b", b, "b.example", true),
 			},
@@ -120,7 +120,7 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("b", b, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
 			},
 			[]ReverseProxyServiceTargetModel{
-				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("b", b, "100.64.0.2", true),
+				orderTarget("b", b, "100.64.0.2", true), orderTarget("a", root, "100.64.0.1", false), orderTarget("a", root, "100.64.0.1", true),
 			},
 		},
 		"a path moved outside Terraform keeps the server order": {
@@ -143,12 +143,12 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 				orderTarget("a", root, "100.64.0.1", true), orderTarget("a", empty, "100.64.0.1", true), orderTarget("a", root, "100.64.0.1", true),
 			},
 		},
-		// The same backend serves "" and "/", so their order routes alike
-		// whether the proxy merges the two paths or not.
-		"identical backends on \"\" and / keep the stored order": {
+		// The same backend serves "" and "/", so their order routes alike,
+		// and the reorder still shows.
+		"identical backends on \"\" and / read in NetBird's order": {
 			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "", true), orderTarget("a", root, "", true)},
 			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "", true), orderTarget("a", empty, "", true)},
-			[]ReverseProxyServiceTargetModel{orderTarget("a", empty, "", true), orderTarget("a", root, "", true)},
+			[]ReverseProxyServiceTargetModel{orderTarget("a", root, "", true), orderTarget("a", empty, "", true)},
 		},
 	} {
 		got, d := preserveTargetPlanValues(ctx, list(tc.stored...), list(tc.live...))
@@ -158,21 +158,6 @@ func Test_preserveTargetPlanValues_changedTargetOrder(t *testing.T) {
 		if g, w := describe(got), describe(list(tc.want...)); !slices.Equal(g, w) {
 			t.Errorf("%s: expected %q, found %q", name, w, g)
 		}
-	}
-}
-
-// "" and "/" route as one path when an enabled target blocks or bypasses
-// (strict path handling), so swapping the enabled targets serving them may
-// change routing and counts as a change.
-func Test_swapsRouting_emptyPathAndRoot(t *testing.T) {
-	live := []ReverseProxyServiceTargetModel{orderTarget("b", valPtr("/"), "", true), orderTarget("a", valPtr(""), "", true)}
-	if !swapsRouting(live, map[int]int{0: 1, 1: 0}) {
-		t.Error("swapping the targets on \"\" and \"/\" is no change in routing")
-	}
-	// One backend on both paths serves alike in either order.
-	live = []ReverseProxyServiceTargetModel{orderTarget("a", valPtr("/"), "", true), orderTarget("a", valPtr(""), "", true)}
-	if swapsRouting(live, map[int]int{0: 1, 1: 0}) {
-		t.Error("one backend on \"\" and \"/\" in either order counts as a change in routing")
 	}
 }
 
@@ -426,16 +411,16 @@ func Test_reverseProxyService_applyKeepsServerTargetsOnAnotherOrder(t *testing.T
 	}
 }
 
-// Read keeps the server's values on targets that share a full endpoint when
-// the server's order stands: the two A targets swapped their enabled flags
-// outside Terraform and B moved first, so A serves "/" now.
+// Read keeps the server's values on targets that share a full endpoint and
+// cannot be told apart: the two A targets swapped their enabled flags
+// outside Terraform and B moved first. The targets read in NetBird's order.
 func Test_reverseProxyService_readAmbiguousTargetsKeepServerValues(t *testing.T) {
-	// B on "/": A serves "/" now and the server order stands.
+	// B on "/": A serves "/" now.
 	if got, want := readAmbiguous(t, "/"), []string{"b 100.64.0.2 true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
 		t.Errorf("B on /: expected %q, found %q", want, got)
 	}
-	// B on "/b": the stored order routes alike and is restored.
-	if got, want := readAmbiguous(t, "/b"), []string{"a 100.64.0.1 true", "a 100.64.0.1 false", "b 100.64.0.2 true"}; !slices.Equal(got, want) {
+	// B on "/b".
+	if got, want := readAmbiguous(t, "/b"), []string{"b 100.64.0.2 true", "a 100.64.0.1 false", "a 100.64.0.1 true"}; !slices.Equal(got, want) {
 		t.Errorf("B on /b: expected %q, found %q", want, got)
 	}
 }
