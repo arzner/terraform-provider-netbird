@@ -197,6 +197,14 @@ func apiOrderStringListPointer(ctx context.Context, prior types.List, values *[]
 	return apiOrderStringList(ctx, prior, *values)
 }
 
+// serverOrderList is current exactly as the server returns it, for a list
+// the server stores in the order it was given and whose index has to name
+// the element the server holds there, such as a posture check's processes
+// (#237): no prior order is kept, so a reorder on the server is a change.
+func serverOrderList(_ context.Context, _, current types.List) (types.List, diag.Diagnostics) {
+	return current, nil
+}
+
 // keepSorted sorts each list in place against its prior value, as
 // sortedList does. Data sources read through the resources' mappings, which
 // take the server's order for some lists (apiOrderStringList); a data source
