@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -109,30 +110,35 @@ func Test_setupKeyUsageBeyondInt32(t *testing.T) {
 	}
 }
 
-// Test_setupKeyUsageLimitSchema (#228): the resource's and the ephemeral
-// resource's usage_limit accept every value the API client's int holds,
-// math.MaxInt64 in a 64-bit build, and the resource sends it as it is.
+// Test_setupKeyUsageLimitSchema (#228): usage_limit accepts every value the
+// API client's int holds and refuses the others at plan, which would wrap:
+// the 64-bit range in a 64-bit build, the 32-bit one in a 32-bit build (386,
+// arm). The ephemeral resource's limit is not negative either.
 func Test_setupKeyUsageLimitSchema(t *testing.T) {
-	if math.MaxInt == math.MaxInt32 {
-		t.Skip("a 32-bit build holds no larger value")
-	}
 	ctx := context.Background()
+	lo, hi := int64(math.MinInt64), int64(math.MaxInt64)
+	if strconv.IntSize == 32 {
+		lo, hi = math.MinInt32, math.MaxInt32
+	}
 	var rs resource.SchemaResponse
 	(&SetupKey{}).Schema(ctx, resource.SchemaRequest{}, &rs)
 	var es ephemeral.SchemaResponse
 	(&SetupKeyEphemeral{}).Schema(ctx, ephemeral.SchemaRequest{}, &es)
-	for name, attr := range map[string]any{"resource": rs.Schema.Attributes["usage_limit"], "ephemeral": es.Schema.Attributes["usage_limit"]} {
-		a, ok := attr.(interface{ Int64Validators() []validator.Int64 })
+	for name, tc := range map[string]struct {
+		attr any
+		min  int64
+	}{"resource": {rs.Schema.Attributes["usage_limit"], lo}, "ephemeral": {es.Schema.Attributes["usage_limit"], 0}} {
+		a, ok := tc.attr.(interface{ Int64Validators() []validator.Int64 })
 		if !ok {
 			t.Fatalf("%s: usage_limit is not an Int64 attribute", name)
 		}
-		for _, v := range []int64{0, math.MaxInt32 + 1, math.MaxInt} {
+		for _, v := range []int64{math.MinInt64, math.MinInt32 - 1, math.MinInt32, -1, 0, 1, math.MaxInt32, math.MaxInt32 + 1, math.MaxInt64} {
 			var resp validator.Int64Response
 			for _, val := range a.Int64Validators() {
 				val.ValidateInt64(ctx, validator.Int64Request{Path: path.Root("usage_limit"), ConfigValue: types.Int64Value(v)}, &resp)
 			}
-			if resp.Diagnostics.HasError() {
-				t.Errorf("%s: expected %d accepted, found %v", name, v, resp.Diagnostics)
+			if want := v >= tc.min && v <= hi; resp.Diagnostics.HasError() == want {
+				t.Errorf("%s, %d-bit build: expected %d accepted %t, found %v", name, strconv.IntSize, v, want, resp.Diagnostics)
 			}
 		}
 	}

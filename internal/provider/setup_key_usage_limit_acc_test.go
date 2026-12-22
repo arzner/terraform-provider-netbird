@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"testing"
 
@@ -23,7 +24,8 @@ import (
 // as a 64-bit integer. A limit above 2147483647 is sent, stored, read back
 // by the resource, an import and both data sources as it is, and the next
 // plan is empty; so is the largest one, math.MaxInt64 (a replacement, as
-// the limit cannot be updated).
+// the limit cannot be updated). A 32-bit build, whose API client int is 32
+// bits wide, refuses a limit outside that range at plan instead.
 func Test_SetupKey_UsageLimitBeyondInt32(t *testing.T) {
 	testE2E(t)
 	rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -66,6 +68,20 @@ data "netbird_setup_keys" "by_name" {
 			},
 		)
 	}
+	if strconv.IntSize == 32 {
+		// The API client's int holds no such limit: refused at plan, at
+		// both bounds, before anything is created.
+		refused := regexp.MustCompile(`(?s)usage_limit.*between -2147483648 and 2147483647`)
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testEnsureManagementRunning(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{Config: config(math.MaxInt32 + 1), PlanOnly: true, ExpectError: refused},
+				{Config: config(math.MinInt32 - 1), PlanOnly: true, ExpectError: refused},
+			},
+		})
+		return
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -98,9 +114,14 @@ func Test_SetupKey_UsageLimitBeyondInt32Read(t *testing.T) {
 	testE2E(t)
 	testEnsureManagementRunning(t)
 	name := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-	const limit = math.MaxInt32 + 1
+	// The largest limit the test's API client can send: above 2147483647 in
+	// a 64-bit build, 2147483647 in a 32-bit one.
+	limit := int64(math.MaxInt32) + 1
+	if strconv.IntSize == 32 {
+		limit = math.MaxInt32
+	}
 	sk, err := testClient().SetupKeys.Create(context.Background(), api.CreateSetupKeyRequest{
-		Name: name, Type: "reusable", ExpiresIn: 3600, UsageLimit: limit, AutoGroups: []string{},
+		Name: name, Type: "reusable", ExpiresIn: 3600, UsageLimit: int(limit), AutoGroups: []string{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +135,7 @@ func Test_SetupKey_UsageLimitBeyondInt32Read(t *testing.T) {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{{
 			Config: fmt.Sprintf("data \"netbird_setup_key\" \"k\" {\n  id = %q\n}\n", sk.Id),
-			Check:  resource.TestCheckResourceAttr("data.netbird_setup_key.k", "usage_limit", strconv.Itoa(limit)),
+			Check:  resource.TestCheckResourceAttr("data.netbird_setup_key.k", "usage_limit", strconv.FormatInt(limit, 10)),
 		}},
 	})
 }

@@ -308,8 +308,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   in the resource and in the `netbird_setup_key` and `netbird_setup_keys` data sources. A limit
   above 2147483647 was refused at plan, and one set outside Terraform was read as a negative
   number. The ephemeral `netbird_setup_key` accepts such a limit too. In a 32-bit build of the
-  provider (`386`, `arm`), whose API client holds 32-bit integers, a larger limit is refused at
-  plan (#228).
+  provider (`386`, `arm`), whose API client holds 32-bit integers, a limit outside the 32-bit
+  range is refused at plan instead of wrapping (#228).
 - `netbird_reverse_proxy_service`: the last spurious diffs from reading targets back are gone.
   Targets that share a peer, port, protocol and path keep their configured duration spelling
   (`2m` for NetBird's `2m0s`) where they mean what the server has, so a plan no longer shows a

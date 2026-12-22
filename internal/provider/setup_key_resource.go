@@ -126,8 +126,9 @@ func (r *SetupKey) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 					int64planmodifier.RequiresReplace(),
 				},
 				// NetBird keeps it as a 64-bit integer; the API client's int
-				// is 32 bits wide in a 32-bit build of the provider.
-				Validators: []validator.Int64{int64validator.AtMost(math.MaxInt)},
+				// is 32 bits wide in a 32-bit build of the provider, where a
+				// value outside it would wrap (a negative limit is unlimited).
+				Validators: []validator.Int64{int64validator.Between(math.MinInt, math.MaxInt)},
 			},
 			"used_times": schema.Int64Attribute{
 				MarkdownDescription: "Number of times Setup Key was used",
