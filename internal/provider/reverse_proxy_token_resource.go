@@ -76,7 +76,7 @@ An import takes ` + "`expires_in`" + ` from the token's creation and expiry time
 			},
 			"expires_in": schema.Int64Attribute{
 				Optional:            true,
-				MarkdownDescription: "Token lifetime in seconds, at most 2147483647 (about 68 years). Leave unset for a token that never expires.",
+				MarkdownDescription: "Token lifetime in seconds, at most 2147483647 (about 68 years). Leave unset for a token that never expires. Left out of the configuration, the token never expires.",
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 				// The upper bound keeps the value within int on 32-bit builds, where
 				// a larger value would wrap before it reaches the API, and far below

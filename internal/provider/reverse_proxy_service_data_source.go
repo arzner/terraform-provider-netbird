@@ -113,15 +113,15 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"target_id": schema.StringAttribute{
-							MarkdownDescription: "Target ID (resource or peer ID)",
+							MarkdownDescription: "Target ID: the peer ID, the network resource ID, or for a `cluster` target the proxy cluster's address (not dialled: the destination is `host` and `port`)",
 							Computed:            true,
 						},
 						"target_type": schema.StringAttribute{
-							MarkdownDescription: "Target type (peer, host, domain, subnet)",
+							MarkdownDescription: "Target type: `peer`, `host`, `domain`, `subnet` or `cluster` (a proxy cluster, `target_id` its address)",
 							Computed:            true,
 						},
 						"host": schema.StringAttribute{
-							MarkdownDescription: "Backend host: the configured one of a `subnet` target, and for a `peer`, `host` or `domain` target the address NetBird looks up and uses (the peer's NetBird IP, the network resource's address or domain).",
+							MarkdownDescription: "Backend host: the configured one of a `subnet` or `cluster` target, and for a `peer`, `host` or `domain` target the address NetBird looks up and uses (the peer's NetBird IP, the network resource's address or domain).",
 							Computed:            true,
 						},
 						"port": schema.Int64Attribute{
@@ -175,7 +175,7 @@ func (d *ReverseProxyServiceDataSource) Schema(ctx context.Context, req datasour
 									Computed:            true,
 								},
 								"direct_upstream": schema.BoolAttribute{
-									MarkdownDescription: "Whether the target is set to be dialed through the proxy host's network instead of its embedded NetBird client (honoured for HTTP services; NetBird v0.83 stores but does not apply it for TCP/UDP)",
+									MarkdownDescription: "Whether the target is set to be dialed through the proxy host's network instead of its embedded NetBird client (honoured for HTTP services only: NetBird stores it but does not apply it for TCP, UDP and TLS services, including cluster targets, which must set it in every mode)",
 									Computed:            true,
 								},
 							},

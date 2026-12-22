@@ -199,11 +199,31 @@ next plan and apply set it. This applies to the updates of
 `netbird_group`, `netbird_identity_provider`, `netbird_nameserver_group`,
 `netbird_network`, `netbird_network_resource`, `netbird_network_router`,
 `netbird_peer`, `netbird_policy`, `netbird_posture_check`, `netbird_route`,
-`netbird_scim`, `netbird_setup_key` and `netbird_user`, and to `private` and
-`access_groups` of `netbird_reverse_proxy_service`. `netbird_token`,
-`netbird_reverse_proxy_domain`, `netbird_reverse_proxy_token` and
-`netbird_user_invite` have nothing to overwrite: they are replaced, not
-updated (an invite's `expires_in` only regenerates it).
+`netbird_scim`, `netbird_setup_key` and `netbird_user`.
+
+`netbird_reverse_proxy_service` is checked as a whole and more strictly. The
+provider records the service as NetBird last returned it, on every refresh
+and after each of its own writes. An update goes ahead only when the live
+service is still exactly that record, or is already exactly what the update
+sends. The comparison covers every field byte by byte, every list in
+NetBird's order, the real listen port, and durations as NetBird spells them.
+Anything else stops the update, including a change that matches the plan
+only in part, and the error names the changed fields by path, never their
+values. Only the auth secrets, which NetBird does not return, and what the
+server computes (`id`, `meta`, `proxy_cluster`, `terminated`, the address it
+looks up for a `peer`, `host` or `domain` target) are left out. A state
+without that record stops the update with "Reverse proxy service not
+recorded": run plan again with refresh (without `-refresh=false`), which
+records the service. Such a state was written by an older provider version,
+or its record was cleared after a write. That happens when the service
+changed while the provider was writing it, or when the read after a
+successful POST or PUT failed. In each case the next update with
+`-refresh=false` asks for a plan with refresh.
+
+`netbird_token`, `netbird_reverse_proxy_domain`,
+`netbird_reverse_proxy_token` and `netbird_user_invite` have nothing to
+overwrite: they are replaced, not updated (an invite's `expires_in` only
+regenerates it).
 
 What an optional attribute the configuration leaves out does depends on the
 attribute, and its documentation says which of three it is:
@@ -221,8 +241,8 @@ attribute, and its documentation says which of three it is:
   proxy targets, which are matched by position): the plan shows the default,
   and the apply writes it, also over a value set outside Terraform.
 - **Cleared** (optional only): the plan shows it empty, and the apply sends
-  it empty, so a value set outside Terraform is removed (a route's
-  `access_control_groups`, say).
+  it empty, so a value set outside Terraform is removed (a policy rule's
+  `description`, say).
 
 A few left-out attributes are the server's to decide and plan as known
 after apply on an update (for example the settings of `netbird_scim`, a

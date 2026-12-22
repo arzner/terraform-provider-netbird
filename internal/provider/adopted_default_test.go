@@ -7,6 +7,7 @@ import (
 	"context"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -95,5 +96,42 @@ func Test_adoptedDefault(t *testing.T) {
 		if !resp.PlanValue.Equal(tc.want) {
 			t.Errorf("%s: expected %v, found %v", name, tc.want, resp.PlanValue)
 		}
+	}
+}
+
+// Test_optionalDescriptionsSayWhenLeftOut: every Optional attribute says what
+// leaving it out of the configuration does, adopted, a default, cleared, or
+// refused (#215).
+func Test_optionalDescriptionsSayWhenLeftOut(t *testing.T) {
+	ctx := context.Background()
+	p := &NetBirdProvider{}
+	var missing []string
+	for _, newResource := range p.Resources(ctx) {
+		r := newResource()
+		var meta resource.MetadataResponse
+		r.Metadata(ctx, resource.MetadataRequest{ProviderTypeName: "netbird"}, &meta)
+		var sch resource.SchemaResponse
+		r.Schema(ctx, resource.SchemaRequest{}, &sch)
+		var walk func(prefix string, nodes map[string]schemaNode)
+		walk = func(prefix string, nodes map[string]schemaNode) {
+			for name, n := range nodes {
+				path := prefix + name
+				if a, ok := n.value.(interface {
+					IsOptional() bool
+					GetMarkdownDescription() string
+				}); ok && a.IsOptional() {
+					d := strings.ToLower(a.GetMarkdownDescription())
+					if !strings.Contains(d, "left out") && !strings.Contains(d, "omit") {
+						missing = append(missing, path)
+					}
+				}
+				walk(path+".", n.children)
+			}
+		}
+		walk(meta.TypeName+".", resourceChildren(sch.Schema.Attributes, sch.Schema.Blocks))
+	}
+	sort.Strings(missing)
+	for _, m := range missing {
+		t.Errorf("%s does not say what leaving it out does", m)
 	}
 }

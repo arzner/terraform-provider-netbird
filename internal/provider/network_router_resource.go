@@ -82,7 +82,7 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true)},
 			},
 			"peer": schema.StringAttribute{
-				MarkdownDescription: "Peer Identifier associated with route. This property can not be set together with peer_groups",
+				MarkdownDescription: "Peer Identifier associated with route. This property can not be set together with peer_groups. Left out of the configuration, the router uses `peer_groups`; the two are exclusive.",
 				Optional:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 				Validators:          []validator.String{stringvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer_groups"))},
@@ -98,7 +98,7 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer. " +
 					"NetBird keeps the groups in the order they are given, but does not store a change of their order alone: " +
 					"the state then holds the new order while NetBird keeps the old one, which an import reads. The apply " +
-					"warns when that happens.",
+					"warns when that happens. Left out of the configuration, the router uses `peer`; the two are exclusive.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators:  []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},

@@ -43,8 +43,8 @@ resource "netbird_network_router" "example" {
 - `enabled` (Boolean) Network router status. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `masquerade` (Boolean) Indicate if peer should masquerade traffic to this route's prefix. Left out of the configuration, a new object gets `true` and an existing one keeps the value it has.
 - `metric` (Number) Route metric number. Lowest number has higher priority. Left out of the configuration, a new object gets `9999` and an existing one keeps the value it has.
-- `peer` (String) Peer Identifier associated with route. This property can not be set together with peer_groups
-- `peer_groups` (List of String) Peers Group Identifier associated with route. This property can not be set together with peer. NetBird keeps the groups in the order they are given, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one, which an import reads. The apply warns when that happens.
+- `peer` (String) Peer Identifier associated with route. This property can not be set together with peer_groups. Left out of the configuration, the router uses `peer_groups`; the two are exclusive.
+- `peer_groups` (List of String) Peers Group Identifier associated with route. This property can not be set together with peer. NetBird keeps the groups in the order they are given, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one, which an import reads. The apply warns when that happens. Left out of the configuration, the router uses `peer`; the two are exclusive.
 
 ### Read-Only
 

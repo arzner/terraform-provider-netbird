@@ -69,7 +69,7 @@ func (r *AgentNetworkSettings) Schema(_ context.Context, _ resource.SchemaReques
 					"is rejected when another account already holds it. Mutually exclusive with `proxy_address`. " +
 					"Assigned by the server when `proxy_address` is used instead. Immutable once assigned: changing it " +
 					"releases the current endpoint and allocates anew, which requires the account's Agent Network " +
-					"providers to be destroyed first.",
+					"providers to be destroyed first. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Optional:   true,
 				Computed:   true,
 				Validators: addressValidators("proxy_address"),
@@ -82,7 +82,7 @@ func (r *AgentNetworkSettings) Schema(_ context.Context, _ resource.SchemaReques
 				MarkdownDescription: "Cluster address of the proxy serving this account's gateway. Set it to allocate an " +
 					"endpoint one label beneath a shared cluster — the `netbird_reverse_proxy_clusters` data source lists " +
 					"valid addresses. Mutually exclusive with `endpoint`, and equal to it when the gateway is dedicated. " +
-					"Immutable once assigned, with the same replacement semantics as `endpoint`.",
+					"Immutable once assigned, with the same replacement semantics as `endpoint`. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has.",
 				Optional:   true,
 				Computed:   true,
 				Validators: addressValidators("endpoint"),

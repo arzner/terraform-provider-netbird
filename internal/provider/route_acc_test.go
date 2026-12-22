@@ -146,3 +146,40 @@ func testRouteResource(rName, groups, aclGroups, description, network, domains, 
 }
 `, rName, rName, groups, aclGroups, description, network, domains, peerGroups, peer)
 }
+
+// Test_Route_EmptyAccessControlGroups: access_control_groups = [] clears the
+// groups. NetBird reports no groups as none at all, which the state keeps as
+// the configured [] (#215).
+func Test_Route_EmptyAccessControlGroups(t *testing.T) {
+	testE2E(t)
+	rName := "r" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_route." + rName
+	config := func(aclGroups string) string {
+		return testRouteResource(rName, e2eGroupAllID(), aclGroups, "", "null", `["example.com"]`, fmt.Sprintf("[%q]", e2eGroupNotAllID()), "null")
+	}
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: config(fmt.Sprintf("[%q]", e2eGroupNotAllID())), Check: testRecordID(address, &id)},
+			{
+				Config: config("[]"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "access_control_groups.#", "0"),
+					func(*terraform.State) error {
+						r, err := testClient().Routes.Get(context.Background(), id)
+						if err != nil {
+							return err
+						}
+						if r.AccessControlGroups != nil && len(*r.AccessControlGroups) != 0 {
+							return fmt.Errorf("access control groups kept: %v", *r.AccessControlGroups)
+						}
+						return nil
+					},
+				),
+			},
+			{Config: config("[]"), PlanOnly: true},
+		},
+	})
+}

@@ -391,3 +391,39 @@ func (r *ReverseProxyService) lookUpTargetHost(ctx context.Context, targetType, 
 	}
 	return "", providerErrorf("no network holds the resource %s", targetID)
 }
+
+// clusterDirectUpstreamProblems refuses a cluster target whose
+// direct_upstream is known not to be true: NetBird requires it in every mode
+// (validateTargetReferences, v0.85.2, v0.84.1, v0.83.2) and quotes the
+// target's host in its error.
+func clusterDirectUpstreamProblems(targets types.List) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if targets.IsNull() || targets.IsUnknown() {
+		return diags
+	}
+	for i, e := range targets.Elements() {
+		obj, ok := e.(types.Object)
+		if !ok || obj.IsNull() || obj.IsUnknown() {
+			continue
+		}
+		attrs := obj.Attributes()
+		targetType, _ := attrs["target_type"].(types.String)
+		if !targetType.Equal(types.StringValue("cluster")) {
+			continue
+		}
+		direct := 0
+		if opts, ok := attrs["options"].(types.Object); ok {
+			direct = directUpstreamOf(opts)
+		}
+		if direct == 0 {
+			diags.Append(clusterNeedsDirectUpstream(i))
+		}
+	}
+	return diags
+}
+
+func clusterNeedsDirectUpstream(i int) diag.Diagnostic {
+	return diag.NewAttributeErrorDiagnostic(path.Root("targets").AtListIndex(i).AtName("options").AtName("direct_upstream"),
+		"Cluster target needs direct_upstream",
+		"NetBird serves a cluster target only with options.direct_upstream = true, in every mode. Set it.")
+}

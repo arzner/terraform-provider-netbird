@@ -175,11 +175,20 @@ resource "netbird_identity_provider" "%s" {
   type                     = "oidc"
   client_id                = "client-id"
   client_secret_wo         = var.secret
-  client_secret_wo_version = %d
+  %s
   issuer                   = "https://oauth.id.jumpcloud.com/"
 %s
 }
-`, testSecretVariable, rName, name, version, extra)
+`, testSecretVariable, rName, name, testWoVersion("client_secret_wo_version", version), extra)
+}
+
+// testWoVersion sets a *_wo_version attribute, or leaves it out for a
+// negative version.
+func testWoVersion(name string, version int) string {
+	if version < 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s = %d", name, version)
 }
 
 // Test_IdentityProvider_WriteOnlySecret creates a provider with
@@ -246,6 +255,19 @@ func Test_IdentityProvider_WriteOnlySecret(t *testing.T) {
 					resource.TestCheckResourceAttrPtr(address, "id", &id),
 					resource.TestCheckResourceAttr(address, "client_secret_wo_version", "2"),
 					testStateLacks(first, second),
+					testStoredClientSecret(t, env, &id, second),
+				),
+			},
+			{
+				// Removing the version is not a change to send: with a rename
+				// it updates in place and NetBird keeps the second secret.
+				Config:          testIdentityProviderWriteOnly(rName, rName+"-again", -1, ""),
+				ConfigVariables: testSecret(first),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(first, second),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(address, "client_secret_wo_version"),
 					testStoredClientSecret(t, env, &id, second),
 				),
 			},
@@ -353,10 +375,10 @@ resource "netbird_agent_network_provider" "%s" {
   name               = "%s"
   upstream_url       = "%s"
   api_key_wo         = var.secret
-  api_key_wo_version = %d
+  %s
 %s
 }
-`, testSecretVariable, rName, name, e2eUpstreamURL(), version, extra)
+`, testSecretVariable, rName, name, e2eUpstreamURL(), testWoVersion("api_key_wo_version", version), extra)
 }
 
 // Test_AgentNetworkProvider_WriteOnlyAPIKey creates a provider with
@@ -420,6 +442,19 @@ func Test_AgentNetworkProvider_WriteOnlyAPIKey(t *testing.T) {
 					resource.TestCheckResourceAttrPtr(address, "id", &id),
 					resource.TestCheckResourceAttr(address, "api_key_wo_version", "2"),
 					testStateLacks(first, second),
+					testStoredAPIKey(t, env, &id, second),
+				),
+			},
+			{
+				// Removing the version is not a change to send: with a rename
+				// it updates in place and NetBird keeps the second key.
+				Config:          testAgentNetworkProviderWriteOnly(rName, rName+"-again", -1, ""),
+				ConfigVariables: testSecret(first),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address), testPlanLacks(first, second),
+				}},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(address, "api_key_wo_version"),
 					testStoredAPIKey(t, env, &id, second),
 				),
 			},

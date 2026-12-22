@@ -285,7 +285,8 @@ data "netbird_posture_check" "test" {
 }
 
 // Test_PostureCheck_EmptyDescription: the server reports "" for a check
-// without a description; left out it stays null, and "" stays "".
+// without a description; left out on create it stays null, "" stays "", and
+// left out on update it keeps the server's description.
 func Test_PostureCheck_EmptyDescription(t *testing.T) {
 	testE2E(t)
 	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -321,10 +322,28 @@ func Test_PostureCheck_EmptyDescription(t *testing.T) {
 				Check:  resource.TestCheckResourceAttr(rNameFull, "description", "set"),
 			},
 			{
-				// Removing it clears it on the server, read back as null.
+				// Left out, it keeps what NetBird holds (#215).
 				Config: config(""),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckNoResourceAttr(rNameFull, "description"),
+					resource.TestCheckResourceAttr(rNameFull, "description", "set"),
+					func(*terraform.State) error {
+						pc, err := testClient().PostureChecks.Get(context.Background(), createdID)
+						if err != nil {
+							return err
+						}
+						if pc.Description == nil || *pc.Description != "set" {
+							return fmt.Errorf("description on the server: expected %q, found %v", "set", pc.Description)
+						}
+						return nil
+					},
+				),
+			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			{
+				// "" clears it on the server.
+				Config: config(`description = ""`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "description", ""),
 					func(*terraform.State) error {
 						pc, err := testClient().PostureChecks.Get(context.Background(), createdID)
 						if err != nil {
@@ -337,11 +356,9 @@ func Test_PostureCheck_EmptyDescription(t *testing.T) {
 					},
 				),
 			},
-			// A fresh import of the check without a description reads null.
-			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 			{
 				// The data source reports what the server holds: "".
-				Config: config("") + fmt.Sprintf(`
+				Config: config(`description = ""`) + fmt.Sprintf(`
 data "netbird_posture_check" "lookup" {
   id = netbird_posture_check.%s.id
 }`, rName),

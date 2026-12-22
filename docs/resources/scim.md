@@ -32,10 +32,10 @@ resource "netbird_scim" "example" {
 ### Optional
 
 - `connector_id` (String) Dex connector ID, for setups with the embedded identity provider. Left out, the server's value is kept and an update plans it as known after apply, so configure it when something depends on it.
-- `enabled` (Boolean) Indicates whether the integration is enabled
-- `group_prefixes` (List of String) List of start_with string patterns for groups to sync
+- `enabled` (Boolean) Indicates whether the integration is enabled. Left out of the configuration, NetBird's value is kept: an update sends only what the plan changes.
+- `group_prefixes` (List of String) List of start_with string patterns for groups to sync. Left out of the configuration, NetBird's value is kept: an update sends only what the plan changes.
 - `prefix` (String) The connection prefix used for the SCIM provider. A change is made in place, so the integration keeps its ID and token. Left out, a new integration is requested with an empty prefix and the state records the prefix NetBird returns; an update keeps the server's value and plans it as known after apply, so configure it when something depends on it.
-- `user_group_prefixes` (List of String) List of start_with string patterns for groups which users to sync
+- `user_group_prefixes` (List of String) List of start_with string patterns for groups which users to sync. Left out of the configuration, NetBird's value is kept: an update sends only what the plan changes.
 
 ### Read-Only
 
