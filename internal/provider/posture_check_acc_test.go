@@ -805,3 +805,59 @@ resource "netbird_posture_check" %q {
 		})
 	}
 }
+
+// Test_PostureCheck_EmptyProcessPath: NetBird stores a process path as a
+// string, so "" and a path left out are the same to it and it reports ""
+// for both. A configured "" next to a path stays "" in state, left out stays
+// null, and switching between them plans an update that is consistent after
+// apply (#227).
+func Test_PostureCheck_EmptyProcessPath(t *testing.T) {
+	testE2E(t)
+	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	address := "netbird_posture_check." + rName
+	config := func(mac string) string {
+		// In the order an import reads them.
+		return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n  process_check {\n    windows_path = \"C:\\\\x.exe\"\n    mac_path     = \"\"\n  }\n  process_check {\n    linux_path = \"/usr/bin/x\"\n%s  }\n}", rName, rName, mac)
+	}
+	var id string
+	server := func(*terraform.State) error {
+		pc, err := testClient().PostureChecks.Get(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		if pc.Checks.ProcessCheck == nil || len(pc.Checks.ProcessCheck.Processes) != 2 {
+			return fmt.Errorf("expected two processes, found %+v", pc.Checks.ProcessCheck)
+		}
+		return nil
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().PostureChecks.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config: config("    mac_path   = \"\"\n"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					testRecordID(address, &id), server,
+					resource.TestCheckResourceAttr(address, "process_check.1.linux_path", "/usr/bin/x"),
+					resource.TestCheckResourceAttr(address, "process_check.1.mac_path", ""),
+					resource.TestCheckNoResourceAttr(address, "process_check.1.windows_path"),
+					resource.TestCheckResourceAttr(address, "process_check.0.mac_path", ""),
+				),
+			},
+			// "" is left out to NetBird, so an import reads null.
+			{ResourceName: address, ImportState: true, ImportStateVerify: true,
+				ImportStateVerifyIgnore: []string{"process_check.1.mac_path", "process_check.0.mac_path"}},
+			{
+				Config: config(""),
+				Check: resource.ComposeAggregateTestCheckFunc(server,
+					resource.TestCheckNoResourceAttr(address, "process_check.1.mac_path"),
+					resource.TestCheckResourceAttr(address, "process_check.0.mac_path", "")),
+			},
+			{
+				Config: config("    mac_path   = \"\"\n"),
+				Check:  resource.ComposeAggregateTestCheckFunc(server, resource.TestCheckResourceAttr(address, "process_check.1.mac_path", "")),
+			},
+		},
+	})
+}

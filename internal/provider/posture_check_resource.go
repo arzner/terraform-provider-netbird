@@ -115,7 +115,10 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"geo_location_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"locations": schema.ListNestedAttribute{
-						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
+						MarkdownDescription: "Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing. " +
+							"A location that is a whole object not known yet, such as `locations = [terraform_data.x.output]`, fails validation with \"Missing Configuration for Required Attribute\" for `country_code` " +
+							"([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). " +
+							"Set the location attribute by attribute (`locations = [{ country_code = terraform_data.x.output.country_code }]`), which always works; a `locations` list not known as a whole also passes.",
 						NestedObject: schema.NestedAttributeObject{
 							Attributes: map[string]schema.Attribute{
 								"country_code": schema.StringAttribute{
@@ -169,15 +172,15 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 				NestedObject: schema.NestedBlockObject{
 					Attributes: map[string]schema.Attribute{
 						"linux_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check.",
+							MarkdownDescription: "Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `\"\"` is the same to NetBird as left out; it stays `\"\"` in state, and an import reads it as left out.",
 							Optional:            true,
 						},
 						"mac_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check.",
+							MarkdownDescription: "Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `\"\"` is the same to NetBird as left out; it stays `\"\"` in state, and an import reads it as left out.",
 							Optional:            true,
 						},
 						"windows_path": schema.StringAttribute{
-							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check.",
+							MarkdownDescription: "Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `\"\"` is the same to NetBird as left out; it stays `\"\"` in state, and an import reads it as left out.",
 							Optional:            true,
 						},
 					},
@@ -426,8 +429,16 @@ func postureCheckAPIToTerraform(ctx context.Context, postureCheck *api.PostureCh
 			processData,
 		)
 		ret.Append(d...)
-		data.ProcessCheck, d = sortedList(ctx, prior, data.ProcessCheck)
-		ret.Append(d...)
+		// NetBird stores a path as a string, so a path left out and ""
+		// both come back as "", read as null. Processes the same as the
+		// prior ones with "" read as null keep the prior value, so a
+		// configured "" stays (#227).
+		if sameElements(emptyPathsNull(prior), data.ProcessCheck) {
+			data.ProcessCheck = prior
+		} else {
+			data.ProcessCheck, d = sortedList(ctx, prior, data.ProcessCheck)
+			ret.Append(d...)
+		}
 	} else {
 		data.ProcessCheck = types.ListNull(types.ObjectType{
 			AttrTypes: map[string]attr.Type{
@@ -969,6 +980,39 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 		}
 	}
 	return diags
+}
+
+// emptyPathsNull is a process_check list with every "" path null, the way a
+// read reports it; an unknown or null list is returned as it is.
+func emptyPathsNull(processes types.List) types.List {
+	if processes.IsNull() || processes.IsUnknown() {
+		return processes
+	}
+	elems := make([]attr.Value, 0, len(processes.Elements()))
+	for _, e := range processes.Elements() {
+		p, ok := e.(types.Object)
+		if !ok || p.IsNull() || p.IsUnknown() {
+			elems = append(elems, e)
+			continue
+		}
+		attrs := map[string]attr.Value{}
+		for n, v := range p.Attributes() {
+			if s, ok := v.(types.String); ok && !s.IsNull() && !s.IsUnknown() && s.ValueString() == "" {
+				v = types.StringNull()
+			}
+			attrs[n] = v
+		}
+		obj, d := types.ObjectValue(p.AttributeTypes(context.Background()), attrs)
+		if d.HasError() {
+			return processes
+		}
+		elems = append(elems, obj)
+	}
+	list, d := types.ListValue(processes.ElementType(context.Background()), elems)
+	if d.HasError() {
+		return processes
+	}
+	return list
 }
 
 // allNull reports whether every value is null; an unknown one is not.

@@ -96,7 +96,7 @@ Optional:
 Optional:
 
 - `action` (String) `allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.
-- `locations` (Attributes List) Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing. (see [below for nested schema](#nestedatt--geo_location_check--locations))
+- `locations` (Attributes List) Locations the check matches. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing. A location that is a whole object not known yet, such as `locations = [terraform_data.x.output]`, fails validation with "Missing Configuration for Required Attribute" for `country_code` ([terraform-plugin-framework#1346](https://github.com/hashicorp/terraform-plugin-framework/issues/1346)). Set the location attribute by attribute (`locations = [{ country_code = terraform_data.x.output.country_code }]`), which always works; a `locations` list not known as a whole also passes. (see [below for nested schema](#nestedatt--geo_location_check--locations))
 
 <a id="nestedatt--geo_location_check--locations"></a>
 ### Nested Schema for `geo_location_check.locations`
@@ -145,9 +145,9 @@ Optional:
 
 Optional:
 
-- `linux_path` (String) Path of the process on Linux. Left out of the configuration, peers on Linux fail the check.
-- `mac_path` (String) Path of the process on macOS. Left out of the configuration, peers on macOS fail the check.
-- `windows_path` (String) Path of the process on Windows. Left out of the configuration, peers on Windows fail the check.
+- `linux_path` (String) Path of the process on Linux. Left out of the configuration, peers on Linux fail the check. `""` is the same to NetBird as left out; it stays `""` in state, and an import reads it as left out.
+- `mac_path` (String) Path of the process on macOS. Left out of the configuration, peers on macOS fail the check. `""` is the same to NetBird as left out; it stays `""` in state, and an import reads it as left out.
+- `windows_path` (String) Path of the process on Windows. Left out of the configuration, peers on Windows fail the check. `""` is the same to NetBird as left out; it stays `""` in state, and an import reads it as left out.
 
 ## Import
 
