@@ -382,24 +382,28 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   checked on the configuration, so `certificate_check {}` fails every plan, also with
   `ignore_changes` or `count = 0`.
 
-- `netbird_policy`: an update no longer rewrites a local user name of a netbird-ssh rule's
-  `authorized_groups` that NetBird holds in another Unicode form than NFC, such as one set
-  outside Terraform with U+212A KELVIN SIGN. NetBird matches the name against the peers' local
-  accounts by its bytes, while Terraform holds strings in NFC, so even a description-only change
-  sent the NFC spelling and NetBird then matched another account, without any plan showing it. Such an
-  update now stops before writing anything ("Local user name not in NFC"), as does one that meets
-  two names under one group that may be one string to Terraform ("Local user name not
-  representable"); correct the spelling in NetBird, then plan again. An update that drops the
-  name writes. A refresh, also an import's, warns about such a name, and reads the names as
+- `netbird_policy`: an update no longer rewrites a local user name or a group key of a
+  netbird-ssh rule's `authorized_groups` that NetBird holds in another Unicode form than NFC,
+  such as one set outside Terraform with U+212A KELVIN SIGN. NetBird matches the name against
+  the peers' local accounts by its bytes, while Terraform holds strings in NFC, so even a
+  description-only change sent the NFC spelling and NetBird then matched another account,
+  without any plan showing it. An update whose plan keeps a rule's map (left out, ignored, or
+  configured as the state holds it) now sends the map NetBird holds, keys and names byte for
+  byte, never the state's. An update that changes the map stops before writing anything while
+  NetBird holds a key or a name the provider cannot vouch Terraform holds with the same bytes
+  ("Local user name not representable"): one not in NFC, one with characters newer than the
+  provider's Unicode tables, or one with a run of 30 or more combining characters, whose normal
+  form depends on the Unicode version. Correct the spelling in NetBird, or remove the whole map
+  with `authorized_groups = {}` in one apply and set the new one in the next. Terraform and the
+  provider may normalize with different Unicode tables, as each follows the Go version it is
+  built with. A refresh, also an import's, warns about such a map, and reads the names as
   NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
   spellings apart; the stored list only decides their order, and a data source sorts them by
-  their bytes as before. Terraform and the provider may normalize with different Unicode tables,
-  as each follows the Go version it is built with, so the provider refuses where it cannot tell
-  (a name with characters newer than its tables). An update compares the names NetBird holds
-  with the ones the refresh read, recorded as digests in the private state, by their bytes, and
-  stops when they changed after the plan ("Policy changed after the plan"); a state written by
-  an older version needs one refresh first ("Policy not recorded"). The provider's diagnostics
-  name the rule and never a name. With them, Terraform prints the line that declares the
+  their bytes as before. An update compares the map NetBird holds with the one the refresh read,
+  recorded as digests in the private state, by its bytes, and stops when it changed after the
+  plan ("Policy changed after the plan"); for a rule that has or had a map, a state written by an
+  older version needs one refresh first ("Policy not recorded"). The provider's diagnostics name
+  the rule and never a name or a key. With them, Terraform prints the line that declares the
   resource, which in a single-line `.tf.json` file is the whole configuration, `sensitive()`
   values included. The other strings of a policy that NetBird matches by their bytes are IDs,
   which were already checked (#232).

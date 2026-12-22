@@ -218,7 +218,7 @@ func Test_Policy_LocalUsersUnicodeSaved(t *testing.T) {
 				_, reason, _ := strings.Cut(out, "Error: ")
 				reason, _, _ = strings.Cut(reason, "\n")
 				t.Logf("writes=%d exit=%d next=%d prior=%+q concurrent=%+q live=%+q state=%+q %s", c.writes.Load(), code, next, before, tc.during, live, after, reason)
-				if code != 1 || c.writes.Load() != 0 || !slices.Equal(live, tc.during) || (!strings.Contains(out, "Policy changed after the plan") && !strings.Contains(out, "Local user name not in NFC")) {
+				if code != 1 || c.writes.Load() != 0 || !slices.Equal(live, tc.during) || !strings.Contains(out, "Policy changed after the plan") {
 					t.Error("the plan must not overwrite a different local user")
 				}
 			})
@@ -228,8 +228,10 @@ func Test_Policy_LocalUsersUnicodeSaved(t *testing.T) {
 
 // Test_Policy_LocalUsersUnicodeComposingCLI: with a CLI that composes D into
 // C (OpenTofu 1.13 is built with Go 1.27), a provider with older tables
-// still warns about D and refuses to rewrite it, permits replacing it, and
-// refuses D and C under one group.
+// still warns about D. An update that keeps the map sends D as NetBird holds
+// it; one that changes the map stops before writing, and removing the whole
+// map first, then setting the new one, works. D and C set under one group
+// after the plan stay as they are.
 func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
@@ -238,7 +240,7 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 	}
 	src := e2eGroupNotAllID()
 	bins := r3Providers(t)
-	for _, tc := range []string{"keep", "drop", "unknown_ignored_collision", "unknown_omitted_collision"} {
+	for _, tc := range []string{"keep", "drop", "remove_then_set", "unknown_ignored_collision", "unknown_omitted_collision"} {
 		for bin, dir := range bins {
 			t.Run(tc+"/"+bin, func(t *testing.T) {
 				c := luNewCLI(t, env, dir)
@@ -248,7 +250,7 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 				}
 				p, req := luPolicy(t, g)
 				entry, lifecycle := "", ""
-				if tc == "drop" || tc == "unknown_ignored_collision" {
+				if tc == "drop" || tc == "remove_then_set" || tc == "unknown_ignored_collision" {
 					entry = fmt.Sprintf("authorized_groups = { %q = [\"root\"] }", src)
 				}
 				if tc == "unknown_ignored_collision" {
@@ -264,6 +266,15 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 				if g == nil {
 					r3Edit(t, p, req, r3D, r3C)
 				}
+				if tc == "remove_then_set" {
+					c.write("main.tf", luPreamble+luConfig(p.Name, "authorized_groups = {}", ""))
+					c.run(0, "apply", "-auto-approve")
+					if len(r4Live(t, p)) != 0 {
+						t.Fatal("expected the map removed")
+					}
+					c.write("main.tf", luPreamble+luConfig(p.Name, entry, ""))
+					c.run(0, "plan", "-out=saved")
+				}
 				code, out := r3Cmd(c, "apply", "saved")
 				after := r3Read(c)
 				live := r3Live(t, p)
@@ -273,18 +284,26 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 				t.Logf("warning=%v writes=%d exit=%d prior=%+q live=%+q state=%+q %s", warning, c.writes.Load(), code, before, live, after, reason)
 				switch tc {
 				case "keep":
-					if !warning || code != 1 || !strings.Contains(out, "Local user name not in NFC") || c.writes.Load() != 0 || !slices.Equal(live, []string{r3D}) {
-						t.Error("expected an import warning and an NFC refusal")
+					if !warning || code != 0 || c.writes.Load() != 1 || !slices.Equal(live, []string{r3D}) {
+						t.Error("expected an import warning and D sent as NetBird holds it")
+					} else {
+						c.run(0, "plan", "-detailed-exitcode")
 					}
 				case "drop":
-					if code != 0 || c.writes.Load() != 1 || !slices.Equal(live, []string{"root"}) {
-						t.Error("dropping a single name should work without a concurrent change")
+					if code != 1 || !strings.Contains(out, "Local user name not representable") || c.writes.Load() != 0 || !slices.Equal(live, []string{r3D}) {
+						t.Error("expected a refusal before PUT")
+					}
+				case "remove_then_set":
+					if code != 0 || c.writes.Load() != 2 || !slices.Equal(live, []string{"root"}) {
+						t.Error("removing the map, then setting a new one, should work")
 					} else {
 						c.run(0, "plan", "-detailed-exitcode")
 					}
 				default:
-					if code != 1 || !strings.Contains(out, "Local user name not representable") || c.writes.Load() != 0 || !slices.Equal(live, []string{r3D, r3C}) {
-						t.Error("expected a collision refusal before PUT")
+					// Refused, or sent as NetBird holds it: either way D and C
+					// stay.
+					if !slices.Equal(live, []string{r3D, r3C}) || (code == 1) != (c.writes.Load() == 0) {
+						t.Error("expected D and C kept")
 					}
 				}
 			})

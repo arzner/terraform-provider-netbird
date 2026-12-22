@@ -187,8 +187,8 @@ func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 	ctx := context.Background()
 	src, dst := e2eGroupNotAllID(), e2eGroupAllID()
 	const k = "\u212Aate"
-	const refusal = "Local user name not in NFC"
-	const collision = "Local user name not representable"
+	const refusal = "Local user name not representable"
+	const changed = "Policy changed after the plan"
 	const warning = "Local user name not in Unicode normal form C"
 	const ignore = "lifecycle { ignore_changes = [rule[0].authorized_groups] }"
 	ignoreKey := fmt.Sprintf("lifecycle { ignore_changes = [rule[0].authorized_groups[%q]] }", src)
@@ -212,31 +212,31 @@ func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 		{name: "reorder_NFC_only", before: group("admin", "root"), config: entry(`["root","admin"]`), sameDescription: true, want: group("root", "admin")},
 		{name: "duplicate_raw_to_one", before: group(k, k), config: entry(`["Kate"]`), deny: refusal},
 		{name: "duplicate_NFC_to_one", before: group("Kate", "Kate"), config: entry(`["Kate"]`), want: group("Kate")},
-		{name: "omitted", before: group(k), deny: refusal},
-		{name: "omitted_no_refresh", before: group(k), deny: refusal, noRefresh: true},
-		{name: "declarative_omitted", before: group(k), declarative: true, deny: refusal},
-		{name: "declarative_change", before: group(k), config: entry(`["root"]`), declarative: true, want: group("root")},
-		{name: "declarative_keep", before: group(k), config: entry(`["Kate"]`), declarative: true, deny: refusal},
-		{name: "ignored_map", before: group(k), config: entry(`["root"]`), lifecycle: ignore, deny: refusal},
+		{name: "omitted", before: group(k), want: group(k)},
+		{name: "omitted_no_refresh", before: group(k), noRefresh: true, want: group(k)},
+		{name: "declarative_omitted", before: group(k), declarative: true, want: group(k)},
+		{name: "declarative_change", before: group(k), config: entry(`["root"]`), declarative: true, deny: refusal},
+		{name: "declarative_keep", before: group(k), config: entry(`["Kate"]`), declarative: true, want: group(k)},
+		{name: "ignored_map", before: group(k), config: entry(`["root"]`), lifecycle: ignore, want: group(k)},
 		{name: "ignored_key", before: group(k), config: fmt.Sprintf(`authorized_groups = {%q = ["ops"], %q = ["Kate"]}`, src, dst), lifecycle: ignoreKey, deny: refusal},
-		{name: "ignored_other_key", before: users{src: {k}, dst: {"Kate"}}, config: fmt.Sprintf(`authorized_groups = {%q = ["root"], %q = ["root"]}`, src, dst), lifecycle: fmt.Sprintf("lifecycle { ignore_changes = [rule[0].authorized_groups[%q]] }", dst), want: users{src: {"root"}, dst: {"Kate"}}},
+		{name: "ignored_other_key", before: users{src: {k}, dst: {"Kate"}}, config: fmt.Sprintf(`authorized_groups = {%q = ["root"], %q = ["root"]}`, src, dst), lifecycle: fmt.Sprintf("lifecycle { ignore_changes = [rule[0].authorized_groups[%q]] }", dst), deny: refusal},
 		{name: "unknown_ignored_map_live", config: entry(`["ops"]`), lifecycle: ignore, during: group(k), want: group(k)},
 		{name: "unknown_map_omitted_live", during: group(k, "root"), want: group(k, "root")},
-		{name: "unknown_map_replace", before: group(k), config: "authorized_groups = terraform_data.dep.output", extra: unknown(fmt.Sprintf(`{%q = ["admin"]}`, src)), want: group("admin")},
-		{name: "unknown_map_keep", before: group(k), config: "authorized_groups = terraform_data.dep.output", extra: unknown(fmt.Sprintf(`{%q = ["Kate"]}`, src)), deny: refusal},
-		{name: "unknown_list_replace", before: group(k), config: entry("terraform_data.dep.output"), extra: unknown(`["root"]`), want: group("root")},
+		{name: "unknown_map_replace", before: group(k), config: "authorized_groups = terraform_data.dep.output", extra: unknown(fmt.Sprintf(`{%q = ["admin"]}`, src)), deny: refusal},
+		{name: "unknown_map_keep", before: group(k), config: "authorized_groups = terraform_data.dep.output", extra: unknown(fmt.Sprintf(`{%q = ["Kate"]}`, src)), want: group(k)},
+		{name: "unknown_list_replace", before: group(k), config: entry("terraform_data.dep.output"), extra: unknown(`["root"]`), deny: refusal},
 		{name: "unknown_value_append", before: group(k), config: entry(`["Kate",terraform_data.dep.output]`), extra: unknown(`"root"`), deny: refusal},
-		{name: "unknown_value_replace", before: group(k), config: entry(`[terraform_data.dep.output]`), extra: unknown(`"root"`), want: group("root")},
-		{name: "another_key", before: group(k), config: fmt.Sprintf(`authorized_groups = {%q = ["ops"], %q = ["Kate"]}`, src, dst), want: users{src: {"ops"}, dst: {"Kate"}}},
-		{name: "two_spellings_separate_keys", before: users{src: {"Kate"}, dst: {k}}, config: entry(`["Kate","ops"]`), want: group("Kate", "ops")},
-		{name: "collision_dropped_key", before: users{src: {"Kate"}, dst: {k, "Kate"}}, config: entry(`["Kate","ops"]`), deny: collision},
-		{name: "two_decomposed_forms", before: group("Ka\u0301te", "\u212Aa\u0301te"), config: entry(`["ops"]`), deny: collision},
-		{name: "decomposed_replace", before: group("Jose\u0301"), config: entry(`["John"]`), want: group("John")},
-		{name: "decomposed_keep", before: group("Jose\u0301"), config: entry(`["José"]`), deny: refusal},
+		{name: "unknown_value_replace", before: group(k), config: entry(`[terraform_data.dep.output]`), extra: unknown(`"root"`), deny: refusal},
+		{name: "another_key", before: group(k), config: fmt.Sprintf(`authorized_groups = {%q = ["ops"], %q = ["Kate"]}`, src, dst), deny: refusal},
+		{name: "two_spellings_separate_keys", before: users{src: {"Kate"}, dst: {k}}, config: entry(`["Kate","ops"]`), deny: refusal},
+		{name: "collision_dropped_key", before: users{src: {"Kate"}, dst: {k, "Kate"}}, config: entry(`["Kate","ops"]`), deny: refusal},
+		{name: "two_decomposed_forms", before: group("Ka\u0301te", "\u212Aa\u0301te"), config: entry(`["ops"]`), deny: refusal},
+		{name: "decomposed_replace", before: group("Jose\u0301"), config: entry(`["John"]`), deny: refusal},
+		{name: "decomposed_keep", before: group("Jose\u0301"), config: entry(`["José"]`), want: group("Jose\u0301")},
 		{name: "drop_map", before: group(k), config: "authorized_groups = {}"},
-		{name: "drop_last_name", before: group(k), config: entry("[]"), want: group()},
-		{name: "concurrent_raw", before: group("Kate"), config: entry(`["Kate"]`), during: group(k), deny: refusal},
-		{name: "concurrent_rename", before: group(k), config: entry(`["root"]`), during: group("third"), deny: "Policy changed after the plan"},
+		{name: "drop_last_name", before: group(k), config: entry("[]"), deny: refusal},
+		{name: "concurrent_raw", before: group("Kate"), config: entry(`["Kate"]`), during: group(k), deny: changed},
+		{name: "concurrent_rename", before: group(k), config: entry(`["root"]`), during: group("third"), deny: changed},
 		{name: "corrected_concurrently", before: group(k), config: entry(`["Kate"]`), during: group("Kate"), want: group("Kate")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -357,18 +357,18 @@ func Test_Policy_LocalUsersReviewJSON(t *testing.T) {
 	bin := luProvider(t)
 	src, dst := e2eGroupNotAllID(), e2eGroupAllID()
 	for _, tc := range []struct {
-		name  string
-		users []string
-		want  string
+		name, config string
+		users        []string
+		want         string
 	}{
-		{"nonNFC", []string{"\u212Aate"}, "Local user name not in NFC"},
-		{"collision", []string{"\u212Aate", "Kate"}, "Local user name not representable"},
+		{"nonNFC", "root", []string{"\u212Aate"}, "Local user name not representable"},
+		{"collision", "Kate", []string{"\u212Aate", "Kate"}, "Local user name not representable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _ := luPolicy(t, map[string][]string{src: tc.users})
 			c := luNewCLI(t, env, bin)
 			c.write("main.tf", luPreamble)
-			c.write("policy.tf.json", fmt.Sprintf(`{"resource":{"netbird_policy":{"test":{"name":%[1]q,"enabled":true,"description":"after","rule":[{"name":%[1]q,"enabled":true,"action":"accept","protocol":"netbird-ssh","bidirectional":false,"sources":[%[2]q],"destinations":[%[3]q],"authorized_groups":{%[2]q:"${sensitive([\"Kate\"])}"}}]}}}}`, p.Name, src, dst))
+			c.write("policy.tf.json", fmt.Sprintf(`{"resource":{"netbird_policy":{"test":{"name":%[1]q,"enabled":true,"description":"after","rule":[{"name":%[1]q,"enabled":true,"action":"accept","protocol":"netbird-ssh","bidirectional":false,"sources":[%[2]q],"destinations":[%[3]q],"authorized_groups":{%[2]q:"${sensitive([\"%[4]s\"])}"}}]}}}}`, p.Name, src, dst, tc.config))
 			imported := c.run(0, "import", "netbird_policy.test", *p.Id)
 			plan := c.run(0, "plan", "-out=saved")
 			applied := c.run(1, "apply", "saved")

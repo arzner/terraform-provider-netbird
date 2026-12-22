@@ -28,12 +28,13 @@ import (
 // rule's authorized_groups against the peers' accounts by their bytes, and
 // keeps them as given; Terraform keeps every string in NFC. A policy is
 // created through the API, imported, and updated with another description
-// and the configured map. An update that would send the NFC form of a live
-// name not in NFC, or that meets two live spellings of one name under a
-// group (also after the plan, or with the map ignored), stops before writing
-// anything (no PUT); one that drops such a name, or appends or reorders
-// names in NFC, writes them and the next plan is empty. Diagnostics name the
-// rule and never a name, also with sensitive() names. It runs the terraform
+// and the configured map. An update whose plan keeps the map sends it as
+// NetBird holds it, byte for byte (#234, round 4). One that changes a map
+// holding a live name not in NFC, such as two live spellings of one name
+// under a group, stops before writing anything (no PUT), as does one whose
+// map NetBird changed after the plan; one that appends or reorders names in
+// NFC writes them. After a write the next plan is empty. Diagnostics name
+// the rule and never a name, also with sensitive() names. It runs the terraform
 // CLI, so that the consistency of the result and the source context
 // Terraform prints with a diagnostic are both seen.
 func Test_Policy_AuthorizedGroupsLocalUserNotNFC(t *testing.T) {
@@ -43,7 +44,7 @@ func Test_Policy_AuthorizedGroupsLocalUserNotNFC(t *testing.T) {
 	src, dst := e2eGroupNotAllID(), e2eGroupAllID()
 	const k = "\u212Aate"
 	const notRepresentable = "Local user name not representable"
-	const notNFC = "Local user name not in NFC"
+	const changed = "Policy changed after the plan"
 	const warning = "Local user name not in Unicode normal form C"
 	bin := t.TempDir()
 	build := exec.Command("go", "build", "-o", filepath.Join(bin, "terraform-provider-netbird"), "../..")
@@ -65,15 +66,19 @@ func Test_Policy_AuthorizedGroupsLocalUserNotNFC(t *testing.T) {
 		refusal          string
 		ignored, private bool
 	}{
-		{name: "append", initial: []string{k}, planned: `["Kate","root"]`, refusal: notNFC},
-		{name: "replace_with_same_NFC", initial: []string{k, "root"}, planned: `["Kate","Kate"]`, refusal: notNFC},
-		{name: "collision_after_plan", initial: []string{"alice"}, planned: `["Kate","Kate"]`, concurrent: []string{k, "Kate"}, refusal: notRepresentable},
+		{name: "append", initial: []string{k}, planned: `["Kate","root"]`, refusal: notRepresentable},
+		{name: "replace_with_same_NFC", initial: []string{k, "root"}, planned: `["Kate","Kate"]`, refusal: notRepresentable},
+		{name: "collision_after_plan", initial: []string{"alice"}, planned: `["Kate","Kate"]`, concurrent: []string{k, "Kate"}, refusal: changed},
 		{name: "replace_colliding_names", initial: []string{k, "Kate"}, planned: `["root"]`, refusal: notRepresentable},
-		{name: "unknown_ignored_map", planned: `["admin"]`, concurrent: []string{k, "Kate"}, ignored: true, refusal: notRepresentable},
-		{name: "diagnostic_source", initial: []string{k, "Kate"}, planned: `sensitive(["Kate","Kate"])`, refusal: notRepresentable, private: true},
-		{name: "diagnostic_source_not_NFC", initial: []string{k}, planned: `sensitive(["Kate"])`, refusal: notNFC, private: true},
-		{name: "keep", initial: []string{k}, planned: `["Kate"]`, refusal: notNFC},
-		{name: "replace", initial: []string{k}, planned: `["root"]`, want: []string{"root"}},
+		// The plan leaves the map unknown: the update sends it as NetBird
+		// holds it at apply, byte for byte.
+		{name: "unknown_ignored_map", planned: `["admin"]`, concurrent: []string{k, "Kate"}, ignored: true, want: []string{k, "Kate"}},
+		{name: "diagnostic_source", initial: []string{k, "Kate"}, planned: `sensitive(["Kate","root"])`, refusal: notRepresentable, private: true},
+		{name: "kept_sensitive", initial: []string{k, "Kate"}, planned: `sensitive(["Kate","Kate"])`, want: []string{k, "Kate"}, private: true},
+		{name: "kept_sensitive_not_NFC", initial: []string{k}, planned: `sensitive(["Kate"])`, want: []string{k}, private: true},
+		{name: "keep", initial: []string{k}, planned: `["Kate"]`, want: []string{k}},
+		{name: "keep_ignored", initial: []string{k, "Kate"}, planned: `["root"]`, ignored: true, want: []string{k, "Kate"}},
+		{name: "replace", initial: []string{k}, planned: `["root"]`, refusal: notRepresentable},
 		{name: "append_NFC", initial: []string{"admin", "root"}, planned: `["root","Kate","admin"]`, want: []string{"root", "Kate", "admin"}},
 		{name: "reorder_NFC", initial: []string{"admin", "root"}, planned: `["root","admin"]`, want: []string{"admin", "root"}},
 	} {
@@ -193,8 +198,11 @@ resource "netbird_policy" "test" {
 					t.Errorf("check the rendered error\n%s", out)
 				}
 			} else {
-				if code != 0 || puts.Load() != 1 {
+				if code != 0 || puts.Load() != 1 || *got.Description != "after" {
 					t.Errorf("expected a successful update\n%s", out)
+				}
+				if tc.private && (strings.Contains(out, "Kate") || strings.Contains(out, k)) {
+					t.Errorf("check the rendered output\n%s", out)
 				}
 				if err := testPolicyServerHas(&id, name, map[string][]string{src: tc.want})(nil); err != nil {
 					t.Error(err)

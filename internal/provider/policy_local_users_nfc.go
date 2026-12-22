@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sort"
 	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -21,104 +20,120 @@ import (
 
 // The local user names of a netbird-ssh rule's authorized_groups are the
 // only strings of a policy that NetBird matches by their bytes (against the
-// peer's local accounts) and that are not IDs, which the provider checks
-// separately (nfc_ids.go). NetBird keeps a name as it was given; Terraform
-// keeps every string in Unicode normal form C (NFC). A name set outside
-// Terraform in another form, such as "\u212Aate" with a KELVIN SIGN, shows in
-// the state as "Kate", and an update would send "Kate", so that NetBird
-// matched another account (#232). The provider never sends such bytes: an
-// update that would rewrite them stops, and the name has to be corrected in
-// NetBird.
+// peer's local accounts) and that are not IDs; the map's keys are group IDs.
+// NetBird keeps both as they were given; Terraform keeps every string in
+// Unicode normal form C (NFC), by the Unicode tables of the CLI, which may not
+// be the provider's. A name set outside Terraform in another form, such as
+// "\u212Aate" with a KELVIN SIGN, shows in the state as "Kate", and an update
+// that sent the state would send "Kate", so that NetBird matched another
+// account (#232).
+//
+// The provider therefore never sends a map derived from the state in place of
+// NetBird's. An update that keeps a rule's map (the plan holds the stored
+// value, as with the map left out or ignored) sends the map NetBird holds,
+// byte for byte, once the record of the refresh shows NetBird still holds it
+// (localUsersChangedAfterPlan). An update that changes the map sends the
+// planned one, which holds the names as the state shows them; it is refused
+// unless the provider can vouch that the CLI holds every key and name of the
+// live map with NetBird's bytes (vouchedString).
 //
 // The diagnostics are not attached to the attribute: Terraform would print
 // the configuration's line with the names, also sensitive ones. They name
 // the rule and the attribute in their text and never show a name.
 
 // localUserNameWarnings warns about each rule whose authorized_groups NetBird
-// holds with a local user name in another Unicode form than NFC.
+// holds with a key or a local user name the provider cannot vouch the CLI
+// holds with the same bytes.
 func localUserNameWarnings(policy *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i, r := range policy.Rules {
-		if r.AuthorizedGroups == nil {
-			continue
-		}
-		for _, users := range *r.AuthorizedGroups {
-			if slices.ContainsFunc(users, uncertainLocalUser) {
-				diags.AddWarning("Local user name not in Unicode normal form C",
-					fmt.Sprintf("NetBird holds a local user name in rule[%d].authorized_groups in another Unicode form than NFC "+
-						"(normal form C), or with characters newer than this provider's Unicode tables, and matches local "+
-						"accounts by its bytes. Terraform keeps every string in NFC, which its own tables decide, so the state "+
-						"may show the name with other bytes, and an update that keeps the name could rewrite them; such an "+
-						"update stops. Correct the spelling in NetBird.", i))
-				break
-			}
+		if !vouchedAuthorizedGroups(r.AuthorizedGroups) {
+			diags.AddWarning("Local user name not in Unicode normal form C",
+				fmt.Sprintf("NetBird holds a group key or a local user name in rule[%d].authorized_groups in another Unicode "+
+					"form than NFC (normal form C), or one whose normal form depends on the Unicode version, and matches local "+
+					"accounts by its bytes. Terraform keeps every string in NFC, which its own Unicode tables decide, so the "+
+					"state may show it with other bytes. An update that keeps the map sends it as NetBird holds it; one that "+
+					"changes the map stops, unless it removes the whole map. Correct the spelling in NetBird.", i))
 		}
 	}
 	return diags
 }
 
-// localUserRewriteProblems refuses, before an update, a rule whose live
-// authorized_groups (the rule with the stored rule ID) the update would
-// rewrite: under a group, a live local user name not in NFC whose NFC form
-// the request sends, or two live names that differ only in their Unicode
-// form, which the state cannot tell apart. The live map is checked as the
-// server has it, whatever the plan or the state hold. A name the request
-// does not send any more is not rewritten.
-func localUserRewriteProblems(rules []api.PolicyRuleUpdate, prior PolicyModel, live *api.Policy) diag.Diagnostics {
+// localUsersNotVouched refuses, before an update, each rule whose
+// authorized_groups the plan changes while the live map (the rule with the
+// stored rule ID) holds a key or a name the provider cannot vouch for: the
+// state may show it with other bytes, and the planned map, which holds it as
+// the state shows it, would rewrite it. A plan that removes the whole map
+// sends no name and is not refused. A rule whose map the plan keeps is sent
+// as NetBird holds it (sendLiveAuthorizedGroups), and one the plan leaves
+// unknown is the server's (keepLiveAuthorizedGroups).
+func localUsersNotVouched(prior, planned PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
-	for i := range rules {
-		liveRule := liveRuleByID(live, objectStringAttr(listElementObject(prior.Rules, i), "id"))
-		if liveRule == nil || liveRule.AuthorizedGroups == nil {
+	for i := range planned.Rules.Elements() {
+		plannedGroups, _ := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
+		if plannedGroups.IsUnknown() || len(plannedGroups.Elements()) == 0 || authorizedGroupsKept(prior, planned, i) {
 			continue
 		}
-		var sent map[string][]string
-		if rules[i].AuthorizedGroups != nil {
-			sent = *rules[i].AuthorizedGroups
+		liveRule := liveRuleByID(live, objectStringAttr(listElementObject(prior.Rules, i), "id"))
+		if liveRule == nil || vouchedAuthorizedGroups(liveRule.AuthorizedGroups) {
+			continue
 		}
-		groups := make([]string, 0, len(*liveRule.AuthorizedGroups))
-		for g := range *liveRule.AuthorizedGroups {
-			groups = append(groups, g)
-		}
-		sort.Strings(groups)
-		var colliding, rewritten bool
-		for _, g := range groups {
-			names := (*liveRule.AuthorizedGroups)[g]
-			for j, l := range names {
-				if slices.ContainsFunc(names[j+1:], func(o string) bool { return mayBeEquivalent(l, o) }) {
-					colliding = true
-				}
-				// Compared both ways: a sent name in NFC by the provider's
-				// tables may not be the CLI's, and a live name in NFC may
-				// stand for one the CLI sends with other bytes.
-				if slices.ContainsFunc(sent[g], func(r string) bool { return mayBeEquivalent(r, l) && !slices.Contains(names, r) }) {
-					rewritten = true
-				}
-			}
-		}
-		switch {
-		case colliding:
-			diags.AddError("Local user name not representable",
-				fmt.Sprintf("NetBird holds local user names in rule[%d].authorized_groups that differ only in their Unicode form, "+
-					"under one group. Terraform keeps every string in NFC (normal form C), so the state cannot tell them apart, and "+
-					"the update could rewrite them. Nothing was changed. Rename or remove one of them in NetBird, then run plan "+
-					"again.", i))
-		case rewritten:
-			diags.AddError("Local user name not in NFC",
-				fmt.Sprintf("NetBird holds a local user name in rule[%d].authorized_groups in another Unicode form than NFC "+
-					"(normal form C) and matches local accounts by its bytes. The update would send it in NFC, which can match "+
-					"another account. Nothing was changed. Correct the spelling in NetBird, then run plan again.", i))
-		}
+		diags.AddError("Local user name not representable",
+			fmt.Sprintf("NetBird holds a group key or a local user name in rule[%d].authorized_groups in another Unicode form "+
+				"than NFC (normal form C), or one whose normal form depends on the Unicode version. Terraform keeps every "+
+				"string in NFC by its own Unicode tables, so the state may show it with other bytes, and the planned map "+
+				"would write those. Nothing was changed. Correct the spelling in NetBird and run plan again, or set "+
+				"authorized_groups = {} on the rule in one apply, which removes the whole map, and set the new map in the "+
+				"next.", i))
 	}
 	return diags
+}
+
+// authorizedGroupsKept reports whether the plan holds the stored
+// authorized_groups of rule i: Terraform intends no change of them, as with
+// the map left out of the configuration or ignored.
+func authorizedGroupsKept(prior, planned PolicyModel, i int) bool {
+	plannedGroups, ok := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
+	priorGroups, okPrior := listElementObject(prior.Rules, i).Attributes()["authorized_groups"].(types.Map)
+	return ok && okPrior && !plannedGroups.IsUnknown() && !priorGroups.IsUnknown() && plannedGroups.Equal(priorGroups)
+}
+
+// sendLiveAuthorizedGroups sends the authorized_groups of each rule whose map
+// the plan keeps as NetBird holds it, keys and names byte for byte, never the
+// state's, which Terraform keeps in its own NFC. The record of the refresh
+// has been checked (localUsersChangedAfterPlan): NetBird still holds the map
+// the plan was made with.
+func sendLiveAuthorizedGroups(rules []api.PolicyRuleUpdate, prior, planned PolicyModel, live *api.Policy) {
+	for i := range rules {
+		if !authorizedGroupsKept(prior, planned, i) {
+			continue
+		}
+		liveRule := liveRuleByID(live, objectStringAttr(listElementObject(prior.Rules, i), "id"))
+		if liveRule == nil || liveRule.AuthorizedGroups == nil || len(*liveRule.AuthorizedGroups) == 0 {
+			continue
+		}
+		kept := make(map[string][]string, len(*liveRule.AuthorizedGroups))
+		for g, users := range *liveRule.AuthorizedGroups {
+			kept[g] = slices.Clone(users)
+		}
+		rules[i].AuthorizedGroups = &kept
+	}
 }
 
 // The CLI and the provider may normalize with different Unicode tables: x/text
 // selects them by the Go version a binary is built with (Unicode 15 with Go
-// 1.26, 17 with Go 1.27), and Unicode 16 added compositions such as U+105D2
-// U+0307 to U+105C9. Normalization is stable for characters a version
-// assigns, so two tables can only disagree about a string with a character
-// one of them does not know. The checks below treat such a string as one the
-// provider cannot be sure about, and refuse rather than write.
+// 1.26, 17 with Go 1.27). Unicode 16 added compositions such as U+105D2
+// U+0307 to U+105C9, and gave U+0897 a combining class. Normalization is
+// stable for the characters a version assigns, except for the stream-safe
+// format: x/text inserts U+034F after 30 non-starters in a row, which two
+// tables count differently when they disagree about a character of the run.
+// A string in NFC by the provider's tables, with only characters they assign
+// and no such run, is in NFC by any later table too, so the CLI holds its
+// bytes.
+
+// maxSafeNonStarters is the longest run of non-starters a vouched string may
+// hold: x/text's stream-safe format (maxNonStarters) inserts U+034F after 30.
+const maxSafeNonStarters = 29
 
 // unknownToTables reports whether s holds a character the provider's
 // Unicode tables do not assign, whose normalization a CLI built with newer
@@ -132,56 +147,42 @@ func unknownToTables(s string) bool {
 	return false
 }
 
-// nameSkeleton is s decomposed, without combining marks and characters the
-// tables do not know: what two names equivalent under any Unicode version
-// still share, up to what those characters decompose to.
-func nameSkeleton(s string) []rune {
-	var out []rune
+// longNonStarterRun reports whether s, decomposed, holds more than
+// maxSafeNonStarters non-starters in a row.
+func longNonStarterRun(s string) bool {
+	run := 0
 	for _, r := range norm.NFD.String(s) {
-		if unknownToTables(string(r)) || norm.NFD.PropertiesString(string(r)).CCC() != 0 {
+		if norm.NFD.PropertiesString(string(r)).CCC() == 0 {
+			run = 0
 			continue
 		}
-		out = append(out, r)
-	}
-	return out
-}
-
-// isSubsequence reports whether a is b with some runes left out.
-func isSubsequence(a, b []rune) bool {
-	i := 0
-	for _, r := range b {
-		if i < len(a) && a[i] == r {
-			i++
+		if run++; run > maxSafeNonStarters {
+			return true
 		}
 	}
-	return i == len(a)
+	return false
 }
 
-// mayBeEquivalent reports whether two different local user names may be the
-// same string to the CLI: canonically equivalent with the provider's tables,
-// or, where one holds a character the tables do not know, alike enough that a
-// newer table could make them so. A character such a table adds may
-// decompose into known ones, so their skeletons need only be contained in
-// one another.
-func mayBeEquivalent(a, b string) bool {
-	if a == b {
-		return false
-	}
-	if norm.NFC.String(a) == norm.NFC.String(b) {
+// vouchedString reports whether the CLI holds s with its bytes, whichever
+// Unicode tables it normalizes with: s is in NFC by the provider's tables,
+// assigned by them, and without a run of non-starters the stream-safe format
+// could break up.
+func vouchedString(s string) bool {
+	return norm.NFC.IsNormalString(s) && !unknownToTables(s) && !longNonStarterRun(s)
+}
+
+// vouchedAuthorizedGroups reports whether every key and local user name of
+// a rule's authorized_groups is a vouched string.
+func vouchedAuthorizedGroups(groups *map[string][]string) bool {
+	if groups == nil {
 		return true
 	}
-	if !unknownToTables(a) && !unknownToTables(b) {
-		return false
+	for g, users := range *groups {
+		if !vouchedString(g) || slices.ContainsFunc(users, func(u string) bool { return !vouchedString(u) }) {
+			return false
+		}
 	}
-	sa, sb := nameSkeleton(a), nameSkeleton(b)
-	return isSubsequence(sa, sb) || isSubsequence(sb, sa)
-}
-
-// uncertainLocalUser reports whether the CLI may hold a local user name with
-// other bytes than NetBird: one not in NFC, or one with a character the
-// provider's tables do not know.
-func uncertainLocalUser(u string) bool {
-	return !norm.NFC.IsNormalString(u) || unknownToTables(u)
+	return true
 }
 
 // localUsersInPriorOrder is the local user names NetBird holds, in prior's

@@ -259,7 +259,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: root,
 			wantGets: 1, wantError: "changed after this plan"},
 		"kept, live unchanged": {stored: map[string][]string{"g1": {"admin", "root"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"admin", "root"}}),
-			live: map[string][]string{"g1": {"root", "admin"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"admin", "root"}}},
+			live: map[string][]string{"g1": {"root", "admin"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root", "admin"}}},
 		"kept {}, live restricted since the plan": {stored: map[string][]string{}, planned: testAuthorizedGroups(nil), live: root,
 			wantGets: 1, wantError: "changed after this plan"},
 		"kept, live changed since the plan": {stored: root, planned: testAuthorizedGroups(root),
@@ -300,27 +300,66 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			live:    map[string][]string{"g1": {"ops"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed after this plan"},
 		// #232: NetBird holds a local user name in another Unicode form
 		// (U+212A KELVIN SIGN for the K), which the state keeps in NFC. An
-		// update that would send its NFC form stops before writing; one
-		// whose configuration drops the name writes. Names in NFC appended
-		// or reordered are written as planned.
-		"kept, live name in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate"}}),
-			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not in NFC"},
-		"configured, name added next to one in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}},
+		// update that keeps the map sends NetBird's bytes, never the
+		// state's; one that changes the map stops before writing, unless it
+		// removes the whole map. Names in NFC appended or reordered are
+		// written as planned.
+		"kept, live name in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, read: &map[string][]string{"g1": {"\u212Aate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate"}}),
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"\u212Aate"}}},
+		"ignored, live name in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, read: &map[string][]string{"g1": {"\u212Aate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate"}}),
+			config: ptr(testAuthorizedGroups(root)), live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1,
+			wantSent: map[string][]string{"g1": {"\u212Aate"}}},
+		"configured, name added next to one in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, read: &map[string][]string{"g1": {"\u212Aate"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}})),
-			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not in NFC"},
-		// The state holds a name as a CLI with newer tables normalized it
-		// (simulated with U+0378 and U+0379, unassigned so far), which the
-		// provider's tables do not: the shared guard, in NFC, would see a
-		// change; the record of the refresh, by bytes, sees none.
-		"configured, name the CLI composed replaced": {stored: map[string][]string{"g1": {"dev\u0379"}},
-			read: &map[string][]string{"g1": {"dev\u0378\u0307"}}, planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
-			live: map[string][]string{"g1": {"dev\u0378\u0307"}}, wantGets: 1, wantSent: root},
-		"configured, name in another Unicode form replaced": {stored: map[string][]string{"g1": {"\u212Aate"}},
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not representable"},
+		"configured, name in another Unicode form replaced": {stored: map[string][]string{"g1": {"Kate"}}, read: &map[string][]string{"g1": {"\u212Aate"}},
 			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
-			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: root},
-		"configured, two live spellings of one name replaced": {stored: map[string][]string{"g1": {"Kate", "Kate"}},
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not representable"},
+		"configured, two live spellings of one name replaced": {stored: map[string][]string{"g1": {"Kate", "Kate"}}, read: &map[string][]string{"g1": {"Kate", "\u212Aate"}},
 			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
 			live: map[string][]string{"g1": {"Kate", "\u212Aate"}}, wantGets: 1, wantError: "Local user name not representable"},
+		"removed, live name in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, read: &map[string][]string{"g1": {"\u212Aate"}},
+			planned: testAuthorizedGroups(nil), config: ptr(testAuthorizedGroups(nil)),
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{}},
+		// The state holds a name or a key as a CLI with newer tables
+		// normalized it (simulated with U+0378 and U+0379, unassigned so
+		// far), which the provider's tables do not. Kept, the map is sent
+		// as NetBird holds it; changed, the update stops.
+		"kept, name the CLI composed": {stored: map[string][]string{"g1": {"dev\u0379"}},
+			read: &map[string][]string{"g1": {"dev\u0378\u0307"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"dev\u0379"}}),
+			live: map[string][]string{"g1": {"dev\u0378\u0307"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"dev\u0378\u0307"}}},
+		"configured, name the CLI composed replaced": {stored: map[string][]string{"g1": {"dev\u0379"}},
+			read: &map[string][]string{"g1": {"dev\u0378\u0307"}}, planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
+			live: map[string][]string{"g1": {"dev\u0378\u0307"}}, wantGets: 1, wantError: "Local user name not representable"},
+		"kept, key the CLI composed": {stored: map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}},
+			read: &map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}}),
+			live: map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}}, wantGets: 1,
+			wantSent: map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}}},
+		"kept, two keys the CLI merged": {stored: map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}},
+			read: &map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}, "dev\u0379": {"other"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}}),
+			live: map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}, "dev\u0379": {"other"}}, wantGets: 1,
+			wantSent: map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}, "dev\u0379": {"other"}}},
+		"configured, key the CLI composed, name changed": {stored: map[string][]string{"g1": {"root"}, "dev\u0379": {"ops"}},
+			read: &map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "dev\u0379": {"ops"}}),
+			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "dev\u0379": {"ops"}})),
+			live:   map[string][]string{"g1": {"root"}, "dev\u0378\u0307": {"ops"}}, wantGets: 1, wantError: "Local user name not representable"},
+		"configured, key not in NFC, name changed": {stored: map[string][]string{"g1": {"root"}, "K": {"ops"}},
+			read: &map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "K": {"ops"}}),
+			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "K": {"ops"}})),
+			live:   map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}, wantGets: 1, wantError: "Local user name not representable"},
+		// x/text inserts U+034F after 30 non-starters, counted by tables
+		// that may disagree about one of them (U+0897 has a combining
+		// class since Unicode 16).
+		"kept, long run of non-starters": {stored: map[string][]string{"g1": {longRunOlder}}, read: &map[string][]string{"g1": {longRunRaw}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {longRunOlder}}),
+			live:    map[string][]string{"g1": {longRunRaw}}, wantGets: 1, wantSent: map[string][]string{"g1": {longRunRaw}}},
+		"ignored, long run of non-starters next to the older form": {stored: map[string][]string{"g1": {longRunOlder, longRunOlder}},
+			read:    &map[string][]string{"g1": {longRunRaw, longRunOlder}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {longRunOlder, longRunOlder}}), config: ptr(testAuthorizedGroups(root)),
+			live: map[string][]string{"g1": {longRunRaw, longRunOlder}}, wantGets: 1, wantSent: map[string][]string{"g1": {longRunRaw, longRunOlder}}},
+		"configured, long run of non-starters replaced": {stored: map[string][]string{"g1": {longRunOlder}}, read: &map[string][]string{"g1": {longRunRaw}},
+			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
+			live: map[string][]string{"g1": {longRunRaw}}, wantGets: 1, wantError: "Local user name not representable"},
 		"configured, names in NFC appended and reordered": {stored: map[string][]string{"g1": {"admin", "root"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"root", "Kate", "admin"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"root", "Kate", "admin"}})),
 			live: map[string][]string{"g1": {"admin", "root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root", "Kate", "admin"}}},
@@ -463,6 +502,14 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	}
 }
 
+// longRunRaw is a local user name with 31 non-starters after "dev", one of
+// them U+0897, and longRunOlder the form x/text with Unicode 15 tables
+// normalizes it to, with U+034F inserted after 30 of them.
+var (
+	longRunRaw   = "dev\u0897" + strings.Repeat("\u0301", 31)
+	longRunOlder = "dev\u0897" + strings.Repeat("\u0301", 30) + "\u034F\u0301"
+)
+
 // diagErr joins the error diagnostics into one error, or returns nil.
 func diagErr(diags diag.Diagnostics) error {
 	if !diags.HasError() {
@@ -599,12 +646,16 @@ func Test_localUserNameWarnings(t *testing.T) {
 		// with a character the provider's tables do not know may be
 		// another string to the CLI.
 		rule(map[string][]string{"g1": {"dev\u0378"}}),
+		// A key not in NFC, and a run of non-starters long enough for the
+		// stream-safe format.
+		rule(map[string][]string{"g1": {"root"}, "\u212A": {"root"}}),
+		rule(map[string][]string{"g1": {"dev" + strings.Repeat("\u0301", 30)}}),
 	}}
 	diags := localUserNameWarnings(policy)
-	if diags.HasError() || diags.WarningsCount() != 3 {
-		t.Fatalf("expected three warnings, found %v", diags)
+	if diags.HasError() || diags.WarningsCount() != 5 {
+		t.Fatalf("expected five warnings, found %v", diags)
 	}
-	for i, want := range []int{1, 3, 4} {
+	for i, want := range []int{1, 3, 4, 5, 6} {
 		if _, ok := diags[i].(diag.DiagnosticWithPath); ok {
 			t.Errorf("warning %d: expected no attribute path, found %v", i, diags[i])
 		}
@@ -623,76 +674,97 @@ func testShowsLocalUser(s string) bool {
 	return strings.ContainsAny(s, "\u212A\u0301\u0378\u0307") || strings.Contains(s, "Kate") || strings.Contains(s, "Jos") || strings.Contains(s, "dev")
 }
 
-// Test_localUserRewriteProblems (#232): before an update, a rule whose live
-// authorized_groups (the rule with the stored rule ID) the request would
-// rewrite stops it: a live name not in NFC whose NFC form the request sends
-// under the same group, or two live spellings of one name under a group,
-// whatever the request sends. The diagnostic names the rule, not a path,
-// and shows no name.
-func Test_localUserRewriteProblems(t *testing.T) {
+// Test_localUsersNotVouched (#232, #234): before an update, a rule whose
+// authorized_groups the plan changes stops while the live map (the rule with
+// the stored rule ID) holds a key or a name the provider cannot vouch the CLI
+// holds with NetBird's bytes. A map the plan keeps, leaves unknown or
+// removes as a whole is not refused. The diagnostic names the rule, not a
+// path, and shows no name.
+func Test_localUsersNotVouched(t *testing.T) {
 	const kelvin = "\u212Aate"
+	unknown := types.MapUnknown(types.ListType{ElemType: types.StringType})
+	root := map[string][]string{"g1": {"root"}}
 	for name, tc := range map[string]struct {
 		live    map[string][]string
 		liveID  string
-		request map[string][]string // nil: the request sends no map
-		want    string
+		stored  map[string][]string
+		planned *types.Map // nil: the stored map
+		refused bool
 	}{
-		"in NFC, kept":                    {live: map[string][]string{"g1": {"Kate"}}, request: map[string][]string{"g1": {"Kate", "root"}}},
-		"kelvin, NFC form sent":           {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {"Kate"}}, want: "Local user name not in NFC"},
-		"kelvin, NFC form appended to":    {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {"Kate", "root"}}, want: "Local user name not in NFC"},
-		"kelvin, NFC form sent twice":     {live: map[string][]string{"g1": {kelvin, "root"}}, request: map[string][]string{"g1": {"Kate", "Kate"}}, want: "Local user name not in NFC"},
-		"decomposed, NFC form sent":       {live: map[string][]string{"g1": {"Jose\u0301"}}, request: map[string][]string{"g1": {"Jos\u00e9"}}, want: "Local user name not in NFC"},
-		"kelvin, dropped":                 {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {"root"}}},
-		"kelvin, NFC form under another":  {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g2": {"Kate"}}},
-		"kelvin, sent as it is":           {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {kelvin}}},
-		"kelvin, no map sent":             {live: map[string][]string{"g1": {kelvin}}},
-		"two spellings, dropped":          {live: map[string][]string{"g1": {kelvin, "Kate"}}, request: map[string][]string{"g1": {"root"}}, want: "Local user name not representable"},
-		"two spellings, no map sent":      {live: map[string][]string{"g1": {"Kate", kelvin}}, want: "Local user name not representable"},
-		"one spelling twice":              {live: map[string][]string{"g1": {"Kate", "Kate"}}, request: map[string][]string{"g1": {"Kate"}}},
-		"two spellings, under two groups": {live: map[string][]string{"g1": {kelvin}, "g2": {"Kate"}}, request: map[string][]string{"g2": {"Kate"}}},
-		"stored rule gone":                {live: map[string][]string{"g1": {kelvin, "Kate"}}, liveID: "other", request: map[string][]string{"g1": {"Kate"}}},
-		// Compared both ways (#234): a live name in NFC that the request
-		// sends with other bytes the CLI may hold for it.
-		"in NFC, other spelling sent": {live: map[string][]string{"g1": {"Kate"}}, request: map[string][]string{"g1": {kelvin}}, want: "Local user name not in NFC"},
-		// Characters the provider's tables do not know (U+0378, unassigned
-		// in every version so far) stand for a CLI with newer tables: the
-		// provider cannot tell, so it refuses what may be a rewrite.
-		"unknown character, other spelling sent": {live: map[string][]string{"g1": {"dev\u0378"}}, request: map[string][]string{"g1": {"dev\u0307\u0378"}}, want: "Local user name not in NFC"},
-		"unknown character, sent as it is":       {live: map[string][]string{"g1": {"dev\u0378"}}, request: map[string][]string{"g1": {"dev\u0378"}}},
-		"unknown character, dropped":             {live: map[string][]string{"g1": {"dev\u0378"}}, request: map[string][]string{"g1": {"root"}}},
-		"unknown characters, two spellings":      {live: map[string][]string{"g1": {"dev\u0378", "dev\u0379\u0307"}}, want: "Local user name not representable"},
-		// U+105D2 U+0307 and U+105C9: one string from Unicode 16 on, two
-		// before; refused with the tables of either Go version.
-		"Unicode 16 composition, composed sent":   {live: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, request: map[string][]string{"g1": {"dev\U000105C9"}}, want: "Local user name not in NFC"},
-		"Unicode 16 composition, decomposed sent": {live: map[string][]string{"g1": {"dev\U000105C9"}}, request: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, want: "Local user name not in NFC"},
-		"Unicode 16 composition, both live":       {live: map[string][]string{"g1": {"dev\U000105D2\u0307", "dev\U000105C9"}}, request: map[string][]string{"g1": {"root"}}, want: "Local user name not representable"},
-		"Unicode 16 composition, replaced":        {live: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, request: map[string][]string{"g1": {"root"}}},
+		"vouched, changed":                {live: root, stored: root, planned: ptr(testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}))},
+		"kelvin, kept":                    {live: map[string][]string{"g1": {kelvin}}, stored: map[string][]string{"g1": {"Kate"}}},
+		"kelvin, changed":                 {live: map[string][]string{"g1": {kelvin}}, stored: map[string][]string{"g1": {"Kate"}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
+		"kelvin, removed":                 {live: map[string][]string{"g1": {kelvin}}, stored: map[string][]string{"g1": {"Kate"}}, planned: ptr(testAuthorizedGroups(nil))},
+		"kelvin, unknown":                 {live: map[string][]string{"g1": {kelvin}}, stored: map[string][]string{"g1": {"Kate"}}, planned: &unknown},
+		"kelvin, stored rule gone":        {live: map[string][]string{"g1": {kelvin}}, liveID: "other", stored: map[string][]string{"g1": {"Kate"}}, planned: ptr(testAuthorizedGroups(root))},
+		"decomposed, changed":             {live: map[string][]string{"g1": {"Jose\u0301"}}, stored: map[string][]string{"g1": {"Jos\u00e9"}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
+		"key not in NFC, changed":         {live: map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}, stored: map[string][]string{"g1": {"root"}, "K": {"ops"}}, planned: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "K": {"ops"}})), refused: true},
+		"key not in NFC, kept":            {live: map[string][]string{"g1": {"root"}, "\u212A": {"ops"}}, stored: map[string][]string{"g1": {"root"}, "K": {"ops"}}},
+		"unknown character, changed":      {live: map[string][]string{"g1": {"dev\u0378"}}, stored: map[string][]string{"g1": {"dev\u0378"}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
+		"unknown character in key":        {live: map[string][]string{"g1": {"root"}, "dev\u0378": {"ops"}}, stored: map[string][]string{"g1": {"root"}, "dev\u0378": {"ops"}}, planned: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}, "dev\u0378": {"ops"}})), refused: true},
+		"Unicode 16 composition, changed": {live: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, stored: map[string][]string{"g1": {"dev\U000105C9"}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
+		"long run, changed":               {live: map[string][]string{"g1": {longRunRaw}}, stored: map[string][]string{"g1": {longRunOlder}}, planned: ptr(testAuthorizedGroups(root)), refused: true},
+		"long run, kept":                  {live: map[string][]string{"g1": {longRunRaw}}, stored: map[string][]string{"g1": {longRunOlder}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			liveID := tc.liveID
 			if liveID == "" {
 				liveID = "r1"
 			}
-			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr(liveID), AuthorizedGroups: &tc.live}}}
-			prior := testPolicyModel("p", testPolicyRule(t, func(*PolicyRuleModel) {}))
-			rules := []api.PolicyRuleUpdate{{}}
-			if tc.request != nil {
-				rules[0].AuthorizedGroups = &tc.request
-			}
-			d := localUserRewriteProblems(rules, prior, live)
-			if tc.want == "" {
-				if d.HasError() {
-					t.Fatalf("expected no refusal, found %v", d)
+			live := &api.Policy{Rules: []api.PolicyRule{{Id: &liveID, AuthorizedGroups: &tc.live}}}
+			prior := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.stored) }))
+			planned := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = testAuthorizedGroups(tc.stored)
+				if tc.planned != nil {
+					r.AuthorizedGroups = *tc.planned
 				}
-				return
+			}))
+			d := localUsersNotVouched(prior, planned, live)
+			if d.HasError() != tc.refused {
+				t.Fatalf("expected a refusal %v, found %v", tc.refused, d)
 			}
-			if d.ErrorsCount() != 1 || d[0].Summary() != tc.want {
-				t.Fatalf("expected %q, found %v", tc.want, d)
-			}
-			if _, ok := d[0].(diag.DiagnosticWithPath); ok || !strings.Contains(d[0].Detail(), "rule[0].authorized_groups") || testShowsLocalUser(d[0].Detail()) {
-				t.Errorf("expected a diagnostic naming rule[0].authorized_groups without a path or a name, found %v", d[0])
+			for _, e := range d {
+				if e.Summary() != "Local user name not representable" || !strings.Contains(e.Detail(), "rule[0].authorized_groups") || !strings.Contains(e.Detail(), "authorized_groups = {}") {
+					t.Errorf("unexpected diagnostic %v", e)
+				}
+				if _, ok := e.(diag.DiagnosticWithPath); ok {
+					t.Errorf("expected no attribute path, found %v", e)
+				}
+				if testShowsLocalUser(e.Detail()) || strings.Contains(e.Detail(), longRunRaw[:5]) {
+					t.Errorf("the diagnostic shows a name: %s", e.Detail())
+				}
 			}
 		})
+	}
+}
+
+// Test_vouchedString: a string the CLI holds with its bytes whatever its
+// Unicode tables: in NFC, with characters the provider's tables assign, and
+// with at most 29 non-starters in a row, after which x/text's stream-safe
+// format may insert U+034F where another table would not.
+func Test_vouchedString(t *testing.T) {
+	for _, tc := range []struct {
+		s    string
+		want bool
+	}{
+		{"root", true},
+		{"Jos\u00e9", true},
+		{"\u212Aate", false},
+		{"Jose\u0301", false},
+		{"dev\u0378", false},
+		{"dev" + strings.Repeat("\u0301", 29), true},
+		{"dev" + strings.Repeat("\u0301", 30), false},
+		{"dev" + strings.Repeat("\u0301", 29) + "x" + strings.Repeat("\u0301", 29), true},
+		{longRunRaw, false},
+		{longRunOlder, false},
+	} {
+		if got := vouchedString(tc.s); got != tc.want {
+			t.Errorf("vouchedString(%+q) = %v, expected %v", tc.s, got, tc.want)
+		}
+	}
+	if !vouchedAuthorizedGroups(nil) || !vouchedAuthorizedGroups(&map[string][]string{"g1": {"root"}}) ||
+		vouchedAuthorizedGroups(&map[string][]string{"\u212A": {"root"}}) || vouchedAuthorizedGroups(&map[string][]string{"g1": {"root", "\u212Aate"}}) {
+		t.Error("vouchedAuthorizedGroups does not check every key and name")
 	}
 }
 
@@ -803,33 +875,6 @@ func Test_policyAPIToTerraform_localUsersRaw(t *testing.T) {
 				t.Errorf("expected %+q, found %v", tc.want, got)
 			}
 		})
-	}
-}
-
-// Test_mayBeEquivalent: two local user names may be one string to the CLI
-// when they are equivalent with the provider's tables or, with a character
-// the tables do not know, alike enough that newer tables could make them so.
-func Test_mayBeEquivalent(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want bool
-	}{
-		{"Kate", "Kate", false},
-		{"Kate", "\u212Aate", true},
-		{"Jose\u0301", "Jos\u00e9", true},
-		{"Kate", "root", false},
-		{"dev\u0378", "dev\u0307\u0378", true},
-		{"dev\u0378", "root", false},
-		{"dev\u0378", "dev", true},
-		{"dev\U000105D2\u0307", "dev\U000105C9", true},
-		{"dev\U000105D2\u0307", "root", false},
-	} {
-		if got := mayBeEquivalent(tc.a, tc.b); got != tc.want {
-			t.Errorf("mayBeEquivalent(%+q, %+q) = %v, expected %v", tc.a, tc.b, got, tc.want)
-		}
-		if got := mayBeEquivalent(tc.b, tc.a); got != tc.want {
-			t.Errorf("mayBeEquivalent(%+q, %+q) = %v, expected %v", tc.b, tc.a, got, tc.want)
-		}
 	}
 }
 
