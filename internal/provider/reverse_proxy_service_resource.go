@@ -1792,15 +1792,11 @@ func (r *ReverseProxyService) Update(ctx context.Context, req resource.UpdateReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// A host left out of targets that share target_type and target_id: the
-	// plan only warned, as it may have been the first plan of a
-	// replacement; this is an in-place update, so it stops here.
-	var configTargets types.List
-	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("targets"), &configTargets)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if _, _, ambiguous, d := adoptOmittedHosts(ctx, withConfiguredHosts(ctx, data.Targets, configTargets), prior.Targets, false); d.HasError() || ambiguous.HasError() {
+	// A host the plan could not adopt from targets that share target_type
+	// and target_id, left unknown: the plan only warned, as it may have
+	// been the first plan of a replacement; this is an in-place update, so
+	// it stops here.
+	if _, _, ambiguous, d := adoptOmittedHosts(ctx, withUnknownHostsOmitted(ctx, data.Targets), prior.Targets, false); d.HasError() || ambiguous.HasError() {
 		resp.Diagnostics.Append(d...)
 		resp.Diagnostics.Append(ambiguous...)
 		return
@@ -3726,19 +3722,52 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 		}
 	}
 	elements := slices.Clone(configured.Elements())
-	notKnownYet := false // a configured target whose pair may still repeat another's
-	for _, e := range elements {
+	type pair struct{ targetType, targetID types.String }
+	pairs := make([]pair, len(elements))
+	for i, e := range elements {
 		attrs := map[string]attr.Value{}
 		if o, ok := e.(types.Object); ok && !o.IsNull() && !o.IsUnknown() {
 			attrs = o.Attributes()
 		}
 		targetType, _ := attrs["target_type"].(types.String)
 		targetID, _ := attrs["target_id"].(types.String)
+		pairs[i] = pair{targetType, targetID}
 		if k, ok := keyOf(targetType, targetID); ok {
 			configCount[k]++
-		} else {
-			notKnownYet = true
 		}
+	}
+	// mayMatch reports whether two values may turn out equal: one is not
+	// known yet, or both read the same.
+	mayMatch := func(a, b types.String) bool {
+		return a.IsUnknown() || b.IsUnknown() || sameText(a.ValueString(), b.ValueString())
+	}
+	// mayRepeat reports whether the pair of target i, not all known yet
+	// on one side or the other, may still repeat once known: another
+	// configured target may share it, or a current pair shared by several.
+	mayRepeat := func(i int) bool {
+		for j, other := range pairs {
+			if j == i || other.targetType.IsNull() || other.targetID.IsNull() {
+				continue
+			}
+			if mayMatch(pairs[i].targetType, other.targetType) && mayMatch(pairs[i].targetID, other.targetID) {
+				if _, known := keyOf(pairs[i].targetType, pairs[i].targetID); !known {
+					return true
+				}
+				if _, known := keyOf(other.targetType, other.targetID); !known {
+					return true
+				}
+			}
+		}
+		if _, known := keyOf(pairs[i].targetType, pairs[i].targetID); known {
+			return false
+		}
+		for _, c := range current {
+			if k, ok := keyOf(c.TargetType, c.TargetId); ok && priorCount[k] > 1 && mayMatch(pairs[i].targetType, c.TargetType) &&
+				mayMatch(pairs[i].targetID, c.TargetId) {
+				return true
+			}
+		}
+		return false
 	}
 	for i, e := range elements {
 		o, ok := e.(types.Object)
@@ -3763,7 +3792,7 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 			// Any type: a looked-up host is not known yet either.
 			planned = types.StringUnknown()
 		case !known:
-			if prior != nil && prior.TargetType.Equal(targetType) {
+			if prior != nil && prior.TargetType.Equal(targetType) || !create && mayRepeat(i) {
 				planned = types.StringUnknown()
 			}
 		case !create && (priorCount[key] > 1 || configCount[key] > 1):
@@ -3772,11 +3801,12 @@ func adoptOmittedHosts(ctx context.Context, configured, stored types.List, creat
 					"target it is, and its host cannot be kept from the current service. Set host on each target that shares "+
 					"them.")
 			planned = types.StringUnknown()
+		case !create && mayRepeat(i):
+			// Another target's pair not known yet may repeat this one's:
+			// the final plan decides.
+			planned = types.StringUnknown()
 		case prior != nil && prior.TargetType.Equal(targetType) && sameText(prior.TargetId.ValueString(), targetID.ValueString()):
-			switch {
-			case notKnownYet:
-				planned = types.StringUnknown()
-			case !prior.Host.IsNull() && !prior.Host.IsUnknown():
+			if !prior.Host.IsNull() && !prior.Host.IsUnknown() {
 				planned = prior.Host
 			}
 		}
@@ -3852,30 +3882,32 @@ func unknownKeptHosts(targets types.List) diag.Diagnostics {
 	return diags
 }
 
-// withConfiguredHosts is the planned targets with each host as configured:
-// the targets the plan judged (with the target_type and target_id that
-// ignore_changes keeps), and which hosts the configuration leaves out.
-func withConfiguredHosts(ctx context.Context, planned, configured types.List) types.List {
-	if planned.IsNull() || planned.IsUnknown() || configured.IsNull() || configured.IsUnknown() {
-		return configured
+// withUnknownHostsOmitted is the planned targets with each host the final
+// plan leaves unknown as left out: those are the hosts the plan could not
+// adopt. A known planned host, configured or kept by ignore_changes, is the
+// target's own and never ambiguous.
+func withUnknownHostsOmitted(ctx context.Context, planned types.List) types.List {
+	if planned.IsNull() || planned.IsUnknown() {
+		return planned
 	}
 	elements := slices.Clone(planned.Elements())
-	configElems := configured.Elements()
 	for i, e := range elements {
 		o, ok := e.(types.Object)
-		if !ok || o.IsNull() || o.IsUnknown() || i >= len(configElems) {
+		if !ok || o.IsNull() || o.IsUnknown() {
 			continue
 		}
-		host, _ := member(configElems[i], "host").(types.String)
 		attrs := o.Attributes()
-		attrs["host"] = host
+		if host, _ := attrs["host"].(types.String); !host.IsUnknown() {
+			continue
+		}
+		attrs["host"] = types.StringNull()
 		if obj, d := types.ObjectValue(o.AttributeTypes(ctx), attrs); !d.HasError() {
 			elements[i] = obj
 		}
 	}
 	list, d := types.ListValue(planned.ElementType(ctx), elements)
 	if d.HasError() {
-		return configured
+		return planned
 	}
 	return list
 }

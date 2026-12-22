@@ -4999,3 +4999,136 @@ resource "netbird_reverse_proxy_service" "%[1]s-cluster" {
 		},
 	})
 }
+
+// Test_ReverseProxyService_OmittedHostEdgeCases: the review scenarios of #219
+// round 4, for cluster and subnet targets of an HTTP service.
+//   - IgnoredHosts: two targets share target_type and target_id, their hosts
+//     are left out and kept by ignore_changes; a rename keeps both, as the
+//     planned hosts are known, so nothing is ambiguous.
+//   - UnknownID, UnknownSibling: a target_id from another resource, not
+//     known at plan time, turns out to repeat the other target's pair. The
+//     plan holds the host unknown, so the final plan stays consistent, and
+//     the update stops before writing ("Host needed"); the service keeps its
+//     target.
+//
+// An expected provider error is matched with "Error:" because Terraform
+// prints the plan's warning with the same summary first.
+func Test_ReverseProxyService_OmittedHostEdgeCases(t *testing.T) {
+	for _, kind := range []string{"cluster", "subnet"} {
+		scenarios := []string{"IgnoredHosts"}
+		// Only a cluster could take an empty host in a different mode. A subnet
+		// at a new index without a host is already invalid in every mode.
+		if kind == "cluster" {
+			scenarios = append(scenarios, "UnknownID", "UnknownSibling")
+		}
+		for _, scenario := range scenarios {
+			t.Run(kind+"/"+scenario, func(t *testing.T) {
+				cluster := testRequireProxyCluster(t)
+				targetID := cluster.Address
+				if kind == "subnet" {
+					targetID = e2eResourceSubnetID()
+				}
+				quotedID := fmt.Sprintf("%q", targetID)
+				name := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+				const addr = "netbird_reverse_proxy_service.s"
+				var id string
+				target := func(idExpr, path, host string) string {
+					h := ""
+					if host != "" {
+						h = fmt.Sprintf(", host = %q", host)
+					}
+					return fmt.Sprintf(`{ target_id = %s, target_type = %q, path = %q, protocol = "http", port = 8080, options = { direct_upstream = true }%s }`, idExpr, kind, path, h)
+				}
+				config := func(suffix, targets, lifecycle, extra string) string {
+					return fmt.Sprintf(`
+%s
+resource "netbird_reverse_proxy_service" "s" {
+  name    = "%s%s"
+  domain  = "%s.%s"
+  mode    = "http"
+  auth    = {}
+  targets = [%s]
+  %s
+}
+`, extra, name, suffix, name, cluster.Address, targets, lifecycle)
+				}
+				hostPath := func(i int) tfjsonpath.Path {
+					return tfjsonpath.New("targets").AtSliceIndex(i).AtMapKey("host")
+				}
+				onServer := func(suffix string, hosts ...string) resource.TestCheckFunc {
+					return func(*terraform.State) error {
+						svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
+						if err != nil {
+							return err
+						}
+						if len(svc.Targets) != len(hosts) {
+							return fmt.Errorf("expected %s with %d targets, got %s with %d", name+suffix, len(hosts), svc.Name, len(svc.Targets))
+						}
+						for i, h := range hosts {
+							if got := valOr(svc.Targets[i].Host, ""); got != h {
+								return fmt.Errorf("targets[%d].host on the server is %q, want %q", i, got, h)
+							}
+						}
+						if svc.Name != name+suffix {
+							return fmt.Errorf("service name is %q, want %q", svc.Name, name+suffix)
+						}
+						return nil
+					}
+				}
+				const a, b, outside = "10.0.0.5", "10.0.0.6", "10.0.0.99"
+				first := target(quotedID, "/a", a)
+				omit := target(quotedID, "/a", "")
+				before := first
+				hosts := []string{a}
+				dep := fmt.Sprintf(`resource "terraform_data" "ref" { input = %s }`, quotedID)
+				const ref = "terraform_data.ref.output"
+				update := resource.TestStep{ConfigPlanChecks: updatesInPlace(addr)}
+				var after []resource.TestStep
+				switch scenario {
+				case "IgnoredHosts":
+					before += ", " + target(quotedID, "/b", b)
+					hosts = append(hosts, b)
+					update.Config = config("-new", omit+", "+target(quotedID, "/b", ""),
+						`lifecycle { ignore_changes = [targets[0].host, targets[1].host] }`, "")
+					update.ConfigPlanChecks.PreApply = append(update.ConfigPlanChecks.PreApply,
+						plancheck.ExpectKnownValue(addr, hostPath(0), knownvalue.StringExact(a)),
+						plancheck.ExpectKnownValue(addr, hostPath(1), knownvalue.StringExact(b)))
+					update.Check = resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttrPtr(addr, "id", &id),
+						resource.TestCheckResourceAttr(addr, "targets.0.host", a),
+						resource.TestCheckResourceAttr(addr, "targets.1.host", b),
+						onServer("-new", a, b))
+				case "UnknownID", "UnknownSibling":
+					second := target(ref, "/b", "")
+					targets := first + ", " + second
+					if scenario == "UnknownSibling" {
+						targets = target(ref, "/b", b) + ", " + omit
+					}
+					update.Config = config("", targets, "", dep)
+					update.ExpectError = regexp.MustCompile(`Error: Host needed`)
+					after = append(after, resource.TestStep{
+						PreConfig: func() {
+							if err := onServer("", a)(nil); err != nil {
+								t.Fatal(err)
+							}
+						},
+						Config: config("", first, "", ""),
+						Check:  onServer("", a),
+					})
+				}
+				steps := []resource.TestStep{
+					{Config: config("", before, "", ""), Check: resource.ComposeAggregateTestCheckFunc(
+						testRecordID(addr, &id), onServer("", hosts...))},
+					{ResourceName: addr, ImportState: true, ImportStateVerify: true},
+					update,
+				}
+				resource.Test(t, resource.TestCase{
+					PreCheck:                 func() { testEnsureManagementRunning(t) },
+					ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+					CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+					Steps:                    append(steps, after...),
+				})
+			})
+		}
+	}
+}

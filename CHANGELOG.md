@@ -35,7 +35,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   first plan of a replacement. An `ignore_changes` on `targets[N].host` keeps hosts by index, as
   Terraform defines it, so that check does not apply there. Any other target plans `""`, as NetBird stores, and never takes
   another target's host; with a `target_id` or `target_type` not known yet the host is known
-  after apply. The type exists in every supported NetBird version (#144).
+  after apply, also on a target next to one whose pair is not known yet and may turn out the
+  same. A host the plan knows, configured or kept by `ignore_changes`, is never ambiguous. The type exists in every supported NetBird version (#144).
 - Resource identity for every importable resource except `netbird_reverse_proxy_service` (#209).
   An `import` block can name the object by its identity instead of an import ID (Terraform and
   OpenTofu 1.12 and later): `id`, and for an object NetBird names within another, the parent's ID

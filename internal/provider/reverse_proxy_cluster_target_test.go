@@ -268,6 +268,28 @@ func Test_reverseProxyService_omittedHostAdopted(t *testing.T) {
 			stored: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5"), protocol: "tcp"}},
 			config: []hostTarget{func() hostTarget { tg := tcpCluster("", ""); tg.unknownID = true; return tg }()},
 			want:   map[int]want{0: known("")}},
+		// Round 4: a target_id not known yet may repeat another target's
+		// pair, which the final plan refuses to adopt from: the host stays
+		// unknown wherever that can happen, at a new index and next to it.
+		"one cluster, a new target whose target_id is not known": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0)},
+			config: []hostTarget{cluster("/a", "192.168.10.5", 0), func() hostTarget { tg := cluster("/b", "", 0); tg.unknownID = true; return tg }()},
+			want:   map[int]want{1: unknown}},
+		"one cluster, a neighbour whose target_id is not known": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0)},
+			config: []hostTarget{func() hostTarget { tg := cluster("/b", "192.168.10.6", 0); tg.unknownID = true; return tg }(), cluster("/a", "", 0)},
+			want:   map[int]want{1: unknown}},
+		"one cluster, a neighbour of another type whose target_id is not known": {mode: "http",
+			stored: []hostTarget{cluster("/a", "192.168.10.5", 0)},
+			config: []hostTarget{cluster("/a", "", 0), func() hostTarget {
+				tg := subnet("/b", "192.168.10.6")
+				tg.unknownID = true
+				return tg
+			}()},
+			want: map[int]want{0: known("192.168.10.5")}},
+		"tcp cluster created, target_id not known": {mode: "tcp", create: true,
+			config: []hostTarget{func() hostTarget { tg := tcpCluster("", ""); tg.unknownID = true; return tg }()},
+			want:   map[int]want{0: known("")}},
 		"peer": {mode: "http",
 			stored: []hostTarget{{id: "peer1", targetType: "peer", host: hostOf("100.64.0.5")}},
 			config: []hostTarget{{id: "peer1", targetType: "peer"}},
@@ -364,12 +386,20 @@ func Test_reverseProxyService_updateRefusesAmbiguousHost(t *testing.T) {
 	p := newHostPlanner(t)
 	puts := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targets := `[]`
 		if r.Method == http.MethodPut {
 			puts++
+			var req struct {
+				Targets json.RawMessage `json:"targets"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			targets = string(req.Targets)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"s1","name":"svc","domain":"svc.example","enabled":true,"mode":"http",`+
-			`"terminated":false,"targets":[],"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
+			`"terminated":false,"targets":`+targets+`,"auth":{},"meta":{"created_at":"2026-12-20T09:10:22Z","status":"active"}}`)
 	}))
 	defer srv.Close()
 	r := &ReverseProxyService{client: rest.NewWithOptions(rest.WithManagementURL(srv.URL), rest.WithPAT("t"))}
@@ -388,6 +418,13 @@ func Test_reverseProxyService_updateRefusesAmbiguousHost(t *testing.T) {
 			config: p.service("http", false, cluster("/b", nil, false), cluster("/a", nil, false)),
 			plan:   p.service("http", true, cluster("/b", nil, true), cluster("/a", nil, true)),
 			want:   []string{"targets[0].host", "targets[1].host"},
+		},
+		// Round 4: hosts that ignore_changes keeps are known in the plan, so
+		// they are not left out, whatever the configuration says.
+		"hosts kept by ignore_changes": {
+			state:  p.service("http", true, cluster("/a", hostOf("192.168.10.5"), false), cluster("/b", hostOf("192.168.10.6"), false)),
+			config: p.service("http", false, cluster("/a", nil, false), cluster("/b", nil, false)),
+			plan:   p.service("http", true, cluster("/a", hostOf("192.168.10.5"), false), cluster("/b", hostOf("192.168.10.6"), false)),
 		},
 		// ignore_changes keeps targets[0]'s subnet type and ID in the plan,
 		// while the configuration names a host target: the plan's targets
@@ -408,8 +445,8 @@ func Test_reverseProxyService_updateRefusesAmbiguousHost(t *testing.T) {
 				Plan: tfsdk.Plan{Schema: p.schema, Raw: plan}, Config: tfsdk.Config{Schema: p.schema, Raw: config},
 				State: tfsdk.State{Schema: p.schema, Raw: state},
 			}, &resp)
-			if puts != 0 {
-				t.Errorf("expected no PUT, found %d", puts)
+			if wantPuts := map[bool]int{true: 0, false: 1}[len(tc.want) > 0]; puts != wantPuts {
+				t.Errorf("expected %d PUTs, found %d", wantPuts, puts)
 			}
 			at := map[string]bool{}
 			for _, d := range resp.Diagnostics.Errors() {
