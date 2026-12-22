@@ -373,9 +373,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `[A, A]`. Now the state keeps its order only while NetBird's order is the recorded one, as
   after an update that only reordered a list, which NetBird does not store ("Order not stored");
   otherwise, as after a reorder in NetBird or with a state that has no record, the refresh reads
-  NetBird's order, so the ignored index keeps the ID NetBird holds there. A state an earlier
-  version wrote sorted therefore refreshes to NetBird's order, and a configuration in that order
-  plans nothing. This covers `netbird_setup_key` and `netbird_user` (`auto_groups`),
+  NetBird's order, so the ignored index keeps the ID NetBird holds there. A reorder outside
+  Terraform is therefore a change the next plan shows, and the apply writes the configuration's
+  order. A state an earlier version wrote sorted refreshes to NetBird's order, and a
+  configuration in that order plans nothing. This covers `netbird_setup_key` and `netbird_user` (`auto_groups`),
   `netbird_nameserver_group` (`groups`, `domains`), `netbird_dns_settings`
   (`disabled_management_groups`), `netbird_policy`, `netbird_group` (`resources`) and
   `netbird_agent_network_policy` (`source_groups`, `destination_provider_ids`, `guardrail_ids`).
