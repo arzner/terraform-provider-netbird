@@ -3,12 +3,12 @@
 page_title: "netbird_posture_check Resource - netbird"
 subcategory: ""
 description: |-
-  Create and Manage Posture Checks, see NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. These rules check the final plan, after ignore_changes, so a check or a field left to the state keeps working.
+  Create and Manage Posture Checks, see NetBird Docs https://docs.netbird.io/how-to/manage-posture-checks for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. These rules check the final plan, after ignore_changes, so a check or a field left to the state keeps working. On an existing posture check they only warn at plan, as a -replace or replace_triggered_by is planned as an update first, and an in-place update stops before writing anything. ca_certificates in certificate_check is checked on the configuration as before, so certificate_check {} fails every plan, also with ignore_changes.
 ---
 
 # netbird_posture_check (Resource)
 
-Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working.
+Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working. On an existing posture check they only warn at plan, as a `-replace` or `replace_triggered_by` is planned as an update first, and an in-place update stops before writing anything. `ca_certificates` in `certificate_check` is checked on the configuration as before, so `certificate_check {}` fails every plan, also with `ignore_changes`.
 
 ## Example Usage
 

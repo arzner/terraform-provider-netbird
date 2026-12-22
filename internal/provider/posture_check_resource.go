@@ -65,7 +65,9 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 		Description: "Create and Manage Posture Checks",
 		MarkdownDescription: "Create and Manage Posture Checks, see [NetBird Docs](https://docs.netbird.io/how-to/manage-posture-checks) for more information. " +
 			"A posture check needs at least one check block, and each block the fields NetBird requires in it; the plan fails otherwise. " +
-			"These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working.",
+			"These rules check the final plan, after `ignore_changes`, so a check or a field left to the state keeps working. " +
+			"On an existing posture check they only warn at plan, as a `-replace` or `replace_triggered_by` is planned as an update first, and an in-place update stops before writing anything. " +
+			"`ca_certificates` in `certificate_check` is checked on the configuration as before, so `certificate_check {}` fails every plan, also with `ignore_changes`.",
 
 		Blocks: map[string]schema.Block{
 			"netbird_version_check": schema.SingleNestedBlock{
@@ -681,6 +683,12 @@ func (r *PostureCheck) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
+	// The plan only warned about these (ModifyPlan); an in-place update
+	// stops before writing anything.
+	if resp.Diagnostics.Append(postureCheckPlanProblems(data)...); resp.Diagnostics.HasError() {
+		return
+	}
+
 	if data.Id.ValueString() == "" {
 		r.Create(ctx, resource.CreateRequest{Config: req.Config, Plan: req.Plan, ProviderMeta: req.ProviderMeta}, (*resource.CreateResponse)(resp))
 		return
@@ -779,9 +787,13 @@ func (r *PostureCheck) ValidateConfig(ctx context.Context, req resource.Validate
 // (management/server/posture, Checks.Validate and each check's Validate,
 // v0.84.1 and v0.85.2), so the plan fails instead of the apply (#218). It
 // checks the final plan, after ignore_changes, which is what the request
-// sends: a check left to the state passes, and one ignore_changes empties
-// fails. A destroy is not checked, and a value known only at apply passes;
-// NetBird remains the backstop.
+// sends. A create fails the plan. On an existing posture check the rules only
+// warn: Terraform plans a -replace or replace_triggered_by first as an update
+// with ignore_changes applied, which this plan cannot tell from a plain
+// update, and the posture check the replacement creates is checked at its own
+// plan. Update refuses the same cases before writing. A destroy is not
+// checked, and a value known only at apply passes; NetBird remains the
+// backstop.
 func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -791,7 +803,11 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(postureCheckPlanProblems(data)...)
+	problems := postureCheckPlanProblems(data)
+	if !req.State.Raw.IsNull() {
+		problems = inPlaceOnly(problems)
+	}
+	resp.Diagnostics.Append(problems...)
 }
 
 // postureCheckPlanProblems lists what NetBird refuses in a planned posture
@@ -840,7 +856,7 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 			}
 			if _, err := version.NewVersion(s.ValueString()); err != nil {
 				diags.AddAttributeError(path.Root(name).AtName(a), "Invalid version",
-					fmt.Sprintf("%s.%s is not a version NetBird accepts: %q.", name, a, s.ValueString()))
+					fmt.Sprintf("%s.%s is not a version NetBird accepts.", name, a))
 			}
 		}
 	}
@@ -855,7 +871,7 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 				}
 				if _, err := netip.ParsePrefix(s.ValueString()); err != nil {
 					diags.AddAttributeError(path.Root("peer_network_range_check").AtName("ranges").AtListIndex(i), "Invalid range",
-						fmt.Sprintf("peer_network_range_check.ranges[%d] is not a CIDR range NetBird accepts: %q.", i, s.ValueString()))
+						fmt.Sprintf("peer_network_range_check.ranges[%d] is not a CIDR range NetBird accepts.", i))
 				}
 			}
 		}

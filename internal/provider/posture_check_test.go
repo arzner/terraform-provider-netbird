@@ -406,8 +406,9 @@ func Test_postureCheck_certificateCheckRequiresCAs(t *testing.T) {
 // Test_postureCheck_requiredFields: the fields NetBird's validation requires
 // (management/server/posture, v0.84.1 and v0.85.2) are refused at plan time
 // when a present block of the final plan leaves them out, and so are versions
-// and ranges NetBird does not parse; a value known only at apply passes, and
-// a destroy is not checked.
+// and ranges NetBird does not parse, without showing the value. On an
+// existing posture check the plan only warns and Update refuses before
+// writing; a value known only at apply passes, and a destroy is not checked.
 func Test_postureCheck_requiredFields(t *testing.T) {
 	ctx := context.Background()
 	r := &PostureCheck{}
@@ -463,6 +464,7 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 	for name, tc := range map[string]struct {
 		blocks  map[string]tftypes.Value
 		wantErr string // a part of the error, empty for none
+		leak    string // a value the diagnostics must not show
 	}{
 		"no check at all": {wantErr: "at least one check"},
 		"version check":   {blocks: map[string]tftypes.Value{"netbird_version_check": version}},
@@ -529,19 +531,19 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 		},
 		"version NetBird does not parse": {
 			blocks:  map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", map[string]tftypes.Value{"min_version": str("bad!1")})},
-			wantErr: "netbird_version_check.min_version is not a version",
+			wantErr: "netbird_version_check.min_version is not a version", leak: "bad!1",
 		},
 		"version with a prefix and a prerelease": {
 			blocks: map[string]tftypes.Value{"netbird_version_check": block("netbird_version_check", map[string]tftypes.Value{"min_version": str("v0.40.0-rc.1")})},
 		},
 		"OS version NetBird does not parse": {
 			blocks:  map[string]tftypes.Value{"os_version_check": block("os_version_check", map[string]tftypes.Value{"windows_min_kernel_version": str("10.0 ")})},
-			wantErr: "os_version_check.windows_min_kernel_version is not a version",
+			wantErr: "os_version_check.windows_min_kernel_version is not a version", leak: "10.0 ",
 		},
 		"range NetBird does not parse": {
 			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{
-				"action": str("allow"), "ranges": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("10.0.0.0/8"), str("")})})},
-			wantErr: "peer_network_range_check.ranges[1] is not a CIDR",
+				"action": str("allow"), "ranges": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{str("10.0.0.0/8"), str("10.0.0.300/8")})})},
+			wantErr: "peer_network_range_check.ranges[1] is not a CIDR", leak: "10.0.0.300",
 		},
 		"range with host bits": {
 			blocks: map[string]tftypes.Value{"peer_network_range_check": block("peer_network_range_check", map[string]tftypes.Value{
@@ -569,8 +571,41 @@ func Test_postureCheck_requiredFields(t *testing.T) {
 				State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
 			}, &resp)
 			got := diagText(resp.Diagnostics)
-			if tc.wantErr == "" && resp.Diagnostics.HasError() || tc.wantErr != "" && !strings.Contains(got, tc.wantErr) {
-				t.Errorf("expected %q, found %q", tc.wantErr, got)
+			if tc.wantErr == "" && resp.Diagnostics.HasError() || tc.wantErr != "" && (!resp.Diagnostics.HasError() || !strings.Contains(got, tc.wantErr)) {
+				t.Errorf("create: expected error %q, found %q", tc.wantErr, got)
+			}
+			// The message names the attribute, not its value, which may be
+			// sensitive.
+			if tc.leak != "" && strings.Contains(got, tc.leak) {
+				t.Errorf("the diagnostics show the value %q: %q", tc.leak, got)
+			}
+			// On an existing posture check the plan only warns: a -replace
+			// is planned as this update first.
+			existing := tftypes.NewValue(typ, values)
+			var uresp resource.ModifyPlanResponse
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+				Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+				State:  tfsdk.State{Schema: sch.Schema, Raw: existing},
+			}, &uresp)
+			if uresp.Diagnostics.HasError() {
+				t.Errorf("update plan: expected no error, found %v", uresp.Diagnostics)
+			}
+			if tc.wantErr != "" && (uresp.Diagnostics.WarningsCount() == 0 || !strings.Contains(diagText(uresp.Diagnostics), tc.wantErr)) {
+				t.Errorf("update plan: expected a warning %q, found %v", tc.wantErr, uresp.Diagnostics)
+			}
+			// And Update refuses it before writing: the resource has no
+			// client, so reaching the API would panic.
+			if tc.wantErr != "" {
+				var aresp resource.UpdateResponse
+				r.Update(ctx, resource.UpdateRequest{
+					Config: tfsdk.Config{Schema: sch.Schema, Raw: planned},
+					Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
+					State:  tfsdk.State{Schema: sch.Schema, Raw: existing},
+				}, &aresp)
+				if !aresp.Diagnostics.HasError() || !strings.Contains(diagText(aresp.Diagnostics), tc.wantErr) {
+					t.Errorf("update: expected error %q, found %v", tc.wantErr, aresp.Diagnostics)
+				}
 			}
 			// A destroy is not checked, whatever the configuration says.
 			var dresp resource.ModifyPlanResponse

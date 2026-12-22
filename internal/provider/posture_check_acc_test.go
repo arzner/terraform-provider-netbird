@@ -4,6 +4,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
 func Test_PostureCheck_Create(t *testing.T) {
@@ -397,6 +400,19 @@ func Test_PostureCheck_RequiredFieldsRefusedAtPlan(t *testing.T) {
 	} {
 		steps = append(steps, resource.TestStep{Config: config(tc.body), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)})
 	}
+	// A sensitive value is not shown: the error must not contain "§",
+	// which only the value has.
+	sensitive := func(value, body string) string {
+		return fmt.Sprintf("variable \"secret\" {\n  type      = string\n  sensitive = true\n  default   = %q\n}\n\n%s", value, config(body))
+	}
+	for _, tc := range []struct{ value, body, want string }{
+		{"1.§", "  netbird_version_check {\n    min_version = var.secret\n  }", `netbird_version_check.min_version`},
+		{"10.§", "  os_version_check {\n    windows_min_kernel_version = var.secret\n  }", `os_version_check.windows_min_kernel_version`},
+		{"10.0.0.§/8", "  peer_network_range_check {\n    action = \"deny\"\n    ranges = [var.secret]\n  }", `peer_network_range_check.ranges\[0\]`},
+	} {
+		steps = append(steps, resource.TestStep{Config: sensitive(tc.value, tc.body), PlanOnly: true,
+			ExpectError: regexp.MustCompile(`(?s)^[^§]*` + tc.want + `[^§]*$`)})
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -442,7 +458,7 @@ func Test_PostureCheck_RequiredFieldsIgnoreChanges(t *testing.T) {
 			// min_version left to the state.
 			{Config: config("third", "  netbird_version_check {}", "netbird_version_check.min_version"), Check: kept},
 			// Imports with the block left to the state.
-			{Config: config("third", "", "netbird_version_check"), ResourceName: address, ImportState: true,
+			{Config: config("third", "", "netbird_version_check"), ResourceName: address, ImportState: true, ImportStateVerify: true,
 				ImportStateIdFunc: func(*terraform.State) (string, error) { return id, nil }},
 			{Config: config("third", "", "netbird_version_check"), ResourceName: address, ImportState: true,
 				ImportStateIdFunc: func(*terraform.State) (string, error) { return id, nil }, ImportStateKind: resource.ImportBlockWithID},
@@ -455,14 +471,24 @@ func Test_PostureCheck_RequiredFieldsIgnoreChanges(t *testing.T) {
 
 // Test_PostureCheck_RequiredFieldsFinalPlan: ignore_changes that leaves a
 // final plan NetBird refuses (no check, an OS check without an OS, a process
-// without a path) fails the plan, and nothing is written.
+// without a path) on an existing posture check only warns at plan, because a
+// -replace or replace_triggered_by is planned as that update first. A plain
+// update stops at apply before writing anything, a destroy goes through, and
+// both kinds of replacement create the posture check the configuration
+// describes.
 func Test_PostureCheck_RequiredFieldsFinalPlan(t *testing.T) {
 	testE2E(t)
-	for name, tc := range map[string]struct{ created, body, ignore, want string }{
+	for name, tc := range map[string]struct {
+		created, body, ignore, want string
+		replaced                    func(api.Checks) bool // the checks body creates
+	}{
 		"no check left": {
 			created: "  geo_location_check {\n    action    = \"allow\"\n    locations = [{ country_code = \"DE\" }]\n  }",
 			body:    "  netbird_version_check {\n    min_version = \"0.40.0\"\n  }",
 			ignore:  "netbird_version_check", want: `at least one check`,
+			replaced: func(c api.Checks) bool {
+				return c.NbVersionCheck != nil && c.NbVersionCheck.MinVersion == "0.40.0" && c.GeoLocationCheck == nil
+			},
 		},
 		// The ignored attribute is null in the state, and the one the
 		// state has is no longer configured.
@@ -470,28 +496,117 @@ func Test_PostureCheck_RequiredFieldsFinalPlan(t *testing.T) {
 			created: "  os_version_check {\n    darwin_min_version = \"13.0\"\n  }",
 			body:    "  os_version_check {\n    linux_min_kernel_version = \"5.10\"\n  }",
 			ignore:  "os_version_check.linux_min_kernel_version", want: `os_version_check needs at least one OS`,
+			replaced: func(c api.Checks) bool {
+				return c.OsVersionCheck != nil && c.OsVersionCheck.Linux != nil && c.OsVersionCheck.Linux.MinKernelVersion == "5.10" && c.OsVersionCheck.Darwin == nil
+			},
 		},
 		"process without a path": {
 			created: "  process_check {\n    mac_path = \"/Applications/x\"\n  }",
 			body:    "  process_check {\n    linux_path = \"/usr/bin/x\"\n  }",
 			ignore:  "process_check[0].linux_path", want: `process_check\[0\] needs a path`,
+			replaced: func(c api.Checks) bool {
+				if c.ProcessCheck == nil || len(c.ProcessCheck.Processes) != 1 {
+					return false
+				}
+				p := c.ProcessCheck.Processes[0]
+				return p.LinuxPath != nil && *p.LinuxPath == "/usr/bin/x" && (p.MacPath == nil || *p.MacPath == "")
+			},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-			config := func(body, ignore string) string {
-				lifecycle := ""
-				if ignore != "" {
-					lifecycle = fmt.Sprintf("\n  lifecycle {\n    ignore_changes = [%s]\n  }", ignore)
+			address := "netbird_posture_check." + rName
+			config := func(trigger, body, ignore string) string {
+				return fmt.Sprintf(`resource "terraform_data" "trigger" {
+  input = %q
+}
+
+resource "netbird_posture_check" %q {
+  name = %q
+%s
+  lifecycle {
+    ignore_changes       = [%s]
+    replace_triggered_by = [terraform_data.trigger]
+  }
+}`, trigger, rName, rName, body, ignore)
+			}
+			var id, firstID string
+			var ids []string
+			record := func(*terraform.State) error {
+				ids = append(ids, id)
+				return nil
+			}
+			var snapshot []byte
+			take := func(*terraform.State) error {
+				pc, err := testClient().PostureChecks.Get(context.Background(), id)
+				if err != nil {
+					return err
 				}
-				return fmt.Sprintf("resource \"netbird_posture_check\" %q {\n  name = %q\n%s%s\n}", rName, rName, body, lifecycle)
+				snapshot, err = json.Marshal(pc)
+				return err
+			}
+			untouched := func() {
+				pc, err := testClient().PostureChecks.Get(context.Background(), id)
+				if err != nil {
+					t.Fatalf("the posture check %s is gone after the refused update: %v", id, err)
+				}
+				if now, _ := json.Marshal(pc); string(now) != string(snapshot) {
+					t.Fatalf("the refused update wrote the posture check: before %s, after %s", snapshot, now)
+				}
+			}
+			replaced := func(*terraform.State) error {
+				pc, err := testClient().PostureChecks.Get(context.Background(), id)
+				if err != nil {
+					return err
+				}
+				if !tc.replaced(pc.Checks) {
+					return fmt.Errorf("the replacement does not hold the configured checks: %+v", pc.Checks)
+				}
+				return nil
+			}
+			gone := func(s *terraform.State) error {
+				for _, i := range ids {
+					if err := testCheckGone(testClient().PostureChecks.Get, &i)(s); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			create := resource.TestStep{
+				Config: config("1", tc.created, tc.ignore),
+				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), testRecordID(address, &firstID), record, take),
 			}
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				CheckDestroy:             gone,
 				Steps: []resource.TestStep{
-					{Config: config(tc.created, "")},
-					{Config: config(tc.body, tc.ignore), PlanOnly: true, ExpectError: regexp.MustCompile(tc.want)},
+					create,
+					// A plain update: the plan warns, the apply stops
+					// before writing.
+					{Config: config("1", tc.body, tc.ignore), ExpectError: regexp.MustCompile(tc.want)},
+					// The refresh that destroy runs first only warns too.
+					{PreConfig: untouched, Config: config("1", tc.body, tc.ignore), Destroy: true, Check: gone},
+					create,
+					// replace_triggered_by creates the configured checks.
+					{
+						Config: config("2", tc.body, tc.ignore),
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+						}},
+						Check: resource.ComposeAggregateTestCheckFunc(testIDChanged(address, &firstID), testRecordID(address, &id), record, replaced),
+					},
+					// Back to the first checks, then a taint, planned like
+					// -replace.
+					{Config: config("2", tc.created, ""), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &firstID), take)},
+					{
+						Config: config("2", tc.body, tc.ignore),
+						Taint:  []string{address},
+						ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(address, plancheck.ResourceActionReplace),
+						}},
+						Check: resource.ComposeAggregateTestCheckFunc(testIDChanged(address, &firstID), testRecordID(address, &id), record, replaced),
+					},
 				},
 			})
 		})
