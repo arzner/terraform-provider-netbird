@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -297,18 +297,23 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			live:    map[string][]string{"g1": {"ops"}, "g4": {"ops"}}, wantGets: 1, wantError: "changed after this plan"},
 		// #232: NetBird holds a local user name in another Unicode form
 		// (U+212A KELVIN SIGN for the K), which the state keeps in NFC. An
-		// update that keeps the name sends NetBird's bytes; one whose
-		// configuration adds or replaces a name sends the configured one.
+		// update that would send its NFC form stops before writing; one
+		// whose configuration drops the name writes. Names in NFC appended
+		// or reordered are written as planned.
 		"kept, live name in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate"}}),
-			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"\u212Aate"}}},
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not in NFC"},
 		"configured, name added next to one in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}})),
-			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"\u212Aate", "root"}}},
+			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not in NFC"},
 		"configured, name in another Unicode form replaced": {stored: map[string][]string{"g1": {"Kate"}},
 			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
 			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: root},
-		"kept, two live spellings of one name": {stored: map[string][]string{"g1": {"Kate", "Kate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "Kate"}}),
+		"configured, two live spellings of one name replaced": {stored: map[string][]string{"g1": {"Kate", "Kate"}},
+			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
 			live: map[string][]string{"g1": {"Kate", "\u212Aate"}}, wantGets: 1, wantError: "Local user name not representable"},
+		"configured, names in NFC appended and reordered": {stored: map[string][]string{"g1": {"admin", "root"}},
+			planned: testAuthorizedGroups(map[string][]string{"g1": {"root", "Kate", "admin"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"root", "Kate", "admin"}})),
+			live: map[string][]string{"g1": {"admin", "root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root", "Kate", "admin"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var gets int
@@ -549,9 +554,10 @@ func Test_Policy_planRuleSides(t *testing.T) {
 	}
 }
 
-// Test_localUserNameWarnings (#232): a Read warns, at the rule's
-// authorized_groups and without the name, about each rule whose local user
-// names NetBird holds in another Unicode form than NFC.
+// Test_localUserNameWarnings (#232): a Read warns about each rule whose
+// local user names NetBird holds in another Unicode form than NFC. The
+// warning names the rule in its text, not as an attribute path (Terraform
+// would print the configuration's line with the names), and shows no name.
 func Test_localUserNameWarnings(t *testing.T) {
 	rule := func(groups map[string][]string) api.PolicyRule {
 		r := api.PolicyRule{Protocol: api.PolicyRuleProtocolNetbirdSsh}
@@ -571,51 +577,76 @@ func Test_localUserNameWarnings(t *testing.T) {
 		t.Fatalf("expected two warnings, found %v", diags)
 	}
 	for i, want := range []int{1, 3} {
-		d, ok := diags[i].(diag.DiagnosticWithPath)
-		if !ok || !d.Path().Equal(path.Root("rule").AtListIndex(want).AtName("authorized_groups")) {
-			t.Errorf("warning %d: expected it at rule[%d].authorized_groups, found %v", i, want, diags[i])
+		if _, ok := diags[i].(diag.DiagnosticWithPath); ok {
+			t.Errorf("warning %d: expected no attribute path, found %v", i, diags[i])
 		}
-		if strings.Contains(diags[i].Detail(), "\u212A") || strings.Contains(diags[i].Detail(), "Kate") || strings.Contains(diags[i].Detail(), "\u0301") {
+		if !strings.Contains(diags[i].Detail(), fmt.Sprintf("rule[%d].authorized_groups", want)) {
+			t.Errorf("warning %d: expected it to name rule[%d].authorized_groups, found %q", i, want, diags[i].Detail())
+		}
+		if testShowsLocalUser(diags[i].Detail()) {
 			t.Errorf("warning %d shows the name: %s", i, diags[i].Detail())
 		}
 	}
 }
 
-// Test_keepLiveLocalUserNames (#232): a requested local user name takes
-// NetBird's spelling only when the state had the name under the same group
-// (the configuration kept it): one the state did not have is sent as
-// configured, also when the server holds it in another form (set outside
-// Terraform after the plan, which the changed-after-plan guard stops before).
-// A rule without the stored rule ID on the server, or a new rule, is sent as
-// planned.
-func Test_keepLiveLocalUserNames(t *testing.T) {
+// testShowsLocalUser reports whether s holds one of the test's local user
+// names or a part of one.
+func testShowsLocalUser(s string) bool {
+	return strings.ContainsAny(s, "\u212A\u0301") || strings.Contains(s, "Kate") || strings.Contains(s, "Jos")
+}
+
+// Test_localUserRewriteProblems (#232): before an update, a rule whose live
+// authorized_groups (the rule with the stored rule ID) the request would
+// rewrite stops it: a live name not in NFC whose NFC form the request sends
+// under the same group, or two live spellings of one name under a group,
+// whatever the request sends. The diagnostic names the rule, not a path,
+// and shows no name.
+func Test_localUserRewriteProblems(t *testing.T) {
 	const kelvin = "\u212Aate"
 	for name, tc := range map[string]struct {
-		stored   map[string][]string
-		liveID   string
-		request  map[string][]string
-		wantSent map[string][]string
+		live    map[string][]string
+		liveID  string
+		request map[string][]string // nil: the request sends no map
+		want    string
 	}{
-		"kept":                    {stored: map[string][]string{"g1": {"Kate"}}, request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {kelvin}}},
-		"not in the state":        {stored: map[string][]string{"g1": {"root"}}, request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {"Kate"}}},
-		"in the state, other key": {stored: map[string][]string{"g2": {"Kate"}}, request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {"Kate"}}},
-		"stored rule gone":        {stored: map[string][]string{"g1": {"Kate"}}, liveID: "other", request: map[string][]string{"g1": {"Kate"}}, wantSent: map[string][]string{"g1": {"Kate"}}},
+		"in NFC, kept":                    {live: map[string][]string{"g1": {"Kate"}}, request: map[string][]string{"g1": {"Kate", "root"}}},
+		"kelvin, NFC form sent":           {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {"Kate"}}, want: "Local user name not in NFC"},
+		"kelvin, NFC form appended to":    {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {"Kate", "root"}}, want: "Local user name not in NFC"},
+		"kelvin, NFC form sent twice":     {live: map[string][]string{"g1": {kelvin, "root"}}, request: map[string][]string{"g1": {"Kate", "Kate"}}, want: "Local user name not in NFC"},
+		"decomposed, NFC form sent":       {live: map[string][]string{"g1": {"Jose\u0301"}}, request: map[string][]string{"g1": {"Jos\u00e9"}}, want: "Local user name not in NFC"},
+		"kelvin, dropped":                 {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {"root"}}},
+		"kelvin, NFC form under another":  {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g2": {"Kate"}}},
+		"kelvin, sent as it is":           {live: map[string][]string{"g1": {kelvin}}, request: map[string][]string{"g1": {kelvin}}},
+		"kelvin, no map sent":             {live: map[string][]string{"g1": {kelvin}}},
+		"two spellings, dropped":          {live: map[string][]string{"g1": {kelvin, "Kate"}}, request: map[string][]string{"g1": {"root"}}, want: "Local user name not representable"},
+		"two spellings, no map sent":      {live: map[string][]string{"g1": {"Kate", kelvin}}, want: "Local user name not representable"},
+		"one spelling twice":              {live: map[string][]string{"g1": {"Kate", "Kate"}}, request: map[string][]string{"g1": {"Kate"}}},
+		"two spellings, under two groups": {live: map[string][]string{"g1": {kelvin}, "g2": {"Kate"}}, request: map[string][]string{"g2": {"Kate"}}},
+		"stored rule gone":                {live: map[string][]string{"g1": {kelvin, "Kate"}}, liveID: "other", request: map[string][]string{"g1": {"Kate"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			liveID := tc.liveID
 			if liveID == "" {
 				liveID = "r1"
 			}
-			liveGroups := map[string][]string{"g1": {kelvin}}
-			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr(liveID), AuthorizedGroups: &liveGroups}}}
-			prior := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.stored) }))
-			request := tc.request
-			rules := []api.PolicyRuleUpdate{{AuthorizedGroups: &request}}
-			if d := keepLiveLocalUserNames(rules, prior, live); d.HasError() {
-				t.Fatal(d)
+			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr(liveID), AuthorizedGroups: &tc.live}}}
+			prior := testPolicyModel("p", testPolicyRule(t, func(*PolicyRuleModel) {}))
+			rules := []api.PolicyRuleUpdate{{}}
+			if tc.request != nil {
+				rules[0].AuthorizedGroups = &tc.request
 			}
-			if got := *rules[0].AuthorizedGroups; !reflect.DeepEqual(got, tc.wantSent) {
-				t.Errorf("sent %q, expected %q", got, tc.wantSent)
+			d := localUserRewriteProblems(rules, prior, live)
+			if tc.want == "" {
+				if d.HasError() {
+					t.Fatalf("expected no refusal, found %v", d)
+				}
+				return
+			}
+			if d.ErrorsCount() != 1 || d[0].Summary() != tc.want {
+				t.Fatalf("expected %q, found %v", tc.want, d)
+			}
+			if _, ok := d[0].(diag.DiagnosticWithPath); ok || !strings.Contains(d[0].Detail(), "rule[0].authorized_groups") || testShowsLocalUser(d[0].Detail()) {
+				t.Errorf("expected a diagnostic naming rule[0].authorized_groups without a path or a name, found %v", d[0])
 			}
 		})
 	}
@@ -657,5 +688,27 @@ func Test_Policy_Read_warnsLocalUserNotNFC(t *testing.T) {
 				t.Errorf("expected %d warnings, found %v", want, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+// Test_policyAPIToTerraform_localUsersInNFC (#232): the local user names
+// of a refresh are compared with the stored ones in NFC, the form Terraform
+// keeps them in, so a name NetBird holds in another form keeps the stored
+// order, and the state holds it in NFC.
+func Test_policyAPIToTerraform_localUsersInNFC(t *testing.T) {
+	ctx := context.Background()
+	stored := testAuthorizedGroups(map[string][]string{"g1": {"root", "Kate"}})
+	data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = stored }))
+	groups := map[string][]string{"g1": {"\u212Aate", "root"}}
+	policy := &api.Policy{Id: ptr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
+		Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolNetbirdSsh,
+		Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g2"}}, AuthorizedGroups: &groups,
+	}}}
+	if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
+		t.Fatal(d)
+	}
+	got, _ := listElementObject(data.Rules, 0).Attributes()["authorized_groups"].(types.Map)
+	if !got.Equal(stored) {
+		t.Errorf("expected the stored map %v, found %v", stored, got)
 	}
 }

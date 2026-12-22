@@ -308,12 +308,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `authorized_groups` that NetBird holds in another Unicode form than NFC, such as one set
   outside Terraform with U+212A KELVIN SIGN. NetBird matches the name against the peers' local
   accounts by its bytes, while the state holds it in NFC, so even a description-only change sent
-  the NFC spelling and NetBird then matched another account, without any plan showing it. An
-  update now sends such a name as NetBird holds it, unless the configuration changes it. A
-  refresh, also an import's, warns about it (without showing the name), and an update stops
-  before writing anything when NetBird holds two names under one group that differ only in their
-  Unicode form ("Local user name not representable"). The other strings of a policy that NetBird
-  matches by their bytes are IDs, which were already checked (#232).
+  the NFC spelling and NetBird then matched another account, without any plan showing it. Such an
+  update now stops before writing anything ("Local user name not in NFC"), as does one that meets
+  two names under one group that differ only in their Unicode form ("Local user name not
+  representable"); correct the spelling in NetBird, then plan again. An update that drops the
+  name writes. A refresh, also an import's, warns about such a name. The diagnostics name the rule
+  and never a name, also not through the configuration line Terraform would print. The other
+  strings of a policy that NetBird matches by their bytes are IDs, which were already checked
+  (#232).
 - `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
   `distribution_groups = []` no longer end with "Provider produced inconsistent result after
   apply" or a plan that never settles. NetBird stores no empty list and answers without them, and
