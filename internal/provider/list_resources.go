@@ -102,7 +102,9 @@ func (l *listResource) ListResourceConfigSchema(_ context.Context, _ list.ListRe
 			"out with a warning that names it, so generation can list fewer objects than a plain query. The warning " +
 			"says to import the object by hand (a JSON string Terraform would re-encode in an attribute that forces " +
 			"replacement, a value that would not read back), or to correct it in NetBird first (a value the " +
-			"resource's validation refuses, a string outside Unicode normal form C). Another JSON string Terraform " +
+			"resource's validation refuses, an ID outside Unicode normal form C). An object holding another string " +
+			"outside NFC is left out too: Terraform holds strings in NFC, and the provider cannot guarantee the exact " +
+			"spelling. Another JSON string Terraform " +
 			"would re-encode is listed with a warning that gives the assignment to write. Two list blocks that find " +
 			"the same object import it under two addresses, so " +
 			"write list blocks whose filters do not overlap. A list block returns 100 objects unless its `limit` says otherwise, the " +
@@ -234,19 +236,21 @@ const correctInNetBird = "The resource cannot read the object as NetBird holds i
 
 // nonNFCResult leaves out an object holding strings not in NFC, one warning
 // for each, which names the object and the API field but not the string.
-// Terraform holds every string in NFC: the generated configuration and the
-// state would hold another spelling, which the next update writes to
-// NetBird (an SSH local user name, a login NetBird looks up as written).
+// Terraform holds every string in NFC, so the provider cannot guarantee that
+// the generated configuration keeps NetBird's spelling: where the resource
+// writes the field, an update could write another spelling (an SSH local
+// user name, a login NetBird looks up as written).
 func nonNFCResult(typeName, id, display string, paths []string) diag.Diagnostics {
 	var out diag.Diagnostics
 	label := objectLabel(typeName, id, display)
 	for _, p := range paths {
 		out.AddWarning("Listed "+label+" left out: string not in Unicode normal form C in "+p,
 			fmt.Sprintf("NetBird holds a string in %s of the %s that is not in Unicode normal form C (for example a "+
-				"decomposed accent, or a Kelvin sign for K). Terraform holds every string in NFC, so the configuration and "+
-				"the state would hold another spelling, and the next update of the object would write it to NetBird. The "+
-				"object is left out of the results. Correct the spelling in NetBird before managing the object with "+
-				"Terraform.", p, label))
+				"decomposed accent, or a Kelvin sign for K). Terraform holds every string in NFC, so the provider cannot "+
+				"guarantee that the generated configuration keeps the exact spelling, and leaves the object out of the "+
+				"results. To have it listed, correct the spelling in NetBird; a field that names a related object (a "+
+				"group's or peer's name) is corrected in that object. Or import the object by hand, and review the plan "+
+				"of each change: where the resource writes the field, Terraform can write it in another spelling.", p, label))
 	}
 	return out
 }
@@ -254,9 +258,9 @@ func nonNFCResult(typeName, id, display string, paths []string) diag.Diagnostics
 // nonNFCStrings are the paths, in the API's field names, of the strings and
 // map keys not in NFC in an API object, as the API returned them: the
 // resource's mapping turns some of them into NFC (map keys), and so does
-// every conversion to Terraform's values. A path names a key it passes by
-// only when the key is in NFC; a key not in NFC is named as "a key of" the
-// map that holds it.
+// every conversion to Terraform's values. A key in NFC is named in a path;
+// a key not in NFC is not printed, but named by its place among the map's
+// keys in byte order ("key 2"), and the values under it are checked too.
 func nonNFCStrings(raw any) []string {
 	data, err := json.Marshal(raw)
 	if err != nil {
@@ -286,18 +290,14 @@ func nonNFCStrings(raw any) []string {
 				keys = append(keys, k)
 			}
 			slices.Sort(keys)
-			for _, k := range keys {
-				if !norm.NFC.IsNormalString(k) {
-					if path == "" {
-						out = append(out, "a key of the object")
-					} else {
-						out = append(out, "a key of "+path)
-					}
-					continue
-				}
+			for i, k := range keys {
 				next := k
 				if path != "" {
 					next = path + "." + k
+				}
+				if !norm.NFC.IsNormalString(k) {
+					next = fmt.Sprintf("%s[key %d]", path, i+1)
+					out = append(out, next+" (the key)")
 				}
 				walk(next, v[k])
 			}
@@ -357,7 +357,7 @@ func NewGroupListResource() list.ListResource {
 	return &listResource{
 		typeName:    "group",
 		plural:      "groups",
-		description: "Find groups, as netbird_group resources. The group `All`, which holds every peer and which NetBird refuses to change, is never listed.",
+		description: "Find groups, as netbird_group resources. The group `All`, which holds every peer and which NetBird refuses to change, is never listed. The `netbird_groups` data source, OpenTofu's way to find groups, does find it: leave it out of an import `for_each` yourself (`if g.name != \"All\"`).",
 		newResource: NewGroup,
 		filters: map[string]listschema.Attribute{
 			"name": listschema.StringAttribute{

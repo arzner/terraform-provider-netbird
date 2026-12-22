@@ -24,10 +24,12 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   cannot tell that the generated configuration is safe to apply, it leaves the object out with a
   warning that names the object and the attribute, and the query goes on. The warning says either
   to import the object by hand, for a string that forces replacement and is valid JSON (Terraform
-  writes `null ` as `jsonencode(null)`) or an attribute Terraform would write so that it does not
-  read back (a map key `for`), or to correct it in NetBird first, for a value the resource's own
-  validation refuses (a port `00080`) or a string, map key or ID outside Unicode normal form C (an
-  SSH local user name with a Kelvin sign). Another JSON string that Terraform would re-encode is
+  may write `null ` as `jsonencode(null)`) or an attribute Terraform would write so that it does
+  not read back (a map key `for`), or to correct it in NetBird first, for a value the resource's
+  own validation refuses (a port `00080`) or an ID outside Unicode normal form C. An object holding
+  another string or map key outside NFC (an SSH local user name with a Kelvin sign) is left out
+  with one warning per field, as Terraform holds strings in NFC and the provider cannot guarantee
+  the exact spelling. Another JSON string that Terraform would re-encode is
   listed with a warning that gives the assignment to write in the generated block. Two list
   blocks that find the same object import it under two addresses. Filters:
   `name` (a literal substring), `ip` and `mac` (exact) for peers, sent to the NetBird API as far

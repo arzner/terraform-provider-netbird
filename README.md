@@ -124,23 +124,29 @@ provider does not repair an object for you.
 
 The resource can read some of the objects left out, but the provider cannot vouch for the
 configuration Terraform would generate for them. Import such an object by hand, with a resource
-block you write and an import block; the warning gives the value to write. That is an object
+block you write and an import block. That is an object
 
-- with a string that forces replacement and is valid JSON, which Terraform writes as
+- with a string that forces replacement and is valid JSON, which Terraform may write as
   `jsonencode(...)` of another string (a setup key named `null ` would be replaced by one named
-  `null`);
+  `null`); the warning gives the literal to write;
 - with an attribute Terraform would write so that it does not read back, such as a map key or
-  JSON object key `for`.
+  JSON object key `for`; write such a map key quoted (`"for" = [...]`).
 
-Correct the other objects left out in NetBird before you import or manage them. An import by hand
-would fail, or would not keep what NetBird holds. That is an object
+Correct the following objects in NetBird before you import or manage them, because an import by
+hand would fail:
 
-- that the resource's own validation refuses, as NetBird can hold values the resource does not
-  accept (a role it does not know, a port written `00080` or `+80`);
-- holding a string or map key outside Unicode normal form C, which Terraform holds in NFC. An SSH
-  local user name with a Kelvin sign would be written back as `Kate` with the next update, which
-  makes it another login. An ID outside NFC, or two map keys that differ only in normalization,
-  fail the read as well.
+- an object that the resource's own validation refuses, as NetBird can hold values the resource
+  does not accept (a role it does not know, a port written `00080` or `+80`);
+- an object holding an ID outside Unicode normal form C, or two map keys that differ only in
+  normalization, which fail the read as well.
+
+An object holding another string or map key outside Unicode normal form C (a decomposed accent,
+a Kelvin sign for K) is left out too, with one warning for each such field. Terraform holds every
+string in NFC, so the provider cannot guarantee that the generated configuration keeps the exact
+spelling. To have the object listed, correct the spelling in NetBird; a field that names a related
+object, such as a group's or a peer's name, is corrected in that object. Or import the object by
+hand and review the plan of each change: where the resource writes the field, Terraform can write
+it in another spelling.
 
 Another string that is valid JSON, which `jsonencode(...)` would write as a different string, is
 listed with a warning that gives the assignment to write in the generated block. If you leave the
@@ -149,7 +155,10 @@ value change: a user's name cannot be changed. Two list blocks that find the sam
 it under two addresses, so write list blocks whose filters do not overlap.
 
 OpenTofu has no list resources (opentofu#3787): find the objects with the plural data sources
-above, which need at least one filter each, and import them with `import` blocks.
+above, which need at least one filter each, and import them with `import` blocks. The list
+resource of groups leaves out the group `All`, and the `netbird_groups` data source does not:
+filter it out yourself (`for g in data.netbird_groups.api.groups : g if g.name != "All"`), as
+NetBird refuses to change it.
 
 ### Where to get it
 

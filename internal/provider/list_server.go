@@ -315,7 +315,8 @@ func attributeReview(typeName, label, where string, v tftypes.Value) (*tfprotov6
 			Severity: tfprotov6.DiagnosticSeverityError,
 			Summary:  "Terraform would write " + where + " so that it does not read back",
 			Detail: fmt.Sprintf("Terraform's generator would write %s of the %s so that it does not parse, or parses to "+
-				"another value (as a map key \"for\" opens a for expression). %s", where, label, importByHand),
+				"another value (as a map key \"for\" opens a for expression). %s In the resource block you write, quote "+
+				"such a map key (\"for\" = ...).", where, label, importByHand),
 		}
 	}
 	return nil, nil

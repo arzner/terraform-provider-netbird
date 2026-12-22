@@ -722,8 +722,8 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 		leftOut       int
 	}{
 		"identities, unmapped":     {false, 100, "p1,p2,p3", "", 0},
-		"one left out, one listed": {true, 1, "p2", `Listed netbird_policy "p1" (p1) left out: string not in Unicode normal form C in a key of rules[0].authorized_groups`, 1},
-		"two left out, one listed": {true, 100, "p2", `Listed netbird_policy "p3" (p3) left out: string not in Unicode normal form C in a key of rules[0].authorized_groups`, 2},
+		"one left out, one listed": {true, 1, "p2", `Listed netbird_policy "p1" (p1) left out: string not in Unicode normal form C in rules[0].authorized_groups[key 1] (the key)`, 1},
+		"two left out, one listed": {true, 100, "p2", `Listed netbird_policy "p3" (p3) left out: string not in Unicode normal form C in rules[0].authorized_groups[key 1] (the key)`, 2},
 		"a limit of 0, no listing": {true, 0, "", "", 0},
 		"identities to the limit":  {false, 2, "p1,p2", "", 0},
 	} {
@@ -749,7 +749,8 @@ func Test_listResources_lazyAndLimited(t *testing.T) {
 // user name with a Kelvin sign becomes another login. Such an object is left
 // out, checked on what the API returned (the mapping turns map keys into
 // NFC), with one warning for each string, which names the object and the
-// field. Two objects of one name get warnings of their own.
+// field. Two objects of one name get warnings of their own, and the values
+// under a key not in NFC are checked too, the key named by its place.
 func Test_listResources_nonNFC(t *testing.T) {
 	str := func(s string) *string { return &s }
 	policy := func(id, name string, groups map[string][]string, src, dst *api.Resource) api.Policy {
@@ -769,6 +770,7 @@ func Test_listResources_nonNFC(t *testing.T) {
 			policy("pol2", "same", nil, peer("Cafe\u0301"), peer("Jose\u0301")),
 			policy("pol3", "same", nil, peer("Cafe\u0301"), peer("Jose\u0301")),
 			policy("pol4", "kate", map[string][]string{"g1": {"Kate"}}, nil, nil),
+			policy("pol5", "keys", map[string][]string{"Cafe\u0301": {"Jose\u0301", "\u212Aate"}, "Cote\u0301": {"user2"}, "g1": {"Jos\u00e9"}}, nil, nil),
 		},
 		"/api/groups": []api.Group{
 			{Id: "g1", Name: "Jose\u0301", Peers: []api.PeerMinimum{}, Resources: []api.Resource{}},
@@ -786,6 +788,10 @@ func Test_listResources_nonNFC(t *testing.T) {
 			`Listed netbird_policy "same" (pol2) left out: string not in Unicode normal form C in rules[0].sourceResource.id`,
 			`Listed netbird_policy "same" (pol3) left out: string not in Unicode normal form C in rules[0].destinationResource.id`,
 			`Listed netbird_policy "same" (pol3) left out: string not in Unicode normal form C in rules[0].sourceResource.id`,
+			`Listed netbird_policy "keys" (pol5) left out: string not in Unicode normal form C in rules[0].authorized_groups[key 1] (the key)`,
+			`Listed netbird_policy "keys" (pol5) left out: string not in Unicode normal form C in rules[0].authorized_groups[key 1][0]`,
+			`Listed netbird_policy "keys" (pol5) left out: string not in Unicode normal form C in rules[0].authorized_groups[key 1][1]`,
+			`Listed netbird_policy "keys" (pol5) left out: string not in Unicode normal form C in rules[0].authorized_groups[key 2] (the key)`,
 		}},
 		{"netbird_group", "g2", []string{
 			`Listed netbird_group "Jose\u0301" (g1) left out: string not in Unicode normal form C in name`,
@@ -804,7 +810,7 @@ func Test_listResources_nonNFC(t *testing.T) {
 				}
 				for _, d := range r.Diagnostics {
 					summaries = append(summaries, d.Summary)
-					if !strings.Contains(d.Detail, "Correct the spelling in NetBird") || strings.Contains(d.Detail, "\u212A") || strings.Contains(d.Detail, "e\u0301") {
+					if !strings.Contains(d.Detail, "correct the spelling in NetBird") || strings.Contains(d.Detail, "\u212A") || strings.Contains(d.Detail, "e\u0301") {
 						t.Errorf("the warning spells the string or gives no advice: %s", d.Detail)
 					}
 				}
