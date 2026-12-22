@@ -129,7 +129,7 @@ func Test_Policy_LocalUsersKeyReplace(t *testing.T) {
 			// No POST or PUT: the new policy was never created.
 			// The refusal does not claim that nothing changed: a replacement
 			// deleted the current policy first.
-			if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") || !strings.Contains(out, "did not send this policy") {
+			if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") || !strings.Contains(strings.Join(strings.Fields(out), " "), "did not send this policy") {
 				t.Errorf("expected the apply to stop before writing\n%s", out)
 			}
 			switch tc {

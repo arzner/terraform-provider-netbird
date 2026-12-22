@@ -251,7 +251,7 @@ func Test_Policy_LocalUsersKeysAtCreate(t *testing.T) {
 	c := luNewCLI(t, env, luProvider(t))
 	c.write("main.tf", luPreamble+luConfig(name, fmt.Sprintf("authorized_groups = { %q = [\"root\"], %+q = [\"ops\"] }", src, r3D), ""))
 	code, out := r3Cmd(c, "apply", "-auto-approve")
-	if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") || !strings.Contains(out, "did not send this policy") {
+	if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "ID not in Unicode normal form C") || !strings.Contains(strings.Join(strings.Fields(out), " "), "did not send this policy") {
 		t.Errorf("expected a refusal before the policy is created\n%s", out)
 	}
 }
