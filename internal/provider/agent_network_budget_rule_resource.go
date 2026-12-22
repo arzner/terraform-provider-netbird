@@ -246,7 +246,7 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "Agent Network budget rule", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkBudgetRuleModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_agent_network_budget_rule", "Agent Network budget rule", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkBudgetRuleModel) (diag.Diagnostics, error) {
 		rule, err := r.client.GetBudgetRule(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err

@@ -23,6 +23,9 @@ var headerValuesSent = []byte("true")
 func markHeaderValuesSent(ctx context.Context, private interface {
 	SetKey(context.Context, string, []byte) diag.Diagnostics
 }) diag.Diagnostics {
+	if isNilPrivate(private) {
+		return nil
+	}
 	return private.SetKey(ctx, headerValuesSentKey, headerValuesSent)
 }
 
@@ -30,6 +33,9 @@ func markHeaderValuesSent(ctx context.Context, private interface {
 func headerValuesWereSent(ctx context.Context, private interface {
 	GetKey(context.Context, string) ([]byte, diag.Diagnostics)
 }) bool {
+	if isNilPrivate(private) {
+		return false
+	}
 	b, d := private.GetKey(ctx, headerValuesSentKey)
 	return !d.HasError() && bytes.Equal(b, headerValuesSent)
 }

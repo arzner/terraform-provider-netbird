@@ -197,8 +197,8 @@ and `Test_writeOnlySecrets` checks most of them:
   an enabled entry without one before the write, and let the version only
   plan the update. In a list, match the configuration's entries by what the
   server matches elements by (the header name for header auths), not by
-  index. Compare names the server keeps unnormalized byte for byte with the
-  ones it answered (kept in private state), not with the state's NFC copy. A
+  index. Send a name the server keeps unnormalized as it answered it (from
+  the `service_read` record), not as the state's NFC copy. A
   replacement is a create and sends every write-only value from the
   configuration. A data source that reads the resource's mapping drops the
   write-only attributes (`withoutWriteOnlyAttrs`).

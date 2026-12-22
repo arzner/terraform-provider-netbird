@@ -878,3 +878,60 @@ resource "netbird_reverse_proxy_service" %q {
 		},
 	})
 }
+
+// Test_ReverseProxyService_IgnoredRawHeaderName: a header auth set through
+// the API with U+212A KELVIN SIGN in its name is refreshed (the state holds
+// it in NFC, with an ASCII K). A rename that keeps it through ignore_changes
+// sends the name as NetBird answered it, so NetBird keeps it byte for byte.
+func Test_ReverseProxyService_IgnoredRawHeaderName(t *testing.T) {
+	cluster := testRequireProxyCluster(t)
+	peerID := testPeerID(t, "peer1")
+	const kelvin = "X-\u212Aey"
+	rName := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha)
+	address := "netbird_reverse_proxy_service." + rName
+	domain := rName + "." + cluster.Address
+	vars := config.Variables{"password": config.StringVariable("unused"), "pin": config.StringVariable("123456"), "key": config.StringVariable("unused")}
+	var id string
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().ReverseProxyServices.Get, &id),
+		Steps: []resource.TestStep{
+			{
+				Config:          rpWrittenService(rName, rName, domain, peerID, false, true, true, "auth.header_auths"),
+				ConfigVariables: vars,
+				Check:           testRecordID(address, &id),
+			},
+			{
+				PreConfig: func() {
+					if err := changeServiceOutside(context.Background(), id, func(req *api.ServiceRequest) {
+						req.Auth.HeaderAuths = &[]api.HeaderAuthConfig{{Enabled: false, Header: kelvin}}
+					}); err != nil {
+						t.Fatalf("add the header auth on the server: %v", err)
+					}
+				},
+				RefreshState: true,
+			},
+			{
+				Config:          rpWrittenService(rName, rName+"-renamed", domain, peerID, false, true, true, "auth.header_auths"),
+				ConfigVariables: vars,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(address),
+				}},
+				Check: func(*terraform.State) error {
+					svc, err := testClient().ReverseProxyServices.Get(context.Background(), id)
+					if err != nil {
+						return err
+					}
+					if svc.Name != rName+"-renamed" {
+						return fmt.Errorf("expected the service renamed, found %q", svc.Name)
+					}
+					if svc.Auth.HeaderAuths == nil || len(*svc.Auth.HeaderAuths) != 1 || (*svc.Auth.HeaderAuths)[0].Header != kelvin {
+						return fmt.Errorf("expected the header auth name kept byte for byte, found %+v", svc.Auth.HeaderAuths)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}

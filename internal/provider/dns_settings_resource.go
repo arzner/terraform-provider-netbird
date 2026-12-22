@@ -163,7 +163,7 @@ func (r *DNSSettings) Update(ctx context.Context, req resource.UpdateRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if guardFromRead(ctx, "DNS settings", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSSettingsModel) (diag.Diagnostics, error) {
+	if guardFromRead(ctx, "netbird_dns_settings", "DNS settings", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *DNSSettingsModel) (diag.Diagnostics, error) {
 		settings, err := r.client.DNS.GetSettings(ctx)
 		if err != nil {
 			return nil, err

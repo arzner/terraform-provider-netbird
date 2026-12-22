@@ -550,6 +550,10 @@ func Test_staleUserPlan(t *testing.T) {
 			false,
 			&UserModel{Name: types.StringValue("caf\u00e9"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),
 				Role: types.StringValue("auditor"), AutoGroups: groups("a"), IsBlocked: types.BoolValue(false)}},
+		// A group ID is compared on its bytes: NetBird keeps IDs as they
+		// come, so one in another Unicode form names another group.
+		"group ID in another Unicode form, role changed": {user("auditor", groups("caf\u00e9")), user("user", groups("caf\u00e9")),
+			user("user", groups("cafe\u0301")), true, nil},
 		// The server already holds the planned groups: nothing is lost.
 		"server already holds the plan": {user("user", groups("a", "c")), user("user", groups("a", "b")), user("user", groups("a", "c")), false,
 			&UserModel{Name: types.StringValue("ci"), Email: types.StringValue(""), IsServiceUser: types.BoolValue(true),

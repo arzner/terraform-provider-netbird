@@ -391,7 +391,7 @@ func (r *AgentNetworkSettings) Update(ctx context.Context, req resource.UpdateRe
 			return true
 		}
 		agentNetworkSettingsAPIToTerraform(current, &live)
-		return guardChangedAfterPlan(ctx, "Agent Network settings", req, &live, &resp.Diagnostics, changedAfterPlanOptions{})
+		return guardChangedAfterPlan(ctx, "netbird_agent_network_settings", "Agent Network settings", req, &live, &resp.Diagnostics, changedAfterPlanOptions{})
 	})
 	if resp.Diagnostics.HasError() {
 		return

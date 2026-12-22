@@ -1087,7 +1087,7 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 			{
 				// Enabled again while someone enabled it on the server with
-				// another value after the plan: its configured value is sent.
+				// another value after the plan: the guard stops the update.
 				Config:          service(rName, storedA(aCred2)+", "+woB, ""),
 				ConfigVariables: vars,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -1096,7 +1096,7 @@ resource "netbird_reverse_proxy_service" %q {
 						(*req.Auth.HeaderAuths)[0].Value = aSwapped
 					}},
 				}},
-				Check: testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": wo.other}, nil, hashes),
+				ExpectError: regexp.MustCompile(`changed after the plan`),
 			},
 			{
 				// X-B rotates while X-A is disabled on the server after the
@@ -1146,7 +1146,7 @@ resource "netbird_reverse_proxy_service" %q {
 			},
 			{
 				// With a version, while one appears on the server after the
-				// plan: its own value replaces the server's.
+				// plan: the guard stops the update.
 				Config:          service(rName, storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
 				ConfigVariables: rotated,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -1154,10 +1154,11 @@ resource "netbird_reverse_proxy_service" %q {
 						*req.Auth.HeaderAuths = append(*req.Auth.HeaderAuths, api.HeaderAuthConfig{Enabled: true, Header: "X-C", Value: cServer})
 					}},
 				}},
-				Check: testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated, "X-C": wo.key}, nil, hashes),
+				ExpectError: regexp.MustCompile(`changed after the plan`),
 			},
 			{
-				// A rename sends each one again.
+				// The next update, a rename, sends X-C's own value over the
+				// server's, and each other one again.
 				Config:          service(rName+"-renamed", storedA(aCred2)+", "+woBv(2)+", "+woC("1"), ""),
 				ConfigVariables: rotated,
 				Check:           testStoredSecrets(t, env, &id, map[string]string{"X-A": aCred2, "X-B": otherRotated, "X-C": wo.key}, nil, hashes),
@@ -1274,12 +1275,11 @@ resource "netbird_reverse_proxy_service" %q {
 }
 
 // Test_ReverseProxyService_MethodsEnabledAfterPlan: a password or pin
-// method that is new or enabled again carries its configured write-only
-// secret, also while the server holds another one set after the plan (here,
-// enabled through the API between plan and apply with other secrets).
-// Enabled again with the state's version, or added with a version, the
-// configured secrets are the ones NetBird holds; added without a version,
-// the configuration is refused at plan.
+// method enabled through the API between plan and apply, with other
+// secrets, stops the update that enables it (the service changed after the
+// plan). The next update that enables it, here with a new version, sends
+// the configured secrets. Added without a version, the configuration is
+// refused at plan.
 func Test_ReverseProxyService_MethodsEnabledAfterPlan(t *testing.T) {
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
@@ -1374,8 +1374,15 @@ resource "netbird_reverse_proxy_service" %q {
 					Check:           resource.ComposeAggregateTestCheckFunc(configured, testStateLacks(desired.password, desired.pin)),
 				})
 			} else {
-				enable.Check = resource.ComposeAggregateTestCheckFunc(configured, testStateLacks(desired.password, desired.pin))
-				steps = append(steps, enable)
+				enable.ExpectError = regexp.MustCompile(`changed after the plan`)
+				steps = append(steps, enable, resource.TestStep{
+					Config:          service(true, "2"),
+					ConfigVariables: vars,
+					ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+						testExpectUpdateInPlace(address), testPlanLacks(desired.password, desired.pin),
+					}},
+					Check: resource.ComposeAggregateTestCheckFunc(configured, testStateLacks(desired.password, desired.pin)),
+				})
 			}
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },

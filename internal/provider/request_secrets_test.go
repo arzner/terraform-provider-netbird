@@ -302,7 +302,7 @@ func Test_reverseProxyService_requestCredentialsMarked(t *testing.T) {
 	state := withPassword(p.public(p.service("http", true, peer)))
 	plan := p.set(state, "name", tftypes.NewValue(tftypes.String, "renamed"))
 	updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-	r.Update(ctx, resource.UpdateRequest{
+	recordedUpdate(t, r, ctx, resource.UpdateRequest{
 		Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
 		Config: tfsdk.Config{Schema: p.schema, Raw: plan},
 		State:  tfsdk.State{Schema: p.schema, Raw: state},

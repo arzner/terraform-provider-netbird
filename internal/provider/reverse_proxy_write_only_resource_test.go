@@ -482,8 +482,16 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 			refused: "changed after the plan",
 		},
 	} {
+		// The record a refresh leaves before the plan (serviceReadKey). A
+		// change on the server that the step does not expect refused is
+		// taken as refreshed: the fake does not answer in NetBird's exact
+		// shape, which the guard's "already applied" comparison needs.
+		private := recordOf(t, r, ctx)
 		if step.live != nil {
 			step.live(&fake.live)
+			if step.refused == "" {
+				private = recordOf(t, r, ctx)
+			}
 		}
 		plan := planned(step.config)
 		if step.plan != nil {
@@ -491,11 +499,11 @@ func Test_reverseProxyService_writeOnlyAcrossUpdates(t *testing.T) {
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		r.Update(ctx, resource.UpdateRequest{
+		r.update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, plan)},
 			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, step.config)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated)
+		}, private, &updated)
 		text := diagText(updated.Diagnostics)
 		if step.refused != "" {
 			if !strings.Contains(text, step.refused) {
@@ -665,8 +673,16 @@ func Test_reverseProxyService_headerSecretsAcrossUpdates(t *testing.T) {
 		{name: "X-C added with a version", service: "svc", a: a(true), version: 2, c: true, cVer: 1, want: []string{"a-cred", "b-2", "c-1"}},
 		{name: "rename with X-C", service: "renamed", a: a(true), version: 2, c: true, cVer: 1, want: []string{"a-cred", "b-2", "c-1"}},
 	} {
+		// The record a refresh leaves before the plan (serviceReadKey). A
+		// change on the server that the step does not expect refused is
+		// taken as refreshed: the fake does not answer in NetBird's exact
+		// shape, which the guard's "already applied" comparison needs.
+		private := recordOf(t, r, ctx)
 		if step.live != nil {
 			step.live(&fake.live)
+			if step.refused == "" {
+				private = recordOf(t, r, ctx)
+			}
 		}
 		// rows are the plan's, or with the write-only values the
 		// configuration's.
@@ -686,11 +702,11 @@ func Test_reverseProxyService_headerSecretsAcrossUpdates(t *testing.T) {
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		r.Update(ctx, resource.UpdateRequest{
+		r.update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, rows(false)...)},
 			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, rows(true)...)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated)
+		}, private, &updated)
 		text := diagText(updated.Diagnostics)
 		if step.refused != "" {
 			if !strings.Contains(text, step.refused) || len(fake.bodies) != before {
@@ -757,13 +773,15 @@ func Test_reverseProxyService_disabledMethodsSendNothing(t *testing.T) {
 		if step.name != "rename" {
 			plan, config = service(step.service, "pw-plain", nil, nil), service(step.service, "pw-plain", nil, nil)
 		}
+		// The record a refresh leaves before the plan (serviceReadKey).
+		private := recordOf(t, r, ctx)
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		r.Update(ctx, resource.UpdateRequest{
+		r.update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: plan},
 			Config: tfsdk.Config{Schema: p.schema, Raw: config},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated)
+		}, private, &updated)
 		if updated.Diagnostics.HasError() || len(fake.bodies) != before+1 {
 			t.Fatalf("%s: expected one write, found %s", step.name, diagText(updated.Diagnostics))
 		}
@@ -881,16 +899,24 @@ func Test_reverseProxyService_methodsEnabledAcrossUpdates(t *testing.T) {
 		{name: "pin added with a version", service: "svc", version: 2, pin: true, pinVersion: 1, password: "pw-svc", pin2: "123456"},
 		{name: "rename", service: "renamed", version: 2, pin: true, pinVersion: 1, password: "pw-renamed", pin2: "123456"},
 	} {
+		// The record a refresh leaves before the plan (serviceReadKey). A
+		// change on the server that the step does not expect refused is
+		// taken as refreshed: the fake does not answer in NetBird's exact
+		// shape, which the guard's "already applied" comparison needs.
+		private := recordOf(t, r, ctx)
 		if step.live != nil {
 			step.live(&fake.live)
+			if step.refused == "" {
+				private = recordOf(t, r, ctx)
+			}
 		}
 		before := len(fake.bodies)
 		updated := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}
-		r.Update(ctx, resource.UpdateRequest{
+		r.update(ctx, resource.UpdateRequest{
 			Plan:   tfsdk.Plan{Schema: p.schema, Raw: service(step.service, true, step.version, false, step.pin, step.pinVersion)},
 			Config: tfsdk.Config{Schema: p.schema, Raw: service(step.service, true, step.version, true, step.pin, step.pinVersion)},
 			State:  tfsdk.State{Schema: p.schema, Raw: state},
-		}, &updated)
+		}, private, &updated)
 		text := diagText(updated.Diagnostics)
 		if step.refused != "" {
 			if !strings.Contains(text, step.refused) || len(fake.bodies) != before {

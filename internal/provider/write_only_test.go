@@ -488,7 +488,7 @@ func Test_writeOnlyNotGuarded(t *testing.T) {
 	config := tfsdk.Config(set(model(types.StringValue("new-secret"), 2)))
 	// A live value no plan or state can hold.
 	live := set(model(types.StringValue("other-secret"), 1))
-	stale, diags := changedAfterPlan(ctx, prior, plan, config, live, changedAfterPlanOptions{})
+	stale, diags := changedAfterPlan(ctx, "netbird_test", prior, plan, config, live, changedAfterPlanOptions{})
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -544,7 +544,7 @@ func Test_writeOnlyNotGuarded_nested(t *testing.T) {
 	config := tfsdk.Config(state(value("n", "new-secret", "new-item")))
 	// Live write-only values no plan or state can hold.
 	live := state(value("n", "other-secret", "other-item"))
-	stale, diags := changedAfterPlan(ctx, prior, plan, config, live, changedAfterPlanOptions{})
+	stale, diags := changedAfterPlan(ctx, "netbird_test", prior, plan, config, live, changedAfterPlanOptions{})
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -552,7 +552,7 @@ func Test_writeOnlyNotGuarded_nested(t *testing.T) {
 		t.Errorf("expected no stale attribute, found %v", staleNames(stale))
 	}
 	// The leaf next to them is still compared.
-	stale, _ = changedAfterPlan(ctx, prior, plan, config, state(value("changed", "", "")), changedAfterPlanOptions{})
+	stale, _ = changedAfterPlan(ctx, "netbird_test", prior, plan, config, state(value("changed", "", "")), changedAfterPlanOptions{})
 	if names := staleNames(stale); len(names) != 1 || names[0] != "auth.name" {
 		t.Errorf("expected auth.name stale, found %v", names)
 	}
