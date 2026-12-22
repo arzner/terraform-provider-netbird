@@ -91,8 +91,9 @@ func Test_Peer_Create(t *testing.T) {
 				ImportState:       true,
 				ImportStateVerify: true,
 				// The agent keeps reporting in, so last_seen can move on
-				// between the apply and the import.
-				ImportStateVerifyIgnore: []string{"last_seen"},
+				// between the apply and the import, and a fixture peer may
+				// still be connecting when the serial tests start.
+				ImportStateVerifyIgnore: []string{"last_seen", "connected"},
 			},
 			// Import by identity (#209).
 			{ResourceName: rNameFull, ImportState: true, ImportStateKind: resource.ImportBlockWithResourceIdentity},
@@ -296,7 +297,7 @@ func Test_Peer_Update(t *testing.T) {
 				ResourceName:            rNameFull,
 				ImportState:             true,
 				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"last_seen"},
+				ImportStateVerifyIgnore: []string{"last_seen", "connected"},
 			},
 		},
 	})
