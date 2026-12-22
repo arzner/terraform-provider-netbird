@@ -127,7 +127,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 									Validators: []validator.String{postureCountryCode{}},
 								},
 								"city_name": schema.StringAttribute{
-									MarkdownDescription: "Left out of the configuration, the location covers the whole country.",
+									MarkdownDescription: "Left out of the configuration, the location covers the whole country. `\"\"` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the city out for the whole country.",
 									Optional:            true,
 								},
 							},
@@ -145,7 +145,7 @@ func (r *PostureCheck) Schema(ctx context.Context, req resource.SchemaRequest, r
 			"peer_network_range_check": schema.SingleNestedBlock{
 				Attributes: map[string]schema.Attribute{
 					"ranges": schema.ListAttribute{
-						MarkdownDescription: "Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
+						MarkdownDescription: "Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. NetBird stores an IPv6 range in its canonical form (`2001:0DB8::/48` as `2001:db8::/48`); the provider keeps the configured spelling of a range the server holds in that form, and an import reads the canonical one. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.",
 						ElementType:         types.StringType,
 						Optional:            true,
 						Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.SizeAtLeast(1)},
@@ -237,7 +237,42 @@ func (r *PostureCheck) Configure(ctx context.Context, req resource.ConfigureRequ
 // (#237).
 var postureCheckGuardOptions = changedAfterPlanOptions{orderedStrings: []string{
 	"peer_network_range_check.ranges", "certificate_check.ca_certificates",
-}}
+}, prefixes: []string{"peer_network_range_check.ranges"}}
+
+// keepPrefixSpelling keeps, position by position, the prior spelling of a
+// range the server holds in its canonical form: NetBird parses each range
+// (netip.ParsePrefix) and returns netip.Prefix.String(), which writes IPv6 in
+// lower case and compressed (2001:0DB8::/48 comes back as 2001:db8::/48), so
+// a range configured otherwise would read back as another value (#244). Two
+// spellings of one prefix are one value on the server. An index whose prior
+// value is another prefix, or no prefix, takes the server's.
+func keepPrefixSpelling(prior, current types.List) types.List {
+	if prior.IsNull() || prior.IsUnknown() || current.IsNull() || current.IsUnknown() {
+		return current
+	}
+	before := prior.Elements()
+	elems := slices.Clone(current.Elements())
+	changed := false
+	for i := range min(len(elems), len(before)) {
+		was, ok := before[i].(types.String)
+		now, okNow := elems[i].(types.String)
+		if !ok || !okNow || was.IsNull() || was.IsUnknown() || now.IsNull() || now.IsUnknown() || was.ValueString() == now.ValueString() {
+			continue
+		}
+		if p, err := netip.ParsePrefix(was.ValueString()); err == nil && p.String() == now.ValueString() {
+			elems[i] = was
+			changed = true
+		}
+	}
+	if !changed {
+		return current
+	}
+	l, d := types.ListValue(current.ElementType(context.Background()), elems)
+	if d.HasError() {
+		return current
+	}
+	return l
+}
 
 // postureCheckListOrder orders a list read from the server against its prior
 // value: serverOrderList for the resource, sortedList for the data sources.
@@ -381,8 +416,10 @@ func postureCheckAPIToTerraformOrdered(ctx context.Context, postureCheck *api.Po
 	if postureCheck.Checks.PeerNetworkRangeCheck != nil {
 		ranges, rd := types.ListValueFrom(ctx, types.StringType, postureCheck.Checks.PeerNetworkRangeCheck.Ranges)
 		ret.Append(rd...)
-		ranges, rd = order(ctx, objectListAttr(data.PeerNetworkRangeCheck, "ranges"), ranges)
+		prior := objectListAttr(data.PeerNetworkRangeCheck, "ranges")
+		ranges, rd = order(ctx, prior, ranges)
 		ret.Append(rd...)
+		ranges = keepPrefixSpelling(prior, ranges)
 		data.PeerNetworkRangeCheck, d = types.ObjectValueFrom(
 			ctx,
 			map[string]attr.Type{
@@ -908,7 +945,7 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 		// NetBird accepts an empty path; the provider refuses it, as it
 		// does not read back.
 		stop := " The apply stops before writing a posture check NetBird would refuse."
-		if d.Summary() == emptyProcessPath {
+		if d.Summary() == emptyProcessPath || d.Summary() == emptyCityName {
 			stop = " The provider stops the apply before writing this posture check."
 		}
 		detail := d.Detail() + stop + " A replacement that creates such a posture check destroys the current one first unless create_before_destroy is set."
@@ -923,8 +960,8 @@ func (r *PostureCheck) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 // postureCheckPlanProblems lists what NetBird refuses in a planned posture
 // check: no check at all; a present block without a field its check needs
 // (min_version, an OS of os_version_check, action and locations or ranges);
-// a process without a path, and an empty path, which NetBird reads back as
-// left out; a version go-version does not parse
+// a process without a path, and an empty path or city, which NetBird reads
+// back as left out; a version go-version does not parse
 // (isVersionValid) and a range netip.ParsePrefix does not
 // (toPeerNetworkRangeCheck).
 func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
@@ -987,6 +1024,23 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 			}
 		}
 	}
+	if geo := data.GeoLocationCheck; !geo.IsNull() && !geo.IsUnknown() {
+		if locations, ok := geo.Attributes()["locations"].(types.List); ok && !locations.IsNull() && !locations.IsUnknown() {
+			for i, e := range locations.Elements() {
+				l, ok := e.(types.Object)
+				if !ok || l.IsNull() || l.IsUnknown() {
+					continue
+				}
+				// NetBird stores a city as a string and leaves out an
+				// empty one when it answers, so a "" sent reads back null
+				// (#244).
+				if c, ok := l.Attributes()["city_name"].(types.String); ok && !c.IsNull() && !c.IsUnknown() && c.ValueString() == "" {
+					diags.AddAttributeError(path.Root("geo_location_check").AtName("locations").AtListIndex(i).AtName("city_name"), emptyCityName,
+						fmt.Sprintf("geo_location_check.locations[%d].city_name is empty: leave the city out for the whole country. NetBird reads an empty city back as left out.", i))
+				}
+			}
+		}
+	}
 	if data.ProcessCheck.IsUnknown() {
 		return diags
 	}
@@ -1014,9 +1068,13 @@ func postureCheckPlanProblems(data PostureCheckModel) diag.Diagnostics {
 	return diags
 }
 
-// emptyProcessPath is the summary of the provider's own rule for an empty
-// process path, which NetBird accepts but reports back as left out.
-const emptyProcessPath = "Empty process path"
+// emptyProcessPath and emptyCityName are the summaries of the provider's own
+// rules for an empty process path and an empty city, which NetBird accepts
+// but reports back as left out.
+const (
+	emptyProcessPath = "Empty process path"
+	emptyCityName    = "Empty city name"
+)
 
 // allNull reports whether every value is null; an unknown one is not.
 func allNull(values map[string]attr.Value) bool {

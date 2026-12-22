@@ -350,6 +350,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
+  ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
+  produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird
+  leaves an empty city out when it answers, so an empty city now stops the apply before the
+  provider sends a create or update, and the plan may warn, as an empty process path does (#227):
+  leave the city out for the whole country. Like the rules from #218, this checks the plan after
+  `ignore_changes`, so a city that `ignore_changes` keeps out of the request, a destroy, an import
+  and `count = 0` work as before. NetBird returns each range in its canonical form, which for IPv6
+  is lower case and compressed (`2001:0DB8:0000::/48` as `2001:db8::/48`); the read now keeps the
+  configured spelling of a range the server holds in that form, index by index, so the next plan
+  is empty, and an import reads the canonical form. The check for changes after the plan compares
+  ranges as prefixes. IPv4 ranges round-trip as given: NetBird keeps host bits (`10.1.2.3/16`) and
+  refuses leading zeros, which the plan already reports.
 - `netbird_policy`: a `source_resource` or `destination_resource` whose `type` is left null stops
   the apply before writing such a policy, and the plan may warn about it (#238). The request sent
   it as `""`, which NetBird stored, so the apply ended with "Provider produced inconsistent
