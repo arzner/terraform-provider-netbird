@@ -107,7 +107,7 @@ Required:
 
 Optional:
 
-- `city_name` (String) Left out of the configuration, the location covers the whole country.
+- `city_name` (String) Left out of the configuration, the location covers the whole country. `""` is refused before the write (the plan may warn): NetBird reads it back as left out, so leave the city out for the whole country.
 
 
 
@@ -137,7 +137,7 @@ Optional:
 Optional:
 
 - `action` (String) `allow` or `deny` the peers the check matches. Required when the block is present: left out, the plan may warn and the apply stops before writing.
-- `ranges` (List of String) Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.
+- `ranges` (List of String) Network ranges in CIDR format the check matches; an entry that is not a CIDR range is refused the same way. NetBird stores an IPv6 range in its canonical form (`2001:0DB8::/48` as `2001:db8::/48`); the provider keeps the configured spelling of a range the server holds in that form, and an import reads the canonical one. Required when the block is present (at least one): left out, the plan may warn and the apply stops before writing.
 
 
 <a id="nestedblock--process_check"></a>

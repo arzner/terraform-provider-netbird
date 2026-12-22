@@ -698,9 +698,10 @@ func Test_postureCheck_oneOfQuiet(t *testing.T) {
 	}
 }
 
-// Test_postureCheck_emptyPathWarning: NetBird accepts an empty process path,
-// so its warning says the provider stops the apply, while a rule NetBird
-// itself enforces says NetBird would refuse the posture check.
+// Test_postureCheck_emptyPathWarning: NetBird accepts an empty process path
+// and an empty city (#244), so their warnings say the provider stops the
+// apply, while a rule NetBird itself enforces says NetBird would refuse the
+// posture check.
 func Test_postureCheck_emptyPathWarning(t *testing.T) {
 	ctx := context.Background()
 	r := &PostureCheck{}
@@ -722,6 +723,15 @@ func Test_postureCheck_emptyPathWarning(t *testing.T) {
 		tftypes.NewValue(processObj, map[string]tftypes.Value{"linux_path": str("/a"), "mac_path": str(""), "windows_path": tftypes.NewValue(tftypes.String, nil)}),
 		tftypes.NewValue(processObj, map[string]tftypes.Value{"linux_path": tftypes.NewValue(tftypes.String, nil), "mac_path": tftypes.NewValue(tftypes.String, nil), "windows_path": tftypes.NewValue(tftypes.String, nil)}),
 	})
+	geoType, _ := typ.AttributeTypes["geo_location_check"].(tftypes.Object)
+	locationsType, _ := geoType.AttributeTypes["locations"].(tftypes.List)
+	locationType, _ := locationsType.ElementType.(tftypes.Object)
+	values["geo_location_check"] = tftypes.NewValue(geoType, map[string]tftypes.Value{
+		"action": str("allow"),
+		"locations": tftypes.NewValue(locationsType, []tftypes.Value{
+			tftypes.NewValue(locationType, map[string]tftypes.Value{"country_code": str("DE"), "city_name": str("")}),
+		}),
+	})
 	planned := tftypes.NewValue(typ, values)
 	var resp resource.ModifyPlanResponse
 	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
@@ -729,17 +739,22 @@ func Test_postureCheck_emptyPathWarning(t *testing.T) {
 		Plan:   tfsdk.Plan{Schema: sch.Schema, Raw: planned},
 		State:  tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)},
 	}, &resp)
-	var empty, noPath string
+	var empty, emptyCity, noPath string
 	for _, d := range resp.Diagnostics {
 		switch d.Summary() {
 		case emptyProcessPath:
 			empty = d.Detail()
+		case emptyCityName:
+			emptyCity = d.Detail()
 		case "Path required in process_check":
 			noPath = d.Detail()
 		}
 	}
 	if !strings.Contains(empty, "The provider stops the apply before writing this posture check.") || strings.Contains(empty, "NetBird would refuse") {
 		t.Errorf("empty path: expected the provider's stop, found %q", empty)
+	}
+	if !strings.Contains(emptyCity, "The provider stops the apply before writing this posture check.") || strings.Contains(emptyCity, "NetBird would refuse") {
+		t.Errorf("empty city: expected the provider's stop, found %q", emptyCity)
 	}
 	if !strings.Contains(noPath, "NetBird would refuse") {
 		t.Errorf("no path: expected NetBird's refusal, found %q", noPath)

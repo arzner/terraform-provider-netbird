@@ -6,6 +6,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -55,6 +56,10 @@ type changedAfterPlanOptions struct {
 	// they are compared position by position (isStaleInOrder) instead of
 	// in any order.
 	orderedStrings []string
+	// prefixes names lists of CIDR ranges, by their attribute names
+	// (attributeKey), that the server parses and returns in canonical form:
+	// each range that parses compares as netip.Prefix.String().
+	prefixes []string
 }
 
 // changedAfterPlan lists the settable leaves whose value on the server is
@@ -89,7 +94,7 @@ func changedAfterPlan(ctx context.Context, typeName string, prior tfsdk.State, p
 			names = append(names, name)
 		}
 	}
-	w := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered, orderedStrings: opts.orderedStrings}
+	w := leafWalker{ctx: ctx, schema: prior, ordered: opts.ordered, orderedStrings: opts.orderedStrings, prefixes: opts.prefixes}
 	for _, name := range names {
 		p := path.Root(name)
 		var before, planned, configured, now attr.Value
@@ -130,6 +135,7 @@ type leafWalker struct {
 	stale          []staleAttribute
 	ordered        []string
 	orderedStrings []string
+	prefixes       []string
 }
 
 // walk compares the values at p; a nil value stands for a missing element.
@@ -167,6 +173,9 @@ func (w *leafWalker) walk(p path.Path, before, planned, configured, now attr.Val
 	}
 	if !w.settable(p) {
 		return
+	}
+	if slices.Contains(w.prefixes, attributeKey(p)) {
+		before, planned, now = canonicalPrefixes(before), canonicalPrefixes(planned), canonicalPrefixes(now)
 	}
 	stale := isStale(w.ctx, before, planned, configured, now)
 	if slices.Contains(w.orderedStrings, attributeKey(p)) {
@@ -425,6 +434,30 @@ func isStale(ctx context.Context, before, planned, configured, now attr.Value) b
 		return false
 	}
 	return !sameValue(ctx, now, before) && !sameValue(ctx, now, planned)
+}
+
+// canonicalPrefixes returns a list of ranges with each one that parses as a
+// prefix in the form NetBird returns it (netip.Prefix.String()), so two
+// spellings of one prefix compare equal; anything else is returned as is.
+func canonicalPrefixes(v attr.Value) attr.Value {
+	l, ok := v.(types.List)
+	if !ok || l.IsNull() || l.IsUnknown() {
+		return v
+	}
+	elems := make([]attr.Value, 0, len(l.Elements()))
+	for _, e := range l.Elements() {
+		if s, ok := e.(types.String); ok && !s.IsNull() && !s.IsUnknown() {
+			if p, err := netip.ParsePrefix(s.ValueString()); err == nil {
+				e = types.StringValue(p.String())
+			}
+		}
+		elems = append(elems, e)
+	}
+	out, d := types.ListValue(l.ElementType(context.Background()), elems)
+	if d.HasError() {
+		return v
+	}
+	return out
 }
 
 // isStaleInOrder is isStale for a list of strings compared position by
