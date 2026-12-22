@@ -163,9 +163,10 @@ func Test_SetupKeyEphemeral_RegistersPeer(t *testing.T) {
 	client := testClient()
 	r := &SetupKeyEphemeral{client: client}
 	rName := "ek" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	group := testDeviceGroup(t, rName)
 	data := SetupKeyEphemeralModel{
 		Name: types.StringValue(rName), ExpiresIn: types.Int64Value(600), UsageLimit: types.Int64Null(),
-		Ephemeral: types.BoolNull(), AutoGroups: testStringList(e2eGroupNotAllID()), AllowExtraDnsLabels: types.BoolNull(),
+		Ephemeral: types.BoolNull(), AutoGroups: testStringList(group), AllowExtraDnsLabels: types.BoolNull(),
 	}
 	var diags diag.Diagnostics
 	private, ok := r.create(ctx, &data, &diags)
@@ -201,8 +202,8 @@ func Test_SetupKeyEphemeral_RegistersPeer(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { _ = client.Peers.Delete(ctx, peer.Id) })
-	if !slices.ContainsFunc(peer.Groups, func(g api.GroupMinimum) bool { return g.Id == e2eGroupNotAllID() }) {
-		t.Errorf("expected the peer in the key's auto group %s, found %v", e2eGroupNotAllID(), peer.Groups)
+	if !slices.ContainsFunc(peer.Groups, func(g api.GroupMinimum) bool { return g.Id == group }) {
+		t.Errorf("expected the peer in the key's auto group %s, found %v", group, peer.Groups)
 	}
 	key, err := client.SetupKeys.Get(ctx, private.ID)
 	if err != nil {

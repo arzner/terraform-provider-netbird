@@ -10,7 +10,9 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,15 +31,18 @@ import (
 //     the provider under test reads its connection settings from there);
 //   - writes an account-wide singleton: netbird_account_settings,
 //     netbird_dns_settings, netbird_agent_network_settings;
-//   - changes, registers or removes a fixture peer, or deregisters a device,
-//     since the "All" group and the peer lists change with it;
+//   - changes or removes a fixture peer, since the "All" group and the peer
+//     lists change with it;
 //   - asserts on every object of a kind (a list, a count, a query, or a
 //     generated configuration) rather than on the objects it created;
 //   - changes the deployment itself (stops or reconfigures a container).
 //
 // A test that creates its own objects, under random names, and reads them
 // back is parallel; that is nearly all of them, and it is the default, so a
-// new test needs nothing. A test that only reads a singleton is parallel too:
+// new test needs nothing. It isolates every value NetBird keeps unique in
+// the account (a route's domains, a zone's domain, a listen port below
+// e2eProxyPortMin), and a device it registers joins a group of its own
+// (testDeviceGroup). A test that only reads a singleton is parallel too:
 // every writer has finished by the time it runs.
 //
 // An entry is a test name, or a prefix ending in "*" for a family of tests
@@ -53,6 +58,7 @@ var e2eSerialTests = map[string]string{
 	"Test_ReverseProxyService_LegacyDisabledHeaderValues": "sets TF_CLI_CONFIG_FILE",
 	"Test_ReverseProxyService_LegacyReentry":              "sets TF_CLI_CONFIG_FILE",
 	"Test_ReverseProxyService_LegacyHeaderValues":         "sets TF_CLI_CONFIG_FILE",
+	"Test_PostureCheck_ListOrderOldState":                 "sets TF_CLI_CONFIG_FILE",
 
 	// Account-wide singletons.
 	"Test_Account_*":                                "writes the account settings",
@@ -159,6 +165,35 @@ func Test_e2eSerialTests(t *testing.T) {
 			return name == pattern || isPrefix && strings.HasPrefix(name, prefix)
 		}) {
 			t.Errorf("e2eSerialTests entry %q matches no test", pattern)
+		}
+	}
+}
+
+// Test_e2eFixedPortsBelowAutoAssign keeps the listen ports the tests fix below
+// the range NetBird auto-assigns from in the test deployment
+// (e2eProxyPortMin, up to 49151), so that a port one test's service is
+// assigned is never one another test fixes. It reads the lines of the
+// acceptance tests that name a port; a port computed at run time is not seen.
+func Test_e2eFixedPortsBelowAutoAssign(t *testing.T) {
+	files, err := filepath.Glob("*_acc_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	number := regexp.MustCompile(`(?:^|[^\w.])(\d{5})(?:[^\w.]|$)`)
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(src), "\n") {
+			if !strings.Contains(strings.ToLower(line), "port") {
+				continue
+			}
+			for _, m := range number.FindAllStringSubmatch(line, -1) {
+				if p, _ := strconv.Atoi(m[1]); p >= e2eProxyPortMin && p <= 49151 {
+					t.Errorf("%s:%d: port %d is in the range NetBird auto-assigns from (%d-49151); fix one below %d", f, i+1, p, e2eProxyPortMin, e2eProxyPortMin)
+				}
+			}
 		}
 	}
 }

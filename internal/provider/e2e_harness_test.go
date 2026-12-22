@@ -45,6 +45,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -216,6 +217,11 @@ func logTail(log string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
+// e2eProxyPortMin is the lowest port NetBird auto-assigns to an L4 service in
+// the test deployment; every port a test fixes is below it
+// (Test_e2eFixedPortsBelowAutoAssign).
+const e2eProxyPortMin = 20000
+
 // e2eStoreEncryptionKey is the management store's field encryption key in the
 // test deployment: 32 bytes, base64-encoded, and only ever used there.
 const e2eStoreEncryptionKey = "bmItZTJlLXN0b3JlLWtleS0wMTIzNDU2Nzg5YWJjZGU="
@@ -239,7 +245,16 @@ func bootstrapE2E(ctx context.Context) (*e2eStack, error) {
 	// A known store encryption key lets the write-only tests decrypt the
 	// Agent Network API key the server seals at rest and check it is the one
 	// configured; the server otherwise generates one into its config.
-	opts = append(opts, harness.WithServerEnv(map[string]string{"NB_STORE_ENCRYPTION_KEY": e2eStoreEncryptionKey}))
+	//
+	// NetBird auto-assigns an L4 service's listen port from 10000 up, and a
+	// test fixes ports of its own below e2eProxyPortMin: with the range moved
+	// above them, a port assigned to one test's service never takes the port
+	// another test, running in parallel, asks for (NB_PROXY_PORT_MIN, v0.85.2
+	// and v0.84.1, reverseproxy/service/manager).
+	opts = append(opts, harness.WithServerEnv(map[string]string{
+		"NB_STORE_ENCRYPTION_KEY": e2eStoreEncryptionKey,
+		"NB_PROXY_PORT_MIN":       strconv.Itoa(e2eProxyPortMin),
+	}))
 	srv, err := harness.StartCombined(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("start the netbird deployment "+
@@ -359,6 +374,22 @@ func (env *e2eStack) ensureFixtureNetwork(ctx context.Context, client *netbird.C
 		*r.into = created.Id
 	}
 	return nil
+}
+
+// testDeviceGroup creates a group of the test's own, deleted after it, for
+// a device the test registers to join: NetBird puts a new peer in the key's
+// auto groups and in All, and a peer in a shared fixture group would change
+// what tests running in parallel see. A peer in both All and NotAll makes
+// NetBird refuse a route that has both groups as peer groups and the same
+// network, for one.
+func testDeviceGroup(t *testing.T, name string) string {
+	t.Helper()
+	g, err := testClient().Groups.Create(context.Background(), api.GroupRequest{Name: name})
+	if err != nil {
+		t.Fatalf("create the device's group: %v", err)
+	}
+	t.Cleanup(func() { _ = testClient().Groups.Delete(context.Background(), g.Id) })
+	return g.Id
 }
 
 // testPeerID returns the management-assigned ID of the agent registered under

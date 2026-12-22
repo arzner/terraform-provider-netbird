@@ -810,6 +810,9 @@ func Test_Adopted_SetupKeyExpiryImportUsedBeforeUpdate(t *testing.T) {
 	ctx := context.Background()
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_setup_key." + rName
+	// The device registers with no auto group and joins All only; the key
+	// then gets a group of the test's own (testDeviceGroup).
+	group := testDeviceGroup(t, rName)
 	key, err := testClient().SetupKeys.Create(ctx, api.CreateSetupKeyRequest{
 		Name: rName, Type: "reusable", ExpiresIn: 1800, AutoGroups: []string{},
 	})
@@ -845,7 +848,7 @@ func Test_Adopted_SetupKeyExpiryImportUsedBeforeUpdate(t *testing.T) {
 		}
 	}
 	time.Sleep(10 * time.Second)
-	updated, err := testClient().SetupKeys.Update(ctx, key.Id, api.SetupKeyRequest{AutoGroups: []string{e2eGroupNotAllID()}, Revoked: false})
+	updated, err := testClient().SetupKeys.Update(ctx, key.Id, api.SetupKeyRequest{AutoGroups: []string{group}, Revoked: false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -854,7 +857,7 @@ func Test_Adopted_SetupKeyExpiryImportUsedBeforeUpdate(t *testing.T) {
 	if time.Duration(lifetime)*time.Second < updated.Expires.Sub(updated.UpdatedAt) {
 		t.Fatalf("updated_at %v did not move past last_used %v", updated.UpdatedAt, used.LastUsed)
 	}
-	config := fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  auto_groups = [%q]\n  %%s\n}", rName, rName, e2eGroupNotAllID())
+	config := fmt.Sprintf("resource \"netbird_setup_key\" %q {\n  name = %q\n  type = \"reusable\"\n  auto_groups = [%q]\n  %%s\n}", rName, rName, group)
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
