@@ -13,8 +13,10 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 
 	"github.com/netbirdio/netbird/e2e/harness"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -217,4 +219,138 @@ func Test_Group_PeersIndexIgnoreChanges(t *testing.T) {
 			{Config: config(rName+"-3", false, b, b), Destroy: true},
 		},
 	})
+}
+
+// groupPeersCase holds what the peers tests share: a group named rName with
+// peers configured in order and ignore_changes on peers[1], the index the
+// #252 review found a neighbour shifted into.
+type groupPeersCase struct {
+	t       *testing.T
+	rName   string
+	address string
+	id      string
+}
+
+func newGroupPeersCase(t *testing.T) *groupPeersCase {
+	rName := "g" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	return &groupPeersCase{t: t, rName: rName, address: "netbird_group." + rName}
+}
+
+func (g *groupPeersCase) config(peers ...string) string {
+	return fmt.Sprintf("resource \"netbird_group\" %q {\n  name  = %q\n  peers = %s\n  lifecycle {\n    ignore_changes = [peers[1]]\n  }\n}", g.rName, g.rName, hclList(peers))
+}
+
+// put sets the group's peers on the server, as a step's PreConfig.
+func (g *groupPeersCase) put(peers ...string) func() {
+	return func() {
+		if _, err := testClient().Groups.Update(context.Background(), g.id, api.GroupRequest{Name: g.rName, Peers: &peers, Resources: &[]api.Resource{}}); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+}
+
+// planned checks the peers the plan writes.
+func (g *groupPeersCase) planned(peers ...string) plancheck.PlanCheck {
+	values := make([]knownvalue.Check, len(peers))
+	for i, p := range peers {
+		values[i] = knownvalue.StringExact(p)
+	}
+	return plancheck.ExpectKnownValue(g.address, tfjsonpath.New("peers"), knownvalue.ListExact(values))
+}
+
+func (g *groupPeersCase) state(peers ...string) resource.TestCheckFunc {
+	checks := []resource.TestCheckFunc{resource.TestCheckResourceAttr(g.address, "peers.#", fmt.Sprint(len(peers)))}
+	for i, p := range peers {
+		checks = append(checks, resource.TestCheckResourceAttr(g.address, fmt.Sprintf("peers.%d", i), p))
+	}
+	return resource.ComposeAggregateTestCheckFunc(checks...)
+}
+
+// server checks the group's peers, as a set, on the server.
+func (g *groupPeersCase) server(peers ...string) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		got, err := testClient().Groups.Get(context.Background(), g.id)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for _, p := range got.Peers {
+			ids = append(ids, p.Id)
+		}
+		slices.Sort(ids)
+		if want := slices.Sorted(slices.Values(peers)); !slices.Equal(ids, want) {
+			return fmt.Errorf("expected %d peers on the server, found %d (the same: %v)", len(want), len(ids), slices.Equal(ids, want))
+		}
+		return nil
+	}
+}
+
+func (g *groupPeersCase) run(steps ...resource.TestStep) {
+	resource.Test(g.t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(g.t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testCheckGone(testClient().Groups.Get, &g.id),
+		Steps:                    steps,
+	})
+}
+
+// Test_Group_PeersIndexRemovedOutside: a peer removed outside Terraform
+// moves no peer that keeps its index (#252 review). With [C, B, A]
+// configured and peers[1] ignored, NetBird losing C left the read with
+// [B, A], so the plan wrote A at index 1 twice; the read now gives [A, B],
+// and the plan [C, B, A]. Two changes with a refresh between them keep B at
+// index 1 too.
+func Test_Group_PeersIndexRemovedOutside(t *testing.T) {
+	testE2E(t)
+	g := newGroupPeersCase(t)
+	ids := []string{testPeerID(t, "peer1"), testPeerID(t, "peer2"), testOwnPeer(t, g.rName+"dev")}
+	slices.Sort(ids)
+	a, b, c := ids[0], ids[1], ids[2]
+	g.run(
+		resource.TestStep{Config: g.config(c, b, a), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(g.address, &g.id), g.state(c, b, a), g.server(a, b, c))},
+		resource.TestStep{PreConfig: g.put(a, b), RefreshState: true, ExpectNonEmptyPlan: true, Check: g.state(a, b)},
+		resource.TestStep{
+			Config:           g.config(c, b, a),
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{g.planned(c, b, a)}},
+			Check:            resource.ComposeAggregateTestCheckFunc(g.state(c, b, a), g.server(a, b, c)),
+		},
+		// Two changes outside Terraform, a refresh between them.
+		resource.TestStep{PreConfig: g.put(a, b), RefreshState: true, ExpectNonEmptyPlan: true, Check: g.state(a, b)},
+		resource.TestStep{PreConfig: g.put(b, c), RefreshState: true, ExpectNonEmptyPlan: true, Check: g.state(c, b)},
+		resource.TestStep{
+			Config:           g.config(c, b, a),
+			ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{g.planned(c, b, a)}},
+			Check:            resource.ComposeAggregateTestCheckFunc(g.state(c, b, a), g.server(a, b, c)),
+		},
+	)
+}
+
+// Test_Group_PeersIndexDeletedDevice: a peer deleted from NetBird leaves the
+// group (#252 review). With [D, A, B] configured, peers[1] ignored and the
+// device D deleted, the read gave [A, B] and the plan [D, B, B]; it now
+// gives [B, A], so the plan keeps A at index 1.
+func Test_Group_PeersIndexDeletedDevice(t *testing.T) {
+	testE2E(t)
+	g := newGroupPeersCase(t)
+	ids := []string{testPeerID(t, "peer1"), testPeerID(t, "peer2")}
+	slices.Sort(ids)
+	a, b := ids[0], ids[1]
+	d := testOwnPeer(t, g.rName+"dev")
+	g.run(
+		resource.TestStep{Config: g.config(d, a, b), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(g.address, &g.id), g.state(d, a, b), g.server(a, b, d))},
+		resource.TestStep{
+			PreConfig: func() {
+				if err := testClient().Peers.Delete(context.Background(), d); err != nil {
+					t.Fatal(err)
+				}
+			},
+			RefreshState: true, ExpectNonEmptyPlan: true, Check: resource.ComposeAggregateTestCheckFunc(g.state(b, a), g.server(a, b)),
+		},
+		resource.TestStep{
+			Config: g.config(d, a, b), PlanOnly: true, ExpectNonEmptyPlan: true,
+			ConfigPlanChecks: resource.ConfigPlanChecks{PostApplyPostRefresh: []plancheck.PlanCheck{g.planned(d, a, b)}},
+		},
+		// Without the deleted peer the configuration applies.
+		resource.TestStep{Config: g.config(b, a), Check: resource.ComposeAggregateTestCheckFunc(g.state(b, a), g.server(a, b))},
+	)
 }

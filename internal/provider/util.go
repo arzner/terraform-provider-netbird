@@ -707,13 +707,14 @@ func orderNotStored(diags *diag.Diagnostics, paths []path.Path, typeName, object
 }
 
 // atPriorIndex maps a list of IDs the server keeps as a set and returns in an
-// order of its own, such as a group's peers (#243): an ID the prior list
-// holds keeps its index there, an ID new to it takes, sorted, the index of
-// one the server no longer holds, or goes to the end, and an index left
-// free is dropped. ignore_changes on one index then names the element the
-// server holds at that index after a change outside Terraform too, instead
-// of the one sorting puts there. Without a prior list (an import, a data
-// source) the IDs are sorted.
+// order of its own, such as a group's peers (#243). The list has as many
+// indexes as the server holds IDs. An ID the prior list holds keeps its
+// index there when that index still exists; the other indexes take, sorted,
+// the IDs new to the prior list and those whose prior index is past the
+// end. So a removal outside Terraform moves no ID that keeps its index, and
+// ignore_changes on that index still names the ID the server holds there,
+// instead of a neighbour shifted into it. Without a prior list (an import, a
+// data source) the IDs are sorted.
 func atPriorIndex(ctx context.Context, prior types.List, ids []string) (types.List, diag.Diagnostics) {
 	if prior.IsNull() || prior.IsUnknown() {
 		return sortedStringList(ctx, prior, ids)
@@ -723,9 +724,9 @@ func atPriorIndex(ctx context.Context, prior types.List, ids []string) (types.Li
 		left[id]++
 	}
 	before := prior.Elements()
-	slots := make([]*string, len(before))
-	for i, e := range before {
-		s, ok := e.(types.String)
+	slots := make([]*string, len(ids))
+	for i := range min(len(before), len(ids)) {
+		s, ok := before[i].(types.String)
 		if !ok || s.IsNull() || s.IsUnknown() || left[s.ValueString()] == 0 {
 			continue
 		}
@@ -733,23 +734,21 @@ func atPriorIndex(ctx context.Context, prior types.List, ids []string) (types.Li
 		left[v]--
 		slots[i] = &v
 	}
-	var added []string
+	var rest []string
 	for _, id := range ids {
 		if left[id] > 0 {
 			left[id]--
-			added = append(added, id)
+			rest = append(rest, id)
 		}
 	}
-	slices.Sort(added)
-	out := make([]string, 0, len(ids))
-	for _, slot := range slots {
-		switch {
-		case slot != nil:
-			out = append(out, *slot)
-		case len(added) > 0:
-			out = append(out, added[0])
-			added = added[1:]
+	slices.Sort(rest)
+	out := make([]string, len(ids))
+	for i, slot := range slots {
+		if slot != nil {
+			out[i] = *slot
+			continue
 		}
+		out[i], rest = rest[0], rest[1:]
 	}
-	return types.ListValueFrom(ctx, types.StringType, append(out, added...))
+	return types.ListValueFrom(ctx, types.StringType, out)
 }
