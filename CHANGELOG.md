@@ -346,6 +346,16 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_group`: an update no longer rewrites the type of a network resource that NetBird holds
+  in the group more than once with different types (#239). NetBird accepts such a group, and the
+  update sent one type per ID, so changing only the name turned a `host` and a `domain` entry into
+  two of one type, with a clean plan afterwards. When `resources` lists such an ID as many times as
+  NetBird holds it, or is not configured, the update sends the typed entries NetBird holds; a
+  `resources` without the ID removes it. Any other count is refused before anything is written;
+  the provider omits the ID from this diagnostic. List resources (#210) list such a network resource ID in the group's
+  `resources` as many times as NetBird holds it, so a generated configuration keeps the types too.
+  Looking up the type of a newly listed network resource no longer replaces the type of an entry
+  the group holds already, duplicated or not.
 - `netbird_posture_check`: a `process_check` path that is `""` in the final plan is refused before
   the write, and the plan may warn about it; leave the path out for no path. NetBird stores a
   path as a string and reports `""` for a path left out as well, so `""` next to another path

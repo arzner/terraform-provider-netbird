@@ -79,7 +79,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -149,6 +149,13 @@ func groupAPIToTerraform(ctx context.Context, group *api.Group, data *GroupModel
 // groupRequestResources turns the planned resource IDs into the id and type pairs the
 // API wants. The server detaches every resource when the field is omitted, so a plan
 // without a value resends the current list instead of leaving it out.
+//
+// NetBird accepts a group that holds one network resource ID more than once with
+// different types (#239), which the planned IDs cannot tell apart. Such an ID keeps
+// the typed entries NetBird holds when the plan lists it as many times as NetBird
+// holds it, in NetBird's order; a plan that leaves it out removes it. Any other
+// count would make the provider choose a type for it, and is refused before
+// anything is written.
 func (r *Group) groupRequestResources(ctx context.Context, planned types.List, current []api.Resource) (*[]api.Resource, diag.Diagnostics) {
 	var ret diag.Diagnostics
 
@@ -166,8 +173,31 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 	}
 
 	resourceTypes := make(map[string]api.ResourceType, len(current))
+	held := make(map[string][]api.Resource, len(current))
 	for _, res := range current {
 		resourceTypes[res.Id] = res.Type
+		held[res.Id] = append(held[res.Id], res)
+	}
+	ambiguous := make(map[string][]api.Resource)
+	for id, entries := range held {
+		for _, e := range entries[1:] {
+			if e.Type != entries[0].Type {
+				ambiguous[id] = entries
+				break
+			}
+		}
+	}
+	for id, entries := range ambiguous {
+		if n := countOf(ids, id); n != 0 && n != len(entries) {
+			// Not on the attribute: Terraform would print its configuration
+			// line, the IDs with it.
+			ret.AddError("Ambiguous network resource type",
+				fmt.Sprintf("NetBird holds a network resource ID of this group %d times with different types (such as host and "+
+					"domain), and resources lists it %d times, so the provider would have to choose a type for it. The provider "+
+					"omits the ID from this diagnostic. List it as many times as NetBird holds it, which keeps the types NetBird holds, or leave it out "+
+					"to remove it; or correct the group in NetBird. Nothing was written.", len(entries), n))
+			return nil, ret
+		}
 	}
 
 	if !allResourceTypesKnown(ids, resourceTypes) {
@@ -178,7 +208,13 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 	}
 
 	resources := make([]api.Resource, 0, len(ids))
+	next := make(map[string]int, len(ambiguous))
 	for _, id := range ids {
+		if entries, ok := ambiguous[id]; ok {
+			resources = append(resources, entries[next[id]])
+			next[id]++
+			continue
+		}
 		resourceType, ok := resourceTypes[id]
 		if !ok {
 			ret.AddError("Unknown network resource", fmt.Sprintf("Network resource %q was not found.", id))
@@ -189,8 +225,20 @@ func (r *Group) groupRequestResources(ctx context.Context, planned types.List, c
 	return &resources, ret
 }
 
+// countOf is how many times a list holds a value.
+func countOf(values []string, value string) int {
+	n := 0
+	for _, v := range values {
+		if v == value {
+			n++
+		}
+	}
+	return n
+}
+
 // addNetworkResourceTypes scans networks until every ID has a type, so an error on a
-// network listed after that point can't fail the request.
+// network listed after that point can't fail the request. It adds types only: an ID
+// the group holds keeps the type it is held with.
 func (r *Group) addNetworkResourceTypes(ctx context.Context, ids []string, resourceTypes map[string]api.ResourceType) error {
 	networks, err := r.client.Networks.List(ctx)
 	if err != nil {
@@ -202,7 +250,10 @@ func (r *Group) addNetworkResourceTypes(ctx context.Context, ids []string, resou
 			return withPrefix("list network resources", err)
 		}
 		for _, res := range networkResources {
-			resourceTypes[res.Id] = api.ResourceType(res.Type)
+			// A type the group holds already is NetBird's for that entry.
+			if _, ok := resourceTypes[res.Id]; !ok {
+				resourceTypes[res.Id] = api.ResourceType(res.Type)
+			}
 		}
 		if allResourceTypesKnown(ids, resourceTypes) {
 			return nil
