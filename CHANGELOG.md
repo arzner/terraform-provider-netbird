@@ -348,18 +348,24 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_policy`: an update no longer rewrites a local user name of a netbird-ssh rule's
   `authorized_groups` that NetBird holds in another Unicode form than NFC, such as one set
   outside Terraform with U+212A KELVIN SIGN. NetBird matches the name against the peers' local
-  accounts by its bytes, while the state holds it in NFC, so even a description-only change sent
-  the NFC spelling and NetBird then matched another account, without any plan showing it. Such an
+  accounts by its bytes, while Terraform holds strings in NFC, so even a description-only change
+  sent the NFC spelling and NetBird then matched another account, without any plan showing it. Such an
   update now stops before writing anything ("Local user name not in NFC"), as does one that meets
-  two names under one group that differ only in their Unicode form ("Local user name not
+  two names under one group that may be one string to Terraform ("Local user name not
   representable"); correct the spelling in NetBird, then plan again. An update that drops the
-  name writes. A refresh, also an import's, warns about such a name. NFC is only how the names
-  are compared with the stored or planned ones: a list that matches keeps them, and otherwise the
-  state, like a data source, takes the names as NetBird holds them, sorted by their bytes as before. The provider's diagnostics name the rule and never
-  a name. With them, Terraform prints the line that declares the resource, which in a single-line
-  `.tf.json` file is the whole configuration, `sensitive()` values included. The other
-  strings of a policy that NetBird matches by their bytes are IDs, which were already checked
-  (#232).
+  name writes. A refresh, also an import's, warns about such a name, and reads the names as
+  NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
+  spellings apart; the stored list only decides their order, and a data source sorts them by
+  their bytes as before. Terraform and the provider may normalize with different Unicode tables,
+  as each follows the Go version it is built with, so the provider refuses where it cannot tell
+  (a name with characters newer than its tables). An update compares the names NetBird holds
+  with the ones the refresh read, recorded as digests in the private state, by their bytes, and
+  stops when they changed after the plan ("Policy changed after the plan"); a state written by
+  an older version needs one refresh first ("Policy not recorded"). The provider's diagnostics
+  name the rule and never a name. With them, Terraform prints the line that declares the
+  resource, which in a single-line `.tf.json` file is the whole configuration, `sensitive()`
+  values included. The other strings of a policy that NetBird matches by their bytes are IDs,
+  which were already checked (#232).
 - `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
   `distribution_groups = []` no longer end with "Provider produced inconsistent result after
   apply" or a plan that never settles. NetBird stores no empty list and answers without them, and

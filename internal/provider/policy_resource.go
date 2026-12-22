@@ -32,7 +32,6 @@ import (
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
-	"golang.org/x/text/unicode/norm"
 )
 
 // Ensure provider defined types fully satisfy framework interfaces.
@@ -592,7 +591,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"authorized_groups": schema.MapAttribute{
-							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. With `ignore_changes` on `sources`, a forced replacement (`-replace`, `replace_triggered_by`) is planned first as an update that keeps the stored sources, so a non-empty map that omits a stored source is rejected during planning; take `sources` out of `ignore_changes` for that apply. An imported rule without restrictions reads this map as null (the server leaves an empty map out), so a configuration with `{}` plans one update that sends the same permissions. NetBird matches local user names against the peers' accounts by their bytes and keeps them as given, while Terraform keeps every string in Unicode normal form C (NFC): a name set outside Terraform in another form (such as a K written as U+212A KELVIN SIGN) shows in NFC, a refresh warns about it, and an update that would send its NFC form under the same group stops before writing anything (\"Local user name not in NFC\"), as it would make NetBird match another account; so does one that meets two names under one group that differ only in their Unicode form (\"Local user name not representable\"). Correct the spelling in NetBird, then plan again; an update that drops the name writes. Only applicable when protocol is `netbird-ssh`.",
+							MarkdownDescription: "Map of group IDs to the local users their members may log in as over SSH, as granted by this rule (other rules can grant more, such as an `accept` rule for protocol `all` to a peer with SSH enabled, and the destination applies these mappings only with SSH authentication on); an empty list allows every local user. When set and not empty, it needs an entry for every group in `sources`, and any other key authorizes its group's users too. Empty, or not set on a new rule, every active NetBird user (not only those in `sources`) may log in as any local user; left out of the configuration of an existing netbird-ssh rule, the map the rule has is kept, and `{}` lifts the restrictions. This decides who may log in, not which peers can connect, which the rule's sources and action decide. With the server and peers on one version, an enabled `drop` rule authorizes these logins on 0.83 but not on 0.84 and later, and with mixed versions the result can follow either, so do not rely on a `drop` rule to deny SSH logins; a temporary SSH access policy created by the server names its user itself, but an update through this resource drops that user (the policy API does not carry it), so do not manage such a policy here. With `ignore_changes` on `sources`, a forced replacement (`-replace`, `replace_triggered_by`) is planned first as an update that keeps the stored sources, so a non-empty map that omits a stored source is rejected during planning; take `sources` out of `ignore_changes` for that apply. An imported rule without restrictions reads this map as null (the server leaves an empty map out), so a configuration with `{}` plans one update that sends the same permissions. NetBird matches local user names against the peers' accounts by their bytes and keeps them as given, while Terraform keeps every string in Unicode normal form C (NFC) by its own Unicode tables, which can differ from the provider's (each follows the Go version it is built with). A refresh reads the names as NetBird holds them and warns about one not in NFC (such as a K written as U+212A KELVIN SIGN) or with characters newer than the provider's tables. An update that could send such a name with other bytes under the same group stops before writing anything (\"Local user name not in NFC\"), as it would make NetBird match another account; so does one that meets two names under one group that may be one string to Terraform (\"Local user name not representable\"). Where the provider cannot tell, it refuses. Correct the spelling in NetBird, then plan again; an update that drops the name writes. An update also compares the names NetBird holds with the ones the refresh its plan was made from read, by their bytes, and stops if they changed (\"Policy changed after the plan\"); a state written by an older provider version first needs a refresh (\"Policy not recorded\"). Only applicable when protocol is `netbird-ssh`.",
 							ElementType:         types.ListType{ElemType: types.StringType},
 							Optional:            true,
 							Computed:            true,
@@ -776,26 +775,14 @@ func policyAPIToTerraform(ctx context.Context, policy *api.Policy, data *PolicyM
 				if v == nil {
 					v = []string{} // every local user, as an empty list
 				}
-				// Compared in NFC, the form Terraform keeps the names in: a
-				// name NetBird holds in another form (localUserNameWarnings)
-				// keeps the planned or stored list. Only the comparison uses
-				// NFC. Otherwise the list is the names as NetBird holds them,
-				// sorted by their bytes: the provider's Unicode tables may
-				// compose what Terraform's do not (Go 1.27 has Unicode 17,
-				// Terraform may be built with an older Go), and a data
-				// source, without a prior list, keeps the order older
-				// versions read.
-				nfc := make([]string, len(v))
-				for j, u := range v {
-					nfc[j] = norm.NFC.String(u)
+				// The prior list only decides the order, compared in NFC
+				// (localUsersInPriorOrder); the names are always NetBird's
+				// bytes, which Terraform normalizes with its own tables.
+				var priorNames []string
+				if !priorList.IsNull() && !priorList.IsUnknown() {
+					ret.Append(priorList.ElementsAs(ctx, &priorNames, false)...)
 				}
-				compared, d := types.ListValueFrom(ctx, types.StringType, nfc)
-				ret.Append(d...)
-				if sameElements(priorList, compared) {
-					mapValues[k] = priorList
-					continue
-				}
-				listVal, d := sortedStringList(ctx, priorList, v)
+				listVal, d := types.ListValueFrom(ctx, types.StringType, localUsersInPriorOrder(priorNames, v))
 				ret.Append(d...)
 				mapValues[k] = listVal
 			}
@@ -1028,7 +1015,24 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(r.recordLocalUsersWritten(ctx, resp.Private, policy)...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
+}
+
+// recordLocalUsersWritten reads the policy back after a write and records
+// its local user names (saveLocalUsersRead) when the read back holds what
+// the write answered; otherwise, or when the read fails, it removes the
+// record, so the next update without a refresh refuses. A failed read adds
+// nothing else: the write itself succeeded.
+func (r *Policy) recordLocalUsersWritten(ctx context.Context, private privateSetter, written *api.Policy) diag.Diagnostics {
+	if isNilPrivate(private) || written == nil || written.Id == nil {
+		return nil
+	}
+	stored, err := r.client.Policies.Get(ctx, *written.Id)
+	if err != nil || !maps.Equal(localUsersRecord(stored), localUsersRecord(written)) {
+		return saveLocalUsersRead(ctx, private, nil)
+	}
+	return saveLocalUsersRead(ctx, private, stored)
 }
 
 func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -1058,6 +1062,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 
 	resp.Diagnostics.Append(policyAPIToTerraform(ctx, policy, &data)...)
 	resp.Diagnostics.Append(localUserNameWarnings(policy)...)
+	resp.Diagnostics.Append(saveLocalUsersRead(ctx, resp.Private, policy)...)
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -1068,6 +1073,13 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 }
 
 func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	r.update(ctx, req, req.Private, resp)
+}
+
+// update is Update with the private state it reads the record of the local
+// user names from (policyLocalUsersReadKey), which a test provides as it
+// cannot build the framework's.
+func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private privateGetter, resp *resource.UpdateResponse) {
 	var data PolicyModel
 
 	// Read Terraform plan data into the model
@@ -1114,11 +1126,22 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 			resp.Diagnostics.Append(d...)
 			return
 		}
+		// The local user names are compared with the record of the
+		// refresh by their bytes: Terraform holds them in its own NFC, which
+		// may not be the provider's, so the shared guard, which compares in
+		// NFC, leaves them out.
+		record, d := localUsersReadOf(ctx, private)
+		resp.Diagnostics.Append(d...)
+		if resp.Diagnostics.HasError() || localUsersChangedAfterPlan(record, rules, prior, data, live, &resp.Diagnostics) {
+			return
+		}
 		// The rules are compared by rule ID. An authorized_groups map the
 		// plan leaves unknown on a netbird-ssh rule is the server's, and
 		// keepLiveAuthorizedGroups sends it as the server has it.
 		liveModel := prior
 		resp.Diagnostics.Append(policyAPIToTerraform(ctx, live, &liveModel)...)
+		liveModel.Rules, d = withStoredAuthorizedGroups(ctx, liveModel.Rules, prior.Rules)
+		resp.Diagnostics.Append(d...)
 		guardReq := req
 		guardReq.Plan, d = policyPlanAsSent(ctx, req.Plan, data)
 		resp.Diagnostics.Append(d...)
@@ -1143,7 +1166,41 @@ func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *r
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(r.recordLocalUsersWritten(ctx, resp.Private, policy)...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
+}
+
+// withStoredAuthorizedGroups is the live rules with each rule's
+// authorized_groups replaced by the stored rule's with the same ID, so that
+// the shared guard leaves them to localUsersChangedAfterPlan.
+func withStoredAuthorizedGroups(ctx context.Context, live, stored types.List) (types.List, diag.Diagnostics) {
+	if live.IsNull() || live.IsUnknown() {
+		return live, nil
+	}
+	byID := map[string]attr.Value{}
+	for i := range stored.Elements() {
+		rule := listElementObject(stored, i)
+		if id := objectStringAttr(rule, "id"); !id.IsNull() && !id.IsUnknown() {
+			byID[id.ValueString()] = rule.Attributes()["authorized_groups"]
+		}
+	}
+	rules := slices.Clone(live.Elements())
+	var diags diag.Diagnostics
+	for i := range rules {
+		rule := listElementObject(live, i)
+		groups, ok := byID[objectStringAttr(rule, "id").ValueString()]
+		if !ok {
+			continue
+		}
+		attrs := maps.Clone(rule.Attributes())
+		attrs["authorized_groups"] = groups
+		obj, d := types.ObjectValue(rule.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		rules[i] = obj
+	}
+	l, d := types.ListValue(live.ElementType(ctx), rules)
+	diags.Append(d...)
+	return l, diags
 }
 
 // missingPolicyIDs reports the group and posture check IDs a request sent that

@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -232,7 +234,8 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 	for name, tc := range map[string]struct {
 		protocol   string
 		sources    []string
-		stored     map[string][]string // the map in the state; nil stores none
+		stored     map[string][]string  // the map in the state; nil stores none
+		read       *map[string][]string // the map the refresh recorded, if not stored
 		planned    types.Map
 		config     *types.Map // the map the configuration sets; nil leaves it out
 		liveRuleID string
@@ -241,7 +244,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		wantSent   map[string][]string
 		wantError  string
 	}{
-		"unknown, live map sent": {planned: unknown, live: map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1,
+		"unknown, live map sent": {planned: unknown, live: map[string][]string{"g1": {"root"}, "g4": {}}, read: &map[string][]string{"g1": {"root"}, "g4": {}}, wantGets: 1,
 			wantSent: map[string][]string{"g1": {"root"}, "g4": {}}},
 		"unknown, no live map": {planned: unknown, wantGets: 1},
 		// A rule leaving netbird-ssh drops the map, so a map set on the
@@ -251,7 +254,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		// The server already holds the rule as the plan sends it: tcp,
 		// without a map.
 		"unknown, protocol tcp, map already gone": {protocol: "tcp", planned: unknown, stored: root, wantGets: 1},
-		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: root,
+		"unknown, source not in live map": {planned: unknown, sources: []string{"g1", "g3"}, live: root, read: &root,
 			wantGets: 1, wantError: "missing: g3"},
 		"unknown, stored rule gone": {planned: unknown, liveRuleID: "other", live: root,
 			wantGets: 1, wantError: "changed after this plan"},
@@ -272,7 +275,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		// With ignore_changes on the map, the plan holds the stored map (or
 		// unknown, with none stored) while the update gets the configured one.
 		"ignored, unknown": {planned: unknown, config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})),
-			live: root, wantGets: 1, wantSent: root},
+			live: root, read: &root, wantGets: 1, wantSent: root},
 		"ignored, stored map, live unchanged": {stored: root, planned: testAuthorizedGroups(root),
 			config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"admin"}})), live: root, wantGets: 1, wantSent: root},
 		"ignored, stored map, live changed since the plan": {stored: root, planned: testAuthorizedGroups(root),
@@ -305,7 +308,14 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"configured, name added next to one in another Unicode form": {stored: map[string][]string{"g1": {"Kate"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}), config: ptr(testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}})),
 			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantError: "Local user name not in NFC"},
-		"configured, name in another Unicode form replaced": {stored: map[string][]string{"g1": {"Kate"}},
+		// The state holds a name as a CLI with newer tables normalized it
+		// (simulated with U+0378 and U+0379, unassigned so far), which the
+		// provider's tables do not: the shared guard, in NFC, would see a
+		// change; the record of the refresh, by bytes, sees none.
+		"configured, name the CLI composed replaced": {stored: map[string][]string{"g1": {"dev\u0379"}},
+			read: &map[string][]string{"g1": {"dev\u0378\u0307"}}, planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
+			live: map[string][]string{"g1": {"dev\u0378\u0307"}}, wantGets: 1, wantSent: root},
+		"configured, name in another Unicode form replaced": {stored: map[string][]string{"g1": {"\u212Aate"}},
 			planned: testAuthorizedGroups(root), config: ptr(testAuthorizedGroups(root)),
 			live: map[string][]string{"g1": {"\u212Aate"}}, wantGets: 1, wantSent: root},
 		"configured, two live spellings of one name replaced": {stored: map[string][]string{"g1": {"Kate", "Kate"}},
@@ -408,8 +418,22 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 				t.Fatal(err)
 			}
 			config.Raw = state2.Raw
+			// The refresh the plan was made from recorded the map it read:
+			// the stored one, or read.
+			refreshed := tc.stored
+			if tc.read != nil {
+				refreshed = *tc.read
+			}
+			private := fakePrivate{}
+			readRule := api.PolicyRule{Id: ptr("r1")}
+			if refreshed != nil {
+				readRule.AuthorizedGroups = &refreshed
+			}
+			if d := saveLocalUsersRead(ctx, private, &api.Policy{Rules: []api.PolicyRule{readRule}}); d.HasError() {
+				t.Fatal(d)
+			}
 			resp := resource.UpdateResponse{State: state}
-			r.Update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, &resp)
+			r.update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, private, &resp)
 			if gets != tc.wantGets {
 				t.Errorf("expected %d reads before the write, found %d", tc.wantGets, gets)
 			}
@@ -571,12 +595,16 @@ func Test_localUserNameWarnings(t *testing.T) {
 		rule(map[string][]string{"g1": {"root"}, "g2": {"\u212Aate", "Ka\u0301te"}}),
 		rule(nil),
 		rule(map[string][]string{"g1": {"Ka\u0301te"}}),
+		// U+0378 is unassigned in every Unicode version so far: a name
+		// with a character the provider's tables do not know may be
+		// another string to the CLI.
+		rule(map[string][]string{"g1": {"dev\u0378"}}),
 	}}
 	diags := localUserNameWarnings(policy)
-	if diags.HasError() || diags.WarningsCount() != 2 {
-		t.Fatalf("expected two warnings, found %v", diags)
+	if diags.HasError() || diags.WarningsCount() != 3 {
+		t.Fatalf("expected three warnings, found %v", diags)
 	}
-	for i, want := range []int{1, 3} {
+	for i, want := range []int{1, 3, 4} {
 		if _, ok := diags[i].(diag.DiagnosticWithPath); ok {
 			t.Errorf("warning %d: expected no attribute path, found %v", i, diags[i])
 		}
@@ -592,7 +620,7 @@ func Test_localUserNameWarnings(t *testing.T) {
 // testShowsLocalUser reports whether s holds one of the test's local user
 // names or a part of one.
 func testShowsLocalUser(s string) bool {
-	return strings.ContainsAny(s, "\u212A\u0301") || strings.Contains(s, "Kate") || strings.Contains(s, "Jos")
+	return strings.ContainsAny(s, "\u212A\u0301\u0378\u0307") || strings.Contains(s, "Kate") || strings.Contains(s, "Jos") || strings.Contains(s, "dev")
 }
 
 // Test_localUserRewriteProblems (#232): before an update, a rule whose live
@@ -623,6 +651,22 @@ func Test_localUserRewriteProblems(t *testing.T) {
 		"one spelling twice":              {live: map[string][]string{"g1": {"Kate", "Kate"}}, request: map[string][]string{"g1": {"Kate"}}},
 		"two spellings, under two groups": {live: map[string][]string{"g1": {kelvin}, "g2": {"Kate"}}, request: map[string][]string{"g2": {"Kate"}}},
 		"stored rule gone":                {live: map[string][]string{"g1": {kelvin, "Kate"}}, liveID: "other", request: map[string][]string{"g1": {"Kate"}}},
+		// Compared both ways (#234): a live name in NFC that the request
+		// sends with other bytes the CLI may hold for it.
+		"in NFC, other spelling sent": {live: map[string][]string{"g1": {"Kate"}}, request: map[string][]string{"g1": {kelvin}}, want: "Local user name not in NFC"},
+		// Characters the provider's tables do not know (U+0378, unassigned
+		// in every version so far) stand for a CLI with newer tables: the
+		// provider cannot tell, so it refuses what may be a rewrite.
+		"unknown character, other spelling sent": {live: map[string][]string{"g1": {"dev\u0378"}}, request: map[string][]string{"g1": {"dev\u0307\u0378"}}, want: "Local user name not in NFC"},
+		"unknown character, sent as it is":       {live: map[string][]string{"g1": {"dev\u0378"}}, request: map[string][]string{"g1": {"dev\u0378"}}},
+		"unknown character, dropped":             {live: map[string][]string{"g1": {"dev\u0378"}}, request: map[string][]string{"g1": {"root"}}},
+		"unknown characters, two spellings":      {live: map[string][]string{"g1": {"dev\u0378", "dev\u0379\u0307"}}, want: "Local user name not representable"},
+		// U+105D2 U+0307 and U+105C9: one string from Unicode 16 on, two
+		// before; refused with the tables of either Go version.
+		"Unicode 16 composition, composed sent":   {live: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, request: map[string][]string{"g1": {"dev\U000105C9"}}, want: "Local user name not in NFC"},
+		"Unicode 16 composition, decomposed sent": {live: map[string][]string{"g1": {"dev\U000105C9"}}, request: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, want: "Local user name not in NFC"},
+		"Unicode 16 composition, both live":       {live: map[string][]string{"g1": {"dev\U000105D2\u0307", "dev\U000105C9"}}, request: map[string][]string{"g1": {"root"}}, want: "Local user name not representable"},
+		"Unicode 16 composition, replaced":        {live: map[string][]string{"g1": {"dev\U000105D2\u0307"}}, request: map[string][]string{"g1": {"root"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			liveID := tc.liveID
@@ -691,10 +735,12 @@ func Test_Policy_Read_warnsLocalUserNotNFC(t *testing.T) {
 	}
 }
 
-// Test_policyAPIToTerraform_localUsersInNFC (#232): the local user names
-// of a refresh are compared with the stored ones in NFC, the form Terraform
-// keeps them in, so a name NetBird holds in another form keeps the stored
-// order, and the state holds it in NFC.
+// Test_policyAPIToTerraform_localUsersInNFC (#232, #234): the local user
+// names of a refresh are compared with the stored ones in NFC only to keep
+// their order: a name NetBird holds in another form keeps its stored place,
+// and the state holds NetBird's bytes, which Terraform normalizes with its
+// own tables, so a name changed on the server shows wherever the CLI tells
+// the spellings apart.
 func Test_policyAPIToTerraform_localUsersInNFC(t *testing.T) {
 	ctx := context.Background()
 	stored := testAuthorizedGroups(map[string][]string{"g1": {"root", "Kate"}})
@@ -708,8 +754,8 @@ func Test_policyAPIToTerraform_localUsersInNFC(t *testing.T) {
 		t.Fatal(d)
 	}
 	got, _ := listElementObject(data.Rules, 0).Attributes()["authorized_groups"].(types.Map)
-	if !got.Equal(stored) {
-		t.Errorf("expected the stored map %v, found %v", stored, got)
+	if want := testAuthorizedGroups(map[string][]string{"g1": {"root", "\u212Aate"}}); !got.Equal(want) {
+		t.Errorf("expected the stored order with NetBird's bytes %v, found %v", want, got)
 	}
 }
 
@@ -755,6 +801,179 @@ func Test_policyAPIToTerraform_localUsersRaw(t *testing.T) {
 			want := testAuthorizedGroups(map[string][]string{"g1": tc.want})
 			if !got.Equal(want) {
 				t.Errorf("expected %+q, found %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// Test_mayBeEquivalent: two local user names may be one string to the CLI
+// when they are equivalent with the provider's tables or, with a character
+// the tables do not know, alike enough that newer tables could make them so.
+func Test_mayBeEquivalent(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{"Kate", "Kate", false},
+		{"Kate", "\u212Aate", true},
+		{"Jose\u0301", "Jos\u00e9", true},
+		{"Kate", "root", false},
+		{"dev\u0378", "dev\u0307\u0378", true},
+		{"dev\u0378", "root", false},
+		{"dev\u0378", "dev", true},
+		{"dev\U000105D2\u0307", "dev\U000105C9", true},
+		{"dev\U000105D2\u0307", "root", false},
+	} {
+		if got := mayBeEquivalent(tc.a, tc.b); got != tc.want {
+			t.Errorf("mayBeEquivalent(%+q, %+q) = %v, expected %v", tc.a, tc.b, got, tc.want)
+		}
+		if got := mayBeEquivalent(tc.b, tc.a); got != tc.want {
+			t.Errorf("mayBeEquivalent(%+q, %+q) = %v, expected %v", tc.b, tc.a, got, tc.want)
+		}
+	}
+}
+
+// Test_localUsersChangedAfterPlan (#234): the update compares each rule's
+// live authorized_groups with the record of the refresh by their bytes, in
+// any order, so a name changed on the server to a spelling with the same
+// NFC form stops it; a request that sends what NetBird holds goes on, and
+// without a record a rule with a map stops with "not recorded".
+func Test_localUsersChangedAfterPlan(t *testing.T) {
+	policy := func(groups map[string][]string) *api.Policy {
+		r := api.PolicyRule{Id: ptr("r1")}
+		if groups != nil {
+			r.AuthorizedGroups = &groups
+		}
+		return &api.Policy{Rules: []api.PolicyRule{r}}
+	}
+	for name, tc := range map[string]struct {
+		read     *map[string][]string // nil: no record
+		stored   map[string][]string
+		live     map[string][]string
+		request  map[string][]string
+		want     string
+		recorded bool
+		unknown  bool // the plan leaves the map unknown
+	}{
+		"unknown, changed on the server": {read: &map[string][]string{"g1": {"root"}}, live: map[string][]string{"g1": {"admin"}}, recorded: true, unknown: true},
+		"unchanged":                      {read: &map[string][]string{"g1": {"root", "Kate"}}, live: map[string][]string{"g1": {"Kate", "root"}}, recorded: true},
+		"respelled on the server":        {read: &map[string][]string{"g1": {"Kate"}}, live: map[string][]string{"g1": {"\u212Aate"}}, recorded: true, want: "Policy changed after the plan"},
+		"respelled the other way":        {read: &map[string][]string{"g1": {"\u212Aate"}}, live: map[string][]string{"g1": {"Kate"}}, recorded: true, want: "Policy changed after the plan"},
+		"name added":                     {read: &map[string][]string{"g1": {"root"}}, live: map[string][]string{"g1": {"root", "admin"}}, recorded: true, want: "Policy changed after the plan"},
+		"map removed":                    {read: &map[string][]string{"g1": {"root"}}, request: map[string][]string{"g1": {"root"}}, recorded: true, want: "Policy changed after the plan"},
+		"server holds what is sent":      {read: &map[string][]string{"g1": {"root"}}, live: map[string][]string{"g1": {"admin"}}, request: map[string][]string{"g1": {"admin"}}, recorded: true},
+		"no record, live map":            {live: map[string][]string{"g1": {"root"}}, want: "Policy not recorded"},
+		"no record, stored map":          {stored: map[string][]string{"g1": {"root"}}, want: "Policy not recorded"},
+		"no record, no map":              {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			private := fakePrivate{}
+			if tc.recorded {
+				if d := saveLocalUsersRead(ctx, private, policy(*tc.read)); d.HasError() {
+					t.Fatal(d)
+				}
+			}
+			record, d := localUsersReadOf(ctx, private)
+			if d.HasError() {
+				t.Fatal(d)
+			}
+			prior := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				if tc.stored != nil {
+					r.AuthorizedGroups = testAuthorizedGroups(tc.stored)
+				}
+			}))
+			rules := []api.PolicyRuleUpdate{{Protocol: api.PolicyRuleUpdateProtocolNetbirdSsh}}
+			if tc.request != nil {
+				rules[0].AuthorizedGroups = &tc.request
+			}
+			var diags diag.Diagnostics
+			planned := prior
+			if tc.unknown {
+				planned = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+					r.AuthorizedGroups = types.MapUnknown(types.ListType{ElemType: types.StringType})
+				}))
+			}
+			stop := localUsersChangedAfterPlan(record, rules, prior, planned, policy(tc.live), &diags)
+			if tc.want == "" {
+				if stop || diags.HasError() {
+					t.Fatalf("expected no refusal, found %v", diags)
+				}
+				return
+			}
+			if !stop || diags.ErrorsCount() != 1 || diags[0].Summary() != tc.want {
+				t.Fatalf("expected %q, found %v", tc.want, diags)
+			}
+			if !strings.Contains(diags[0].Detail(), "rule[0].authorized_groups") || testShowsLocalUser(diags[0].Detail()) {
+				t.Errorf("expected the detail to name rule[0].authorized_groups and no user, found %q", diags[0].Detail())
+			}
+		})
+	}
+	// The record holds digests, not names.
+	private := fakePrivate{}
+	if d := saveLocalUsersRead(context.Background(), private, policy(map[string][]string{"g1": {"Kate"}})); d.HasError() {
+		t.Fatal(d)
+	}
+	if raw := string(private[policyLocalUsersReadKey]); strings.Contains(raw, "Kate") || strings.Contains(raw, "g1") {
+		t.Errorf("the record shows a name or a group: %s", raw)
+	}
+	if d := saveLocalUsersRead(context.Background(), private, nil); d.HasError() || len(private[policyLocalUsersReadKey]) != 0 {
+		t.Errorf("expected the record removed, found %q (%v)", private[policyLocalUsersReadKey], d)
+	}
+}
+
+// Test_localUsersInPriorOrder (#234): the prior list only decides the order;
+// the names are NetBird's bytes.
+func Test_localUsersInPriorOrder(t *testing.T) {
+	for _, tc := range []struct {
+		prior, live, want []string
+	}{
+		{[]string{"zed", "Kate"}, []string{"\u212Aate", "zed"}, []string{"zed", "\u212Aate"}},
+		{[]string{"Kate", "\u212Aate"}, []string{"\u212Aate", "Kate"}, []string{"Kate", "\u212Aate"}},
+		{nil, []string{"root", "\u212Aate", "admin"}, []string{"admin", "root", "\u212Aate"}},
+		{[]string{"root"}, []string{"admin", "root"}, []string{"admin", "root"}},
+		{[]string{"root"}, []string{}, []string{}},
+	} {
+		if got := localUsersInPriorOrder(tc.prior, tc.live); !slices.Equal(got, tc.want) {
+			t.Errorf("localUsersInPriorOrder(%+q, %+q) = %+q, expected %+q", tc.prior, tc.live, got, tc.want)
+		}
+	}
+}
+
+// Test_Policy_recordLocalUsersWritten (#234): after a write the policy is
+// read back, and its local user names are recorded only when the read back
+// holds what the write answered; otherwise the record is removed, so the next
+// update without a refresh refuses.
+func Test_Policy_recordLocalUsersWritten(t *testing.T) {
+	ctx := context.Background()
+	written := &api.Policy{Id: ptr("p1"), Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": {"root"}}}}}
+	for name, tc := range map[string]struct {
+		stored     *map[string][]string // what the read back answers; nil fails it
+		wantRecord bool
+	}{
+		"read back as written": {stored: &map[string][]string{"g1": {"root"}}, wantRecord: true},
+		"changed meanwhile":    {stored: &map[string][]string{"g1": {"admin"}}},
+		"read fails":           {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || tc.stored == nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = io.WriteString(w, `{"message":"unavailable","code":500}`)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(api.Policy{Id: ptr("p1"), Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: tc.stored}}})
+			}))
+			defer srv.Close()
+			r := &Policy{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
+			private := fakePrivate{policyLocalUsersReadKey: []byte(`{"r1":"old"}`)}
+			if d := r.recordLocalUsersWritten(ctx, private, written); d.HasError() {
+				t.Fatal(d)
+			}
+			record, _ := localUsersReadOf(ctx, private)
+			if tc.wantRecord != (record != nil) || tc.wantRecord && record["r1"] != localUsersDigest(written.Rules[0].AuthorizedGroups) {
+				t.Errorf("expected a record %v, found %v", tc.wantRecord, record)
 			}
 		})
 	}
