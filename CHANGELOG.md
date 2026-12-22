@@ -348,12 +348,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 - `netbird_nameserver_group`: a `nameservers[*].ns_type` other than `udp`, the only type NetBird
   supports, in any case, stops the apply before anything is written, instead of NetBird refusing
-  the request, and the plan warns about it. NetBird reads the type regardless of case and answers
-  `udp`, so `UDP` or `Udp` ended the apply with "Provider produced inconsistent result"; the
-  request now sends `udp`, and the state keeps the configured spelling. Like the rules from #218,
-  this checks the plan after `ignore_changes`: a group whose type `ignore_changes` keeps out of
-  the request, a destroy and an import work as before. A new check compares the values of every
-  enum in NetBird's API spec with what the provider accepts, and found this one (#211).
+  the request, and the plan may warn about it. NetBird reads the type regardless of case and
+  answers `udp`, so `UDP` or `Udp` ended the apply with "Provider produced inconsistent result";
+  the request now sends `udp`, and the state keeps the configured spelling. Like the rules from
+  #218, this checks the plan after `ignore_changes`: a group whose type `ignore_changes` keeps out
+  of the request, a destroy and an import work as before. The plan never fails on it, so for a
+  `-replace` or `replace_triggered_by` the plan may not warn, and a replacement whose new group
+  has another type destroys the current one before the create is refused, as it did before with
+  NetBird refusing the create; set `lifecycle { create_before_destroy = true }` (with a new
+  `name`, as NetBird refuses two groups with one name) to keep the current one. A new check
+  compares the values of every enum in NetBird's API spec with what the provider accepts, and
+  found this one (#211).
 - `netbird_posture_check`: a `process_check` path that is `""` in the final plan is refused before
   the write, and the plan may warn about it; leave the path out for no path. NetBird stores a
   path as a string and reports `""` for a path left out as well, so `""` next to another path

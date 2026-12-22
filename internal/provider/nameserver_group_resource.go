@@ -33,21 +33,31 @@ var _ resource.Resource = &NameserverGroup{}
 var _ resource.ResourceWithImportState = &NameserverGroup{}
 var _ resource.ResourceWithModifyPlan = &NameserverGroup{}
 
+// acceptedStrings is a rule for a string checked at the final plan rather
+// than with a validator: the values it accepts, and whether in any case.
+// Test_SpecConformance compares the same table with the spec's enum.
+type acceptedStrings struct {
+	values   []string
+	foldCase bool
+}
+
+// accepts reports whether the rule accepts v.
+func (a acceptedStrings) accepts(v string) bool {
+	if a.foldCase {
+		return slices.ContainsFunc(a.values, func(s string) bool { return strings.EqualFold(s, v) })
+	}
+	return slices.Contains(a.values, v)
+}
+
 // nameserverTypes are the nameserver types NetBird v0.85.2 supports
 // (dns.ToNameServerType, which ParseNameServerURL calls with the type in
-// lower case). The final plan is checked against them (ModifyPlan), and
-// Test_SpecConformance compares them with the spec's enum.
-var nameserverTypes = []string{"udp"}
+// lower case, so in any case). The final plan is checked against them
+// (ModifyPlan).
+var nameserverTypes = acceptedStrings{values: []string{"udp"}, foldCase: true}
 
 // nameserverTypeSent is the type as the request sends it: in lower case, as
 // NetBird stores and answers it.
 func nameserverTypeSent(t string) string { return strings.ToLower(t) }
-
-// nameserverTypeSupported reports whether NetBird accepts a nameserver type:
-// one of nameserverTypes in any case, as it reads the type in lower case.
-func nameserverTypeSupported(t string) bool {
-	return slices.ContainsFunc(nameserverTypes, func(s string) bool { return strings.EqualFold(s, t) })
-}
 
 func NewNameserverGroup() resource.Resource {
 	return &NameserverGroup{}
@@ -120,7 +130,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 							Required:            true,
 						},
 						"ns_type": schema.StringAttribute{
-							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update. The final plan, after `ignore_changes`, is checked: another type warns at plan, and the apply stops before writing; it never fails the plan, so a replacement or a destroy is not blocked by it.",
+							MarkdownDescription: "Nameserver Type: `udp`, the only type NetBird supports, in any case (`UDP` is sent as `udp`, and the state keeps the configured spelling). Left out of the configuration, it is `udp`, also on an update. The final plan, after `ignore_changes`, is checked, so a type left to the state keeps working: a plan with another type may warn, and the apply stops before writing such a nameserver group; it never fails the plan, so a replacement or a destroy is not blocked by it. For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new nameserver group has another type destroys the current one before the create is refused. Set `lifecycle { create_before_destroy = true }` on a nameserver group whose configuration relies on `ignore_changes`: the current one then stays when the create is refused. NetBird refuses two nameserver groups with one name, so with it a replacement also needs a new `name`.",
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString("udp"),
@@ -466,13 +476,16 @@ func nameserverDomainProblem(d string) string {
 	return ""
 }
 
-// ModifyPlan warns at plan time about a nameserver type NetBird refuses,
+// ModifyPlan may warn at plan time about a nameserver type NetBird refuses,
 // and Create and Update refuse it before any API call. It checks the final
 // plan, after ignore_changes, which is what the request sends, so a type
 // left to the state keeps working. The plan never fails on it: Terraform
 // plans a -replace or replace_triggered_by first as an update, and the
-// provider cannot tell that from a real one. A destroy is not checked, and
-// a value known only at apply passes; NetBird remains the backstop.
+// provider cannot tell that from a real one. So such a replacement may show
+// no warning, and, unless create_before_destroy is set, destroys the
+// current group before Create refuses the new one. A destroy is not
+// checked, and a value known only at apply passes; NetBird remains the
+// backstop.
 func (r *NameserverGroup) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -506,11 +519,11 @@ func nameserverGroupPlanProblems(data NameserverGroupModel) diag.Diagnostics {
 			continue
 		}
 		t, ok := o.Attributes()["ns_type"].(types.String)
-		if !ok || t.IsNull() || t.IsUnknown() || nameserverTypeSupported(t.ValueString()) {
+		if !ok || t.IsNull() || t.IsUnknown() || nameserverTypes.accepts(t.ValueString()) {
 			continue
 		}
 		diags.AddAttributeError(path.Root("nameservers").AtListIndex(i).AtName("ns_type"), "Unsupported nameserver type",
-			fmt.Sprintf("NetBird supports only the nameserver types %q, in any case, and refuses the nameserver group with another.", nameserverTypes))
+			fmt.Sprintf("NetBird supports only the nameserver types %q, in any case, and refuses the nameserver group with another.", nameserverTypes.values))
 	}
 	return diags
 }

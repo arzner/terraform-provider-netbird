@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,12 @@ import (
 //   - A configurable attribute without a validator the check can read the
 //     accepted values from fails, unless specEnumUnvalidated lists it with a
 //     reason, so the comparison never skips one silently.
+//   - The check never tries spellings: what a validator accepts is read from
+//     its OneOfs, exactly or, for case-insensitive ones only, in any case
+//     (specEnumFoldCase, with the spelling the request sends). A
+//     case-insensitive OneOf beside another validator fails, unless
+//     specEnumFoldBeside lists it with a reason, and so does an attribute
+//     checked through a plan rule (specEnumPlanChecked) with any validator.
 //
 // Keys are the property key of the walk; the value lists key "=" value. An
 // entry no check applied fails as stale, like the other lists.
@@ -78,21 +85,28 @@ func foldReasons() map[string]string {
 	return out
 }
 
-// planEnum is an enum rule a resource checks at the final plan rather than
-// with a validator, with the values and the function the rule uses.
+// planEnum is an enum rule a resource checks at the final plan rather
+// than with a validator: rule is the table the resource itself uses.
 type planEnum struct {
-	values  []string
-	accepts func(string) bool
-	reason  string
+	rule   acceptedStrings
+	reason string
 }
 
 // specEnumPlanChecked lists enum properties whose resource checks the values
 // in ModifyPlan, where ignore_changes cannot break a configuration that
-// worked (#225); the check compares the rule's own table with the spec.
+// worked (#225); the check compares the rule's own table with the spec. Such
+// an attribute must have no validator: the check would not see what it
+// refuses or lets through.
 var specEnumPlanChecked = map[string]planEnum{
-	"Nameserver.ns_type": {values: nameserverTypes, accepts: nameserverTypeSupported,
+	"Nameserver.ns_type": {rule: nameserverTypes,
 		reason: "netbird_nameserver_group checks the final plan (nameserverGroupPlanProblems), so a type under ignore_changes keeps working"},
 }
+
+// specEnumFoldBeside lists enum properties whose attribute has a
+// case-insensitive OneOf beside other value validators, with why those do
+// not change which spellings are accepted. The check does not try spellings,
+// so any other such attribute fails.
+var specEnumFoldBeside = map[string]string{}
 
 // planCheckedReasons are the reasons of specEnumPlanChecked, for the stale
 // check.
@@ -158,23 +172,22 @@ func ownEnum(d schemaDoc) specEnum {
 }
 
 // acceptedValues is what an attribute accepts, read without calling any
-// validator but the OneOfs it names (compareEnum probes the others, only
-// for an attribute with an enum): set when a OneOf-style validator, or
-// specEnumPlanChecked, names the values. named are those values;
-// validators are all of the attribute's, which decide whether a value is
-// accepted; plan is the rule of specEnumPlanChecked instead. foldCase is set
-// when a OneOf compares regardless of case. err tells why the values could
-// not be read.
+// validator but the OneOfs it names: set when a OneOf-style validator names
+// the values. values are what all of its OneOfs accept: exactly, or, when
+// foldCase is set (only case-insensitive OneOfs), in any case. others are
+// the attribute's other validators, which compareEnum probes with single
+// values only. err tells why the values could not be read.
 type acceptedValues struct {
-	set        bool
-	foldCase   bool
-	named      []string
-	validators []validator.String
-	plan       func(string) bool
-	err        string
+	set      bool
+	foldCase bool
+	values   []string
+	others   []validator.String
+	err      string
 }
 
 // attributeAccepts reads the OneOf-style validators of a string attribute.
+// An exact OneOf beside a case-insensitive one accepts exactly its values
+// that the other names in some case.
 func attributeAccepts(a rschema.Attribute) acceptedValues {
 	sa, ok := a.(interface{ StringValidators() []validator.String })
 	if !ok {
@@ -183,19 +196,55 @@ func attributeAccepts(a rschema.Attribute) acceptedValues {
 		// what they wrap, so such an attribute needs specEnumUnvalidated.
 		return acceptedValues{}
 	}
-	out := acceptedValues{validators: sa.StringValidators()}
-	for _, v := range out.validators {
+	var out acceptedValues
+	var exact, fold [][]string
+	for _, v := range sa.StringValidators() {
 		values, foldCase, ok, err := oneOfValues(v)
 		switch {
 		case err != "":
 			out.err = err
+		case ok && foldCase:
+			fold = append(fold, values)
 		case ok:
-			out.set = true
-			out.foldCase = out.foldCase || foldCase
-			out.named = append(out.named, values...)
+			exact = append(exact, values)
+		default:
+			out.others = append(out.others, v)
 		}
 	}
+	if len(exact)+len(fold) == 0 {
+		return out
+	}
+	out.set = true
+	if len(exact) > 0 {
+		out.values = exact[0]
+		for _, e := range exact[1:] {
+			out.values = slices.DeleteFunc(slices.Clone(out.values), func(x string) bool { return !slices.Contains(e, x) })
+		}
+	} else {
+		out.foldCase = true
+		out.values = fold[0]
+	}
+	for _, f := range fold {
+		out.values = slices.DeleteFunc(slices.Clone(out.values), func(x string) bool {
+			return !slices.ContainsFunc(f, func(y string) bool { return strings.EqualFold(x, y) })
+		})
+	}
+	var unique []string
+	for _, v := range out.values {
+		if !slices.ContainsFunc(unique, func(u string) bool { return u == v || out.foldCase && strings.EqualFold(u, v) }) {
+			unique = append(unique, v)
+		}
+	}
+	out.values = unique
 	return out
+}
+
+// contains reports whether the OneOfs accept v.
+func (a acceptedValues) contains(v string) bool {
+	if a.foldCase {
+		return slices.ContainsFunc(a.values, func(x string) bool { return strings.EqualFold(x, v) })
+	}
+	return slices.Contains(a.values, v)
 }
 
 // configValidatorPackage is where the framework's validators that compare
@@ -205,15 +254,15 @@ func attributeAccepts(a rschema.Attribute) acceptedValues {
 // them.
 const configValidatorPackage = "github.com/hashicorp/terraform-plugin-framework-validators/internal/schemavalidator"
 
-// probe reports whether every validator accepts value, or the rule of
-// specEnumPlanChecked. A validator that needs more than the value is
-// skipped (configValidatorPackage) or, when it fails without a
-// configuration, reported in err instead of ending the test.
+// probe reports whether the OneOfs and every other validator accept value.
+// A validator that needs more than the value is skipped
+// (configValidatorPackage) or, when it fails without a configuration,
+// reported in err instead of ending the test.
 func (a acceptedValues) probe(name, value string) (accepted bool, err string) {
-	if a.plan != nil {
-		return a.plan(value), ""
+	if !a.contains(value) {
+		return false, ""
 	}
-	for _, v := range a.validators {
+	for _, v := range a.others {
 		if reflect.TypeOf(v).PkgPath() == configValidatorPackage {
 			continue
 		}
@@ -239,23 +288,6 @@ func probeValidator(v validator.String, name, value string) (ok bool, problem st
 	resp := &validator.StringResponse{}
 	v.ValidateString(context.Background(), validator.StringRequest{Path: path.Root(name), PathExpression: path.MatchRoot(name), ConfigValue: types.StringValue(value)}, resp)
 	return !resp.Diagnostics.HasError(), ""
-}
-
-// caseVariants are value as written, in lower and upper case, and with an
-// upper-case first letter, so that a validator that compares regardless of
-// case, alone or beside others, is noticed.
-func caseVariants(value string) []string {
-	out := []string{value}
-	title := value
-	if r := []rune(value); len(r) > 0 {
-		title = strings.ToUpper(string(r[:1])) + string(r[1:])
-	}
-	for _, v := range []string{strings.ToLower(value), strings.ToUpper(value), title} {
-		if !slices.Contains(out, v) {
-			out = append(out, v)
-		}
-	}
-	return out
 }
 
 // stringOneOfType and stringOneOfFoldType are the types stringvalidator.OneOf
@@ -363,7 +395,7 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 	if reason, listed := specEnumUnvalidated[key]; listed {
 		w.enums["unvalidated:"+key] = true
 		if a.accepted.set {
-			w.t.Errorf("%s: %s is listed in specEnumUnvalidated (%s), but %q accepts %q; remove it from the list", typeName, key, reason, a.name, a.accepted.named)
+			w.t.Errorf("%s: %s is listed in specEnumUnvalidated (%s), but %q accepts %q; remove it from the list", typeName, key, reason, a.name, a.accepted.values)
 		}
 		return
 	}
@@ -378,11 +410,11 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 	accepted := a.accepted
 	if rule, listed := specEnumPlanChecked[key]; listed {
 		w.enums["plan:"+key] = true
-		if accepted.set {
-			w.t.Errorf("%s: %s is listed in specEnumPlanChecked, but %q has a OneOf validator too; remove one of them", typeName, key, a.name)
+		if accepted.set || len(accepted.others) > 0 || accepted.err != "" {
+			w.t.Errorf("%s: cannot follow %s: it is listed in specEnumPlanChecked, but %q has validators too, which the rule's table does not show; remove them or the listing", typeName, key, a.name)
 			return
 		}
-		accepted = acceptedValues{set: true, named: rule.values, plan: rule.accepts}
+		accepted = acceptedValues{set: true, foldCase: rule.rule.foldCase, values: rule.rule.values}
 	}
 	if accepted.err != "" {
 		w.t.Errorf("%s: cannot compare the enum of %s with %q: %s", typeName, key, a.name, accepted.err)
@@ -391,6 +423,17 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 	if !accepted.set {
 		w.t.Errorf("%s: %s allows only %q in the spec (NetBird %s), but %q has no OneOf validator; add one or list it in specEnumUnvalidated", typeName, key, enum.values, w.spec.version, a.name)
 		return
+	}
+	if accepted.foldCase && len(accepted.others) > 0 {
+		if _, listed := specEnumFoldBeside[key]; !listed {
+			names := make([]string, 0, len(accepted.others))
+			for _, v := range accepted.others {
+				names = append(names, fmt.Sprintf("%T", v))
+			}
+			w.t.Errorf("%s: cannot follow %s: %q compares regardless of case beside other validators (%s), and the check does not try spellings; drop them, or list the key in specEnumFoldBeside with why they do not change what is accepted", typeName, key, a.name, strings.Join(names, ", "))
+			return
+		}
+		w.enums["foldBeside:"+key] = true
 	}
 	accepts := func(v string) (bool, bool) {
 		ok, problem := accepted.probe(a.name, v)
@@ -417,45 +460,43 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 			w.t.Errorf("%s: %s allows %q in the spec (NetBird %s), but %q does not accept it; accept it or list it in specEnumNotAccepted", typeName, key, v, w.spec.version, a.name)
 		}
 	}
-	// What the attribute accepts beyond the spec: the values its OneOfs
-	// name, and every spelling of them and of the spec's values in another
-	// case.
-	var candidates []string
-	for _, v := range append(slices.Clone(accepted.named), enum.values...) {
-		for _, c := range caseVariants(v) {
-			if !slices.Contains(candidates, c) {
-				candidates = append(candidates, c)
-			}
-		}
-	}
+	// What the attribute accepts beyond the spec: a value its OneOfs name
+	// that the spec does not have, and, for a OneOf that compares
+	// regardless of case, the other spellings of the spec's values.
 	fold, foldListed := specEnumFoldCase[key]
 	if foldListed {
 		w.enums["fold:"+key] = true
 	}
 	folded := false
-	for _, v := range candidates {
+	for _, v := range accepted.values {
+		if accepted.foldCase && strings.ToLower(v) != strings.ToUpper(v) {
+			if slices.ContainsFunc(enum.values, func(e string) bool { return strings.EqualFold(e, v) }) {
+				if !foldListed {
+					w.t.Errorf("%s: %q accepts %q in any case, which %s allows only as spelled in the spec (NetBird %s); send the spec's spelling and list it in specEnumFoldCase, or compare by case", typeName, a.name, v, key, w.spec.version)
+					continue
+				}
+				folded = true
+				for _, spelling := range []string{v, strings.ToLower(v), strings.ToUpper(v)} {
+					if sent := fold.sent(spelling); !slices.Contains(enum.values, sent) {
+						w.t.Errorf("%s: %q accepts %q, which the request sends as %q, but %s allows only %q (NetBird %s); send the spec's spelling", typeName, a.name, spelling, sent, key, enum.values, w.spec.version)
+					}
+				}
+				continue
+			}
+		} else if slices.Contains(enum.values, v) {
+			continue
+		}
 		ok, probed := accepts(v)
 		if !probed {
 			return
 		}
-		if !ok || slices.Contains(enum.values, v) {
-			continue
-		}
-		spelling := slices.ContainsFunc(enum.values, func(e string) bool { return strings.EqualFold(e, v) })
-		if spelling && foldListed {
-			folded = true
-			if sent := fold.sent(v); !slices.Contains(enum.values, sent) {
-				w.t.Errorf("%s: %q accepts %q, which the request sends as %q, but %s allows only %q (NetBird %s); send the spec's spelling", typeName, a.name, v, sent, key, enum.values, w.spec.version)
-			}
+		if !ok {
+			// Another validator refuses it.
 			continue
 		}
 		entry := key + "=" + v
 		if _, listed := specEnumExtra[entry]; listed {
 			w.enums["extra:"+entry] = true
-			continue
-		}
-		if spelling {
-			w.t.Errorf("%s: %q accepts %q, which %s allows only in another case (NetBird %s); send the spec's spelling and list it in specEnumFoldCase, or stop accepting it", typeName, a.name, v, key, w.spec.version)
 			continue
 		}
 		w.t.Errorf("%s: %q accepts %q, which %s does not allow in the spec (NetBird %s); stop accepting it or list it in specEnumExtra", typeName, a.name, v, key, w.spec.version)
@@ -488,6 +529,7 @@ func (w *specWalk) staleEnumEntries() {
 		{"specEnumUnvalidated", "unvalidated:", specEnumUnvalidated},
 		{"specEnumFoldCase", "fold:", foldReasons()},
 		{"specEnumPlanChecked", "plan:", planCheckedReasons()},
+		{"specEnumFoldBeside", "foldBeside:", specEnumFoldBeside},
 	} {
 		for _, entry := range sortedKeys(list.entries) {
 			if strings.TrimSpace(list.entries[entry]) == "" {
@@ -529,13 +571,13 @@ schemas:
       kinds: {type: array, items: {$ref: '#/components/schemas/Kind'}}
       free: {type: string}
 `
-	run := func(attrs map[string]attrInfo, notAccepted, extra, unvalidated map[string]string, fold map[string]foldRule, plan map[string]planEnum) []string {
+	run := func(attrs map[string]attrInfo, notAccepted, extra, unvalidated, foldBeside map[string]string, fold map[string]foldRule, plan map[string]planEnum) []string {
 		t.Helper()
-		saved := [3]map[string]string{specEnumNotAccepted, specEnumExtra, specEnumUnvalidated}
+		saved := [4]map[string]string{specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside}
 		savedFold, savedPlan := specEnumFoldCase, specEnumPlanChecked
-		specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldCase, specEnumPlanChecked = notAccepted, extra, unvalidated, fold, plan
+		specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside, specEnumFoldCase, specEnumPlanChecked = notAccepted, extra, unvalidated, foldBeside, fold, plan
 		defer func() {
-			specEnumNotAccepted, specEnumExtra, specEnumUnvalidated = saved[0], saved[1], saved[2]
+			specEnumNotAccepted, specEnumExtra, specEnumUnvalidated, specEnumFoldBeside = saved[0], saved[1], saved[2], saved[3]
 			specEnumFoldCase, specEnumPlanChecked = savedFold, savedPlan
 		}()
 		var doc struct {
@@ -567,6 +609,7 @@ schemas:
 	for name, tc := range map[string]struct {
 		attrs                          map[string]attrInfo
 		notAccepted, extra, unvalidate map[string]string
+		foldBeside                     map[string]string
 		fold                           map[string]foldRule
 		plan                           map[string]planEnum
 		want                           []string // substrings, one per finding, in order
@@ -582,21 +625,37 @@ schemas:
 			fold: map[string]foldRule{"Request.kind": {sent: strings.ToLower, reason: "the request sends lower case"}}},
 		"a case-insensitive validator, not listed": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b")))), unvalidate: unvalidated,
 			want: []string{
-				`"kind" accepts "A", which Request.kind allows only in another case`,
-				`"kind" accepts "B", which Request.kind allows only in another case`,
+				`"kind" accepts "a" in any case, which Request.kind allows only as spelled in the spec`,
+				`"kind" accepts "b" in any case, which Request.kind allows only as spelled in the spec`,
 			}},
 		"a case-insensitive validator with a value the spec does not have": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b", "Z")))), unvalidate: unvalidated,
 			fold: map[string]foldRule{"Request.kind": {sent: strings.ToLower, reason: "the request sends lower case"}},
-			want: []string{`"kind" accepts "Z", which Request.kind does not allow`, `"kind" accepts "z", which Request.kind does not allow`}},
-		// NoneOf compares by case: TCP still passes beside the case-insensitive OneOf.
-		"a case variant another validator lets through": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b", "c"), stringvalidator.NoneOf("c")))), unvalidate: unvalidated,
-			fold: map[string]foldRule{"Request.kind": {sent: strings.ToLower, reason: "the request sends lower case"}},
-			want: []string{`"kind" accepts "C", which Request.kind does not allow`}},
+			want: []string{`"kind" accepts "Z", which Request.kind does not allow`}},
+		// The check does not try spellings, so it cannot tell what NoneOf,
+		// a regular expression or the like let through in another case.
+		"a case-insensitive validator beside NoneOf": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b", "c"), stringvalidator.NoneOf("c")))), unvalidate: unvalidated,
+			want: []string{`cannot follow Request.kind: "kind" compares regardless of case beside other validators (stringvalidator.noneOfValidator)`}},
+		"a case-insensitive validator beside a regular expression": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b"), stringvalidator.RegexMatches(regexp.MustCompile(`^[a-z]`), "x")))), unvalidate: unvalidated,
+			want: []string{`cannot follow Request.kind: "kind" compares regardless of case beside other validators (stringvalidator.regexMatchesValidator)`}},
+		"a case-insensitive validator beside others, listed": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b"), stringvalidator.LengthAtLeast(1)))), unvalidate: unvalidated,
+			fold:       map[string]foldRule{"Request.kind": {sent: strings.ToLower, reason: "the request sends lower case"}},
+			foldBeside: map[string]string{"Request.kind": "a length limit every spelling meets"}},
+		"a listing of a case-insensitive validator beside others that is not needed": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))), unvalidate: unvalidated,
+			foldBeside: map[string]string{"Request.kind": "x"},
+			want:       []string{`specEnumFoldBeside lists Request.kind, which no checked enum has any more`}},
+		// The exact OneOf decides the spelling: only "a" and "b" as written.
+		"a case-insensitive validator narrowed by an exact one": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("A", "B", "C"), stringvalidator.OneOf("a", "b", "z")))), unvalidate: unvalidated},
+		"an exact validator narrowed by a case-insensitive one to nothing the spec has": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("A"), stringvalidator.OneOf("a", "b")))), unvalidate: unvalidated,
+			want: []string{`Request.kind allows "b" in the spec (NetBird test), but "kind" does not accept it`}},
 		"a request that sends another spelling than the spec's": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOfCaseInsensitive("a", "b")))), unvalidate: unvalidated,
 			fold: map[string]foldRule{"Request.kind": {sent: strings.ToUpper, reason: "x"}},
 			want: []string{
-				`"kind" accepts "A", which the request sends as "A", but Request.kind allows only ["a" "b"]`,
-				`"kind" accepts "B", which the request sends as "B", but Request.kind allows only ["a" "b"]`,
+				`"kind" accepts "a", which the request sends as "A", but Request.kind allows only ["a" "b"]`,
+				`"kind" accepts "a", which the request sends as "A"`,
+				`"kind" accepts "A", which the request sends as "A"`,
+				`"kind" accepts "b", which the request sends as "B", but Request.kind allows only ["a" "b"]`,
+				`"kind" accepts "b", which the request sends as "B"`,
+				`"kind" accepts "B", which the request sends as "B"`,
 				`the request sends Request.kind's value "a" as "A"`,
 				`the request sends Request.kind's value "b" as "B"`,
 			}},
@@ -605,14 +664,25 @@ schemas:
 			want: []string{`Request.kind is listed in specEnumFoldCase, but "kind" accepts only the spec's spelling`}},
 		"a rule checked at the final plan": {attrs: withKinds(base(str("kind", false))), unvalidate: unvalidated,
 			fold: map[string]foldRule{"Request.kind": {sent: strings.ToLower, reason: "x"}},
-			plan: map[string]planEnum{"Request.kind": {values: []string{"a", "b"}, accepts: func(v string) bool { return strings.EqualFold(v, "a") || strings.EqualFold(v, "b") }, reason: "x"}}},
+			plan: map[string]planEnum{"Request.kind": {rule: acceptedStrings{values: []string{"a", "b"}, foldCase: true}, reason: "x"}}},
+		"a rule checked at the final plan in any case, not listed": {attrs: withKinds(base(str("kind", false))), unvalidate: unvalidated,
+			plan: map[string]planEnum{"Request.kind": {rule: acceptedStrings{values: []string{"a", "b"}, foldCase: true}, reason: "x"}},
+			want: []string{`"kind" accepts "a" in any case`, `"kind" accepts "b" in any case`}},
 		"a rule checked at the final plan that misses a value": {attrs: withKinds(base(str("kind", false))), unvalidate: unvalidated,
-			plan: map[string]planEnum{"Request.kind": {values: []string{"a"}, accepts: func(v string) bool { return v == "a" }, reason: "x"}},
+			plan: map[string]planEnum{"Request.kind": {rule: acceptedStrings{values: []string{"a"}}, reason: "x"}},
 			want: []string{`Request.kind allows "b" in the spec (NetBird test), but "kind" does not accept it`}},
 		"a rule checked at the final plan beside a OneOf": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b")))), unvalidate: unvalidated,
-			plan: map[string]planEnum{"Request.kind": {values: []string{"a", "b"}, accepts: func(string) bool { return true }, reason: "x"}},
-			want: []string{`Request.kind is listed in specEnumPlanChecked, but "kind" has a OneOf validator too`}},
-		"two validators accept what both do": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), oneOfQuiet{"a", "b"}))), unvalidate: unvalidated},
+			plan: map[string]planEnum{"Request.kind": {rule: acceptedStrings{values: []string{"a", "b"}}, reason: "x"}},
+			want: []string{`cannot follow Request.kind: it is listed in specEnumPlanChecked, but "kind" has validators too`}},
+		"a rule checked at the final plan beside another validator": {attrs: withKinds(base(str("kind", false, stringvalidator.NoneOf("a")))), unvalidate: unvalidated,
+			plan: map[string]planEnum{"Request.kind": {rule: acceptedStrings{values: []string{"a", "b"}}, reason: "x"}},
+			want: []string{`cannot follow Request.kind: it is listed in specEnumPlanChecked, but "kind" has validators too`}},
+		"a rule checked at the final plan beside a config validator": {attrs: withKinds(base(str("kind", false, stringvalidator.AlsoRequires(path.MatchRoot("free"))))), unvalidate: unvalidated,
+			plan: map[string]planEnum{"Request.kind": {rule: acceptedStrings{values: []string{"a", "b"}}, reason: "x"}},
+			want: []string{`cannot follow Request.kind: it is listed in specEnumPlanChecked, but "kind" has validators too`}},
+		// Only the values OneOf names are tried, and NoneOf refuses z.
+		"a value beyond the spec another validator refuses": {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), stringvalidator.NoneOf("z")))), unvalidate: unvalidated},
+		"two validators accept what both do":                {attrs: withKinds(base(str("kind", false, stringvalidator.OneOf("a", "b", "z"), oneOfQuiet{"a", "b"}))), unvalidate: unvalidated},
 		"no validator": {attrs: withKinds(base(str("kind", false, stringvalidator.LengthAtLeast(1)))), unvalidate: unvalidated,
 			want: []string{`Request.kind allows only ["a" "b"] in the spec (NetBird test), but "kind" has no OneOf validator`}},
 		"a computed attribute sends nothing": {attrs: withKinds(base(str("kind", true))), unvalidate: unvalidated},
@@ -648,7 +718,7 @@ schemas:
 		if tc.fold == nil {
 			tc.fold = map[string]foldRule{}
 		}
-		got := run(tc.attrs, tc.notAccepted, tc.extra, tc.unvalidate, tc.fold, tc.plan)
+		got := run(tc.attrs, tc.notAccepted, tc.extra, tc.unvalidate, tc.foldBeside, tc.fold, tc.plan)
 		if len(got) != len(tc.want) {
 			t.Errorf("%s: expected %d findings %q, found %q", name, len(tc.want), tc.want, got)
 			continue
@@ -1005,5 +1075,55 @@ func Test_SpecConformance_enumShapeMutations(t *testing.T) {
 			}
 			t.Log(findings)
 		})
+	}
+}
+
+// Test_specCheck_caseSpellings (#236 review, round 3): the check does not
+// try spellings, so a case-insensitive OneOf beside a validator that tells
+// spellings apart, or one whose spec spells a value several ways, fails;
+// an exact OneOf beside it decides the spelling and passes.
+func Test_specCheck_caseSpellings(t *testing.T) {
+	fold := stringvalidator.OneOfCaseInsensitive("accept", "drop")
+	for _, tc := range []struct {
+		name, raw, extra string
+		validators       []validator.String
+	}{
+		{"first letter lower case", "{type: string, enum: [accept,drop]}", "aCCEPT", []validator.String{fold, stringvalidator.RegexMatches(regexp.MustCompile("^[a-z][a-zA-Z]*$"), "must start with a lower-case letter")}},
+		{"some spellings refused", "{type: string, enum: [accept,drop]}", "acCept", []validator.String{fold, stringvalidator.NoneOf("ACCEPT", "Accept", "DROP", "Drop")}},
+		{"spec with several spellings", "{type: string, enum: [udp,UDP,Udp]}", "uDp", []validator.String{stringvalidator.OneOfCaseInsensitive("udp")}},
+		{"exact control", "{type: string, enum: [accept,drop]}", "", []validator.String{fold, stringvalidator.OneOf("accept", "drop")}},
+		// Values without letters have one spelling only.
+		{"values without case", "{type: string, enum: ['1', '2']}", "", []validator.String{stringvalidator.OneOfCaseInsensitive("1", "2")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.extra != "" {
+				for _, v := range tc.validators {
+					if !validatorAccepts(v, tc.extra) {
+						t.Fatal("bad fixture")
+					}
+				}
+			}
+			got := enumFixtureWalk(t, tc.raw, rschema.StringAttribute{Optional: true, Computed: true, Validators: tc.validators})
+			if tc.extra != "" && len(got) == 0 {
+				t.Errorf("%q, accepted outside the spec's spellings, went unnoticed", tc.extra)
+			}
+			if tc.extra == "" && len(got) != 0 {
+				t.Errorf("the exact OneOf decides the spelling, but the check failed: %v", got)
+			}
+		})
+	}
+}
+
+// Test_specCheck_planRuleBesideValidator (#236 review, round 3): an
+// attribute checked through a plan rule with a validator of its own fails,
+// as the rule's table does not show what the validator refuses.
+func Test_specCheck_planRuleBesideValidator(t *testing.T) {
+	a := rschema.StringAttribute{Optional: true, Computed: true, Validators: []validator.String{stringvalidator.NoneOf("udp")}}
+	attr := schemaMembers(map[string]rschema.Attribute{"ns_type": a}, nil)["ns_type"]
+	rec := &specRecorder{}
+	w := specWalk{t: rec, spec: openAPISpec{version: "test"}, enums: map[string]bool{}}
+	w.compareEnum("netbird_nameserver_group", "Nameserver.ns_type", specEnum{set: true, values: []string{"udp"}}, attr)
+	if got := strings.Join(rec.errs, " | "); !strings.Contains(got, "is listed in specEnumPlanChecked, but \"ns_type\" has validators too") {
+		t.Errorf("expected the validator beside the plan rule to be refused, found %q", got)
 	}
 }
