@@ -318,6 +318,9 @@ func Test_Policy_ReorderOnlyNotStored(t *testing.T) {
 					serverOrder(first, second),
 				),
 			},
+			// The record of that apply backs the state's order, so the
+			// refresh keeps it and the next plan is empty (#243).
+			{Config: testPolicyIDListsConfig(rName, reordered), PlanOnly: true},
 			{
 				ResourceName: address,
 				ImportState:  true,

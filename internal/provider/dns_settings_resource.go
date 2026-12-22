@@ -157,6 +157,7 @@ func (r *DNSSettings) Read(ctx context.Context, req resource.ReadRequest, resp *
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, dnsSettingsIDLists(dnsSettings), map[string]*types.List{"disabled_management_groups": &data.DisabledManagementGroups})...)
 	resp.Diagnostics.Append(dnsSettingsAPIToTerraform(ctx, dnsSettings, &data)...)
 
 	if resp.Diagnostics.HasError() {

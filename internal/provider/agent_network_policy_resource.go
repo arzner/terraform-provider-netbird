@@ -338,6 +338,7 @@ func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest,
 		addAPIError(&resp.Diagnostics, "Error reading Agent Network Policy", err)
 		return
 	}
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, agentNetworkPolicyIDLists(p), map[string]*types.List{"source_groups": &data.SourceGroups, "destination_provider_ids": &data.DestinationProviderIds, "guardrail_ids": &data.GuardrailIds})...)
 	resp.Diagnostics.Append(agentNetworkPolicyAPIToTerraform(ctx, p, &data)...)
 	if resp.Diagnostics.HasError() {
 		return

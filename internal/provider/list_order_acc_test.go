@@ -4,8 +4,11 @@
 //
 // Each case configures a list in descending order, then rewrites the same members in
 // ascending order behind Terraform's back. Membership did not change, so the next plan
-// must be empty and state must keep the configured order. A data source reading the same
-// object has no configured order to keep and must return the list sorted.
+// must be empty and state must keep the configured order, except for an ID list NetBird
+// keeps in the order given (reorderShows): its refresh reads NetBird's order, as the order
+// record no longer backs the state's (#243), so the plan shows the reorder and the apply
+// writes the configured order back. A data source reading the same object has no
+// configured order to keep and must return the list sorted.
 
 package provider
 
@@ -89,10 +92,16 @@ func testImportedAttrs(id *string, want map[string]string) resource.ImportStateC
 
 // listOrderCase runs the reorder-behind-Terraform's-back scenario shared by every case.
 // An import has no configured order to keep, so importSorted lists the resource
-// attributes that must come back sorted.
-func listOrderCase(t *testing.T, address, resourceConfig, dataSourceConfig string, gone func(id *string) func(*terraform.State) error, reorder func(id string) error, inOrder, sorted []resource.TestCheckFunc, importSorted map[string]string) {
+// attributes it must read, in NetBird's order at that point. reorderShows is set
+// for an ID list NetBird keeps in the order given: the reorder then shows in the
+// plan and the apply writes the configured order back.
+func listOrderCase(t *testing.T, address, resourceConfig, dataSourceConfig string, gone func(id *string) func(*terraform.State) error, reorder func(id string) error, inOrder, sorted []resource.TestCheckFunc, importSorted map[string]string, reorderShows bool) {
 	t.Helper()
 	var id string
+	afterReorder := plancheck.ExpectEmptyPlan()
+	if reorderShows {
+		afterReorder = plancheck.ExpectResourceAction(address, plancheck.ResourceActionUpdate)
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -110,7 +119,7 @@ func listOrderCase(t *testing.T, address, resourceConfig, dataSourceConfig strin
 				},
 				Config: resourceConfig,
 				ConfigPlanChecks: resource.ConfigPlanChecks{
-					PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+					PreApply: []plancheck.PlanCheck{afterReorder},
 				},
 				Check: resource.ComposeAggregateTestCheckFunc(inOrder...),
 			},
@@ -162,7 +171,9 @@ data "netbird_setup_key" "%[1]s" {
 			resource.TestCheckResourceAttr("data.netbird_setup_key."+rName, "auto_groups.0", asc[0]),
 			resource.TestCheckResourceAttr("data.netbird_setup_key."+rName, "auto_groups.1", asc[1]),
 		},
-		map[string]string{"auto_groups.0": asc[0], "auto_groups.1": asc[1]},
+		// The apply wrote the configured order back, which an import reads.
+		map[string]string{"auto_groups.0": desc[0], "auto_groups.1": desc[1]},
+		true,
 	)
 }
 
@@ -230,6 +241,7 @@ data "netbird_policy" "%[1]s" {
 		// reorder (Policy.Equal), so it still holds the groups and the ports
 		// as configured, which an import reads (#76, #243).
 		map[string]string{"rule.0.sources.0": desc[0], "rule.0.destinations.0": desc[0], "rule.0.ports.0": "8080"},
+		false,
 	)
 }
 
@@ -340,7 +352,9 @@ data "netbird_nameserver_group" "%[1]s" {
 			resource.TestCheckResourceAttr("data.netbird_nameserver_group."+rName, "domains.0", domainsAsc[0]),
 			resource.TestCheckResourceAttr("data.netbird_nameserver_group."+rName, "groups.0", asc[0]),
 		},
-		map[string]string{"domains.0": domainsAsc[0], "groups.0": asc[0]},
+		// The apply wrote the configured order back, which an import reads.
+		map[string]string{"domains.0": domainsDesc[0], "groups.0": desc[0]},
+		true,
 	)
 }
 
@@ -378,6 +392,7 @@ data "netbird_group" "%[1]s" {
 			resource.TestCheckResourceAttr("data.netbird_group."+rName, "peers.1", asc[1]),
 		},
 		map[string]string{"peers.0": asc[0], "peers.1": asc[1]},
+		false,
 	)
 }
 

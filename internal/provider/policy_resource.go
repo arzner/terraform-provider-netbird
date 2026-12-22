@@ -61,15 +61,19 @@ func sourcesWithoutAuthorizedUsers(sources *[]string, groups types.Map) []string
 	return missing
 }
 
-// ValidateConfig refuses null local users in authorized_groups. The checks
-// across attributes are made on the plan (ModifyPlan), where ignore_changes
-// has already put back the values from the state.
+// ValidateConfig refuses null local users in authorized_groups and a
+// source group a rule's configured sources list twice (sourceListedTwice,
+// naming indexes only, unlike listvalidator.UniqueValues, which prints the
+// value). The checks across attributes are made on the plan (ModifyPlan),
+// where ignore_changes has already put back the values from the state; so
+// is the source check again, for a repeat that only the plan shows.
 func (r *Policy) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var rules types.List
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("rule"), &rules)...)
 	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
 		return
 	}
+	resp.Diagnostics.Append(sourceListedTwice(rules, false)...)
 	for i, e := range rules.Elements() {
 		obj, ok := e.(types.Object)
 		if !ok || obj.IsNull() || obj.IsUnknown() {
@@ -230,10 +234,10 @@ func policySelectorTypes(rules types.List, visit func(at string, side string, t 
 
 // policyPlanProblems lists what the request would send wrongly in the
 // planned rules: a resource selector whose type is null, which the request
-// sends as "" and the state then reads back as "" instead of null. The
-// diagnostics name the attribute in the text and are not tied to it, so
-// Terraform does not print the configuration line, which holds the
-// resource ID. Unknown values pass.
+// sends as "" and the state then reads back as "" instead of null, and a
+// source group listed twice (sourceListedTwice). The diagnostics name the
+// attribute in the text and are not tied to it, so Terraform does not print
+// the configuration line, which holds the resource ID. Unknown values pass.
 func policyPlanProblems(rules types.List) diag.Diagnostics {
 	var diags diag.Diagnostics
 	policySelectorTypes(rules, func(at, _ string, t types.String) {
@@ -242,8 +246,61 @@ func policyPlanProblems(rules types.List) diag.Diagnostics {
 				fmt.Sprintf("%s is null: the request would send it as an empty type, which NetBird stores; set the type of the resource.", at))
 		}
 	})
+	diags.Append(sourceListedTwice(rules, true)...)
 	return diags
 }
+
+// sourceListedTwice reports a group the rules' sources list more than once,
+// at its later index (#243): the configured rules (ValidateConfig) or, with
+// planned, the planned ones. NetBird reports each source group once, so the
+// rule would not read back as planned, and the apply would end with an
+// inconsistent result after writing. ignore_changes on one index can plan a
+// repeat the configuration does not have, when the group the state holds
+// there is also configured at another index, and a group whose ID is
+// unknown until the apply can turn out to repeat another; Create and Update
+// then refuse it before the write. A replacement creates the policy from
+// the configuration, so ignore_changes repeats nothing in it, but a repeat
+// that shows only at the apply is refused after the current policy was
+// destroyed, unless create_before_destroy is set. Destinations and
+// source_posture_checks are not checked: NetBird keeps them as given,
+// repeats included. Unknown values pass. The message names indexes, never
+// the group.
+func sourceListedTwice(rules types.List, planned bool) diag.Diagnostics {
+	var diags diag.Diagnostics
+	if rules.IsNull() || rules.IsUnknown() {
+		return diags
+	}
+	for i := range rules.Elements() {
+		sources, ok := listElementObject(rules, i).Attributes()["sources"].(types.List)
+		if !ok || sources.IsNull() || sources.IsUnknown() {
+			continue
+		}
+		first := map[string]int{}
+		for j, e := range sources.Elements() {
+			g, ok := e.(types.String)
+			if !ok || g.IsNull() || g.IsUnknown() {
+				continue
+			}
+			if k, seen := first[g.ValueString()]; seen {
+				detail := fmt.Sprintf("rule[%[1]d].sources[%[2]d] is the group at rule[%[1]d].sources[%[3]d]: list each source group once. "+
+					"NetBird reports each source group once, so the rule would not read back as configured.", i, j, k)
+				if planned {
+					detail = fmt.Sprintf("rule[%[1]d].sources[%[2]d] is the group at rule[%[1]d].sources[%[3]d] in the plan: list each source group once. "+
+						"NetBird reports each source group once, so the rule would not read back as planned. With ignore_changes on "+
+						"an index, the group the state holds there counts too.", i, j, k)
+				}
+				diags.AddError(sourceListedTwiceSummary, detail)
+				continue
+			}
+			first[g.ValueString()] = j
+		}
+	}
+	return diags
+}
+
+// sourceListedTwiceSummary is the summary of the provider's rule for a
+// source group listed twice.
+const sourceListedTwiceSummary = "Source group listed twice"
 
 // policyResourceTypeWarnings warns about a resource selector of a type
 // NetBird does not use it with, without repeating the value: a destination
@@ -613,14 +670,14 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Validators:          []validator.String{stringvalidator.OneOf("tcp", "udp", "icmp", "all", "netbird-ssh")},
 						},
 						"ports": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Ports (mutually exclusive with port_ranges). Left out, together with `port_ranges`, the rule applies to every port; ports set in NetBird are removed by the next update of the policy. NetBird keeps the ports in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Ports (mutually exclusive with port_ranges). Left out, together with `port_ranges`, the rule applies to every port; ports set in NetBird are removed by the next update of the policy. NetBird keeps the ports in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
 							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("port_ranges")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.RegexMatches(regexp.MustCompile(portStringRegex), "Port outside range 0 to 65535"))},
 						},
 						"port_ranges": schema.ListNestedAttribute{
-							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports). Left out, together with `ports`, the rule applies to every port; port ranges set in NetBird are removed by the next update of the policy. NetBird keeps the ranges in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Port Ranges (mutually exclusive with ports). Left out, together with `ports`, the rule applies to every port; port ranges set in NetBird are removed by the next update of the policy. NetBird keeps the ranges in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"start": schema.Int32Attribute{
@@ -650,11 +707,11 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							Default:             booldefault.StaticBool(true),
 						},
 						"sources": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: the server reports a source group once however often it is listed. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Source Groups (mutually exclusive with source_resource). With `sources` and `source_resource` both left out of the configuration of an existing rule, the rule keeps its source selector. Each group can be listed once: NetBird reports a source group once however often it is listed, so the rule would not read back as planned. A group listed twice in the configuration is refused, naming the indexes, not the group. A group listed twice only in the final plan, after `ignore_changes`, is refused before the write (the plan may warn): `ignore_changes` on one index plans that when the group the state holds there is also configured at another index, and a group whose ID is known only at the apply can turn out to be listed twice. A replacement (`-replace`, `replace_triggered_by`, a tainted policy) creates the policy from the configuration, so `ignore_changes` repeats no group in it, whatever the plan of the update showed; but a repeat that shows only at the apply destroys the current policy before the create is refused. Set `lifecycle { create_before_destroy = true }` on a policy whose sources are known only at the apply to keep the current one in that case. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
-							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.UniqueValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
+							Validators:          []validator.List{listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("source_resource")), listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"source_resource": schema.ObjectAttribute{
@@ -669,7 +726,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers: []planmodifier.Object{keepStoredRuleSide{}},
 						},
 						"destinations": schema.ListAttribute{
-							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+							MarkdownDescription: "Policy Rule Destination Groups (mutually exclusive with destination_resource). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
 							ElementType:         types.StringType,
 							Optional:            true,
 							Computed:            true,
@@ -732,7 +789,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 				PlanModifiers:       []planmodifier.Bool{adoptBool(true), boolplanmodifier.UseStateForUnknown()},
 			},
 			"source_posture_checks": schema.ListAttribute{
-				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order.",
+				MarkdownDescription: "Posture checks associated with policy. Left out of the configuration, a new policy gets none and an existing one keeps the ones it has (an update rebuilds the policy, so the provider sends them). `[]` removes them; NetBird reports none as absent, so after an import a configured `[]` takes one apply that leaves the membership unchanged. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -1187,6 +1244,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 		return
 	}
 
+	resp.Diagnostics.Append(policyReadInNetBirdOrder(ctx, req.Private, policy, &data)...)
 	resp.Diagnostics.Append(policyAPIToTerraform(ctx, policy, &data)...)
 	resp.Diagnostics.Append(localUserNameWarnings(policy)...)
 	resp.Diagnostics.Append(saveLocalUsersRead(ctx, resp.Private, policy)...)
@@ -1344,6 +1402,47 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 				"or replace the policy.")
 	}
 	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(policyRequestIDLists(policyReq), reordered, storedLists))...)
+}
+
+// policyReadInNetBirdOrder clears, before a refresh maps policy into data,
+// the prior value of each list of policyStoredIDLists the order record does
+// not back (idListsInNetBirdOrder), so that it is read in NetBird's order: a
+// rule's lists by the index of the rule, as the mapping matches prior rules.
+func policyReadInNetBirdOrder(ctx context.Context, private privateGetter, policy *api.Policy, data *PolicyModel) diag.Diagnostics {
+	inOrder, diags := idListsInNetBirdOrder(ctx, private, policyStoredIDLists(policy))
+	if len(inOrder) == 0 {
+		return diags
+	}
+	if inOrder[path.Root("source_posture_checks").String()] {
+		data.SourcePostureChecks = types.ListNull(types.StringType)
+	}
+	if data.Rules.IsNull() || data.Rules.IsUnknown() {
+		return diags
+	}
+	rules := slices.Clone(data.Rules.Elements())
+	for i := range rules {
+		rule := listElementObject(data.Rules, i)
+		attrs := maps.Clone(rule.Attributes())
+		changed := false
+		for _, name := range []string{"sources", "destinations", "ports", "port_ranges"} {
+			l, ok := attrs[name].(types.List)
+			if ok && inOrder[path.Root("rule").AtListIndex(i).AtName(name).String()] {
+				attrs[name], changed = types.ListNull(l.ElementType(ctx)), true
+			}
+		}
+		if !changed {
+			continue
+		}
+		obj, d := types.ObjectValue(rule.AttributeTypes(ctx), attrs)
+		diags.Append(d...)
+		rules[i] = obj
+	}
+	l, d := types.ListValue(data.Rules.ElementType(ctx), rules)
+	diags.Append(d...)
+	if !d.HasError() {
+		data.Rules = l
+	}
+	return diags
 }
 
 // policyPriorIDLists are policyStoredIDLists as the state holds them.

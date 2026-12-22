@@ -142,3 +142,42 @@ func Test_policyResourceTypeRule(t *testing.T) {
 		})
 	}
 }
+
+// Test_sourceListedTwice (#243): a planned rule's source group listed twice,
+// which ignore_changes on one index can plan, is refused at its later index,
+// naming indexes only; an unknown element or list passes, and destinations
+// may repeat a group, as NetBird keeps them as given.
+func Test_sourceListedTwice(t *testing.T) {
+	unknown := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("g1"), types.StringUnknown(), types.StringValue("g2")})
+	for name, tc := range map[string]struct {
+		sources, destinations types.List
+		want                  []string
+	}{
+		"each once":         {sources: testStringList("g1", "g2"), destinations: testStringList("g3")},
+		"twice":             {sources: testStringList("g2", "g2"), destinations: testStringList("g3"), want: []string{"rule[0].sources[1] is the group at rule[0].sources[0]"}},
+		"twice, apart":      {sources: testStringList("g1", "g2", "g1", "g1"), destinations: testStringList("g3"), want: []string{"rule[0].sources[2] is the group at rule[0].sources[0]", "rule[0].sources[3] is the group at rule[0].sources[0]"}},
+		"twice, not first":  {sources: testStringList("g1", "g2", "g2"), destinations: testStringList("g3"), want: []string{"rule[0].sources[2] is the group at rule[0].sources[1]"}},
+		"unknown element":   {sources: unknown, destinations: testStringList("g3")},
+		"unknown list":      {sources: types.ListUnknown(types.StringType), destinations: testStringList("g3")},
+		"destination twice": {sources: testStringList("g1"), destinations: testStringList("g3", "g3")},
+		"no sources (null)": {sources: types.ListNull(types.StringType), destinations: testStringList("g3")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rules := types.ListValueMust(PolicyRuleModel{}.TFType(), []attr.Value{testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.Sources, r.Destinations = tc.sources, tc.destinations
+			})})
+			d := policyPlanProblems(rules)
+			if len(d) != len(tc.want) || d.ErrorsCount() != len(tc.want) {
+				t.Fatalf("expected %v, found %v", tc.want, d)
+			}
+			for i, e := range d {
+				if e.Summary() != sourceListedTwiceSummary || !strings.Contains(e.Detail(), tc.want[i]+" in the plan") || strings.Contains(e.Detail(), "g1") || strings.Contains(e.Detail(), "g2") {
+					t.Errorf("unexpected diagnostic %v", e)
+				}
+				if wp, ok := e.(diag.DiagnosticWithPath); ok && len(wp.Path().Steps()) > 0 {
+					t.Errorf("tied to %s: Terraform would print the configuration line", wp.Path())
+				}
+			}
+		})
+	}
+}

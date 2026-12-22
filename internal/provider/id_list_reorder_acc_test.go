@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -40,6 +41,12 @@ type reorderSpec struct {
 	destroy func(id *string) resource.TestCheckFunc
 	// noID is set for a singleton without an id.
 	noID bool
+	// holds checks that the state holds v at the flatmap key; nil compares
+	// the key's value with v.
+	holds func(key, v string) resource.TestCheckFunc
+	// release, when set, is a configuration applied last, for an object
+	// NetBird refuses to delete while it holds the list.
+	release string
 }
 
 func testGroupTriple(t *testing.T, prefix string) []string {
@@ -85,7 +92,7 @@ func reorderCase(t *testing.T, ids []string, spec reorderSpec) {
 		Config: spec.config(hclList([]string{b, a}), false),
 		PreConfig: func() {
 			if err := spec.set(id, []string{b, a}); err != nil {
-				t.Fatal(err)
+				t.Error(err)
 			}
 		},
 		Check: onServer(b, a),
@@ -109,17 +116,55 @@ func reorderCase(t *testing.T, ids []string, spec reorderSpec) {
 				Config: spec.config(hclList([]string{b, c}), false),
 				PreConfig: func() {
 					if err := spec.set(id, []string{a, b}); err != nil {
-						t.Fatal(err)
+						t.Error(err)
 					}
 				},
 				Check: onServer(b, c),
 			},
 		},
 	}
+	if spec.release != "" {
+		tc.Steps = append(tc.Steps, resource.TestStep{Config: spec.release})
+	}
 	if spec.destroy != nil {
 		tc.CheckDestroy = spec.destroy(&id)
 	}
-	resource.Test(t, tc)
+	t.Run("after the plan", func(t *testing.T) { resource.Test(t, tc) })
+	// Another client reorders the list between two applies (#243): the
+	// state holds [A, B], NetBird then [B, A], and the configuration [A, C]
+	// ignores index 0. The refresh reads NetBird's order, as the record of
+	// the last apply no longer backs the state's, so the plan keeps B at
+	// index 0 and writes [B, C]; keeping the state's order would write
+	// [A, C] and drop B.
+	holds := func(key, v string) resource.TestCheckFunc {
+		return resource.TestCheckResourceAttr(spec.address, key, v)
+	}
+	if spec.holds != nil {
+		holds = spec.holds
+	}
+	foreign := resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{Config: spec.config(hclList([]string{a, b}), false), Check: resource.ComposeAggregateTestCheckFunc(record, onServer(a, b))},
+			{
+				PreConfig: func() {
+					if err := spec.set(id, []string{b, a}); err != nil {
+						t.Error(err)
+					}
+				},
+				Config: spec.config(hclList([]string{a, c}), true),
+				Check:  resource.ComposeAggregateTestCheckFunc(onServer(b, c), holds(strings.ReplaceAll(spec.attr, "[0]", ".0")+".0", b)),
+			},
+		},
+	}
+	if spec.release != "" {
+		foreign.Steps = append(foreign.Steps, resource.TestStep{Config: spec.release})
+	}
+	if spec.destroy != nil {
+		foreign.CheckDestroy = spec.destroy(&id)
+	}
+	t.Run("reordered outside", func(t *testing.T) { resource.Test(t, foreign) })
 }
 
 func Test_IDListOrder_SetupKeyReorderAfterPlan(t *testing.T) {
@@ -349,5 +394,123 @@ func Test_IDListOrder_UserReorderAfterPlan(t *testing.T) {
 		destroy: func(id *string) resource.TestCheckFunc {
 			return testCheckAbsentFromList(testClient().Users.List, func(u api.User) string { return u.Id }, id)
 		},
+	})
+}
+
+func Test_IDListOrder_GroupResourcesReorderAfterPlan(t *testing.T) {
+	testE2E(t)
+	rName := "gr" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	// Network resources of the test's own: a group listing the fixture's
+	// would show in their groups to the tests that read them.
+	resources := testClient().Networks.Resources(e2eNetworkID())
+	ids := make([]string, 0, 3)
+	for i := range 3 {
+		r, err := resources.Create(context.Background(), api.NetworkResourceRequest{
+			Name: fmt.Sprintf("%s-%d", rName, i), Address: fmt.Sprintf("%s-%d.example.com", strings.ToLower(rName), i), Enabled: true, Groups: []string{},
+		})
+		if err != nil {
+			t.Fatalf("create network resource: %v", err)
+		}
+		t.Cleanup(func() { _ = resources.Delete(context.Background(), r.Id) })
+		ids = append(ids, r.Id)
+	}
+	slices.Sort(ids)
+	config := func(list string, ignore bool) string {
+		lc := ""
+		if ignore {
+			lc = "lifecycle { ignore_changes = [resources[0]] }"
+		}
+		return fmt.Sprintf(`resource "netbird_group" %[1]q {
+  name      = %[1]q
+  resources = %[2]s
+  %[3]s
+}
+`, rName, list, lc)
+	}
+	reorderCase(t, ids, reorderSpec{
+		address: "netbird_group." + rName, attr: "resources",
+		config: config,
+		// NetBird refuses to delete a group linked to a network resource.
+		release: config("[]", false),
+		get: func(id string) ([]string, error) {
+			g, err := testClient().Groups.Get(context.Background(), id)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]string, 0, len(g.Resources))
+			for _, r := range g.Resources {
+				out = append(out, r.Id)
+			}
+			return out, nil
+		},
+		set: func(id string, ids []string) error {
+			g, err := testClient().Groups.Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			rs := make([]api.Resource, 0, len(ids))
+			for _, r := range ids {
+				rs = append(rs, api.Resource{Id: r, Type: api.ResourceTypeDomain})
+			}
+			// NetBird skips an update that only reorders a group's
+			// resources, so the other client writes the order under another
+			// name and then the name back.
+			for _, name := range []string{g.Name + "-reordered", g.Name} {
+				if _, err := testClient().Groups.Update(context.Background(), id, api.GroupRequest{Name: name, Peers: &[]string{}, Resources: &rs}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		destroy: func(id *string) resource.TestCheckFunc { return testCheckGone(testClient().Groups.Get, id) },
+	})
+}
+
+func Test_IDListOrder_AgentNetworkPolicyReorderAfterPlan(t *testing.T) {
+	testE2E(t)
+	rName := "anp" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	ids := testGroupTriple(t, rName)
+	reorderCase(t, ids, reorderSpec{
+		address: "netbird_agent_network_policy." + rName, attr: "source_groups",
+		config: func(list string, ignore bool) string {
+			lc := ""
+			if ignore {
+				lc = "lifecycle { ignore_changes = [source_groups[0]] }"
+			}
+			return testAgentNetworkProviderResource(rName, rName+"-provider", `null`, "false") + "\n" +
+				testAgentNetworkGuardrailResource(rName) + fmt.Sprintf(`
+resource "netbird_agent_network_policy" %[1]q {
+  name                     = %[1]q
+  source_groups            = %[2]s
+  destination_provider_ids = [netbird_agent_network_provider.%[1]s.id]
+  guardrail_ids            = [netbird_agent_network_guardrail.%[1]s.id]
+  token_limit = {
+    enabled        = true
+    group_cap      = 1000000
+    window_seconds = 86400
+  }
+  %[3]s
+}
+`, rName, list, lc)
+		},
+		get: func(id string) ([]string, error) {
+			p, err := testAgentNetworkClient().GetPolicy(context.Background(), id)
+			if err != nil {
+				return nil, err
+			}
+			return p.SourceGroups, nil
+		},
+		set: func(id string, ids []string) error {
+			p, err := testAgentNetworkClient().GetPolicy(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			_, err = testAgentNetworkClient().UpdatePolicy(context.Background(), id, api.PutApiAgentNetworkPoliciesPolicyIdJSONRequestBody{
+				Name: p.Name, Description: &p.Description, Enabled: &p.Enabled, SourceGroups: ids,
+				DestinationProviderIds: p.DestinationProviderIds, GuardrailIds: &p.GuardrailIds, Limits: &p.Limits,
+			})
+			return err
+		},
+		destroy: func(id *string) resource.TestCheckFunc { return testCheckGone(testAgentNetworkClient().GetPolicy, id) },
 	})
 }

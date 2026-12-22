@@ -197,3 +197,40 @@ func listIDs(ctx context.Context, l types.List) []string {
 	_ = l.ElementsAs(ctx, &ids, false)
 	return ids
 }
+
+// idListsInNetBirdOrder is the paths of live, the ID lists a refresh finds
+// in NetBird, whose order the read must take from NetBird instead of the
+// state (#243): those the record of the last refresh or verified write does
+// not back, because NetBird's order differs from the recorded one, or there
+// is no record (a state written by an older version). Another client may
+// have reordered such a list, and the state's order of the same elements
+// would put a foreign ID at an index ignore_changes keeps. A list whose
+// order matches the record keeps the state's order: that is the order the
+// state was written with, or a reorder NetBird did not store ("Order not
+// stored", #242). An empty list has no order and is left out.
+func idListsInNetBirdOrder(ctx context.Context, private privateGetter, live []idListOrder) (map[string]bool, diag.Diagnostics) {
+	record, diags := idListOrderOf(ctx, private)
+	out := map[string]bool{}
+	for _, l := range live {
+		if len(l.ids) == 0 {
+			continue
+		}
+		if digest, ok := record[l.at.String()]; !ok || digest != idListDigest(l.ids) {
+			out[l.at.String()] = true
+		}
+	}
+	return out, diags
+}
+
+// readInNetBirdOrder clears the prior value of each list in lists, keyed by
+// its attribute path, that idListsInNetBirdOrder names, so that the mapping
+// (apiOrderStringList), finding no prior order, takes NetBird's.
+func readInNetBirdOrder(ctx context.Context, private privateGetter, live []idListOrder, lists map[string]*types.List) diag.Diagnostics {
+	inOrder, diags := idListsInNetBirdOrder(ctx, private, live)
+	for at, l := range lists {
+		if inOrder[at] && l != nil {
+			*l = types.ListNull(l.ElementType(ctx))
+		}
+	}
+	return diags
+}

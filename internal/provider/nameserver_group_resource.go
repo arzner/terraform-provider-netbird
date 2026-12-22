@@ -354,6 +354,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, nameserverGroupIDLists(nameserverGroup), map[string]*types.List{"groups": &data.Groups, "domains": &data.Domains})...)
 	resp.Diagnostics.Append(nameserverGroupAPIToTerraform(ctx, nameserverGroup, &data)...)
 
 	if resp.Diagnostics.HasError() {
