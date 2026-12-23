@@ -253,12 +253,16 @@ One exception: the ID lists NetBird keeps in the order it was given
 `netbird_account_settings`, and `target_groups` and `target_users` of
 `netbird_agent_network_budget_rule`) are
 compared with NetBird's order as the refresh before the plan read it,
-position by position, since the state keeps its own order of the same
-elements as long as NetBird and the state still hold the orders recorded at
-the last refresh or write (an older provider version that writes the state
-leaves the record behind, which then no longer counts); otherwise a refresh
-reads NetBird's order, and an update without a refresh asks for one when
-NetBird's order differs from the state's. A plan from A
+position by position. A refresh reads these lists in NetBird's order, and
+the provider records that order; the record counts only for a state that
+holds the same order (an older provider version that writes the state leaves
+the record behind, which then no longer counts). An update that changes
+only the order of such a list is not stored by NetBird, and the apply warns
+("Order not stored"): the state holds the configured order until the next
+refresh, which reads NetBird's, so the next plan shows the reorder again.
+Change the order together with another attribute to store it, or configure
+NetBird's order to clear the difference. An update without a refresh asks
+for one when NetBird's order differs from the state's. A plan from A
 to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
 

@@ -271,13 +271,14 @@ func Test_IDListOrder_KeptOrderWrittenByOlderVersion(t *testing.T) {
 					}
 				}
 				// An update that only reorders: NetBird keeps [A,B], the
-				// state takes [B,A], and the next plan is empty.
+				// state takes [B,A] until the next refresh, which reads
+				// [A,B], so the next plan shows the reorder again.
 				c.write("main.tf", luPreamble+s.config(hclList(ba), false))
 				if out := c.run(0, "apply", "-auto-approve"); !strings.Contains(out, "not stored") {
 					t.Fatalf("expected the order not to be stored:\n%s", out)
 				}
 				expect(ab, "[A,B]")
-				c.run(0, "plan", "-detailed-exitcode")
+				c.run(2, "plan", "-detailed-exitcode")
 				// The older version writes [B,A] with another change.
 				var recorded []byte
 				downgradeInstance(c, func(_ map[string]any, private map[string][]byte) { recorded = private[idListOrderKey] })
@@ -345,7 +346,8 @@ func Test_AccountSettings_IDListOrderUnboundRecordGuards(t *testing.T) {
 		if !ok {
 			t.Fatal("jwt_allow_groups not recorded")
 		}
-		e.State = idListDigest([]string{"other tables"})
+		e.StateRaw = idListDigest([]string{"other tables"})
+		e.StateNFC = e.StateRaw
 		record["jwt_allow_groups"] = e
 		b, err := json.Marshal(record)
 		if err != nil {

@@ -509,7 +509,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -535,7 +535,7 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, accountSettingsIDLists(account), map[string]*types.List{
 		"jwt_allow_groups": &data.JwtAllowGroups, "ipv6_enabled_groups": &data.Ipv6EnabledGroups, "peer_expose_groups": &data.PeerExposeGroups,
-	}, req.State)...)
+	})...)
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -544,7 +544,7 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -574,7 +574,7 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config, private: req.Private, state: req.State})
+	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config, private: req.Private})
 	var listsChanged *settingsListsChangedError
 	if errors.As(err, &listsChanged) {
 		resp.Diagnostics.Append(listsChanged.diags...)
@@ -599,7 +599,7 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 // accountSettingsIDLists are the account's group lists NetBird keeps in the

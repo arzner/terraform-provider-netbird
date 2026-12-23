@@ -472,19 +472,22 @@ func Test_IDListOrder_OldStateReorderedOutside(t *testing.T) {
 	}
 }
 
-// Test_NetworkRouter_UpdateAfterOrderNotStored: after a reorder NetBird did
-// not store, the state holds [B, A] and NetBird [A, B]. A saved plan that
-// only sets masquerade, applied after another client set the same value,
-// is a write NetBird skips (NetworkRouter.Equal) and answers with the
-// request. The update sends the state's order, a reorder of what NetBird
-// holds, so it reads the router back and records NetBird's order, not the
-// answer's, and the next plan is empty (#254).
+// Test_NetworkRouter_UpdateAfterOrderNotStored: NetBird skips a write that
+// changes only the order of a router's peer groups (NetworkRouter.Equal) and
+// answers with the request. After such a write the state holds the planned
+// [B, A] and NetBird [A, B]; the record of the write is never trusted, so
+// every refresh reads NetBird's order and the plan shows the reorder again
+// (#254). A saved plan that also sets masquerade, applied after another
+// client set the same value, is such a write too. Configured in NetBird's
+// order, the difference clears; an ignore_changes index keeps NetBird's
+// element, not the one of the unstored order.
 func Test_NetworkRouter_UpdateAfterOrderNotStored(t *testing.T) {
 	testE2E(t)
 	rName := "nro" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	ids := testGroupPair(t, rName)
 	slices.Sort(ids)
 	a, b := ids[0], ids[1]
+	c := testGroupPair(t, rName+"c")[0]
 	netID := e2eNetworkID()
 	routers := testClient().Networks.Routers(netID)
 	config := func(masquerade bool, list ...string) string {
@@ -494,6 +497,17 @@ func Test_NetworkRouter_UpdateAfterOrderNotStored(t *testing.T) {
   peer_groups = %[4]s
 }
 `, rName, netID, masquerade, hclList(list))
+	}
+	ignoringFirst := func(list ...string) string {
+		return fmt.Sprintf(`resource "netbird_network_router" %[1]q {
+  network_id  = %[2]q
+  masquerade  = true
+  peer_groups = %[3]s
+  lifecycle {
+    ignore_changes = [peer_groups[0]]
+  }
+}
+`, rName, netID, hclList(list))
 	}
 	var id string
 	onServer := func(masquerade bool, want ...string) resource.TestCheckFunc {
@@ -508,18 +522,26 @@ func Test_NetworkRouter_UpdateAfterOrderNotStored(t *testing.T) {
 			return nil
 		}
 	}
+	address := "netbird_network_router." + rName
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testCheckGone(func(ctx context.Context, id string) (*api.NetworkRouter, error) { return routers.Get(ctx, id) }, &id),
 		Steps: []resource.TestStep{
-			{Config: config(false, a, b), Check: resource.ComposeAggregateTestCheckFunc(testRecordID("netbird_network_router."+rName, &id), onServer(false, a, b))},
-			// NetBird keeps [A, B]; the state holds [B, A].
-			{Config: config(false, b, a), Check: onServer(false, a, b)},
+			{Config: config(false, a, b), Check: resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), onServer(false, a, b))},
+			// NetBird keeps [A, B]; the refresh after the apply reads it.
+			{Config: config(false, b, a), Check: onServer(false, a, b), ExpectNonEmptyPlan: true},
+			{Config: config(false, b, a), PlanOnly: true, ExpectNonEmptyPlan: true},
+			// Configured in NetBird's order, the difference clears: the
+			// refreshed plan is empty.
+			{
+				Config:           config(false, a, b),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
 			{
 				Config: config(true, b, a),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
-					testExpectUpdateInPlace("netbird_network_router." + rName),
+					testExpectUpdateInPlace(address),
 					afterPlan(func() error {
 						r, err := routers.Get(context.Background(), id)
 						if err != nil {
@@ -530,12 +552,16 @@ func Test_NetworkRouter_UpdateAfterOrderNotStored(t *testing.T) {
 						return err
 					}),
 				}},
-				Check: onServer(true, a, b),
+				Check:              resource.ComposeAggregateTestCheckFunc(checkOrder(address, "peer_groups", b, a), onServer(true, a, b)),
+				ExpectNonEmptyPlan: true,
 			},
+			// The state still holds the unstored [B, A]; the plan reads
+			// NetBird's [A, B] and keeps its first element.
 			{
-				Config:           config(true, b, a),
-				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Config: ignoringFirst(b, c),
+				Check:  resource.ComposeAggregateTestCheckFunc(checkOrder(address, "peer_groups", a, c), onServer(true, a, c)),
 			},
+			{Config: ignoringFirst(b, c), PlanOnly: true},
 		},
 	})
 }

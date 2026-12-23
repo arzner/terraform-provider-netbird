@@ -221,7 +221,7 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -239,13 +239,13 @@ func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequ
 		addAPIError(&resp.Diagnostics, "Error reading Agent Network Budget Rule", err)
 		return
 	}
-	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, agentNetworkBudgetRuleIDLists(rule), map[string]*types.List{"target_groups": &data.TargetGroups, "target_users": &data.TargetUsers}, req.State)...)
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, agentNetworkBudgetRuleIDLists(rule), map[string]*types.List{"target_groups": &data.TargetGroups, "target_users": &data.TargetUsers})...)
 	resp.Diagnostics.Append(agentNetworkBudgetRuleAPIToTerraform(ctx, rule, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -260,7 +260,7 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 			return nil, err
 		}
 		var d diag.Diagnostics
-		if idListsChangedAfterPlan(ctx, req.Private, "Agent Network budget rule", agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, live), req.State, &d) {
+		if idListsChangedAfterPlan(ctx, req.Private, "Agent Network budget rule", agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, live), &d) {
 			return d, nil
 		}
 		return agentNetworkBudgetRuleAPIToTerraform(ctx, rule, live), nil
@@ -282,7 +282,7 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

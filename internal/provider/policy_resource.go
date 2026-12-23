@@ -1199,7 +1199,7 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	resp.Diagnostics.Append(r.recordLocalUsersWritten(ctx, resp.Private, policy)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy), policyPriorIDLists(ctx, data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy), policyPriorIDLists(ctx, data))...)
 	resp.Diagnostics.Append(missingPolicyIDs(rules, policyReq.SourcePostureChecks, policy)...)
 }
 
@@ -1244,7 +1244,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 		return
 	}
 
-	resp.Diagnostics.Append(policyReadInNetBirdOrder(ctx, req.Private, policy, &data, req.State)...)
+	resp.Diagnostics.Append(policyReadInNetBirdOrder(ctx, req.Private, policy, &data)...)
 	resp.Diagnostics.Append(policyAPIToTerraform(ctx, policy, &data)...)
 	resp.Diagnostics.Append(localUserNameWarnings(policy)...)
 	resp.Diagnostics.Append(saveLocalUsersRead(ctx, resp.Private, policy)...)
@@ -1255,7 +1255,7 @@ func (r *Policy) Read(ctx context.Context, req resource.ReadRequest, resp *resou
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy), policyPriorIDLists(ctx, data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy), policyPriorIDLists(ctx, data))...)
 }
 
 func (r *Policy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -1337,7 +1337,7 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		guardReq.Plan, d = policyPlanAsSent(ctx, req.Plan, data)
 		resp.Diagnostics.Append(d...)
 		if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_policy", "policy", guardReq, &liveModel, &resp.Diagnostics, changedAfterPlanOptions{}) ||
-			idListsChangedAfterPlan(ctx, private, "policy", policyStoredIDLists(live), policyPriorIDLists(ctx, prior), req.State, &resp.Diagnostics) {
+			idListsChangedAfterPlan(ctx, private, "policy", policyStoredIDLists(live), policyPriorIDLists(ctx, prior), &resp.Diagnostics) {
 			return
 		}
 		// A changed map is refused while the live one holds a key or a
@@ -1390,7 +1390,7 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 	// not store. A failed read warns about nothing, as the update itself
 	// succeeded, and removes the record of the order.
 	if len(reordered) == 0 {
-		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy), policyPriorIDLists(ctx, data), writtenState(ctx, resp.State, &data))...)
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, policyStoredIDLists(policy), policyPriorIDLists(ctx, data))...)
 		return
 	}
 	stored, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
@@ -1401,15 +1401,15 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 			"To store the new order, change another attribute of the policy, such as its description, in the same apply, "+
 				"or replace the policy.")
 	}
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(policyRequestIDLists(policyReq), reordered, storedLists), policyPriorIDLists(ctx, data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(policyRequestIDLists(policyReq), reordered, storedLists), policyPriorIDLists(ctx, data))...)
 }
 
 // policyReadInNetBirdOrder clears, before a refresh maps policy into data,
 // the prior value of each list of policyStoredIDLists the order record does
 // not back (idListsInNetBirdOrder), so that it is read in NetBird's order: a
 // rule's lists by the index of the rule, as the mapping matches prior rules.
-func policyReadInNetBirdOrder(ctx context.Context, private privateGetter, policy *api.Policy, data *PolicyModel, priorState tfsdk.State) diag.Diagnostics {
-	inOrder, diags := idListsInNetBirdOrder(ctx, private, policyStoredIDLists(policy), policyPriorIDLists(ctx, *data), priorState)
+func policyReadInNetBirdOrder(ctx context.Context, private privateGetter, policy *api.Policy, data *PolicyModel) diag.Diagnostics {
+	inOrder, diags := idListsInNetBirdOrder(ctx, private, policyStoredIDLists(policy), policyPriorIDLists(ctx, *data))
 	if len(inOrder) == 0 {
 		return diags
 	}

@@ -33,7 +33,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -1775,7 +1774,7 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		data.Meta = meta
 	}
 
-	resp.Diagnostics.Append(recordWritten(ctx, resp.Private, serviceReq, svc, stored, reverseProxyServiceStateIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(recordWritten(ctx, resp.Private, serviceReq, svc, stored, reverseProxyServiceStateIDLists(ctx, &data))...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -1798,13 +1797,13 @@ func (r *ReverseProxyService) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 
-	resp.Diagnostics.Append(readServiceListsInNetBirdOrder(ctx, req.Private, svc, &data, req.State)...)
+	resp.Diagnostics.Append(readServiceListsInNetBirdOrder(ctx, req.Private, svc, &data)...)
 	resp.Diagnostics.Append(readServiceOnto(ctx, svc, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	resp.Diagnostics.Append(saveServiceRead(ctx, resp.Private, svc, reverseProxyServiceStateIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(saveServiceRead(ctx, resp.Private, svc, reverseProxyServiceStateIDLists(ctx, &data))...)
 	resp.Diagnostics.Append(notNFCWarnings(ctx, data)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -2050,7 +2049,7 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 	var priorAccess types.List
 	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("access_groups"), &priorAccess)...)
 	priorLists := reverseProxyServicePriorIDLists(ctx, priorAccess, priorAuth)
-	record, d := serviceListOrder(ctx, private, read, priorLists, req.State)
+	record, d := serviceListOrder(ctx, private, read, priorLists)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() ||
 		(!applied && idListsChangedAfterRecord(record, "reverse proxy service", reverseProxyServiceIDLists(live), priorLists, &resp.Diagnostics)) {
@@ -2100,14 +2099,14 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 		data.Mode = planMode
 	}
 
-	resp.Diagnostics.Append(r.recordServiceRead(ctx, resp.Private, data.Id.ValueString(), serviceReq, svc, reverseProxyServiceStateIDLists(ctx, &data), writtenState(ctx, resp.State, &data))...)
+	resp.Diagnostics.Append(r.recordServiceRead(ctx, resp.Private, data.Id.ValueString(), serviceReq, svc, reverseProxyServiceStateIDLists(ctx, &data))...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 // recordServiceRead reads the service back after an update and records it
 // (recordWritten): the answer to the write is the request's service, not
 // the stored one, which the next update without a refresh compares with.
-func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private privateSetter, id string, sent api.ServiceRequest, written *api.Service, state []idListOrder, writtenTo tfsdk.State) diag.Diagnostics {
+func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private privateSetter, id string, sent api.ServiceRequest, written *api.Service, state []idListOrder) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
@@ -2119,7 +2118,7 @@ func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private pri
 				"with refresh.\n\n"+apiErrorDetail(err))
 		stored = nil
 	}
-	diags.Append(recordWritten(ctx, private, sent, written, stored, state, writtenTo)...)
+	diags.Append(recordWritten(ctx, private, sent, written, stored, state)...)
 	return diags
 }
 
@@ -2131,14 +2130,14 @@ func (r *ReverseProxyService) recordServiceRead(ctx context.Context, private pri
 // read, which the record must not take for the provider's: it warns and
 // removes the record, and the next update needs a plan with refresh, which
 // shows the change. Without stored (a read back that failed) it removes the
-// record. state is the group lists as the state the write leaves holds them,
-// writtenTo that state (saveServiceRead).
-func recordWritten(ctx context.Context, private privateSetter, sent api.ServiceRequest, written, stored *api.Service, state []idListOrder, writtenTo tfsdk.State) diag.Diagnostics {
+// record. state is the group lists as the state the write leaves holds them
+// (saveServiceRead).
+func recordWritten(ctx context.Context, private privateSetter, sent api.ServiceRequest, written, stored *api.Service, state []idListOrder) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
 	if stored == nil || written == nil {
-		return saveServiceRead(ctx, private, nil, nil, tfsdk.State{})
+		return saveServiceRead(ctx, private, nil, nil)
 	}
 	var diags diag.Diagnostics
 	now, err := comparedService(stored)
@@ -2151,7 +2150,7 @@ func recordWritten(ctx context.Context, private privateSetter, sent api.ServiceR
 	}
 	if err != nil {
 		addAPIError(&diags, "Provider error", providerError("cannot compare the service read back with the request"))
-		return append(diags, saveServiceRead(ctx, private, nil, nil, tfsdk.State{})...)
+		return append(diags, saveServiceRead(ctx, private, nil, nil)...)
 	}
 	answeredAs(want, kept, true)
 	var changed []string
@@ -2167,7 +2166,7 @@ func recordWritten(ctx context.Context, private privateSetter, sent api.ServiceR
 				"recorded: the next update needs a plan with refresh, which shows the change.")
 		stored = nil
 	}
-	return append(diags, saveServiceRead(ctx, private, stored, state, writtenTo)...)
+	return append(diags, saveServiceRead(ctx, private, stored, state)...)
 }
 
 // Delete removes a reverse proxy service.
@@ -4146,9 +4145,8 @@ func comparedService(v any) (map[string]any, error) {
 // with the order of its group lists bound to state, those lists as the state
 // written with it holds them (saveIDListOrder); without svc (a read back that
 // failed) it removes the record, and the next update without a refresh
-// refuses until one records it again. written is the state written with it
-// (writtenState).
-func saveServiceRead(ctx context.Context, private privateSetter, svc *api.Service, state []idListOrder, written tfsdk.State) diag.Diagnostics {
+// refuses until one records it again.
+func saveServiceRead(ctx context.Context, private privateSetter, svc *api.Service, state []idListOrder) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
@@ -4171,7 +4169,7 @@ func saveServiceRead(ctx context.Context, private privateSetter, svc *api.Servic
 	if svc != nil {
 		lists = reverseProxyServiceIDLists(svc)
 	}
-	return append(diags, saveIDListOrder(ctx, private, lists, state, written)...)
+	return append(diags, saveIDListOrder(ctx, private, lists, state)...)
 }
 
 // reverseProxyServiceIDLists are the service's group lists NetBird keeps in
@@ -4194,14 +4192,14 @@ func reverseProxyServiceStateIDLists(ctx context.Context, m *ReverseProxyService
 }
 
 // serviceListOrder is the record of the order of the service's group lists
-// (idListOrderFor, bound to prior, the lists the state holds, and to
-// priorState, the whole of it), where an entry whose recorded order is not
+// (idListOrderFor, bound to prior, the lists the state holds), where an
+// entry whose recorded order is not
 // the one the record of the service, read, holds is not bound: an older
 // provider version that kept the state's order refreshes the record of the
 // service, not that of the lists, and such a record describes an earlier
 // NetBird order. Without a record of the service, no entry is bound.
-func serviceListOrder(ctx context.Context, private privateGetter, read map[string]any, prior []idListOrder, priorState tfsdk.State) (map[string]idListMark, diag.Diagnostics) {
-	record, diags := idListOrderFor(ctx, private, prior, priorState)
+func serviceListOrder(ctx context.Context, private privateGetter, read map[string]any, prior []idListOrder) (map[string]idListMark, diag.Diagnostics) {
+	record, diags := idListOrderFor(ctx, private, prior)
 	inRead := map[string]string{}
 	for _, l := range serviceReadIDLists(read) {
 		inRead[l.at.String()] = idListDigest(l.ids)
@@ -4255,9 +4253,9 @@ func reverseProxyServicePriorIDLists(ctx context.Context, access types.List, aut
 // clears the prior value of each group list the record does not back, the
 // bearer auth's distribution groups inside auth included, so the mapping
 // takes NetBird's order.
-func readServiceListsInNetBirdOrder(ctx context.Context, private privateGetter, svc *api.Service, data *ReverseProxyServiceModel, priorState tfsdk.State) diag.Diagnostics {
+func readServiceListsInNetBirdOrder(ctx context.Context, private privateGetter, svc *api.Service, data *ReverseProxyServiceModel) diag.Diagnostics {
 	read, diags := serviceReadOf(ctx, private)
-	record, d := serviceListOrder(ctx, private, read, reverseProxyServiceStateIDLists(ctx, data), priorState)
+	record, d := serviceListOrder(ctx, private, read, reverseProxyServiceStateIDLists(ctx, data))
 	diags.Append(d...)
 	inOrder := idListsOutsideRecord(record, reverseProxyServiceIDLists(svc))
 	if inOrder["access_groups"] {

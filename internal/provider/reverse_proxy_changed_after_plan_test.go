@@ -97,7 +97,7 @@ func Test_reverseProxyService_updateGuardsChangedAfterPlan(t *testing.T) {
 				if err := json.Unmarshal([]byte(serviceJSON("svc", "false", target("peer1", "100.64.0.1", 8080)+","+target("peer2", "100.64.0.2", 8080))), &before); err != nil {
 					t.Fatal(err)
 				}
-				if d := saveServiceRead(ctx, private, &before, reverseProxyServiceIDLists(&before), tfsdk.State{}); d.HasError() {
+				if d := saveServiceRead(ctx, private, &before, reverseProxyServiceIDLists(&before)); d.HasError() {
 					t.Fatal(d)
 				}
 			}
@@ -227,7 +227,7 @@ func recordedUpdate(t *testing.T, r *ReverseProxyService, ctx context.Context, r
 	var id types.String
 	if d := req.Plan.GetAttribute(ctx, path.Root("id"), &id); !d.HasError() && !id.IsNull() && !id.IsUnknown() {
 		if svc, err := r.client.ReverseProxyServices.Get(ctx, id.ValueString()); err == nil {
-			if d := saveServiceRead(ctx, private, svc, reverseProxyServiceIDLists(svc), tfsdk.State{}); d.HasError() {
+			if d := saveServiceRead(ctx, private, svc, reverseProxyServiceIDLists(svc)); d.HasError() {
 				t.Fatal(d)
 			}
 		}
@@ -244,7 +244,7 @@ func recordOf(t *testing.T, r *ReverseProxyService, ctx context.Context) fakePri
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d := saveServiceRead(ctx, private, svc, reverseProxyServiceIDLists(svc), tfsdk.State{}); d.HasError() {
+	if d := saveServiceRead(ctx, private, svc, reverseProxyServiceIDLists(svc)); d.HasError() {
 		t.Fatal(d)
 	}
 	return private
@@ -304,7 +304,7 @@ func Test_reverseProxyService_guardCoversAdopted(t *testing.T) {
 			if err := json.Unmarshal([]byte(service("svc", true, false, false)), &before); err != nil {
 				t.Fatal(err)
 			}
-			if d := saveServiceRead(ctx, private, &before, reverseProxyServiceIDLists(&before), tfsdk.State{}); d.HasError() {
+			if d := saveServiceRead(ctx, private, &before, reverseProxyServiceIDLists(&before)); d.HasError() {
 				t.Fatal(d)
 			}
 			resp := resource.UpdateResponse{State: tfsdk.State{Schema: p.schema, Raw: state}}

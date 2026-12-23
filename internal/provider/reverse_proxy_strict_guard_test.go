@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -364,14 +363,14 @@ func Test_reverseProxyService_comparedService(t *testing.T) {
 	}
 
 	private := fakePrivate{}
-	if d := saveServiceRead(ctx, private, svc, nil, tfsdk.State{}); d.HasError() || len(private[serviceReadKey]) == 0 {
+	if d := saveServiceRead(ctx, private, svc, nil); d.HasError() || len(private[serviceReadKey]) == 0 {
 		t.Fatalf("expected the read kept, found %v", d)
 	}
 	read, d := serviceReadOf(ctx, private)
 	if d.HasError() || !strings.Contains(string(raw), `"name":"svc"`) || read["name"] != "svc" {
 		t.Errorf("expected the read back, found %v %v", read, d)
 	}
-	if d := saveServiceRead(ctx, private, nil, nil, tfsdk.State{}); d.HasError() || len(private[serviceReadKey]) != 0 {
+	if d := saveServiceRead(ctx, private, nil, nil); d.HasError() || len(private[serviceReadKey]) != 0 {
 		t.Errorf("expected the record removed without a service, found %v", private)
 	}
 	if read, _ := serviceReadOf(ctx, private); read != nil {

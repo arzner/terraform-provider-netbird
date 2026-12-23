@@ -9,7 +9,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
-	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -25,7 +24,7 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 		return &api.Service{Id: "s1", Name: "s", AccessGroups: &access,
 			Auth: api.ServiceAuthConfig{BearerAuth: &api.BearerAuthConfig{Enabled: true, DistributionGroups: &distribution}}}
 	}
-	// The state, as a refresh maps it, holds the lists in another order.
+	// The state, as a refresh maps it.
 	state := func() ReverseProxyServiceModel {
 		var data ReverseProxyServiceModel
 		if d := reverseProxyServiceAPIToTerraform(ctx, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), &data); d.HasError() {
@@ -35,14 +34,14 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 	}
 	data := state()
 	private := fakePrivate{}
-	if d := saveServiceRead(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), reverseProxyServiceStateIDLists(ctx, &data), tfsdk.State{}); d.HasError() {
+	if d := saveServiceRead(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), reverseProxyServiceStateIDLists(ctx, &data)); d.HasError() {
 		t.Fatal(d)
 	}
 	if _, ok := private[idListOrderKey]; !ok {
 		t.Fatal("no record of the lists' order")
 	}
 	// NetBird holds the recorded order: the state keeps its own.
-	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), &data, tfsdk.State{}); d.HasError() {
+	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), &data); d.HasError() {
 		t.Fatal(d)
 	}
 	if data.AccessGroups.IsNull() || objectListAttr(data.Auth, "bearer_auth", "distribution_groups").IsNull() {
@@ -50,7 +49,7 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 	}
 	// Another client reordered both: their prior values are cleared.
 	data = state()
-	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), &data, tfsdk.State{}); d.HasError() {
+	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), &data); d.HasError() {
 		t.Fatal(d)
 	}
 	if !data.AccessGroups.IsNull() || !objectListAttr(data.Auth, "bearer_auth", "distribution_groups").IsNull() {
@@ -63,13 +62,13 @@ func Test_reverseProxyServiceListsRecorded(t *testing.T) {
 	// provider version) is read in NetBird's order.
 	data = state()
 	data.AccessGroups = testStringList("g2", "g1")
-	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g2", "g1"}, []string{"g4", "g3"}), &data, tfsdk.State{}); d.HasError() {
+	if d := readServiceListsInNetBirdOrder(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), &data); d.HasError() {
 		t.Fatal(d)
 	}
 	if !data.AccessGroups.IsNull() || objectListAttr(data.Auth, "bearer_auth", "distribution_groups").IsNull() {
 		t.Errorf("expected only access_groups in NetBird's order, found %v, %v", data.AccessGroups, data.Auth)
 	}
-	if d := saveServiceRead(ctx, private, nil, nil, tfsdk.State{}); d.HasError() {
+	if d := saveServiceRead(ctx, private, nil, nil); d.HasError() {
 		t.Fatal(d)
 	}
 	if _, ok := private[idListOrderKey]; ok {
@@ -91,14 +90,14 @@ func Test_serviceListOrder(t *testing.T) {
 	}
 	prior := []idListOrder{{access, []string{"g1", "g2"}}, {distribution, []string{"g3", "g4"}}}
 	private := fakePrivate{}
-	if d := saveServiceRead(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), prior, tfsdk.State{}); d.HasError() {
+	if d := saveServiceRead(ctx, private, svc([]string{"g1", "g2"}, []string{"g3", "g4"}), prior); d.HasError() {
 		t.Fatal(d)
 	}
 	read, d := serviceReadOf(ctx, private)
 	if d.HasError() || read == nil {
 		t.Fatal("no record of the service", d)
 	}
-	record, d := serviceListOrder(ctx, private, read, prior, tfsdk.State{})
+	record, d := serviceListOrder(ctx, private, read, prior)
 	if d.HasError() || len(record) != 2 || !record[access.String()].bound || !record[distribution.String()].bound {
 		t.Fatalf("expected both lists recorded and bound, found %v %v", record, d)
 	}
@@ -106,12 +105,12 @@ func Test_serviceListOrder(t *testing.T) {
 	// access_groups: the record of the service holds the new order, that of
 	// the lists the old one.
 	older := fakePrivate{idListOrderKey: private[idListOrderKey]}
-	if d := saveServiceRead(ctx, older, svc([]string{"g2", "g1"}, []string{"g3", "g4"}), prior, tfsdk.State{}); d.HasError() {
+	if d := saveServiceRead(ctx, older, svc([]string{"g2", "g1"}, []string{"g3", "g4"}), prior); d.HasError() {
 		t.Fatal(d)
 	}
 	older[idListOrderKey] = private[idListOrderKey]
 	read, _ = serviceReadOf(ctx, older)
-	record, _ = serviceListOrder(ctx, older, read, prior, tfsdk.State{})
+	record, _ = serviceListOrder(ctx, older, read, prior)
 	if record[access.String()].bound || !record[distribution.String()].bound {
 		t.Errorf("expected only distribution_groups bound, found %v", record)
 	}
@@ -122,7 +121,7 @@ func Test_serviceListOrder(t *testing.T) {
 	}
 	// Without a record of the service, no list is bound, but each still
 	// guards the update.
-	record, _ = serviceListOrder(ctx, private, nil, prior, tfsdk.State{})
+	record, _ = serviceListOrder(ctx, private, nil, prior)
 	if len(record) != 2 || record[access.String()].bound || record[distribution.String()].bound {
 		t.Errorf("expected both lists recorded and not bound without the service, found %v", record)
 	}
