@@ -259,14 +259,6 @@ the record behind, which then no longer counts). An update that changes
 only the order of such a list is not stored by NetBird, and the apply warns
 ("Order not stored"): the state holds the configured order until the next
 refresh, which reads NetBird's, so the next plan shows the reorder again.
-`jwt_allow_groups` of `netbird_account_settings` hold group names, which
-NetBird matches by their bytes, and have a rule of their own: a write never
-rewrites a name NetBird holds, so a name NetBird holds in another spelling
-keeps it, and switching between two spellings of one name has to be done in
-NetBird. Names are matched by class of equivalent names, not by index, and a
-write that cannot tell which of NetBird's names the plan keeps stops before
-writing: rename or remove one of them in NetBird (see the attribute's
-description).
 Change the order together with another attribute to store it, or configure
 NetBird's order to clear the difference. An update without a refresh asks
 for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an
@@ -278,6 +270,16 @@ A create, also that of a replacement, stores a value the configuration lists
 twice as given, and the plan warns. A plan from A
 to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
+
+`jwt_allow_groups` of `netbird_account_settings` are not such a list: they
+hold group names, which NetBird matches by their bytes, and NetBird stores a
+change of only their order. They have a rule of their own: a write never
+rewrites a name NetBird holds, so a name NetBird holds in another spelling
+keeps it, and switching between two spellings of one name has to be done in
+NetBird. Names are matched by class of equivalent names, not by index, and a
+write that cannot tell which of NetBird's names the plan keeps stops before
+writing: rename or remove one of them in NetBird (see the attribute's
+description).
 
 The local user names of a `netbird_policy` rule's `authorized_groups` are
 compared by their bytes, as NetBird matches them. Known limitation: the
