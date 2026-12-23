@@ -32,16 +32,7 @@ const writtenAddress = "netbird_reverse_proxy_service.test"
 // auths are enabled outside Terraform. One apply without ignore_changes sends
 // the configured values. Needs v0.2.0 built locally (NB_E2E_V020_PROVIDER_DIR).
 func Test_ReverseProxyService_LegacyDisabledHeaderValues(t *testing.T) {
-	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
-	if dir == "" {
-		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
-	}
-	rc := filepath.Join(t.TempDir(), "v020.tfrc")
-	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TF_CLI_CONFIG_FILE", rc)
-	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
+	legacy := testLegacyProvider(t)
 	env := testE2E(t)
 	domain := "s" + acctest.RandStringFromCharSet(8, acctest.CharSetAlpha) + "." + testRequireProxyCluster(t).Address
 	peer := testPeerID(t, "peer1")

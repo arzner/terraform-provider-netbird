@@ -414,7 +414,8 @@ func Test_Account_JWTAllowGroupsCLINormalization(t *testing.T) {
 						// name: it refuses, also after a refresh, and writes
 						// nothing.
 						if composes && !buildComposes(b[1]) && tc.name == "newD" {
-							if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, []string{"team", tc.raw}) || r4Reason(out) != "Account settings not recorded" {
+							// The documented refusal, and no second error.
+							if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, []string{"team", tc.raw}) || r4Reason(out) != "Account settings not recorded" || strings.Count(out, "Error: ") != 1 {
 								t.Fatalf("expected a refusal before the write, exit %d, %d writes, NetBird holds %+q: %s", code, j.puts.Load(), got, r4Reason(out))
 							}
 							return
@@ -663,6 +664,15 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 			j.refusedBeforeWrite("Account settings not recorded", after...)
 		})
 	}
+	// NetBird's Kelvin sign and K are two names the CLI holds as one
+	// string: the state lists it twice, which is no repeat the plan
+	// introduces, so an update of another setting goes through.
+	t.Run("distinct_names_one_string", func(t *testing.T) {
+		j := newJWTGroupsTest(t, env, head, "\u212a", "K")
+		j.config(jwtList("K", "K") + claim)
+		j.c.run(2, "plan", "-out=saved", "-detailed-exitcode")
+		j.expectWriteOrRefusal([]string{"\u212a", "K"})
+	})
 	t.Run("replace_ambiguous", func(t *testing.T) {
 		j := newJWTGroupsTest(t, env, head, "\u212b", "A\u030a")
 		j.config(jwtList("\u00c5"))
@@ -722,7 +732,14 @@ func Test_Account_JWTAllowGroupsCLISwitch(t *testing.T) {
 						if code != 0 {
 							t.Fatalf("plan: %s", r4Reason(out))
 						}
-						j.expectWriteOrRefusal(want, refusals...)
+						reasons := refusals
+						if change == "add" {
+							// A CLI that composes D lists [C, C]: a repeat the
+							// plan introduces, refused before the write
+							// (duplicatesIntroduced).
+							reasons = append(slices.Clone(refusals), duplicateListedTwice)
+						}
+						j.expectWriteOrRefusal(want, reasons...)
 					})
 				}
 			}

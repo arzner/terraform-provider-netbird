@@ -247,7 +247,8 @@ data "netbird_policy" "%[1]s" {
 
 // Test_ListOrder_PolicyRuleConfiguredOrder applies the same rule groups in both orders.
 // The server answers rule groups in an order of its own, so one of the two applies
-// disagrees with the plan unless the provider keeps the planned order.
+// disagrees with the plan unless the provider keeps the planned order. The
+// state holds it until the next refresh.
 func Test_ListOrder_PolicyRuleConfiguredOrder(t *testing.T) {
 	testE2E(t)
 	rName := "lo" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
@@ -294,6 +295,10 @@ func Test_ListOrder_PolicyRuleConfiguredOrder(t *testing.T) {
 					resource.TestCheckResourceAttr(address, "rule.0.sources.0", asc[0]),
 					resource.TestCheckResourceAttr(address, "rule.0.destinations.0", asc[0]),
 				),
+				// NetBird does not store a reorder alone (Policy.Equal), so
+				// the refresh after the apply reads the previous order and
+				// the plan shows the reorder again (#254).
+				ExpectNonEmptyPlan: true,
 			},
 		},
 	})

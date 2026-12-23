@@ -226,10 +226,12 @@ data "netbird_policy" "read" {
 				Check:  inState("data.netbird_policy.read", sorted),
 			},
 			// A reorder alone plans and applies; NetBird keeps the old order,
-			// which an import reads.
+			// which an import reads. The refresh after the apply reads NetBird's
+			// order too, so the plan shows the reorder again.
 			resource.TestStep{
-				Config: config(sorted),
-				Check:  resource.ComposeAggregateTestCheckFunc(inState(address, sorted), onServer(unsorted)),
+				Config:             config(sorted),
+				Check:              resource.ComposeAggregateTestCheckFunc(inState(address, sorted), onServer(unsorted)),
+				ExpectNonEmptyPlan: true,
 			},
 			resource.TestStep{ResourceName: address, ImportState: true, ImportStateCheck: imported(unsorted)},
 			// Changed with another attribute, the new order is stored.

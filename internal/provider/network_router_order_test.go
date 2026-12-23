@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -106,6 +107,9 @@ func Test_networkRouter_reorderWarning(t *testing.T) {
 			for _, d := range resp.Diagnostics.Warnings() {
 				if d.Summary() == "Order of peer_groups not stored" {
 					warned = true
+					if _, ok := d.(diag.DiagnosticWithPath); ok {
+						t.Error("the warning is tied to peer_groups, so Terraform prints its configuration line")
+					}
 					if strings.Contains(d.Detail(), "g1") || strings.Contains(d.Detail(), "g2") {
 						t.Errorf("the warning quotes the server: %q", d.Detail())
 					}

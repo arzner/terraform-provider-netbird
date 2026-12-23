@@ -330,7 +330,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data))...)
 }
 
 func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -363,7 +363,7 @@ func (r *NameserverGroup) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data))...)
 }
 
 func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -420,7 +420,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, nameserverGroupIDLists(nameserverGroup), nameserverGroupPriorIDLists(ctx, &data))...)
 }
 
 func (r *NameserverGroup) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
