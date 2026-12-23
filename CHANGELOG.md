@@ -363,6 +363,53 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   create is refused. `lifecycle { create_before_destroy = true }` keeps the current policy in
   that case. `destinations` and `source_posture_checks` may repeat an ID, which NetBird keeps as
   given (#243).
+- `netbird_policy`: a rule's `authorized_groups` local users are read in NetBird's order, so
+  `ignore_changes` on one index of them keeps the user NetBird holds there after a change outside
+  Terraform (#243). NetBird keeps the names of each group in the order given, repeats included,
+  and returns that order on every read, but the read sorted them by their bytes whenever they
+  differed from the state, and kept the state's order whenever they did not: with `["charlie",
+  "alice"]` configured, index 0 ignored and the server changed to `["bob", "alice"]`, the plan
+  proposed `["alice", "alice"]` and the update removed bob's access; a reorder outside Terraform
+  from `["alice", "bob"]` to `["bob", "alice"]` stayed invisible, so `["alice", "carol"]` with
+  index 0 ignored removed bob too. A refresh now reads the names exactly as NetBird holds them,
+  byte for byte and in its order, which repeated refreshes keep, also for names NFC makes one, so
+  an index names the user NetBird holds there. NetBird does not store an update that only reorders
+  a group's names (Policy.Equal): the apply warns about it ("Order not stored", naming
+  `rule[<index>].authorized_groups` without the group), the state keeps the configured order as
+  the framework requires, and the next plan shows the reorder again until it is applied with a
+  change of another attribute or the configuration uses NetBird's order. The private-state digest
+  of the map (#234) now covers NetBird's order of the names, and an update compares NetBird's
+  order with it by position, so a reorder made after the plan, also with `-refresh=false`, stops
+  it ("Policy changed after the plan") without writing anything. The read after a write records
+  the names only when NetBird holds exactly what was written, in order; the one exception is the
+  group of an update that only reordered it, which may hold its previous order, and its rule is
+  then not recorded, as no record backs a state in another order than NetBird's. A reorder by
+  another client between the write and that read is not recorded either, so the next refresh reads
+  NetBird's order. Terraform keeps these records across a provider version that does not know
+  them, such as v0.2.0, which may change the state meanwhile, so the record also holds a digest of
+  each rule's map as written to the state, by its bytes, written only while that map is NetBird's
+  in its order. The records of a rule count only while the prior state holds that map, each key
+  and name byte for byte or as the exact NFC, by the provider's Unicode tables, of the bytes
+  NetBird holds at its place (Terraform keeps strings in NFC by its own tables). Otherwise the
+  rule is not recorded: a refresh reads NetBird's order, and an update without a refresh stops
+  ("Policy not recorded") unless its plan keeps the map while the state holds NetBird's map, which
+  it then sends as NetBird holds it. Both parts are one versioned record under a new private-state
+  key, so they always come from one writer; the keys of earlier builds are never read, and each
+  save clears them. "Ambiguous authorized_groups keys in NetBird" now needs a key NetBird holds
+  that the state lacks and that is not a vouched string, as a CLI only merges such keys; another
+  number of names under one key is not taken for it. Known limitation: the binding takes a key or
+  name only as NetBird's bytes or as their NFC by the provider's Unicode tables, so a provider and
+  a CLI with different tables (the release builds use Go 1.26, Unicode 15; OpenTofu may use newer
+  tables, Terraform older ones than a Go 1.27 build) cannot confirm the state of a rule whose map
+  NetBird holds with a key or name the CLI normalizes into a third form: with an older provider
+  than the CLI, one with a character that Unicode 16 or later composes or gave a combining class;
+  with a newer one, such a character in a string the CLI changes for another reason too, such as a
+  K written as U+212A KELVIN SIGN, or in a run of 30 or more combining characters. An update of
+  that policy then stops with "Policy not recorded", also after a refresh, and writes nothing;
+  only an update with `-refresh=false` whose record a build with the tables of the CLI wrote can
+  still confirm the state, and it then sends NetBird's bytes. Correct the spelling in NetBird, or
+  use a provider built with the Unicode tables of the CLI. The refusals for names NetBird holds in
+  another form than the state (#234) stay; the data sources still sort the names by their bytes.
 - The ID lists NetBird keeps in the order given, and a policy rule's `ports` and `port_ranges`,
   are read in NetBird's order unless the record of the last refresh or verified write (#242) backs
   the state's order (#243). The read kept the state's order whenever NetBird held the same
@@ -628,9 +675,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   state, without a refresh, no longer ends with "Provider produced inconsistent result after
   apply". A refresh, also an import's, warns about such a map, and reads the names as
   NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
-  spellings apart; the stored list decides their order only when it holds the same names byte
-  for byte, otherwise they are sorted by their bytes, so NetBird's order, which may change
-  between reads, never moves an unchanged list; a data source sorts them by their bytes as
+  spellings apart, in NetBird's order (#243); a data source sorts them by their bytes as
   before. An update compares the map NetBird holds with the one the refresh read,
   recorded as digests in the private state, by its bytes, and stops when it changed after the
   plan ("Policy changed after the plan"); for a rule that has or had a map, a state written by an

@@ -1215,8 +1215,12 @@ func Test_Policy_AuthorizedGroupsIgnoredMap(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),
 					testPolicyServerHas(&createdID, rName+"-second", changed),
+					// NetBird's order (#243).
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.authorized_groups."+source+".0", "root"),
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.authorized_groups."+source+".1", "ops"),
 				),
 			},
+			// An import reads NetBird's order too.
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
@@ -1368,6 +1372,9 @@ func testPolicyServerHas(id *string, name string, want map[string][]string) reso
 type policyRuleChangedOutside struct {
 	id     *string
 	change func(*api.PolicyRuleUpdate)
+	// description, when set, is written too: NetBird skips a write that
+	// only reorders a policy's lists (Policy.Equal).
+	description string
 }
 
 func (c policyRuleChangedOutside) CheckPlan(ctx context.Context, _ plancheck.CheckPlanRequest, resp *plancheck.CheckPlanResponse) {
@@ -1388,6 +1395,9 @@ func (c policyRuleChangedOutside) CheckPlan(ctx context.Context, _ plancheck.Che
 	}
 	req := api.PolicyUpdate{Name: policy.Name, Description: policy.Description, Enabled: policy.Enabled,
 		SourcePostureChecks: &policy.SourcePostureChecks}
+	if c.description != "" {
+		req.Description = &c.description
+	}
 	for _, r := range policy.Rules {
 		rule := api.PolicyRuleUpdate{
 			Id: r.Id, Name: r.Name, Description: r.Description, Action: api.PolicyRuleUpdateAction(r.Action),

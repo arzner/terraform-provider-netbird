@@ -314,6 +314,19 @@ func Test_Policy_LocalUsersCLISwitch(t *testing.T) {
 				if !slices.Equal(r3Live(t, p), users) {
 					t.Error("NetBird's bytes changed")
 				}
+				// The second CLI holds C for the D NetBird holds, which a
+				// provider whose tables do not compose D cannot confirm (#243
+				// known limitation): the update refuses without a write.
+				composed := make([]string, len(users))
+				for i, u := range users {
+					composed[i] = strings.ReplaceAll(u, r3D, r3C)
+				}
+				if tc != "same_cli" && luUnconfirmed(bin, true, map[string][]string{src: users}, map[string][]string{src: composed}) {
+					if code != 1 || c.writes.Load() != 0 || *now.Description == "second" || !strings.Contains(out, "Policy not recorded") {
+						t.Errorf("expected \"Policy not recorded\" before any write\n%s", out)
+					}
+					return
+				}
 				if code != 0 || c.writes.Load() != 1 || *now.Description != "second" || !slices.Equal(r3Read(c), after) {
 					t.Errorf("expected the description written and the planned list in the state\n%s", out)
 				}
