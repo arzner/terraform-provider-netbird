@@ -5,8 +5,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -617,18 +615,10 @@ func Test_PostureCheck_ListIndexPerList(t *testing.T) {
 // configuration then plans nothing (#241 review round 2).
 //
 // It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
-// of its binary, which a dev_overrides block serves for arzner/netbird (the
+// of its binary, which testLegacyProvider serves for arzner/netbird (the
 // registry has no such provider).
 func Test_PostureCheck_ListOrderOldState(t *testing.T) {
-	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
-	if dir == "" {
-		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
-	}
-	rc := filepath.Join(t.TempDir(), "v020.tfrc")
-	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	legacy := testLegacyProvider(t)
 	testE2E(t)
 	rName := "pc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_posture_check." + rName
@@ -654,7 +644,6 @@ func Test_PostureCheck_ListOrderOldState(t *testing.T) {
     linux_path = "/a"
   }
 }`, rName, cas[1], cas[0])
-	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
 	var id string
 	serverOrder := resource.ComposeAggregateTestCheckFunc(
 		resource.TestCheckResourceAttr(address, "process_check.0.linux_path", "/z"),

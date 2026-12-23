@@ -8,8 +8,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -327,19 +325,10 @@ func Test_Policy_ListReorderedOutside(t *testing.T) {
 // refuse the repeated group.
 //
 // It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
-// of its binary, which a dev_overrides block serves for arzner/netbird.
+// of its binary, which testLegacyProvider serves for arzner/netbird.
 func Test_Policy_ListOrderOldState(t *testing.T) {
-	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
-	if dir == "" {
-		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
-	}
-	rc := filepath.Join(t.TempDir(), "v020.tfrc")
-	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	legacy := testLegacyProvider(t)
 	testE2E(t)
-	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
 	for _, attr := range []string{"sources", "destinations", "source_posture_checks"} {
 		for _, scenario := range []string{"in NetBird's order", "ignored index"} {
 			t.Run(attr+", "+scenario, func(t *testing.T) {

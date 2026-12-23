@@ -7,8 +7,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"testing"
 
@@ -716,18 +714,10 @@ resource "netbird_reverse_proxy_service" %[1]q {
 // them even where the configuration has moved on.
 //
 // It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
-// of its binary, which a dev_overrides block serves for arzner/netbird (the
+// of its binary, which testLegacyProvider serves for arzner/netbird (the
 // registry has no such provider).
 func Test_ReverseProxyService_LegacyHeaderValues(t *testing.T) {
-	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
-	if dir == "" {
-		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
-	}
-	rc := filepath.Join(t.TempDir(), "v020.tfrc")
-	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	legacy := testLegacyProvider(t)
 	cluster := testRequireProxyCluster(t)
 	env := testE2E(t)
 	peerID := testPeerID(t, "peer1")
@@ -759,7 +749,6 @@ resource "netbird_reverse_proxy_service" %q {
 `, rName, name, domain, peerID, a, b, lifecycle)
 	}
 	const ignored = "  lifecycle {\n    ignore_changes = [auth.header_auths]\n  }\n"
-	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
 	configured := map[string]string{"X-A": a, "X-B": b}
 	hashes := map[string]string{}
 	var id string
