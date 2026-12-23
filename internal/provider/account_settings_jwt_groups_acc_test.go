@@ -22,6 +22,13 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// buildComposes reports whether a provider build of r3Providers composes
+// r3D into r3C: "head" is built with this test's toolchain, which CI may pin
+// to Go 1.26, and "head126" with Go 1.26, whose tables never do.
+func buildComposes(bin string) bool {
+	return bin == "head" && norm.NFC.String(r3D) == r3C
+}
+
 // jwtGroupsCase is a jwt_allow_groups name NetBird holds (raw) and the form
 // the CLI may show it in (nfc).
 type jwtGroupsCase struct{ name, raw, nfc string }
@@ -262,7 +269,7 @@ func Test_Account_JWTAllowGroupsKeptBytes(t *testing.T) {
 					}
 					// The CLI holds newD as C, which a Go 1.26 build cannot
 					// tell from another name: it refuses, every time.
-					if composes && bin == "head126" && tc.name == "newD" {
+					if composes && !buildComposes(bin) && tc.name == "newD" {
 						if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, before) || r4Reason(out) != "Account settings not recorded" {
 							t.Fatalf("expected a refusal before the write, exit %d, %d writes, NetBird holds %+q: %s", code, j.puts.Load(), got, r4Reason(out))
 						}
@@ -336,7 +343,7 @@ func Test_Account_JWTAllowGroupsCLINormalization(t *testing.T) {
 						// A Go 1.26 build cannot tell the CLI's C from another
 						// name: it refuses, also after a refresh, and writes
 						// nothing.
-						if composes && b[1] == "head126" && tc.name == "newD" {
+						if composes && !buildComposes(b[1]) && tc.name == "newD" {
 							if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, []string{"team", tc.raw}) || r4Reason(out) != "Account settings not recorded" {
 								t.Fatalf("expected a refusal before the write, exit %d, %d writes, NetBird holds %+q: %s", code, j.puts.Load(), got, r4Reason(out))
 							}
@@ -376,8 +383,12 @@ func (j *jwtGroupsTest) refusedBeforeWrite(reason string, live ...string) string
 	if got := j.get(); code != 1 || j.puts.Load() != 0 || !slices.Equal(got, live) || r4Reason(out) != reason {
 		j.t.Errorf("expected %q before any write, exit %d, %d writes, NetBird holds %+q (set %+q): %s", reason, code, j.puts.Load(), got, live, r4Reason(out))
 	}
-	// The CLI may write the state again in its own NFC.
-	if st := j.state(); !slices.EqualFunc(st, state, func(a, b string) bool { return norm.NFC.String(a) == norm.NFC.String(b) }) {
+	// The CLI may write the state again in its own NFC, whose tables may
+	// compose r3D where this test's do not.
+	sameForCLI := func(a, b string) bool {
+		return norm.NFC.String(a) == norm.NFC.String(b) || (a == r3D || a == r3C) && (b == r3D || b == r3C)
+	}
+	if st := j.state(); !slices.EqualFunc(st, state, sameForCLI) {
 		j.t.Errorf("the refused apply changed the state to %+q", st)
 	}
 	if code, out := r3Cmd(j.c, "plan", "-detailed-exitcode"); code == 1 {
@@ -435,9 +446,10 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 		{"different_length", []string{"a", "b"}, []string{"a"}, jwtList("a") + claim, "Account settings not recorded"},
 		{"Kelvin", []string{"\u212a", "K"}, []string{"K", "team"}, jwtList("K", "other"), "Account settings not recorded"},
 		// A CLI that composes D holds [C, C] before and after the
-		// downgrade, so the record stands for the state, and the planned
-		// C stands for both names NetBird holds.
-		{"Unicode16", []string{r3D, r3C}, []string{r3C, r3D}, jwtList(r3D, "other"), map[bool]string{true: "Ambiguous jwt_allow_groups name", false: "Account settings not recorded"}[composes]},
+		// downgrade, so for a build that composes D too the record stands
+		// for the state, and the planned C stands for both names NetBird
+		// holds; a build that does not finds no record.
+		{"Unicode16", []string{r3D, r3C}, []string{r3C, r3D}, jwtList(r3D, "other"), map[bool]string{true: "Ambiguous jwt_allow_groups name", false: "Account settings not recorded"}[composes && buildComposes("head")]},
 	} {
 		t.Run("downgrade/"+tc.name, func(t *testing.T) {
 			j := newJWTGroupsTest(t, env, head, tc.live...)
