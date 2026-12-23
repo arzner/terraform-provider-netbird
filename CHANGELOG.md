@@ -8,11 +8,58 @@ it is based on.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,
 [#244](https://github.com/netbirdio/terraform-provider-netbird/pull/244) and
 [#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) were already in the fork
 (#2, #5), and [#289](https://github.com/netbirdio/terraform-provider-netbird/pull/289) is ported
 below without its NetBird bump, since the fork is on v0.85 (#124).
+
+### Upgrading from 0.2
+
+- **Optional attributes left out of the configuration keep NetBird's value** on an update instead
+  of being reset to the provider's default (#212, #215): `description`, `enabled`, `metric`, a
+  route's `access_control_groups` and `skip_auto_apply`, a policy's `source_posture_checks` and
+  more; each attribute's description says what leaving it out does. Edit the configuration if it
+  relied on leaving a value out to reset it: set the value (`""`, `[]`, `false`) instead. A setup
+  key whose configuration leaves out `type` or `expiry_seconds` is no longer replaced.
+- **Lists are read in NetBird's order**: ID lists, a policy rule's `ports`, `port_ranges` and SSH
+  local users, posture check lists, guardrail models and reverse proxy access restrictions and
+  targets (#221, #237, #242, #243, #254). A state 0.2 wrote sorted refreshes to NetBird's order,
+  so the first plan may show a reorder, which the apply writes in the configured order.
+  `netbird_policy`, `netbird_group` (`resources`) and `netbird_network_router` (`peer_groups`) do
+  not store a change of order alone: the apply warns "Order not stored", and the plan shows the
+  reorder again until the configuration uses NetBird's order or the reorder goes with another
+  change. A group's `peers` keep their index in the state. Data sources still sort.
+- **Run the first plan after upgrading with a refresh.** The provider now records in the private
+  state what NetBird held at the last refresh, and a state 0.2 wrote has no record: an update
+  planned with `-refresh=false` stops with "... not recorded" where NetBird differs from the
+  state. An in-place update also stops, writing nothing, with "... changed after the plan" when
+  the object changed in NetBird after the plan (#74, #204).
+- **New refusals** fail the plan, or warn at plan time and stop the apply before anything is
+  written:
+  - a null element in a list, set or map (#185);
+  - a value the final plan lists twice in a list NetBird keeps in order ("Value listed twice"),
+    and a group listed twice in a policy rule's `sources` (#243, #254);
+  - a posture check without the fields NetBird requires, with an empty process path or with an
+    empty city name (#218, #227, #244);
+  - a nameserver `ns_type` other than `udp` (#211);
+  - a policy `source_resource` or `destination_resource` without `type` (#238);
+  - a repeated model `id` of `netbird_agent_network_provider` (#200);
+  - an ID not in Unicode normal form C (#117);
+  - on `netbird_reverse_proxy_service`: a `host` on a `peer`, `host` or `domain` target ("Host
+    not used"; edit the configuration and remove that `host`), header auths whose names repeat,
+    an enabled password, PIN or header auth without its secret ("Secret required"), and country
+    codes not in upper case (#51, #198, #222).
+- **`netbird_dns_record` import IDs** are `zone_id/record_id`; `zone_id:record_id` still works
+  with a deprecation warning for one minor release (#209).
+- **Group names NetBird holds in another Unicode spelling** (`jwt_allow_groups`, a policy's SSH
+  local users) keep that spelling; switching between two spellings of one name has to be done in
+  NetBird. A write that cannot tell which of NetBird's names the plan keeps stops before writing:
+  rename or remove one of the names in NetBird. Names with characters newer than Unicode 15.0 may
+  be refused on every update when the CLI's Unicode tables differ from the provider's, as with
+  OpenTofu 1.13 and the release builds, which use Go 1.26 (#232, #257).
 
 ### Added
 
@@ -242,53 +289,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 - **Behaviour change:** `netbird_reverse_proxy_service`: a refresh reads the targets in the order
   NetBird holds them, so a reorder made outside Terraform shows in the plan, and the apply
-  restores the configured order (#221). Before, a refresh put the targets back in the stored order
-  whenever that routed alike (#50, #115), which hid such a reorder. NetBird loads targets without
-  an `ORDER BY`, but every write replaces a service's targets in the order sent, and a read
-  answers in that order. Values the state keeps beyond NetBird's answer stay on the target they
-  belong to, never on the one at the same index: a configured path or duration spelling stays on
-  a target whose endpoint (target ID, type, port, protocol and path as written) occurs once in
-  state and once on the server, and on any other target that means what a stored target says;
-  a target that shares its endpoint and means what no stored target says keeps the server's
-  spelling. A `host` left out of a cluster or subnet target keeps the one of the current target
-  with the same `target_type` and `target_id` wherever it moved; where several targets share that
-  pair, nothing tells them apart and an in-place update still stops before it writes ("Host
-  needed"), and an `ignore_changes` on `targets[N].host` still keeps hosts by index, as Terraform
-  defines it. Header auth secrets stay with their header name (#216). The first plan after upgrading shows a reorder where NetBird already holds
-  the targets in another order than the configuration; applying it writes the configured order.
+  restores the configured order; values the state keeps beyond NetBird's answer stay with their
+  target. The first plan after upgrading shows a reorder where NetBird holds the targets in
+  another order than the configuration (#221).
 - **Behaviour change:** an Optional attribute left out of the configuration now keeps the value
-  NetBird holds on an update, instead of being reset to the provider's default (#212). A new object
-  still gets that default. Before, a `description` set in the dashboard was cleared by an
-  unrelated rename of the network, a router's `metric` went back to 9999 and a route disabled in
-  the dashboard was re-enabled. This applies to the `description` of networks, network
-  resources, routes and nameserver groups; `enabled` of network resources, routers, routes,
-  nameserver groups, DNS zones, policies, reverse proxy services and the agent network provider,
-  policy and budget rule; router and route `metric`, `masquerade` and `keep_route`; DNS record
-  `ttl`; DNS zone `enable_search_domain`; nameserver group `domains` and `search_domains_enabled`;
-  setup key `type` and `expiry_seconds` (a key whose configuration leaves them out is no longer
-  planned for replacement: before, an imported reusable key without `type`, or a key created with
-  an expiry whose configuration dropped `expiry_seconds`, was replaced by a new key); the agent network provider's `skip_tls_verification`, the policy's
-  `guardrail_ids`, the budget rule's `target_groups` and `target_users`, the guardrail's
-  `model_allowlist.enabled`, `prompt_capture.enabled` and `redact_pii`, and the fields of
-  `token_limit` and `budget_limit`; and the reverse proxy service's `pass_host_header` and
-  `rewrite_redirects`. A configuration that relied on leaving one of these out to reset it must
-  now set the value. A change made in NetBird between the plan and the apply still stops the
-  apply (#189). Fields of nested list elements (policy rules, nameservers, reverse proxy
-  targets) keep their provider default: they are matched by position, so there is no stored value
-  to keep, and NetBird requires some of them (a rule's `action` and `protocol`) in a request. Checks
-  across attributes moved from configuration validation to the plan, where they see the adopted
-  values: a reusable key with `usage_limit` whose configuration drops `type`, or an enabled limit
-  whose configuration drops a cap, is checked on the planned value instead of being refused as
-  one-off or uncapped. A configuration that contradicts itself is still refused by every plan,
-  including the refresh that `terraform destroy` runs first; `terraform destroy -refresh=false`
-  now goes through. An imported key has no `expiry_seconds` (NetBird reports an expiry date but
-  no lifetime) and keeps none while the configuration leaves it out. A value set later is checked
-  against the key's timestamps: one the key cannot have been created with (a lifetime for a key
-  that never expires, `0` for one that does, or a lifetime shorter than the time from its
-  `updated_at` or `last_used`, whichever is earlier, to its expiry) replaces the key, since an update cannot send it, and so does a
-  value known only at apply; any other is recorded as configured, which the provider cannot
-  verify further. A negative `expiry_seconds` is refused at plan time instead of replacing the
-  key with one NetBird refuses to create.
+  NetBird holds on an update, instead of being reset to the provider's default; a new object still
+  gets that default. A configuration that relied on leaving one of these out to reset it must now
+  set the value; each attribute's description says what leaving it out does. A setup key whose
+  configuration leaves out `type` or `expiry_seconds` is no longer replaced (#212).
 - **Behaviour change:** a route's `access_control_groups` and `skip_auto_apply`, a policy's
   `source_posture_checks` and a posture check's `description` left out of the configuration now
   keep what NetBird holds on an update (#215). Before, NetBird rebuilt the route or policy from
@@ -343,51 +351,20 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   setting the target attribute by attribute works. Passing a list as a whole
   (`targets = var.targets`) only helps while the list itself is unknown, not when it holds a
   target that is an unknown object (#143).
-- The acceptance suite runs its tests in parallel, four at a time, which takes an acceptance job in
-  CI from 14–18 minutes to 8–11 (#21). Tests that set an environment variable, write account-wide settings,
-  change the fixture peers or check every object of a kind still run one at a time, before the
-  others. `NB_E2E_SERIAL=1` runs every test serially.
 
 ### Fixed
 
 - `netbird_account_settings`: an update no longer rewrites a `jwt_allow_groups` name NetBird holds
-  in another Unicode form than NFC to its NFC bytes (#257). NetBird matches these names against a
-  user's JWT group claim by their bytes, and Terraform and OpenTofu keep every string in NFC, so
-  an update that kept such a name, unchanged or held by `ignore_changes` on its index or on the
-  whole list, sent `caf\u00e9` for NetBird's `cafe\u0301`, and the user lost access. A write now
-  never rewrites a name: a group name NetBird holds in another spelling keeps that spelling, and
-  switching between two spellings of one name has to be done in NetBird. The state takes NetBird's
-  names and order, and the provider records in the private state a digest of what it wrote.
-  Planned names are matched to NetBird's by class, for an update and a create (as for a
-  replacement), never by index: the names whose NFC is one string form a class, and NetBird's
-  names of a class are sent for the planned ones when that is unambiguous, and refused otherwise:
-  in one spelling when the plan lists no more names of the class than NetBird holds or lists
-  them in that spelling's bytes (NetBird's `K` written as U+212A KELVIN SIGN with a plan of
-  `["K", "K"]` is refused), in several spellings when the plan lists as many as NetBird holds. Names with a character assigned
-  after Unicode 15.0, such as `dev\U000105D2\u0307`, with an unassigned character or with a long
-  run of combining characters have an NFC that depends on the CLI's Unicode tables; they form one
-  class, written only when the plan lists NetBird's names of it byte for byte, or, after a refresh
-  by this provider version, those of the state, so that OpenTofu can keep such a name in its own
-  spelling while other names change, and refused otherwise. After a refusal, rename or remove one
-  of the names in NetBird. Without a trusted record, as after an apply by another provider version
-  such as v0.2.0, a refresh reads NetBird's names and order, and an update without a refresh
-  writes only when NetBird holds exactly the prior or the planned list, by bytes and positions,
-  also with the list left out, and stops before the write otherwise; a reorder outside Terraform
-  after a saved plan stops it too. The errors are resource-level and name indexes, never names;
-  the other "Account settings changed after the plan" errors are resource-level as well. With
-  OpenTofu 1.13 and a provider built with Go 1.26, an update of another setting no longer fails as
-  changed after the plan for a name both normalize alike, but still stops, as not recorded, while
-  NetBird holds a name whose normal form their Unicode tables disagree on. After v0.2.0 wrote the
-  state, a plan without a refresh can take a name NetBird holds again in its original bytes for
-  the one the state holds. A replacement writes the settings as planned, also over a change made
-  after the plan.
-- `netbird_account_settings`: the description now says that the settings are a singleton, so a
+  in another Unicode spelling (`cafe\u0301` sent as `caf\u00e9`). Names keep NetBird's bytes;
+  equivalent names are matched by class, not by index; a write that cannot tell them apart stops
+  before writing (rename or remove one name in NetBird), as NetBird's `K` written as U+212A KELVIN
+  SIGN with a plan of `["K", "K"]`. Names with characters newer than Unicode 15.0 may be refused
+  whenever the CLI's and the provider's Unicode tables differ (#257).
+- `netbird_account_settings`: the description says that the settings are a singleton, so a
   create, also that of a replacement (`-replace`, a taint, `replace_triggered_by`), writes the
-  planned settings over what NetBird holds at that moment, including a change made after the plan,
-  while an update refuses in that case ("Account settings changed after the plan"); prefer an
-  import followed by an update to a `-replace` (#262). Create cannot refuse such a change: the
-  plugin framework does not pass the planned private state to Create, so it cannot tell what the
-  plan was based on.
+  planned settings over what NetBird holds at that moment, including a change made after the
+  plan, while an update refuses it; prefer an import followed by an update to a `-replace`
+  (#262).
 - `netbird_policy`: a rule's `sources` that list a group twice are refused ("Source group listed
   twice", naming the indexes, not the group): in the configuration at the plan, and in the final
   plan, after `ignore_changes`, before the write (the plan may warn). `ignore_changes` on one
@@ -401,153 +378,24 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   create is refused. `lifecycle { create_before_destroy = true }` keeps the current policy in
   that case. `destinations` and `source_posture_checks` may repeat an ID, which NetBird keeps as
   given (#243).
-- `netbird_policy`: a rule's `authorized_groups` local users are read in NetBird's order, so
-  `ignore_changes` on one index of them keeps the user NetBird holds there after a change outside
-  Terraform (#243). NetBird keeps the names of each group in the order given, repeats included,
-  and returns that order on every read, but the read sorted them by their bytes whenever they
-  differed from the state, and kept the state's order whenever they did not: with `["charlie",
-  "alice"]` configured, index 0 ignored and the server changed to `["bob", "alice"]`, the plan
-  proposed `["alice", "alice"]` and the update removed bob's access; a reorder outside Terraform
-  from `["alice", "bob"]` to `["bob", "alice"]` stayed invisible, so `["alice", "carol"]` with
-  index 0 ignored removed bob too. A refresh now reads the names exactly as NetBird holds them,
-  byte for byte and in its order, which repeated refreshes keep, also for names NFC makes one, so
-  an index names the user NetBird holds there. NetBird does not store an update that only reorders
-  a group's names (Policy.Equal): the apply warns about it ("Order not stored", naming
-  `rule[<index>].authorized_groups` without the group), the state keeps the configured order as
-  the framework requires, and the next plan shows the reorder again until it is applied with a
-  change of another attribute or the configuration uses NetBird's order. The private-state digest
-  of the map (#234) now covers NetBird's order of the names, and an update compares NetBird's
-  order with it by position, so a reorder made after the plan, also with `-refresh=false`, stops
-  it ("Policy changed after the plan") without writing anything. The read after a write records
-  the names only when NetBird holds exactly what was written, in order; the one exception is the
-  group of an update that only reordered it, which may hold its previous order, and its rule is
-  then not recorded, as no record backs a state in another order than NetBird's. A reorder by
-  another client between the write and that read is not recorded either, so the next refresh reads
-  NetBird's order. Terraform keeps these records across a provider version that does not know
-  them, such as v0.2.0, which may change the state meanwhile, so the record also holds a digest of
-  each rule's map as written to the state, by its bytes, written only while that map is NetBird's
-  in its order. The records of a rule count only while the prior state holds that map, each key
-  and name byte for byte or as the exact NFC, by the provider's Unicode tables, of the bytes
-  NetBird holds at its place (Terraform keeps strings in NFC by its own tables). Otherwise the
-  rule is not recorded: a refresh reads NetBird's order, and an update without a refresh stops
-  ("Policy not recorded") unless its plan keeps the map while the state holds NetBird's map, which
-  it then sends as NetBird holds it. Both parts are one versioned record under a new private-state
-  key, so they always come from one writer; the keys of earlier builds are never read, and each
-  save clears them. "Ambiguous authorized_groups keys in NetBird" now needs a key NetBird holds
-  that the state lacks and that is not a vouched string, as a CLI only merges such keys; another
-  number of names under one key is not taken for it. Known limitation: the binding takes a key or
-  name only as NetBird's bytes or as their NFC by the provider's Unicode tables, so a provider and
-  a CLI with different tables (the release builds use Go 1.26, Unicode 15; OpenTofu may use newer
-  tables, Terraform older ones than a Go 1.27 build) cannot confirm the state of a rule whose map
-  NetBird holds with a key or name the CLI normalizes into a third form: with an older provider
-  than the CLI, one with a character that Unicode 16 or later composes or gave a combining class;
-  with a newer one, such a character in a string the CLI changes for another reason too, such as a
-  K written as U+212A KELVIN SIGN, or in a run of 30 or more combining characters. An update of
-  that policy then stops with "Policy not recorded", also after a refresh, and writes nothing;
-  only an update with `-refresh=false` whose record a build with the tables of the CLI wrote can
-  still confirm the state, and it then sends NetBird's bytes. Correct the spelling in NetBird, or
-  use a provider built with the Unicode tables of the CLI. The refusals for names NetBird holds in
-  another form than the state (#234) stay; the data sources still sort the names by their bytes.
-- The ID lists NetBird keeps in the order given, and a policy rule's `ports` and `port_ranges`,
-  are read in NetBird's order unless the record of the last refresh or verified write (#242) backs
-  the state's order (#243). The read kept the state's order whenever NetBird held the same
-  elements, also after another client had reordered them, so an index under `ignore_changes` could
-  name a foreign ID: with the state at `[A, B]`, NetBird reordered to `[B, A]` and a configuration
-  `[A, C]` that ignores index 0, the apply wrote `[A, C]` and dropped B; with a state an earlier
-  version wrote sorted, a configuration `[C, A]` ignoring index 0 planned `[A, A]`. Now the
-  refresh reads NetBird's order, so the ignored index keeps the ID NetBird holds there. A reorder outside Terraform is therefore a
-  change the next plan shows, and the apply writes the configuration's order. A state an earlier
-  version wrote sorted refreshes to NetBird's order, and a configuration in that order plans
-  nothing. This covers `netbird_setup_key` and `netbird_user` (`auto_groups`),
-  `netbird_nameserver_group` (`groups`, `domains`), `netbird_dns_settings`
-  (`disabled_management_groups`), `netbird_policy`, `netbird_group` (`resources`) and
-  `netbird_agent_network_policy` (`source_groups`, `destination_provider_ids`, `guardrail_ids`).
-  An update that only reorders a list is not stored by NetBird, and the apply warns ("Order not
-  stored"): the state holds the configured order until the next refresh, which reads NetBird's,
-  so the next plan shows the reorder again. Change the order together with another attribute to
-  store it, or configure NetBird's order to clear the difference. `netbird_reverse_proxy_service`
-  is not covered.
-- The other lists NetBird keeps in the order given follow the same rule (#254): `netbird_route`
-  (`groups`, `peer_groups`, `access_control_groups`, `domains`), `netbird_network_router`
-  (`peer_groups`), `netbird_account_settings` (`ipv6_enabled_groups`, `peer_expose_groups`;
-  `jwt_allow_groups` hold names and follow the rule of #257), `netbird_agent_network_budget_rule`
-  (`target_groups`, `target_users`) and `netbird_reverse_proxy_service` (`access_groups`, a bearer
-  auth's `distribution_groups`). They had no record of NetBird's order, so the read kept the
-  state's order whenever NetBird held the same elements: with the state at `[A, B]`, NetBird
-  reordered to `[B, A]` by another client and a configuration `[A, C]` that ignores index 0, the
-  apply wrote `[A, C]` and dropped B, also with a state written by v0.2.0. The reverse proxy
-  service's check of the whole service did not stop it, because the refresh records NetBird's
-  order while the state keeps its own. Now each refresh, create and verified write records
-  NetBird's order of these lists, a refresh reads NetBird's order when the record does not back
-  the state's, and the update of a route, router, account settings or budget rule compares
-  NetBird's order with the record by position, so a reorder after the plan stops it ("... changed
-  after the plan"); the service's check already compares these lists by position; a service state
-  without the record of the lists, which only a build between #205 and this change writes, is
-  compared with the state instead, and an update without a refresh asks for one when the orders
-  differ. An update that sends a router's `peer_groups` in another order than NetBird holds them,
-  which NetBird does not store when nothing else changes, reads the router back and warns ("Order
-  not stored") when NetBird kept the previous order; the next refresh reads NetBird's order, so
-  the plan shows the reorder again. `network_traffic_logs_groups`, which a self-hosted server does
-  not store, stays sorted.
-- The record of NetBird's order of an ID list, of every resource above, is trusted only for the
-  order the state held when it was written, and only when that is NetBird's order (#254).
-  Terraform keeps the private state of a newer provider version through the refreshes and
-  updates of an older one, so after a downgrade, an apply or refresh with the older version and
-  an upgrade, the record described an order the state no longer held, and it was still taken
-  for the state's: with the state written `[B, A]` by v0.2.0, the record at `[A, B]`, NetBird set
-  back to `[A, B]` by another client and a configuration `[B, C]` that ignores index 0, the apply
-  wrote `[B, C]` and dropped A, with or without a refresh. The same happened after "Order not
-  stored", and after another client reordered a list between the provider's write and its read
-  back. Now the record names the state's order by its exact bytes (or their NFC), and a record
-  written where NetBird holds another order than the state, as after "Order not stored", never
-  counts; a list without a record that counts is read in NetBird's order. An update from a plan
-  without refresh asks for a refresh when NetBird's order differs from the state's or from the
-  record's, byte by byte, so a record that cannot be matched with the state, as when Terraform's
-  Unicode tables differ from the provider's, still stops an update after another client
-  respelled an ID. A reverse proxy service's record of its lists is also trusted only while it
-  agrees with the record of the service, which a build between #205 and this change refreshes on
-  its own, and a saved plan whose request another client already applied in full is still
-  applied (#205). A record that an unreleased build wrote in another format is treated as none.
-- A value that the final plan lists twice in `netbird_route` (`groups`, `peer_groups`,
-  `access_control_groups`, `domains`), `netbird_network_router` (`peer_groups`), `netbird_group`
-  (`resources`), `netbird_agent_network_budget_rule` (`target_groups`, `target_users`),
-  `netbird_account_settings` (`jwt_allow_groups`, `ipv6_enabled_groups`, `peer_expose_groups`)
-  or `netbird_reverse_proxy_service` (`access_groups`, a bearer auth's `distribution_groups`) is
-  refused before an update writes it ("Value listed twice", naming the indexes, not the value);
-  the plan warns about it (#254). Since a refresh reads these lists in NetBird's order, `ignore_changes`
-  on one index keeps the value NetBird holds there, and when the configuration lists that value
-  at another index too, the plan repeats it in place of another one: with NetBird at `[A, B]`
-  and a configuration `[B, A]` that ignores index 0, the apply wrote `[A, A]`, B was gone and the
-  next plan was empty. Configuring the list in NetBird's order or dropping the index from
-  `ignore_changes` avoids it. A repeat the state already holds as often, as after an import or a
-  change in NetBird, still passes, so it does not block other updates; an ID a group holds with
-  different types is in the state as often as NetBird holds it. A create, also that of a
-  replacement, is not refused: Terraform creates from the configuration, without
-  `ignore_changes`, so a value the configuration lists twice is created as given, as before, and
-  the plan only warns that NetBird stores it so; a replacement of an object that holds a repeat
-  therefore does not destroy it and then fail. "Order of peer_groups not stored" is no longer
-  tied to `peer_groups`, so Terraform no longer prints that configuration line, with its IDs.
-- `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
-  after a change outside Terraform, instead of planning the peer at another index twice (#243).
-  NetBird keeps a group's peers as memberships and returns them in an order of its own, so the
-  read sorted them whenever they differed from the state: with `[C, A]` configured, `peers[0]`
-  ignored and the server changed to `[B, A]`, a refresh read `[A, B]`, the plan proposed `[A, A]`,
-  and the apply ended with "Provider produced inconsistent result" after NetBird stored one
-  membership. The read now keeps each peer at its index in the state while that index exists, and
-  puts the other peers, sorted, at the indexes left, so a peer added, removed or deleted outside
-  Terraform moves no peer that keeps its index; an import and the data sources still read the
-  peers sorted. An update whose final plan lists a peer twice, as `ignore_changes` on one index
-  can plan, now stops before the provider sends it, and the plan may warn: NetBird keeps one
-  membership per peer. A create, also that of a replacement (`-replace`, a taint,
-  `replace_triggered_by`), never refuses a peer listed twice (#264): it sends each peer once and
-  keeps the configured list in the state, and its plan may warn; the next refresh reads one
-  membership per peer, so the plan shows a difference until the configuration lists each peer
-  once. Refusing the create destroyed the current group before the new one was refused, and
-  failing its plan left the group deposed when the repeat was known only at apply with
-  `create_before_destroy`, and failed a destroy of a tainted group. The warnings and the error
-  name indexes, not the configuration line, which holds the peer IDs. Like the rules from #218,
-  this checks the plan after `ignore_changes`, and a destroy and an import work as before. The
-  check for changes after the plan compares the peers in any order, each as often as listed.
+- `netbird_policy`: netbird-ssh `authorized_groups` local users keep NetBird's bytes and order; an
+  update never rewrites a name NetBird holds in another Unicode form, and stops before writing
+  when it cannot confirm the state ("Policy not recorded", "Local user name not representable").
+  An order-only change is not stored by NetBird ("Order not stored") (#232, #243).
+- List order: lists NetBird keeps in the order given (`auto_groups` of setup keys and users,
+  nameserver `groups` and `domains`, DNS settings' `disabled_management_groups`, the policy's ID
+  lists, `ports` and `port_ranges`, a group's `resources`, the agent network policy's lists, the
+  route's lists, a router's `peer_groups`, account settings' `ipv6_enabled_groups` and
+  `peer_expose_groups`, the budget rule's `target_groups` and `target_users`, and the reverse
+  proxy service's `access_groups` and `distribution_groups`) are read in NetBird's order unless
+  the private-state record of the last refresh backs the state's order. A reorder outside
+  Terraform shows in the plan; `ignore_changes` on an index keeps the ID NetBird holds there; a
+  reorder after the plan stops a saved plan; a final plan that repeats a value is refused ("Value
+  listed twice"). Policy, group `resources` and router `peer_groups` do not store an order-only
+  change ("Order not stored"). Data sources still sort (#76, #242, #243, #254).
+- `netbird_group`: peers keep their index in the state, so `ignore_changes` on one index keeps the
+  peer NetBird holds there; an update whose final plan lists a peer twice stops before writing,
+  and a create or replacement sends each peer once and may warn (#243, #264).
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird
@@ -590,58 +438,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   `lifecycle { create_before_destroy = true }` (with a new `name`, as NetBird refuses two groups
   with one name) to keep the current one. A new check compares the values of every enum in
   NetBird's API spec with what the provider accepts, and found this one (#211).
-- `netbird_posture_check`: processes, locations, ranges and CA certificates are read in exactly
-  the order NetBird holds them. NetBird stores these lists in the order it was given, but the read
-  sorted them whenever they differed from the state, so `ignore_changes` on one element
-  (`process_check[0].linux_path`) took another element's value after a change outside
-  Terraform: a refresh planned an update, a dependent `replace_triggered_by` fired, and the apply
-  sent the other element twice, losing the changed one. Now an index names the element the server
-  holds there, also with duplicates, inserts and removals, after a refresh, an import and a write
-  alike. A reorder outside Terraform is therefore a change the next plan shows, and the apply
-  writes the configuration's order. With `ignore_changes` on an index, Terraform keeps the
-  position, not the element: a configuration `[A, C]` with index 0 ignored plans `[C, C]` after
-  the server reordered the list to `[C, A]`, and a configuration changed to `[C, A]` plans
-  nothing. A state sorted by an earlier version refreshes to the server's order, so a
-  configuration in that order plans nothing. The data sources still report the lists sorted.
-  The check for changes after the plan compares each of these lists with the plan position by
-  position, ranges and CA certificates included, also where the plan adds or removes the block:
-  a saved plan applies when every index holds the value the plan was made from or the planned
-  one, and stops when an index holds neither, as after a reorder or a third value on the
-  server (#237).
-
-- `netbird_agent_network_guardrail` and `netbird_reverse_proxy_service`: `model_allowlist.models`
-  and the `access_restrictions` lists (`allowed_cidrs`, `blocked_cidrs`, `allowed_countries`,
-  `blocked_countries`) are read in exactly the order NetBird holds them (#243). NetBird stores
-  these lists in the order it was given, also a reorder only, but the read sorted them whenever
-  they differed from the state, so with `ignore_changes` on one index an entry changed outside
-  Terraform moved to another index, and the next plan wrote a neighbour's value over it. Now an
-  index names the entry NetBird holds there, after a refresh, an import and a write alike. A
-  reorder outside Terraform is therefore a change the next plan shows, and the apply writes the
-  configuration's order. With `ignore_changes` on an index, Terraform keeps the position, not the
-  entry: a configuration `[A, C]` with index 0 ignored plans `[C, C]` after the server reordered
-  the list to `[C, A]`, and a configuration changed to `[C, A]` plans nothing. A state sorted by
-  an earlier version refreshes to the server's order, so a configuration in that order plans
-  nothing, and one in another order plans the reorder. The data sources still report the lists
-  sorted. The check for changes after the plan compares the models with the plan position by
-  position: a saved plan applies when every index holds the value the plan was made from or the
-  planned one, so also when another client has already made the planned reorder, and stops when
-  an index holds neither, as after another reorder or a third value. The service's access
-  restrictions stay under its stricter check, which applies only when the whole service is still
-  as last read or already as planned.
-
-- `netbird_policy`: a rule's `ports` and `port_ranges` follow the rule of the policy's ID lists
-  (#242), as NetBird keeps them in the order given too (#243). The read sorted them whenever they
-  held other elements than the state, so after an import a configuration in an order that does not
-  sort planned an update NetBird then skipped, and after a change outside Terraform an index under
-  `ignore_changes` could name another port. Now a state with the same elements keeps its order
-  while the record below backs it (#243), and otherwise, as after an import or a change in
-  NetBird, the lists are read in NetBird's order; the data sources still sort them. Each refresh,
-  create and write records NetBird's order of both lists, a range as its bounds, and an update
-  compares it with the record by position, so a reorder after the plan stops the update ("...
-  changed after the plan") instead of a saved plan writing the element kept by `ignore_changes`
-  over another one. NetBird does not store an update that only reorders them (`Policy.Equal`); the
-  apply warns about it ("Order not stored"), as for the ID lists, and changing another attribute
-  in the same apply stores the new order.
+- `netbird_posture_check` lists, guardrail models and proxy access restrictions are read in
+  NetBird's exact order; a reorder outside Terraform shows in the plan; data sources still sort
+  (#237, #243).
 
 - `netbird_group`: an update no longer rewrites the type of a network resource that NetBird holds
   in the group more than once with different types (#239). NetBird accepts such a group, and the
@@ -688,46 +487,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   checked on the configuration, so `certificate_check {}` fails every plan, also with
   `ignore_changes` or `count = 0`.
 
-- `netbird_policy`: an update no longer rewrites a local user name or a group key of a
-  netbird-ssh rule's `authorized_groups` that NetBird holds in another Unicode form than NFC,
-  such as one set outside Terraform with U+212A KELVIN SIGN. NetBird matches the name against
-  the peers' local accounts by its bytes, while Terraform holds strings in NFC, so even a
-  description-only change sent the NFC spelling and NetBird then matched another account,
-  without any plan showing it. An update whose plan keeps a rule's map (left out, ignored, or
-  configured as the state holds it) now sends the map NetBird holds, keys and names byte for
-  byte, never the state's. An update that changes the map stops before writing anything while
-  NetBird holds a key or a name the provider cannot vouch Terraform holds with the same bytes
-  ("Local user name not representable"): one not in NFC, one with characters newer than the
-  provider's Unicode tables, or one with a run of 30 or more combining characters, whose normal
-  form depends on the Unicode version. Correct the spelling in NetBird. Removing the whole map
-  with `authorized_groups = {}` also works, but an enabled rule without a map lets every active
-  NetBird user log in as any local user, so set `enabled = false` on the rule in the same apply
-  and restore it with the new map in the next. Terraform and the
-  provider may normalize with different Unicode tables, as each follows the Go version it is
-  built with. An update whose plan keeps the map also stops before writing when the state holds
-  fewer keys than NetBird ("Ambiguous authorized_groups keys in NetBird"): Terraform took two of
-  NetBird's keys for one, so the state cannot stand for the map NetBird keeps. A create or an
-  update stops before writing a key not in NFC by the provider's tables ("ID not in Unicode
-  normal form C"), which NetBird stored before, so the result and every refresh after it failed;
-  that includes a key NetBird holds that the update would send as it is, which has to be
-  corrected in NetBird. The plan warns about a planned key of that kind without failing, as
-  Terraform also plans the create of a replacement and the refresh before a destroy with it: a
-  replacement (`-replace`, `replace_triggered_by`) whose new policy has such a key deletes the
-  current policy before its create is refused, unless `lifecycle { create_before_destroy = true }`
-  is set. An update that keeps the map, and that NetBird answers with the map it sent, returns
-  the planned map, so a plan made by a CLI with other Unicode tables than the one that wrote the
-  state, without a refresh, no longer ends with "Provider produced inconsistent result after
-  apply". A refresh, also an import's, warns about such a map, and reads the names as
-  NetBird holds them, so a change of spelling on the server shows wherever Terraform tells the
-  spellings apart, in NetBird's order (#243); a data source sorts them by their bytes as
-  before. An update compares the map NetBird holds with the one the refresh read,
-  recorded as digests in the private state, by its bytes, and stops when it changed after the
-  plan ("Policy changed after the plan"); for a rule that has or had a map, a state written by an
-  older version needs one refresh first ("Policy not recorded"). The provider's diagnostics name
-  the rule and never a name or a key. With them, Terraform prints the line that declares the
-  resource, which in a single-line `.tf.json` file is the whole configuration, `sensitive()`
-  values included. The other strings of a policy that NetBird matches by their bytes are IDs,
-  which were already checked (#232).
 - `netbird_reverse_proxy_service`: `auth = { header_auths = [] }` and a bearer's
   `distribution_groups = []` no longer end with "Provider produced inconsistent result after
   apply" or a plan that never settles. NetBird stores no empty list and answers without them, and
@@ -816,31 +575,9 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   (a precomposed and a decomposed accent) fails with an error naming the attribute (#200).
   NetBird stores keys as written, but Terraform holds strings in normal form C, so the state could
   keep only one of the two, and which one depended on map order.
-- An in-place update no longer overwrites a change made on the server after the plan, or ends
-  with "Provider produced inconsistent result after apply" after writing: it reads the object
-  first and stops, writing nothing, when a value the server holds is neither the one the plan was
-  made from nor the planned one ("... changed after the plan"; run plan again). That holds for
-  values the plan keeps and for ones it changes: a plan from A to B stops when the server holds C
-  by then, and applies when it holds A or B. Nested values are compared value by value (a
-  nameserver's port, a policy rule's `enabled`, a map key by key), list elements by their ID where
-  it is unique and as a multiset where IDs repeat, strings everywhere (map keys and list elements
-  too) after Unicode normalization, numbers at the precision the attribute holds, and a null value
-  is a baseline like any other. Two entries that differ only in Unicode form cannot be told apart
-  and stop the update. The error names the changed attributes (a map as a whole), never their
-  values or keys. This covers `netbird_account_settings` (all settings, not
-  only `pq_mlkem_mode`), the `netbird_agent_network_*` resources, `netbird_dns_record`,
-  `netbird_dns_settings`, `netbird_dns_zone`, `netbird_group`, `netbird_identity_provider`,
-  `netbird_nameserver_group`, `netbird_network`, `netbird_network_resource`,
-  `netbird_network_router`, `netbird_policy` (its rules included), `netbird_posture_check`,
-  `netbird_route`, `netbird_scim` and `netbird_setup_key`, with one read before the write where
-  there was none; `netbird_peer` and `netbird_user` keep their checks under the same rule. A plan
-  that changes a peer's name, addresses or flags, or a user's settings, now stops too when the
-  server holds a third value: a peer whose address the same apply moves through a new account
-  range needs a second apply, and the error says that NetBird moved the address. Every refusal
-  says that the change can come from another resource in the same apply and to plan and apply
-  again. An Agent Network settings update whose gateway was released after
-  the plan asks for a new plan. The NetBird API has no conditional updates, so a change made
-  while an apply is writing is still not detected (#74).
+- An in-place update reads the object first and stops, writing nothing, when a value NetBird holds
+  is neither the one the plan was made from nor the planned one ("... changed after the plan"),
+  instead of overwriting it or ending with an inconsistent result (#74).
 - The check for a change made on the server after the plan compares IDs on their bytes, while
   it compares other strings in Unicode normal form C: NetBird keeps an ID as it was given, so one
   changed to another Unicode form names another object, and the update would have put the old
@@ -849,28 +586,8 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   IDs, in every resource that runs the check, `netbird_user` and `netbird_account_settings`
   included (#204).
 - `netbird_reverse_proxy_service`: an in-place update stops before writing when the service
-  changed on the server after the plan. The rule is strict and compares NetBird's own answers,
-  not the resource's state: the live service must still be the one recorded when the plan's
-  state was written, exactly (every field byte by byte, every list in NetBird's order, the real
-  listen port, durations as NetBird spells them), or it must already be what the update sends,
-  in which case it writes nothing new. What the update sends is compared in the shape NetBird
-  stores and answers with (empty lists, `link_auth` and option defaults left out). A field the
-  update leaves to NetBird (an `access_action` left out) or sends in another spelling than
-  NetBird answers with (`2m` for `2m0s`) does not count as already sent. Anything else, a change that matches the plan only in part included,
-  refuses the update with "Reverse proxy service changed after the plan", which lists the changed
-  fields by path and never their values; a new plan starts from the service as it is. The
-  provider records the service in its private state on every refresh, create and update (one
-  more read of the service after each write). After a write it records the service only when
-  the read back is what the write stores; otherwise someone else changed it in the meantime, and
-  the apply warns with "Reverse proxy service changed while it was written" and keeps no record,
-  so the next update needs a plan with refresh, which shows the change; a refresh also warns about a value NetBird holds in
-  another Unicode form ("Value not in Unicode normal form C"), which the next update writes in
-  the configured form. A state without the record (written by an older provider version) and a
-  plan made with `-refresh=false` refuse with "Reverse proxy service not recorded": plan again
-  with refresh, which records it. Never compared: the auth secrets NetBird answers with `""`,
-  and what the server computes and the update does not send (`id`, `meta`, `proxy_cluster`,
-  `terminated`, the host NetBird looks up for a `peer`, `host` or `domain` target). The error for
-  a changed `private` or `access_groups` no longer shows their values (#204).
+  changed in NetBird after the plan, compared with NetBird's answer recorded at the refresh
+  (#204).
 - `netbird_setup_key`: a key created with `revoked = true` is revoked. NetBird ignores `revoked`
   on create, so the apply failed with "Provider produced inconsistent result" and left the key
   unrevoked and usable. The provider now revokes the key with an update right after
@@ -924,51 +641,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   deleted first and lost. A value left out or holding values known only at apply is still
   accepted. A unit test walks every resource and data source schema so that a new collection
   attribute cannot leave the check out (#185).
-- `netbird_route` (`groups`, `peer_groups`, `access_control_groups`, `domains`),
-  `netbird_network_router` (`peer_groups`) and `netbird_account_settings` (`jwt_allow_groups`,
-  `ipv6_enabled_groups`, `peer_expose_groups`) plan nothing after an import of a configuration that
-  lists them in an order that does not sort. NetBird keeps these lists in the order it was given,
-  and the resources now read them in that order when the state holds no list with the same
-  elements, as after an import; a state that does keeps its order only while the record of
-  NetBird's order backs it, and otherwise, sorted by an earlier version included, refreshes to
-  NetBird's order (#254). The data sources still return these lists sorted. One exception is NetBird's: a change
-  of a network router's `peer_groups` order alone is not stored by NetBird, which compares the
-  groups ignoring their order and skips the write; the state holds the new order until the next
-  refresh, which, as an import, reads the server's, and the apply reads the router back and warns when this happened
-  (#76).
-- The other ID lists NetBird keeps in the order it was given plan nothing after an import of a
-  configuration that lists them in an order that does not sort, as the lists above:
-  `netbird_setup_key` and `netbird_user` (`auto_groups`), `netbird_nameserver_group` (`groups`,
-  `domains`), `netbird_policy` (`source_posture_checks`, a rule's `sources` and `destinations`),
-  `netbird_group` (`resources`), `netbird_agent_network_policy` (`source_groups`,
-  `destination_provider_ids`, `guardrail_ids`) and `netbird_reverse_proxy_service` (a bearer
-  auth's `distribution_groups`). `netbird_dns_settings` cannot be imported; its
-  `disabled_management_groups` are read in NetBird's order as well when the state holds no list
-  with the same elements, such as after a change made in NetBird. A state with the same elements
-  in another order keeps it only while the record below backs it (#243), as a bearer auth's
-  `distribution_groups` do since #254. The data
-  sources still return these lists sorted. Matching a stored or planned list compares strings in
-  Unicode normal form C and keeps the server's spelling, also for the lists that stay sorted.
-  NetBird stores no change of order alone of a policy's or a group's lists, as for a router: the
-  apply reads the object back and, when NetBird still holds the previous order of a list the
-  update reordered, warns once per resource ("Order not stored: <resource type> <attributes>",
-  naming the attributes without their IDs). Changing another attribute in the same apply stores
-  the new order. Since a plan without a refresh cannot show a reorder made in NetBird, a
-  refresh, a create and a write record NetBird's order of each of these lists as digests in the
-  private state, and an update compares NetBird's order with the record by position before it
-  writes: a reorder made after the plan, which the state cannot show, stops the update ("...
-  changed after the plan") instead of being overwritten, as with `ignore_changes` on one index of
-  the list. Unlike other values, such a list stops the update also when NetBird already holds the
-  planned list by then (a plan from A to B with B on the server), writing nothing. The next plan
-  shows no change, or, when the state holds the same IDs in another order than NetBird, one update
-  of the order. A key created with `revoked = true` records the order the revoking update
-  answered, or the read back when its answer is lost, so a later update without a refresh is not
-  refused, unless NetBird holds the groups in another order than the state (#254). A state written by an older version has no record; with `-refresh=false` the update
-  compares NetBird's order with the state and asks for a refresh when they differ ("... not
-  recorded"). The reverse proxy service's record of the whole service (#205) does this already. A
-  group's `peers` stay sorted: NetBird returns them in an order of its own, so a configuration
-  that lists them in another order plans one update after an import, which changes nothing in
-  NetBird (#76).
 - `netbird_policy`: `source_posture_checks = []` on a policy that had none no longer plans the
   same update after every apply. The server takes an update that only changes the list from none
   to `[]` as no change, writes nothing and keeps reporting null; a planned or stored `[]` now
@@ -1008,10 +680,6 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   every access action problem of the request, which the server would refuse quoting the path.
   With `mode` left out, a stored HTTP mode is the new service's too and its problems stay errors
   (#147, #148).
-- `netbird_policy`: a rule with the same group twice in `sources` is refused at plan time. The
-  server stores the list as sent but reports each source group once, so the apply failed with an
-  inconsistent result. A group listed twice in `destinations` is reported as stored and stays
-  accepted (#163).
 - `netbird_policy`: a rule with `ports = []` or `port_ranges = []` no longer fails the apply
   with an inconsistent result. The server stores an empty list as no ports and leaves it out of
   the response; an empty value now keeps the planned or stored spelling (`[]` or none), as empty
@@ -1509,6 +1177,7 @@ to 1.13.
   `resources` keeps the attached ones instead of detaching them (#5; upstream [#104](https://github.com/netbirdio/terraform-provider-netbird/issues/104), [#150](https://github.com/netbirdio/terraform-provider-netbird/issues/150),
   fix [#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) by Andreas Wapf).
 
-[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/arzner/terraform-provider-netbird/releases/tag/v0.1.0
