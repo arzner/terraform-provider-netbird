@@ -248,10 +248,9 @@ One exception: the ID lists NetBird keeps in the order it was given
 `destinations`, `ports` and `port_ranges` of `netbird_policy`, `resources` of
 `netbird_group`, the lists of `netbird_agent_network_policy`, `groups`,
 `peer_groups`, `access_control_groups` and `domains` of `netbird_route`,
-`peer_groups` of `netbird_network_router`, `jwt_allow_groups`,
-`ipv6_enabled_groups` and `peer_expose_groups` of
-`netbird_account_settings`, and `target_groups` and `target_users` of
-`netbird_agent_network_budget_rule`) are
+`peer_groups` of `netbird_network_router`, `ipv6_enabled_groups` and
+`peer_expose_groups` of `netbird_account_settings`, and `target_groups` and
+`target_users` of `netbird_agent_network_budget_rule`) are
 compared with NetBird's order as the refresh before the plan read it,
 position by position. A refresh reads these lists in NetBird's order, and
 the provider records that order; the record counts only for a state that
@@ -260,6 +259,14 @@ the record behind, which then no longer counts). An update that changes
 only the order of such a list is not stored by NetBird, and the apply warns
 ("Order not stored"): the state holds the configured order until the next
 refresh, which reads NetBird's, so the next plan shows the reorder again.
+`jwt_allow_groups` of `netbird_account_settings` hold group names, which
+NetBird matches by their bytes, and have a rule of their own: a write never
+rewrites a name NetBird holds, so a name NetBird holds in another spelling
+keeps it, and switching between two spellings of one name has to be done in
+NetBird. Names are matched by class of equivalent names, not by index, and a
+write that cannot tell which of NetBird's names the plan keeps stops before
+writing: rename or remove one of them in NetBird (see the attribute's
+description).
 Change the order together with another attribute to store it, or configure
 NetBird's order to clear the difference. An update without a refresh asks
 for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an

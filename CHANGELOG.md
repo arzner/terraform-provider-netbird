@@ -350,6 +350,35 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 
 ### Fixed
 
+- `netbird_account_settings`: an update no longer rewrites a `jwt_allow_groups` name NetBird holds
+  in another Unicode form than NFC to its NFC bytes (#257). NetBird matches these names against a
+  user's JWT group claim by their bytes, and Terraform and OpenTofu keep every string in NFC, so
+  an update that kept such a name, unchanged or held by `ignore_changes` on its index or on the
+  whole list, sent `caf\u00e9` for NetBird's `cafe\u0301`, and the user lost access. A write now
+  never rewrites a name: a group name NetBird holds in another spelling keeps that spelling, and
+  switching between two spellings of one name has to be done in NetBird. The state takes NetBird's
+  names and order, and the provider records in the private state a digest of what it wrote.
+  Planned names are matched to NetBird's by class, for an update and a create (as for a
+  replacement), never by index: the names whose NFC is one string form a class, and NetBird's
+  names of a class are sent for the planned ones when that is unambiguous (one spelling, or as
+  many planned names as NetBird holds), and refused otherwise. Names with a character assigned
+  after Unicode 15.0, such as `dev\U000105D2\u0307`, with an unassigned character or with a long
+  run of combining characters have an NFC that depends on the CLI's Unicode tables; they form one
+  class, written only when the plan lists NetBird's names of it byte for byte, or, after a refresh
+  by this provider version, those of the state, so that OpenTofu can keep such a name in its own
+  spelling while other names change, and refused otherwise. After a refusal, rename or remove one
+  of the names in NetBird. Without a trusted record, as after an apply by another provider version
+  such as v0.2.0, a refresh reads NetBird's names and order, and an update without a refresh
+  writes only when NetBird holds exactly the prior or the planned list, by bytes and positions,
+  also with the list left out, and stops before the write otherwise; a reorder outside Terraform
+  after a saved plan stops it too. The errors are resource-level and name indexes, never names;
+  the other "Account settings changed after the plan" errors are resource-level as well. With
+  OpenTofu 1.13 and a provider built with Go 1.26, an update of another setting no longer fails as
+  changed after the plan for a name both normalize alike, but still stops, as not recorded, while
+  NetBird holds a name whose normal form their Unicode tables disagree on. After v0.2.0 wrote the
+  state, a plan without a refresh can take a name NetBird holds again in its original bytes for
+  the one the state holds. A replacement writes the settings as planned, also over a change made
+  after the plan.
 - `netbird_policy`: a rule's `sources` that list a group twice are refused ("Source group listed
   twice", naming the indexes, not the group): in the configuration at the plan, and in the final
   plan, after `ignore_changes`, before the write (the plan may warn). `ignore_changes` on one
@@ -431,25 +460,26 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   is not covered.
 - The other lists NetBird keeps in the order given follow the same rule (#254): `netbird_route`
   (`groups`, `peer_groups`, `access_control_groups`, `domains`), `netbird_network_router`
-  (`peer_groups`), `netbird_account_settings` (`jwt_allow_groups`, `ipv6_enabled_groups`,
-  `peer_expose_groups`), `netbird_agent_network_budget_rule` (`target_groups`, `target_users`) and
-  `netbird_reverse_proxy_service` (`access_groups`, a bearer auth's `distribution_groups`). They
-  had no record of NetBird's order, so the read kept the state's order whenever NetBird held the
-  same elements: with the state at `[A, B]`, NetBird reordered to `[B, A]` by another client and
-  a configuration `[A, C]` that ignores index 0, the apply wrote `[A, C]` and dropped B, also with
-  a state written by v0.2.0. The reverse proxy service's check of the whole service did not stop
-  it, because the refresh records NetBird's order while the state keeps its own. Now each
-  refresh, create and verified write records NetBird's order of these lists, a refresh reads
-  NetBird's order when the record does not back the state's, and the update of a route, router,
-  account settings or budget rule compares NetBird's order with the record by position, so a
-  reorder after the plan stops it ("... changed after the plan"); the service's check already
-  compares these lists by position; a service state without the record of the lists, which only
-  a build between #205 and this change writes, is compared with the state instead, and an update
-  without a refresh asks for one when the orders differ. An update that sends a router's
-  `peer_groups` in another order than NetBird holds them, which NetBird does not store when
-  nothing else changes, reads the router back and warns ("Order not stored") when NetBird kept
-  the previous order; the next refresh reads NetBird's order, so the plan shows the reorder again.
-  `network_traffic_logs_groups`, which a self-hosted server does not store, stays sorted.
+  (`peer_groups`), `netbird_account_settings` (`ipv6_enabled_groups`, `peer_expose_groups`;
+  `jwt_allow_groups` hold names and follow the rule of #257), `netbird_agent_network_budget_rule`
+  (`target_groups`, `target_users`) and `netbird_reverse_proxy_service` (`access_groups`, a bearer
+  auth's `distribution_groups`). They had no record of NetBird's order, so the read kept the
+  state's order whenever NetBird held the same elements: with the state at `[A, B]`, NetBird
+  reordered to `[B, A]` by another client and a configuration `[A, C]` that ignores index 0, the
+  apply wrote `[A, C]` and dropped B, also with a state written by v0.2.0. The reverse proxy
+  service's check of the whole service did not stop it, because the refresh records NetBird's
+  order while the state keeps its own. Now each refresh, create and verified write records
+  NetBird's order of these lists, a refresh reads NetBird's order when the record does not back
+  the state's, and the update of a route, router, account settings or budget rule compares
+  NetBird's order with the record by position, so a reorder after the plan stops it ("... changed
+  after the plan"); the service's check already compares these lists by position; a service state
+  without the record of the lists, which only a build between #205 and this change writes, is
+  compared with the state instead, and an update without a refresh asks for one when the orders
+  differ. An update that sends a router's `peer_groups` in another order than NetBird holds them,
+  which NetBird does not store when nothing else changes, reads the router back and warns ("Order
+  not stored") when NetBird kept the previous order; the next refresh reads NetBird's order, so
+  the plan shows the reorder again. `network_traffic_logs_groups`, which a self-hosted server does
+  not store, stays sorted.
 - The record of NetBird's order of an ID list, of every resource above, is trusted only for the
   order the state held when it was written, and only when that is NetBird's order (#254).
   Terraform keeps the private state of a newer provider version through the refreshes and
