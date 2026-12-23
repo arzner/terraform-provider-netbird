@@ -10,6 +10,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -80,7 +81,6 @@ func Test_jwtGroupsRequest(t *testing.T) {
 		"reordered after the plan":           {state, state, record, []string{"team", jwtNFD}, false, "", "Account settings changed after the plan"},
 		"left out, reordered":                {state, state, record, []string{"team", jwtNFD}, true, "", "Account settings changed after the plan"},
 		"NetBird holds the planned list":     {strList("team", "x"), state, record, []string{"team", "x"}, false, "team|x", ""},
-		"OpenTofu's state of D and C, kept":  {strList(jwtC, jwtC), strList(jwtC, jwtC), jwtRecordOf(jwtD, jwtC), []string{jwtD, jwtC}, false, jwtD + "|" + jwtC, ""},
 		"NetBird holds the plan reordered":   {strList("team", "x"), state, record, []string{"x", "team"}, false, "", "Account settings changed after the plan"},
 		"record from a downgraded state":     {strList(jwtNFC, "other"), strList("team", jwtNFC), record, live, false, "", "Account settings not recorded"},
 		"record of another length":           {strList("a"), strList("a"), jwtRecordOf("a", "b"), []string{"a", "b"}, false, "", "Account settings not recorded"},
@@ -250,5 +250,25 @@ func Test_writtenJWTGroups(t *testing.T) {
 	}
 	if got := strings.Join(listStrings(data.JwtAllowGroups), "|"); got != "x" {
 		t.Errorf("answered otherwise: %q", got)
+	}
+}
+
+// Test_jwtGroupsRequest_keptList: a plan that keeps the list a trusted
+// record stands for sends NetBird's list (step 1), also OpenTofu's [C, C] for
+// NetBird's [D, C], which step 3 would refuse. Whether the record stands for
+// that state depends on the build's tables: a Go 1.26 build cannot tell C
+// from another name and finds no record.
+func Test_jwtGroupsRequest_keptList(t *testing.T) {
+	live := []string{jwtD, jwtC}
+	sent, err := jwtGroupsRequest(strList(jwtC, jwtC), strList(jwtC, jwtC), jwtRecordOf(live...), live, false)
+	if norm.NFC.String(jwtD) != jwtC {
+		var refused *jwtGroupsRefusal
+		if !errors.As(err, &refused) || refused.summary != "Account settings not recorded" {
+			t.Fatalf("expected not recorded, found %+q, %v", sent, err)
+		}
+		return
+	}
+	if err != nil || strings.Join(sent, "|") != jwtD+"|"+jwtC {
+		t.Errorf("expected NetBird's [D, C], found %+q, %v", sent, err)
 	}
 }
