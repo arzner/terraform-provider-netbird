@@ -104,3 +104,8 @@ jobs:
       # Under the race detector: these tests are cheap, and the stub servers they
       # drive run their handlers on another goroutine.
       - run: go test -race -timeout 5m ./...
+      # The exhaustive check of how jwt_allow_groups names are matched, on lists
+      # of up to three names, without the race detector, which makes it slow.
+      - run: go test -timeout 5m -run '^Test_matchJWTGroups_exhaustive$' ./internal/provider/
+        env:
+          NB_JWT_EXHAUSTIVE_FULL: "1"

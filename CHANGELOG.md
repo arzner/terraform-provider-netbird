@@ -354,28 +354,31 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   in another Unicode form than NFC to its NFC bytes (#257). NetBird matches these names against a
   user's JWT group claim by their bytes, and Terraform and OpenTofu keep every string in NFC, so
   an update that kept such a name, unchanged or held by `ignore_changes` on its index or on the
-  whole list, sent `caf\u00e9` for NetBird's `cafe\u0301`, and the user lost access. The state now
-  takes NetBird's names and order, and the provider records in the private state a digest of what
-  it wrote. One rule matches planned names to NetBird's, for an update and a create (as for a
-  replacement): a plan that keeps the list a trusted record stands for sends NetBird's list; a
-  planned name equal to NetBird's name at its index is sent as it is; a name whose NFC every
-  Unicode version from 15.0 on agrees on stands for the NetBird names it is the NFC of and is sent
-  with their bytes, or refused when they hold several spellings and none at its index. A name with
-  characters assigned after Unicode 15.0, such as `dev\U000105D2\u0307`, has an NFC that depends
-  on the CLI: while NetBird holds such a name the plan does not keep at its index, a plan that
-  lists another such name stops before the write until the name is renamed or removed in NetBird;
-  with OpenTofu this includes keeping that name while changing the rest of the list. Without a
-  trusted record, as after an apply by another provider version such as v0.2.0, a refresh reads
-  NetBird's names and order, and an update without a refresh writes only when NetBird holds
-  exactly the prior or the planned list, by bytes and positions, also with the list left out, and
-  stops before the write otherwise; a reorder outside Terraform after a saved plan stops it too.
-  The errors are resource-level and name indexes, never names; the other "Account settings changed
-  after the plan" errors are resource-level as well. With OpenTofu 1.13 and a provider built with
-  Go 1.26, an update of another setting no longer fails as changed after the plan for a name both
-  normalize alike, but still stops, as not recorded, while NetBird holds a name whose normal form
-  their Unicode tables disagree on. After v0.2.0 wrote the state, a plan without a refresh can
-  take a name NetBird holds again in its original bytes for the one the state holds. A replacement
-  writes the settings as planned, also over a change made after the plan.
+  whole list, sent `caf\u00e9` for NetBird's `cafe\u0301`, and the user lost access. A write now
+  never rewrites a name: a group name NetBird holds in another spelling keeps that spelling, and
+  switching between two spellings of one name has to be done in NetBird. The state takes NetBird's
+  names and order, and the provider records in the private state a digest of what it wrote.
+  Planned names are matched to NetBird's by class, for an update and a create (as for a
+  replacement), never by index: the names whose NFC is one string form a class, and NetBird's
+  names of a class are sent for the planned ones when that is unambiguous (one spelling, or as
+  many planned names as NetBird holds), and refused otherwise. Names with a character assigned
+  after Unicode 15.0, such as `dev\U000105D2\u0307`, with an unassigned character or with a long
+  run of combining characters have an NFC that depends on the CLI's Unicode tables; they form one
+  class, written only when the plan lists NetBird's names of it byte for byte, or, after a refresh
+  by this provider version, those of the state, so that OpenTofu can keep such a name in its own
+  spelling while other names change, and refused otherwise. After a refusal, rename or remove one
+  of the names in NetBird. Without a trusted record, as after an apply by another provider version
+  such as v0.2.0, a refresh reads NetBird's names and order, and an update without a refresh
+  writes only when NetBird holds exactly the prior or the planned list, by bytes and positions,
+  also with the list left out, and stops before the write otherwise; a reorder outside Terraform
+  after a saved plan stops it too. The errors are resource-level and name indexes, never names;
+  the other "Account settings changed after the plan" errors are resource-level as well. With
+  OpenTofu 1.13 and a provider built with Go 1.26, an update of another setting no longer fails as
+  changed after the plan for a name both normalize alike, but still stops, as not recorded, while
+  NetBird holds a name whose normal form their Unicode tables disagree on. After v0.2.0 wrote the
+  state, a plan without a refresh can take a name NetBird holds again in its original bytes for
+  the one the state holds. A replacement writes the settings as planned, also over a change made
+  after the plan.
 - `netbird_policy`: a rule's `sources` that list a group twice are refused ("Source group listed
   twice", naming the indexes, not the group): in the configuration at the plan, and in the final
   plan, after `ignore_changes`, before the write (the plan may warn). `ignore_changes` on one

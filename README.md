@@ -261,9 +261,12 @@ only the order of such a list is not stored by NetBird, and the apply warns
 refresh, which reads NetBird's, so the next plan shows the reorder again.
 `jwt_allow_groups` of `netbird_account_settings` hold group names, which
 NetBird matches by their bytes, and have a rule of their own: a write never
-rewrites a name NetBird holds, and refuses before writing when it cannot tell
-a kept name from a new one, as for names whose Unicode normal form depends on
-the CLI's Unicode tables (see the attribute's description).
+rewrites a name NetBird holds, so a name NetBird holds in another spelling
+keeps it, and switching between two spellings of one name has to be done in
+NetBird. Names are matched by class of equivalent names, not by index, and a
+write that cannot tell which of NetBird's names the plan keeps stops before
+writing: rename or remove one of them in NetBird (see the attribute's
+description).
 Change the order together with another attribute to store it, or configure
 NetBird's order to clear the difference. An update without a refresh asks
 for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an

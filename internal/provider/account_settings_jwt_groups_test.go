@@ -131,8 +131,8 @@ func Test_matchJWTGroups(t *testing.T) {
 		"D, D planned D, C (P1.2)":                {[]string{jwtD, jwtC}, []string{jwtD, jwtD}, "", refusedDependent},
 		"D, team replaced by C, team (P1.3)":      {[]string{jwtC, "team"}, []string{jwtD, "team"}, "", refusedDependent},
 		"OpenTofu keeps D, changes the rest":      {[]string{jwtC, "ops"}, []string{jwtD, "team"}, "", refusedDependent},
-		"C added next to D at its index":          {[]string{jwtD, jwtC}, []string{jwtD, "team"}, jwtD + "|" + jwtC, ""},
-		"one D removed":                           {[]string{jwtD}, []string{jwtD, jwtD}, jwtD, ""},
+		"C added next to D at its index":          {[]string{jwtD, jwtC}, []string{jwtD, "team"}, "", refusedDependent},
+		"one D removed":                           {[]string{jwtD}, []string{jwtD, jwtD}, "", refusedDependent},
 		"D kept, an ASCII name changed":           {[]string{jwtD, "ops"}, []string{jwtD, "team"}, jwtD + "|ops", ""},
 		"D dropped for ASCII names":               {[]string{"ops", "team"}, []string{jwtD, "team"}, "ops|team", ""},
 		"a new D, no D in NetBird":                {[]string{"team", jwtD}, []string{"team"}, "team|" + jwtD, ""},
@@ -141,14 +141,21 @@ func Test_matchJWTGroups(t *testing.T) {
 		"NFD moved":                               {[]string{"team", jwtNFC}, []string{jwtNFD, "team"}, "team|" + jwtNFD, ""},
 		"Kelvin sign and K kept":                  {[]string{"K", "K"}, []string{"\u212a", "K"}, "\u212a|K", ""},
 		"two Kelvin signs":                        {[]string{"K", "K"}, []string{"\u212a", "\u212a"}, "\u212a|\u212a", ""},
-		"one K of a Kelvin sign and K":            {[]string{"K"}, []string{"\u212a", "K"}, "\u212a", ""},
-		"two spellings, one at the index":         {[]string{"\u00c5"}, []string{"\u212b", "A\u030a"}, "\u212b", ""},
+		"one K of a Kelvin sign and K":            {[]string{"K"}, []string{"\u212a", "K"}, "", refusedAmbiguous},
+		"two spellings, one at the index":         {[]string{"\u00c5"}, []string{"\u212b", "A\u030a"}, "", refusedAmbiguous},
 		"two spellings, none at the index":        {[]string{"\u00c5"}, []string{"x", "\u212b", "A\u030a"}, "", refusedAmbiguous},
 		"Cyrillic and accented Latin, as planned": {[]string{"\u0434\u0435\u0432", "\u00e9t\u00e9"}, []string{"a"}, "\u0434\u0435\u0432|\u00e9t\u00e9", ""},
-		"empty": {[]string{}, []string{jwtD}, "", ""},
+		// #259 review round 4: an index does not say which of two
+		// equivalent names the configuration keeps.
+		"Kelvin sign and K, the first dropped":  {[]string{"K"}, []string{"\u212a", "K"}, "", refusedAmbiguous},
+		"OpenTofu, C and D, D kept":             {[]string{jwtC}, []string{jwtC, jwtD}, "", refusedDependent},
+		"Kelvin sign and team, create of two":   {[]string{"K", "K"}, []string{"\u212a", "team"}, "", refusedAmbiguous},
+		"two spellings, both kept in order":     {[]string{"\u00c5", "x", "\u00c5"}, []string{"A\u030a", "\u212b"}, "A\u030a|x|\u212b", ""},
+		"one spelling, more planned as its NFC": {[]string{jwtNFC, jwtNFC}, []string{jwtNFC}, jwtNFC + "|" + jwtNFC, ""},
+		"empty":                                 {[]string{}, []string{jwtD}, "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sent, err := matchJWTGroups(tc.planned, tc.live)
+			sent, err := matchJWTGroups(tc.planned, tc.live, nil, false)
 			var refused *jwtGroupsRefusal
 			switch {
 			case tc.refused != "":
@@ -183,7 +190,8 @@ func Test_tableIndependent(t *testing.T) {
 
 // Test_assignedAfterUnicode15: the generated table holds exactly what Go
 // 1.27's tables (Unicode 17.0.0) assign and Go 1.26's (Unicode 15.0.0) do
-// not: under 15.0.0 none of it is assigned, under 17.0.0 all of it is. A Go
+// not: under 15.0.0 none of it is assigned, under 17.0.0 all of it is, and
+// what either assigns outside it is exactly what Unicode 15.0.0 assigns. A Go
 // with other tables fails, so that the table is generated again.
 func Test_assignedAfterUnicode15(t *testing.T) {
 	assigned := func(r rune) bool {
@@ -194,10 +202,22 @@ func Test_assignedAfterUnicode15(t *testing.T) {
 	default:
 		t.Fatalf("Unicode %s: generate assignedAfterUnicode15 for these tables", unicode.Version)
 	}
+	// Unicode 15.0.0 assigns 288767 code points (Go 1.26's tables). Under
+	// either tables, the code points assigned and not in the table are
+	// exactly those: a range missing from the table, or one too many, fails.
+	const assignedInUnicode15 = 288767
+	before := 0
 	for r := rune(0); r <= unicode.MaxRune; r++ {
-		if unicode.Is(assignedAfterUnicode15, r) && assigned(r) != (unicode.Version == "17.0.0") {
+		later := unicode.Is(assignedAfterUnicode15, r)
+		if later && assigned(r) != (unicode.Version == "17.0.0") {
 			t.Fatalf("U+%04X: assigned %v under Unicode %s", r, assigned(r), unicode.Version)
 		}
+		if assigned(r) && !later {
+			before++
+		}
+	}
+	if before != assignedInUnicode15 {
+		t.Fatalf("%d code points assigned before Unicode 15.1, expected %d", before, assignedInUnicode15)
 	}
 }
 
@@ -270,5 +290,28 @@ func Test_jwtGroupsRequest_keptList(t *testing.T) {
 	}
 	if err != nil || strings.Join(sent, "|") != jwtD+"|"+jwtC {
 		t.Errorf("expected NetBird's [D, C], found %+q, %v", sent, err)
+	}
+}
+
+// Test_jwtGroupsRequest_dependentKept: with a trusted record, OpenTofu keeps
+// NetBird's D, which it holds as C, while another name changes: the planned
+// table-dependent names are those of the prior state, so NetBird's are sent
+// (step 3b). A Go 1.26 build finds no record for that state.
+func Test_jwtGroupsRequest_dependentKept(t *testing.T) {
+	live := []string{jwtD, "team"}
+	sent, err := jwtGroupsRequest(strList(jwtC, "ops"), strList(jwtC, "team"), jwtRecordOf(live...), live, false)
+	if norm.NFC.String(jwtD) != jwtC {
+		var refused *jwtGroupsRefusal
+		if !errors.As(err, &refused) || refused.summary != "Account settings not recorded" {
+			t.Fatalf("expected not recorded, found %+q, %v", sent, err)
+		}
+		return
+	}
+	if err != nil || strings.Join(sent, "|") != jwtD+"|ops" {
+		t.Errorf("expected [D, ops], found %+q, %v", sent, err)
+	}
+	// Without the record's state, the same plan is refused.
+	if _, err := matchJWTGroups([]string{jwtC, "ops"}, live, nil, false); err == nil {
+		t.Error("expected a refusal without a trusted record")
 	}
 }

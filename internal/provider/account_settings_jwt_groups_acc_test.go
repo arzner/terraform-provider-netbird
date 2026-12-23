@@ -345,12 +345,10 @@ func Test_Account_JWTAllowGroupsKeptBytes(t *testing.T) {
 						return
 					}
 					// The CLI holds newD as C. A Go 1.26 build cannot tell C
-					// from another name and refuses every time; any build
-					// refuses a plan that keeps it at an index where NetBird
-					// does not hold it, as ignore0 after the reorder does.
-					reason := map[bool]string{true: "jwt_allow_groups name depends on the Unicode version", false: "Account settings not recorded"}[buildComposes(bin)]
-					if composes && tc.name == "newD" && (!buildComposes(bin) || mode == "ignore0") {
-						if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, before) || r4Reason(out) != reason {
+					// from another name and refuses every time; a Go 1.27
+					// build keeps it as the state's table-dependent name.
+					if composes && tc.name == "newD" && !buildComposes(bin) {
+						if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, before) || r4Reason(out) != "Account settings not recorded" {
 							t.Fatalf("expected a refusal before the write, exit %d, %d writes, NetBird holds %+q: %s", code, j.puts.Load(), got, r4Reason(out))
 						}
 						return
@@ -631,8 +629,8 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 		j.c.run(0, "plan", "-detailed-exitcode")
 	})
 	// A create, also a replacement, writes over the singleton: it keeps D,
-	// and adds C next to it as a name of its own. A build that cannot tell
-	// the CLI's spelling of D from a new name stops before the write.
+	// or stops before the write where it cannot tell the CLI's spelling of D
+	// from another table-dependent name.
 	for _, replace := range []bool{false, true} {
 		action := map[bool]string{true: "replace", false: "create"}[replace]
 		create := func(j *jwtGroupsTest) {
@@ -658,7 +656,9 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 			j := newJWTGroupsTest(t, env, head, r3D)
 			j.config(jwtList(r3D, r3C))
 			create(j)
-			j.expectWriteOrRefusal([]string{r3D, r3C})
+			// Another table-dependent name next to NetBird's D: the class
+			// changes, so the write stops (matchJWTGroups, step 3).
+			j.expectWriteOrRefusal([]string{r3D, r3C}, "jwt_allow_groups name depends on the Unicode version")
 		})
 	}
 	// The list left out, and no record: NetBird changed after a saved plan,
@@ -823,6 +823,83 @@ func Test_Account_JWTAllowGroupsRound3(t *testing.T) {
 				t.Fatalf("plan: %s", r4Reason(out))
 			}
 			j.expectWriteOrRefusal(desired, append(refusals, "Account settings not recorded")...)
+		})
+	}
+}
+
+// Test_Account_JWTAllowGroupsRound4: cases of the #259 review round 4. An
+// index does not say which of two equivalent names a configuration keeps,
+// so dropping one of them writes the planned names or stops before the
+// write, never the other spelling; lists of ordinary names change as planned.
+func Test_Account_JWTAllowGroupsRound4(t *testing.T) {
+	env := testE2E(t)
+	testEnsureManagementRunning(t)
+	head := luProvider(t)
+	const kelvin = "\u212a"
+	refusals := []string{"jwt_allow_groups name depends on the Unicode version", "Ambiguous jwt_allow_groups name", "Account settings not recorded", duplicateListedTwice}
+	for _, op := range []string{"update", "replace", "create", "no_refresh"} {
+		for _, tc := range []struct {
+			name          string
+			live, desired []string
+		}{
+			{"drop_kelvin", []string{kelvin, "K"}, []string{"K"}},
+			{"drop_c_keep_d", []string{r3C, r3D}, []string{r3D}},
+			{"drop_nfd", []string{jwtNFD, jwtNFC}, []string{jwtNFC}},
+			{"drop_ascii", []string{"K", kelvin}, []string{kelvin}},
+			{"drop_nfc", []string{jwtNFC, jwtNFD}, []string{jwtNFD}},
+			{"drop_kelvin_keep_team", []string{kelvin, "K", "team"}, []string{"K", "team"}},
+			{"drop_c_keep_d_team", []string{r3C, r3D, "team"}, []string{r3D, "team"}},
+			{"add_ascii", []string{kelvin, "team"}, []string{kelvin, "K"}},
+			{"add_nfc", []string{jwtNFD, "team"}, []string{jwtNFD, jwtNFC}},
+		} {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				j := newJWTGroupsTest(t, env, head, tc.live...)
+				args := []string{"-out=saved", "-detailed-exitcode"}
+				switch op {
+				case "create":
+					j.c.run(0, "destroy", "-auto-approve")
+				case "replace":
+					args = append(args, "-replace=netbird_account_settings.test")
+				case "no_refresh":
+					args = append(args, "-refresh=false")
+				}
+				j.config(jwtList(tc.desired...))
+				if code, out := r3Cmd(j.c, "plan", args...); code == 1 {
+					t.Fatalf("plan: %s", r4Reason(out))
+				} else if code == 0 {
+					return // the CLI shows no change
+				}
+				j.expectWriteOrRefusal(tc.desired, refusals...)
+			})
+		}
+	}
+	// Ordinary names change as planned, with jwt_groups_claim_name.
+	const claim = "\njwt_groups_claim_name = \"review\""
+	for _, tc := range []struct {
+		name          string
+		live, desired []string
+		omit          bool
+	}{
+		{"empty_configured", []string{}, []string{}, false},
+		{"empty_omitted", []string{}, []string{}, true},
+		{"empty_from_names", []string{jwtNFD, "team"}, []string{}, false},
+		{"names_from_empty", []string{}, []string{jwtNFC, "team"}, false},
+		{"kept_omitted", []string{jwtNFD, "team"}, []string{jwtNFD, "team"}, true},
+		{"duplicate_survives", []string{"team", "team", "ops"}, []string{"ops", "team", "team"}, false},
+		{"two_nfd", []string{jwtNFD, jwtNFD}, []string{jwtNFD}, false},
+		{"reorder", []string{"team", jwtNFD, "ops"}, []string{"ops", "team", jwtNFD}, false},
+		{"swap_add", []string{"team", jwtNFD}, []string{jwtNFD, "team", "ops"}, false},
+		{"remove", []string{"team", jwtNFD}, []string{jwtNFD}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJWTGroupsTest(t, env, head, tc.live...)
+			body := jwtList(tc.desired...)
+			if tc.omit {
+				body = ""
+			}
+			j.config(body + claim)
+			j.c.run(2, "plan", "-out=saved", "-detailed-exitcode")
+			j.expectWriteOrRefusal(tc.desired)
 		})
 	}
 }
