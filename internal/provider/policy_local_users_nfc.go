@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -63,24 +64,18 @@ func localUserNameWarnings(policy *api.Policy) diag.Diagnostics {
 }
 
 // localUsersAmbiguousKeys refuses each rule whose map the plan keeps while
-// the state holds fewer keys, or other numbers of names per key, than
-// NetBird: the CLI merged keys its Unicode tables take for one. With only
-// unchanged, if not nil, it checks just the rules NetBird holds as recorded
-// whose binding to the state fails, as such a state cannot match it: the
-// update reports that before "Policy not recorded", as its advice helps.
-func localUsersAmbiguousKeys(prior, planned PolicyModel, live *api.Policy, unchanged map[string]bool) diag.Diagnostics {
+// NetBird holds keys the CLI merged into one (mergedKeys): the state cannot
+// stand for the map NetBird keeps, and the result of the write would take
+// one of them at random.
+func localUsersAmbiguousKeys(prior, planned PolicyModel, live *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i := range planned.Rules.Elements() {
 		plannedGroups, _ := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if plannedGroups.IsUnknown() || !authorizedGroupsKept(prior, planned, i) {
 			continue
 		}
-		id := objectStringAttr(listElementObject(prior.Rules, i), "id")
-		if unchanged != nil && !unchanged[id.ValueString()] {
-			continue
-		}
-		liveRule := liveRuleByID(live, id)
-		if liveRule != nil && !sameShape(plannedGroups, liveRule.AuthorizedGroups) {
+		liveRule := liveRuleByID(live, objectStringAttr(listElementObject(prior.Rules, i), "id"))
+		if liveRule != nil && mergedKeys(plannedGroups, liveRule.AuthorizedGroups) {
 			diags.AddError("Ambiguous authorized_groups keys in NetBird",
 				fmt.Sprintf("NetBird holds group keys in rule[%d].authorized_groups that Terraform, by its own Unicode "+
 					"tables, takes for one key, so the state holds fewer of them than NetBird and cannot stand for the map "+
@@ -97,14 +92,11 @@ func localUsersAmbiguousKeys(prior, planned PolicyModel, live *api.Policy, uncha
 // state may show it with other bytes, and the planned map, which holds it as
 // the state shows it, would rewrite it. A plan that removes the whole map
 // sends no name and is not refused. A rule whose map the plan keeps is sent
-// as NetBird holds it (sendLiveAuthorizedGroups), unless the state holds
-// fewer keys, or other numbers of names per key, than NetBird: the CLI has
-// merged keys its Unicode tables take for one, so the state could not hold
-// what NetBird keeps, and the result of the write would take one of them at
-// random. One the plan leaves unknown is the server's
-// (keepLiveAuthorizedGroups).
+// as NetBird holds it (sendLiveAuthorizedGroups), unless the CLI merged
+// keys NetBird holds (localUsersAmbiguousKeys). One the plan leaves unknown
+// is the server's (keepLiveAuthorizedGroups).
 func localUsersNotVouched(prior, planned PolicyModel, live *api.Policy) diag.Diagnostics {
-	diags := localUsersAmbiguousKeys(prior, planned, live, nil)
+	diags := localUsersAmbiguousKeys(prior, planned, live)
 	for i := range planned.Rules.Elements() {
 		plannedGroups, _ := listElementObject(planned.Rules, i).Attributes()["authorized_groups"].(types.Map)
 		if plannedGroups.IsUnknown() || authorizedGroupsKept(prior, planned, i) {
@@ -126,26 +118,22 @@ func localUsersNotVouched(prior, planned PolicyModel, live *api.Policy) diag.Dia
 	return diags
 }
 
-// sameShape reports whether planned, a map the plan keeps as the state holds
-// it, has as many keys as live, NetBird's, and the same numbers of names per
-// key: the CLI's normal form can merge two keys, never split one.
-func sameShape(planned types.Map, live *map[string][]string) bool {
-	var counts, liveCounts []int
-	for _, v := range planned.Elements() {
-		l, ok := v.(types.List)
-		if !ok || l.IsUnknown() {
-			return true // not known, nothing to compare
-		}
-		counts = append(counts, len(l.Elements()))
+// mergedKeys reports whether the CLI merged keys of live, NetBird's map, in
+// planned, a map the plan keeps as the state holds it: NetBird holds more
+// keys than the state, and one the state lacks is not a vouched string. The
+// CLI holds a vouched key with its bytes, so it would show in the state; a
+// key of another number of names, or one NetBird added since, does not tell
+// a merge.
+func mergedKeys(planned types.Map, live *map[string][]string) bool {
+	if live == nil || len(*live) <= len(planned.Elements()) {
+		return false
 	}
-	if live != nil {
-		for _, users := range *live {
-			liveCounts = append(liveCounts, len(users))
+	for key := range *live {
+		if _, ok := planned.Elements()[key]; !ok && !vouchedString(key) {
+			return true
 		}
 	}
-	slices.Sort(counts)
-	slices.Sort(liveCounts)
-	return slices.Equal(counts, liveCounts)
+	return false
 }
 
 // plannedKeyProblems refuses, before a write, a key of a rule's
@@ -244,10 +232,10 @@ func authorizedGroupsKept(prior, planned PolicyModel, i int) bool {
 // the plan keeps as NetBird holds it, keys and names byte for byte, never the
 // state's, which Terraform keeps in its own NFC. The record of the refresh
 // has been checked (localUsersChangedAfterPlan): NetBird still holds the map
-// the plan was made with. The names go in the state's order when it holds
-// NetBird's names byte for byte, which after an update NetBird did not store
-// as only a reorder ("Order not stored") is the configured order, so a change
-// of another attribute stores it; otherwise in NetBird's.
+// the plan was made with. The names go in NetBird's order: a record backs a
+// state only while it holds NetBird's order, and a rule the record does not
+// cover is sent only when the state holds NetBird's map in its order
+// (localUsersChangedAfterPlan).
 func sendLiveAuthorizedGroups(rules []api.PolicyRuleUpdate, prior, planned PolicyModel, live *api.Policy) {
 	for i := range rules {
 		if !authorizedGroupsKept(prior, planned, i) {
@@ -257,13 +245,9 @@ func sendLiveAuthorizedGroups(rules []api.PolicyRuleUpdate, prior, planned Polic
 		if liveRule == nil || liveRule.AuthorizedGroups == nil || len(*liveRule.AuthorizedGroups) == 0 {
 			continue
 		}
-		var stored map[string][]string
-		if rules[i].AuthorizedGroups != nil {
-			stored = *rules[i].AuthorizedGroups
-		}
 		kept := make(map[string][]string, len(*liveRule.AuthorizedGroups))
 		for g, users := range *liveRule.AuthorizedGroups {
-			kept[g] = localUsersInPriorOrder(stored[g], users)
+			kept[g] = slices.Clone(users)
 		}
 		rules[i].AuthorizedGroups = &kept
 	}
@@ -334,28 +318,6 @@ func vouchedAuthorizedGroups(groups *map[string][]string) bool {
 	return true
 }
 
-// localUsersInPriorOrder is the local user names NetBird holds: in prior's
-// order when prior holds the same names byte for byte, and in NetBird's
-// order otherwise. NetBird keeps the names in the order given and answers
-// with it, read after read, so an index names the user NetBird holds there
-// (#243). The resource's refresh passes prior only while the record of the
-// last refresh or write backs it (policyLocalUsersReadInNetBirdOrder), so a
-// reorder by another client is read as NetBird holds it. Matching is by the
-// bytes, never in the provider's NFC, which would take names Terraform
-// tells apart for one (#234). The names are always NetBird's bytes, never
-// prior's. The data source sorts them by their bytes (sortedLocalUsers).
-func localUsersInPriorOrder(prior []string, live []string) []string {
-	if len(prior) == len(live) {
-		p, l := slices.Clone(prior), slices.Clone(live)
-		slices.Sort(p)
-		slices.Sort(l)
-		if slices.Equal(p, l) {
-			return append([]string{}, prior...)
-		}
-	}
-	return append([]string{}, live...)
-}
-
 // policyLocalUsersReadKey is the private state key of a digest of each
 // rule's authorized_groups as NetBird last returned them, by rule ID,
 // recorded by Read and, after a write, from the read back. Terraform keeps
@@ -411,66 +373,6 @@ func localUsersRecordBy(p *api.Policy, digest func(*map[string][]string) string)
 	return record
 }
 
-// policyLocalUsersReadInNetBirdOrder removes, before a refresh maps policy
-// into data, each group of a rule's prior authorized_groups whose names the
-// order record does not back: NetBird holds them in another order or with
-// other names than at the last refresh or verified write, or there is no
-// record (a state an older version wrote, an import). Their names are then
-// read exactly as NetBird holds them (localUsersInPriorOrder), not kept in
-// the state's order, which may put another user at an index ignore_changes
-// keeps (#243). A group whose order the record backs keeps the state's
-// order, as after an update that only reordered it, which NetBird does not
-// store. A rule NetBird holds no map for keeps its prior value, which keeps
-// a stored {}. Rules are matched by their index, as the mapping matches
-// prior rules, and recorded by their ID.
-func policyLocalUsersReadInNetBirdOrder(ctx context.Context, private privateGetter, policy *api.Policy, data *PolicyModel) diag.Diagnostics {
-	if data.Rules.IsNull() || data.Rules.IsUnknown() {
-		return nil
-	}
-	record, diags := localUsersOrderOf(ctx, private, data.Rules)
-	rules := slices.Clone(data.Rules.Elements())
-	changed := false
-	for i := range min(len(rules), len(policy.Rules)) {
-		live := policy.Rules[i]
-		if live.AuthorizedGroups == nil || len(*live.AuthorizedGroups) == 0 {
-			continue
-		}
-		rule := listElementObject(data.Rules, i)
-		groups, ok := rule.Attributes()["authorized_groups"].(types.Map)
-		if !ok || groups.IsNull() || groups.IsUnknown() {
-			continue
-		}
-		recorded := record[stringOrEmpty(live.Id)]
-		entries := maps.Clone(groups.Elements())
-		for key := range entries {
-			names, onServer := (*live.AuthorizedGroups)[key]
-			if digest, ok := recorded[localUsersNamesDigest([]string{key})]; live.Id != nil && ok && onServer && digest == localUsersNamesDigest(names) {
-				continue
-			}
-			delete(entries, key)
-		}
-		if len(entries) == len(groups.Elements()) {
-			continue
-		}
-		m, d := types.MapValue(groups.ElementType(ctx), entries)
-		diags.Append(d...)
-		attrs := maps.Clone(rule.Attributes())
-		attrs["authorized_groups"] = m
-		obj, d := types.ObjectValue(rule.AttributeTypes(ctx), attrs)
-		diags.Append(d...)
-		rules[i], changed = obj, true
-	}
-	if !changed {
-		return diags
-	}
-	l, d := types.ListValue(data.Rules.ElementType(ctx), rules)
-	diags.Append(d...)
-	if !d.HasError() {
-		data.Rules = l
-	}
-	return diags
-}
-
 // sortedLocalUsers sorts the local user names of each rule's
 // authorized_groups by their bytes, as the data source reports them.
 func sortedLocalUsers(ctx context.Context, rules types.List) (types.List, diag.Diagnostics) {
@@ -515,259 +417,272 @@ func sortedLocalUsers(ctx context.Context, rules types.List) (types.List, diag.D
 }
 
 // saveLocalUsersRead records p, as a GET answered it, in the private state,
-// bound to the rules written to the state with it (policyLocalUsersStateKey);
-// without p (a read back that failed or answered something else than the
-// write) it removes the record, and the next update refuses until a refresh
-// records it again.
+// bound to the rules written to the state with it (policyLocalUsersStateKey)
+// whose map there is p's, in its order (localUsersStateIs); without p (a read
+// back that failed or answered something else than the write) it removes the
+// record, and the next update refuses until a refresh records it again. A
+// rule whose state holds another order than NetBird's, as after an update
+// NetBird did not store as only a reorder ("Order not stored"), is recorded
+// unbound: no record may back an order NetBird does not hold, so the next
+// refresh reads NetBird's, and an update without one refuses (#243).
 func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Policy, state types.List) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
-	var raw, order, bound []byte
+	var raw, bound []byte
 	if p != nil {
-		var err, orderErr, boundErr error
+		var err, boundErr error
 		raw, err = json.Marshal(localUsersRecord(p))
-		order, orderErr = json.Marshal(localUsersOrderRecord(p))
-		bound, boundErr = json.Marshal(localUsersStateRecord(ctx, state))
-		if err != nil || orderErr != nil || boundErr != nil {
+		states := localUsersStateRecord(ctx, state)
+		for i := range len(state.Elements()) {
+			rule := listElementObject(state, i)
+			id := objectStringAttr(rule, "id")
+			groups, ok := stateAuthorizedGroups(ctx, rule.Attributes()["authorized_groups"])
+			if l := liveRuleByID(p, id); !ok || l == nil || !localUsersStateIs(groups, l.AuthorizedGroups) {
+				delete(states, id.ValueString())
+			}
+		}
+		bound, boundErr = json.Marshal(states)
+		if err != nil || boundErr != nil {
 			var diags diag.Diagnostics
 			addAPIError(&diags, "Provider error", providerError("cannot record the policy in the private state"))
 			return diags
 		}
 	}
 	diags := private.SetKey(ctx, policyLocalUsersReadKey, raw)
-	diags.Append(private.SetKey(ctx, policyLocalUsersOrderKey, order)...)
 	diags.Append(private.SetKey(ctx, policyLocalUsersStateKey, bound)...)
 	return diags
 }
 
-// policyLocalUsersStateKey is the private state key of a digest of each
+// policyLocalUsersStateKey is the private state key of digests of each
 // rule's authorized_groups as written to the state with the records, by
-// rule ID. Terraform keeps the private state of a resource across a provider
-// version that does not know these keys, which may change the state, as a
-// downgrade to v0.2.0 does: the records then describe another state than
-// the prior one, and a record would back an order the state no longer
-// holds, or pass an update whose plan another state made. Each record of a
-// rule counts only while the prior state holds the map it was written with;
-// otherwise the rule is not recorded: a refresh reads NetBird's order, and
-// an update without a refresh refuses ("Policy not recorded").
+// their bytes and their exact NFC (localUsersStateDigests), by rule ID. Terraform keeps the private state of a resource
+// across a provider version that does not know these keys, which may change
+// the state, as a downgrade to v0.2.0 does: the records then describe
+// another state than the prior one, and a record would back an order the
+// state no longer holds, or pass an update whose plan another state made.
+// The records of a rule count only while the prior state holds the map they
+// were written with (localUsersBound); otherwise the rule is not recorded: a
+// refresh reads NetBird's order, and an update without a refresh that
+// changes the map refuses ("Policy not recorded").
 const policyLocalUsersStateKey = "policy_local_users_state"
 
-// localUsersTables names the Unicode tables the provider normalizes with,
-// which localUsersStateString depends on.
-var localUsersTables = norm.Version + "/" + unicode.Version
-
-// localUsersStateBinding is the record of policyLocalUsersStateKey: by rule
-// ID, the digest of the map in the state by the provider's tables (NFC) and
-// one that does not depend on them (Skeleton), which a provider build with
-// other tables compares instead.
-type localUsersStateBinding struct {
-	Tables string                         `json:"tables"`
-	Rules  map[string]localUsersStateRule `json:"rules"`
+// localUsersStateDigests is the record of a rule's map as written to the
+// state: the digest of its bytes, and of their exact NFC by the provider's
+// tables, the form Terraform may keep instead.
+type localUsersStateDigests struct {
+	Bytes string `json:"bytes"`
+	NFC   string `json:"nfc"`
 }
 
-type localUsersStateRule struct {
-	NFC      string `json:"nfc"`
-	Skeleton string `json:"skeleton"`
-}
-
-// localUsersStateRecord is the binding of each rule of rules with an ID.
-func localUsersStateRecord(ctx context.Context, rules types.List) localUsersStateBinding {
-	record := localUsersStateBinding{Tables: localUsersTables, Rules: map[string]localUsersStateRule{}}
+// localUsersStateRecord is the record of each rule's authorized_groups in
+// rules, by rule ID; a rule whose map is not known has none.
+func localUsersStateRecord(ctx context.Context, rules types.List) map[string]localUsersStateDigests {
+	record := map[string]localUsersStateDigests{}
 	if rules.IsNull() || rules.IsUnknown() {
 		return record
 	}
 	for i := range rules.Elements() {
 		rule := listElementObject(rules, i)
 		id := objectStringAttr(rule, "id")
-		if id.IsNull() || id.IsUnknown() {
+		groups, ok := stateAuthorizedGroups(ctx, rule.Attributes()["authorized_groups"])
+		if id.IsNull() || id.IsUnknown() || !ok {
 			continue
 		}
-		groups := rule.Attributes()["authorized_groups"]
-		nfc, ok := localUsersStateDigest(ctx, groups, localUsersStateString)
-		skeleton, okSkeleton := localUsersStateDigest(ctx, groups, localUsersSkeleton)
-		if ok && okSkeleton {
-			record.Rules[id.ValueString()] = localUsersStateRule{NFC: nfc, Skeleton: skeleton}
+		digests := localUsersStateDigests{Bytes: localUsersStateDigest(groups)}
+		if nfc, ok := localUsersNFC(groups); ok {
+			digests.NFC = localUsersStateDigest(nfc)
 		}
+		record[id.ValueString()] = digests
 	}
 	return record
 }
 
-// localUsersStateDigest is a digest of a rule's authorized_groups in the
-// state, each key with its names in order, every string as canon takes it:
-// Terraform keeps each string in NFC by its own tables, so the state the
-// next call gets may hold another form of the bytes written. It reports
+// localUsersNFC is groups with each key and name in NFC by the provider's
+// tables. It reports false when two keys have one NFC: no state holds both,
+// so such a map has no exact NFC, and its record binds only its bytes (an
+// empty NFC digest, which no digest equals).
+func localUsersNFC(groups *map[string][]string) (*map[string][]string, bool) {
+	if groups == nil {
+		return nil, true
+	}
+	out := make(map[string][]string, len(*groups))
+	for key, names := range *groups {
+		nfc := make([]string, len(names))
+		for i, name := range names {
+			nfc[i] = norm.NFC.String(name)
+		}
+		k := norm.NFC.String(key)
+		if _, merged := out[k]; merged {
+			return nil, false
+		}
+		out[k] = nfc
+	}
+	return &out, true
+}
+
+// stateAuthorizedGroups is the map v holds, nil for a null map; it reports
 // false for a value not known.
-func localUsersStateDigest(ctx context.Context, v attr.Value, canon func(string) string) (string, bool) {
+func stateAuthorizedGroups(ctx context.Context, v attr.Value) (*map[string][]string, bool) {
 	groups, ok := v.(types.Map)
 	if !ok || groups.IsUnknown() {
-		return "", false
+		return nil, false
 	}
 	if groups.IsNull() {
-		return "null", true
+		return nil, true
 	}
-	// Two keys may take one form, so the pairs are sorted, not mapped.
-	var pairs [][]string
+	out := map[string][]string{}
 	for key, value := range groups.Elements() {
 		list, ok := value.(types.List)
 		var names []string
 		if !ok || list.IsUnknown() || list.ElementsAs(ctx, &names, false).HasError() {
-			return "", false
+			return nil, false
 		}
-		pair := []string{canon(key)}
-		for _, name := range names {
-			pair = append(pair, canon(name))
-		}
-		pairs = append(pairs, pair)
+		out[key] = names
 	}
-	slices.SortFunc(pairs, slices.Compare)
-	raw, _ := json.Marshal(pairs)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), true
+	return &out, true
 }
 
-// localUsersStateString is s in NFC by the provider's tables, which the
-// forms Terraform may hold share; a string the CLI may change otherwise
-// (characters the provider's tables do not assign, a run of non-starters
-// the stream-safe format breaks up) counts only as such a string, by its
-// position.
-func localUsersStateString(s string) string {
-	if unknownToTables(s) || longNonStarterRun(s) {
-		return "\x00"
+// localUsersStateDigest is localUsersDigest, which tells a null map from {}.
+func localUsersStateDigest(groups *map[string][]string) string {
+	if groups == nil {
+		return "null"
 	}
-	return norm.NFC.String(s)
+	return localUsersDigest(groups)
 }
 
-// localUsersSkeleton is s decomposed with each run of characters outside
-// ASCII as one mark: canonical decompositions of assigned characters do not
-// change between Unicode versions, and those of characters that differ
-// between two tables lie outside ASCII, so two provider builds agree on it.
-// It still tells a KELVIN SIGN, which decomposes to K, from another letter.
-func localUsersSkeleton(s string) string {
-	out := []rune{}
-	for _, r := range norm.NFD.String(s) {
-		if r >= 0x80 {
-			if len(out) > 0 && out[len(out)-1] == 0 {
-				continue
+// localUsersAsWritten is prior, the map in the state, with each key and name
+// that is NFC by the provider's tables of the one NetBird holds at its place
+// in live replaced by NetBird's bytes: Terraform keeps each string in NFC by
+// its own tables, so a state written with NetBird's bytes may hold another
+// form of them. Only these exact forms count; a state that holds anything
+// else does not match the record, which is safe: the rule counts as not
+// recorded.
+func localUsersAsWritten(prior, live *map[string][]string) *map[string][]string {
+	if prior == nil || live == nil {
+		return prior
+	}
+	out := make(map[string][]string, len(*prior))
+	for key, names := range *prior {
+		liveKey := key
+		if _, ok := (*live)[key]; !ok {
+			var forms []string
+			for k := range *live {
+				if norm.NFC.String(k) == key {
+					forms = append(forms, k)
+				}
 			}
-			r = 0
+			// A form the state also holds as a key of its own would
+			// merge two keys: keep the state's.
+			if len(forms) == 1 {
+				if _, held := (*prior)[forms[0]]; !held {
+					liveKey = forms[0]
+				}
+			}
 		}
-		out = append(out, r)
+		liveNames := (*live)[liveKey]
+		written := slices.Clone(names)
+		for i, name := range names {
+			if i < len(liveNames) && liveNames[i] != name && norm.NFC.String(liveNames[i]) == name {
+				written[i] = liveNames[i]
+			}
+		}
+		out[liveKey] = written
 	}
-	return string(out)
+	return &out
+}
+
+// localUsersStateHoldsLive reports whether state, a rule's map in the
+// state, holds live, NetBird's, key by key and name by name, byte for byte
+// or as the exact NFC of NetBird's bytes by the provider's tables.
+func localUsersStateHoldsLive(state types.Map, live *map[string][]string) bool {
+	groups, ok := stateAuthorizedGroups(context.Background(), state)
+	if !ok || groups == nil || live == nil {
+		return false
+	}
+	return localUsersStateIs(groups, live)
+}
+
+// localUsersStateIs reports whether groups, a rule's map in the state, is
+// live, NetBird's, key by key and name by name in NetBird's order, byte for
+// byte or as the exact NFC of NetBird's bytes by the provider's tables; an
+// empty or null map is any other empty one (NetBird leaves an empty map out).
+func localUsersStateIs(groups, live *map[string][]string) bool {
+	if groups == nil || len(*groups) == 0 || live == nil || len(*live) == 0 {
+		return (groups == nil || len(*groups) == 0) && (live == nil || len(*live) == 0)
+	}
+	return localUsersDigest(localUsersAsWritten(groups, live)) == localUsersDigest(live)
 }
 
 // localUsersBound is the IDs of the rules whose map in prior is the one the
-// records were written with (policyLocalUsersStateKey), compared by the
-// provider's tables when they wrote the record and by the skeleton
-// otherwise; none without that record, as a build before it wrote.
-func localUsersBound(ctx context.Context, private privateGetter, prior types.List) (map[string]bool, diag.Diagnostics) {
+// records were written with (policyLocalUsersStateKey): byte for byte, as
+// the exact NFC of those bytes by the tables of the provider that wrote
+// them, or as the exact NFC by this provider's tables of the bytes live,
+// NetBird's policy, holds there, when those are the bytes written
+// (localUsersAsWritten); none without that record, as a build before it
+// wrote. The prior state is never normalized.
+func localUsersBound(ctx context.Context, private privateGetter, prior types.List, live *api.Policy) (map[string]bool, diag.Diagnostics) {
 	raw, diags := private.GetKey(ctx, policyLocalUsersStateKey)
-	var record localUsersStateBinding
+	var record map[string]localUsersStateDigests
 	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &record) != nil {
 		return nil, diags
 	}
 	bound := map[string]bool{}
-	for id, now := range localUsersStateRecord(ctx, prior).Rules {
-		recorded, ok := record.Rules[id]
-		if ok && (record.Tables == localUsersTables && recorded.NFC == now.NFC || record.Tables != localUsersTables && recorded.Skeleton == now.Skeleton) {
-			bound[id] = true
+	if prior.IsNull() || prior.IsUnknown() {
+		return bound, diags
+	}
+	for i := range prior.Elements() {
+		rule := listElementObject(prior, i)
+		id := objectStringAttr(rule, "id")
+		groups, ok := stateAuthorizedGroups(ctx, rule.Attributes()["authorized_groups"])
+		recorded, okRecord := record[id.ValueString()]
+		if id.IsNull() || id.IsUnknown() || !ok || !okRecord {
+			continue
+		}
+		// The bytes written, or their NFC by the writer's tables, or the
+		// NFC by this build's tables of NetBird's bytes in their place.
+		var held *map[string][]string
+		if l := liveRuleByID(live, id); l != nil {
+			held = l.AuthorizedGroups
+		}
+		if localUsersStateDigest(groups) == recorded.NFC ||
+			localUsersStateDigest(localUsersAsWritten(groups, held)) == recorded.Bytes {
+			bound[id.ValueString()] = true
 		}
 	}
 	return bound, diags
 }
 
-// policyLocalUsersOrderKey is the private state key of a digest of each
-// group's local users in the order NetBird returned them, by rule ID and
-// group, recorded with policyLocalUsersReadKey. A refresh keeps the state's
-// order of a group's names only while it matches (#243).
-const policyLocalUsersOrderKey = "policy_local_users_order"
-
-// localUsersOrderRecord is the digest of each group's names of each rule of
-// p, in NetBird's order, by rule ID and a digest of the group: the record
-// holds no name and no group.
-func localUsersOrderRecord(p *api.Policy) map[string]map[string]string {
-	record := map[string]map[string]string{}
-	for _, r := range p.Rules {
-		if r.Id == nil || r.AuthorizedGroups == nil {
-			continue
-		}
-		groups := map[string]string{}
-		for key, names := range *r.AuthorizedGroups {
-			groups[localUsersNamesDigest([]string{key})] = localUsersNamesDigest(names)
-		}
-		record[*r.Id] = groups
-	}
-	return record
-}
-
-// localUsersNamesDigest is a digest of names, by their bytes, in order.
-func localUsersNamesDigest(names []string) string {
-	if names == nil {
-		names = []string{}
-	}
-	raw, _ := json.Marshal(names)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
-// localUsersOrderOf is the order record of the private state for the rules
-// prior holds as it was written with (localUsersBound), nil when it holds
-// none or one it cannot read.
-func localUsersOrderOf(ctx context.Context, private privateGetter, prior types.List) (map[string]map[string]string, diag.Diagnostics) {
+// localUsersReadOf is the record of the private state for the rules prior
+// holds as it was written with (localUsersBound), nil when it holds none or
+// one it cannot read.
+func localUsersReadOf(ctx context.Context, private privateGetter, prior types.List, live *api.Policy) (map[string]string, diag.Diagnostics) {
 	if isNilPrivate(private) {
 		return nil, nil
 	}
-	raw, diags := private.GetKey(ctx, policyLocalUsersOrderKey)
-	if diags.HasError() || len(raw) == 0 {
-		return nil, diags
-	}
-	var record map[string]map[string]string
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return nil, diags
-	}
-	bound, d := localUsersBound(ctx, private, prior)
-	diags.Append(d...)
-	maps.DeleteFunc(record, func(id string, _ map[string]string) bool { return !bound[id] })
-	return record, diags
-}
-
-// localUsersReadOf is the record of the private state for the rules prior
-// holds as it was written with (localUsersBound), nil when it holds none or
-// one it cannot read, and the IDs of the other recorded rules whose map
-// NetBird still holds as recorded.
-func localUsersReadOf(ctx context.Context, private privateGetter, prior types.List, live *api.Policy) (map[string]string, map[string]bool, diag.Diagnostics) {
-	if isNilPrivate(private) {
-		return nil, nil, nil
-	}
 	raw, diags := private.GetKey(ctx, policyLocalUsersReadKey)
 	if diags.HasError() || len(raw) == 0 {
-		return nil, nil, diags
+		return nil, diags
 	}
 	var record map[string]string
 	if err := json.Unmarshal(raw, &record); err != nil {
-		return nil, nil, diags
+		return nil, diags
 	}
-	bound, d := localUsersBound(ctx, private, prior)
+	bound, d := localUsersBound(ctx, private, prior, live)
 	diags.Append(d...)
-	unbound := map[string]bool{}
-	for id, digest := range record {
-		if bound[id] {
-			continue
-		}
-		if l := liveRuleByID(live, types.StringValue(id)); l != nil && localUsersDigest(l.AuthorizedGroups) == digest {
-			unbound[id] = true
-		}
-		delete(record, id)
-	}
-	return record, unbound, diags
+	maps.DeleteFunc(record, func(id string, _ string) bool { return !bound[id] })
+	return record, diags
 }
 
 // localUsersChangedAfterPlan compares the authorized_groups of each stored
 // rule NetBird holds with the record, by their bytes, and adds the error:
 // "changed after the plan" for the rules that differ, unless the request
 // sends what NetBird already holds, or "not recorded" when there is no record
-// for a rule that has, or had, a map. A netbird-ssh rule whose map the plan
+// for a rule that has, or had, a map. A rule without a record whose map the
+// plan keeps while the state holds NetBird's map (localUsersStateHoldsLive)
+// is not refused: it is sent exactly as NetBird holds it
+// (sendLiveAuthorizedGroups), and the result matches the plan, so it cannot
+// drop a user or pin another order. A netbird-ssh rule whose map the plan
 // leaves unknown is the server's: keepLiveAuthorizedGroups sends it as
 // NetBird holds it, or refuses. It reports whether the update must stop.
 func localUsersChangedAfterPlan(record map[string]string, rules []api.PolicyRuleUpdate, prior, planned PolicyModel, live *api.Policy, diags *diag.Diagnostics) bool {
@@ -786,8 +701,13 @@ func localUsersChangedAfterPlan(record map[string]string, rules []api.PolicyRule
 		digest, recorded := record[id.ValueString()]
 		if !recorded {
 			priorGroups, _ := priorRule.Attributes()["authorized_groups"].(types.Map)
-			if (liveRule.AuthorizedGroups == nil || len(*liveRule.AuthorizedGroups) == 0) &&
-				(priorGroups.IsNull() || priorGroups.IsUnknown() || len(priorGroups.Elements()) == 0) {
+			liveHasMap := liveRule.AuthorizedGroups != nil && len(*liveRule.AuthorizedGroups) > 0
+			if !liveHasMap && (priorGroups.IsNull() || priorGroups.IsUnknown() || len(priorGroups.Elements()) == 0) {
+				continue
+			}
+			// Keys the CLI merged are refused as such (localUsersNotVouched).
+			if liveHasMap && authorizedGroupsKept(prior, planned, i) &&
+				(localUsersStateHoldsLive(priorGroups, liveRule.AuthorizedGroups) || mergedKeys(priorGroups, liveRule.AuthorizedGroups)) {
 				continue
 			}
 			diags.AddError("Policy not recorded",
@@ -821,15 +741,16 @@ type localUsersReorder struct {
 
 // reorderedLocalUsers lists the groups whose local users the request sends
 // as the same names as NetBird holds, in another order. NetBird does not
-// store such a change alone (Policy.Equal); keptLocalUsersOrder then finds
-// the ones it kept.
-func reorderedLocalUsers(sent []api.PolicyRuleUpdate, live *api.Policy) []localUsersReorder {
+// store such a change alone (Policy.Equal), and keptLocalUsersOrder warns
+// about the ones it kept. The request carries no rule ID (the plan leaves it unknown), so the
+// rules are taken by their IDs in the prior state, ids, by index.
+func reorderedLocalUsers(sent []api.PolicyRuleUpdate, ids []string, live *api.Policy) []localUsersReorder {
 	var out []localUsersReorder
 	for i, r := range sent {
-		if r.Id == nil || r.AuthorizedGroups == nil {
+		if i >= len(ids) || ids[i] == "" || r.AuthorizedGroups == nil {
 			continue
 		}
-		l := liveRuleByID(live, types.StringValue(*r.Id))
+		l := liveRuleByID(live, types.StringValue(ids[i]))
 		if l == nil || l.AuthorizedGroups == nil {
 			continue
 		}
@@ -837,11 +758,32 @@ func reorderedLocalUsers(sent []api.PolicyRuleUpdate, live *api.Policy) []localU
 			names := (*r.AuthorizedGroups)[key]
 			before, ok := (*l.AuthorizedGroups)[key]
 			if ok && !slices.Equal(names, before) && sameStrings(names, before) {
-				out = append(out, localUsersReorder{rule: i, id: *r.Id, key: key, previous: slices.Clone(before)})
+				out = append(out, localUsersReorder{rule: i, id: ids[i], key: key, previous: slices.Clone(before)})
 			}
 		}
 	}
 	return out
+}
+
+// localUsersOrderNotStored warns once, without a path (which would quote
+// the group IDs), that NetBird kept the previous order of the local users at
+// paths. Unlike an ID list's, that order is not kept in the state past the
+// next refresh, so the plan shows the reorder again until it is stored.
+func localUsersOrderNotStored(diags *diag.Diagnostics, paths []path.Path) {
+	if len(paths) == 0 {
+		return
+	}
+	names := make([]string, len(paths))
+	lines := make([]string, len(paths))
+	for i, at := range paths {
+		names[i] = at.String()
+		lines[i] = "  - " + at.String()
+	}
+	diags.AddWarning("Order not stored: netbird_policy "+strings.Join(names, ", "),
+		"NetBird ignores a change of only the order of a rule's authorized_groups local users, so it keeps the "+
+			"previous order of:\n"+strings.Join(lines, "\n")+"\nThe next refresh reads NetBird's order, and the plan "+
+			"shows the reorder again. To clear the difference, change the order together with another attribute of "+
+			"the policy, such as its description, in the same apply, or use NetBird's order in the configuration.")
 }
 
 // keptLocalUsersOrder is the authorized_groups path of each rule whose

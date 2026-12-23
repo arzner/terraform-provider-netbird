@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -25,7 +25,24 @@ import (
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
+
+// testRecordLocalUsers writes the records of p bound to state as it is,
+// as a state the CLI changed since the provider wrote it holds them, which
+// saveLocalUsersRead does not write for a state that is not p's.
+func testRecordLocalUsers(t *testing.T, private fakePrivate, p *api.Policy, state types.List) {
+	t.Helper()
+	raw, err := json.Marshal(localUsersRecord(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := json.Marshal(localUsersStateRecord(context.Background(), state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	private[policyLocalUsersReadKey], private[policyLocalUsersStateKey] = raw, bound
+}
 
 // testPolicyRule is a netbird-ssh rule from g1 to g2; edit changes it before
 // it becomes an object.
@@ -242,6 +259,7 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		liveRuleID string
 		live       map[string][]string
 		wantGets   int
+		readsBack  bool // the update reads the policy back after the write
 		wantSent   map[string][]string
 		wantError  string
 	}{
@@ -264,12 +282,13 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		// A reorder by another client since the plan is a change (#243).
 		"kept, live reordered since the plan": {stored: map[string][]string{"g1": {"admin", "root"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"admin", "root"}}),
 			live: map[string][]string{"g1": {"root", "admin"}}, wantGets: 1, wantError: "changed after this plan"},
-		// After "Order not stored" the state holds the configured order of
-		// NetBird's names, which an update of another attribute stores;
-		// with other bytes than NetBird's, the names go in NetBird's order.
+		// A state in another order than NetBird's, as "Order not stored"
+		// leaves it, is never backed (#243): a record of it, as an older
+		// build of this change wrote, does not make the update send the
+		// state's order; the names go in NetBird's, byte for byte.
 		"kept, order not stored": {stored: map[string][]string{"g1": {"root", "admin"}}, read: &map[string][]string{"g1": {"admin", "root"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"root", "admin"}}),
-			live:    map[string][]string{"g1": {"admin", "root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root", "admin"}}},
+			live:    map[string][]string{"g1": {"admin", "root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"admin", "root"}}},
 		"kept, order not stored, name in another Unicode form": {stored: map[string][]string{"g1": {"Kate", "root"}}, read: &map[string][]string{"g1": {"root", "\u212Aate"}},
 			planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}),
 			live:    map[string][]string{"g1": {"root", "\u212Aate"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"root", "\u212Aate"}}},
@@ -279,12 +298,25 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 		"kept, record of another state": {stored: map[string][]string{"g1": {"root", "admin"}}, read: &map[string][]string{"g1": {"admin", "root"}},
 			boundTo: map[string][]string{"g1": {"admin", "root"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root", "admin"}}),
 			live: map[string][]string{"g1": {"admin", "root"}}, wantGets: 1, wantError: "Policy not recorded"},
-		"kept, keys merged by the CLI": {stored: map[string][]string{"g1": {"root"}}, read: &map[string][]string{"g1": {"root"}, "g9": {"ops"}},
+		// NetBird holds a key the state lacks, which the CLI merged with
+		// another (the KELVIN SIGN key is not in NFC).
+		"kept, keys merged by the CLI": {sources: []string{"Kx"}, stored: map[string][]string{"Kx": {"root"}}, read: &map[string][]string{"Kx": {"root"}, "\u212Ax": {"ops"}},
+			boundTo: map[string][]string{"Kx": {"root"}, "\u212Ax": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"Kx": {"root"}}),
+			live: map[string][]string{"Kx": {"root"}, "\u212Ax": {"ops"}}, wantGets: 1, wantError: "Ambiguous authorized_groups keys in NetBird"},
+		// A key NetBird added, or another number of names under one key,
+		// does not tell a merge (#243): without a record that matches, the
+		// update asks for a refresh.
+		"kept, key added on the server": {stored: map[string][]string{"g1": {"root"}}, read: &map[string][]string{"g1": {"root"}, "g9": {"ops"}},
 			boundTo: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
-			live: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, wantGets: 1, wantError: "Ambiguous authorized_groups keys in NetBird"},
-		"kept, keys merged by the CLI, changed since": {stored: map[string][]string{"g1": {"root"}}, read: &map[string][]string{"g1": {"root"}, "g9": {"ops"}},
-			boundTo: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"root"}}),
-			live: map[string][]string{"g1": {"root"}, "g9": {"ops", "dev"}}, wantGets: 1, wantError: "Policy not recorded"},
+			live: map[string][]string{"g1": {"root"}, "g9": {"ops"}}, wantGets: 1, wantError: "Policy not recorded"},
+		"kept, name added by another version": {stored: map[string][]string{"g1": {"alice", "bob", "carol"}}, read: &map[string][]string{"g1": {"alice", "bob"}},
+			boundTo: map[string][]string{"g1": {"alice", "bob"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"alice", "bob", "carol"}}),
+			live: map[string][]string{"g1": {"alice", "bob"}}, wantGets: 1, wantError: "Policy not recorded"},
+		// Without a matching record, a map the plan keeps as NetBird holds
+		// it is sent as NetBird holds it.
+		"kept, record of another state, state holds NetBird's": {stored: map[string][]string{"g1": {"Kate", "root"}}, read: &map[string][]string{"g1": {"root", "\u212Aate"}},
+			boundTo: map[string][]string{"g1": {"root", "\u212Aate"}}, planned: testAuthorizedGroups(map[string][]string{"g1": {"Kate", "root"}}),
+			live: map[string][]string{"g1": {"\u212Aate", "root"}}, wantGets: 1, wantSent: map[string][]string{"g1": {"\u212Aate", "root"}}},
 		"kept {}, live restricted since the plan": {stored: map[string][]string{}, planned: testAuthorizedGroups(nil), live: root,
 			wantGets: 1, wantError: "changed after this plan"},
 		"kept, live changed since the plan": {stored: root, planned: testAuthorizedGroups(root),
@@ -505,13 +537,11 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			if tc.boundTo != nil {
 				boundTo = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.boundTo) })).Rules
 			}
-			if d := saveLocalUsersRead(ctx, private, &api.Policy{Rules: []api.PolicyRule{readRule}}, boundTo); d.HasError() {
-				t.Fatal(d)
-			}
+			testRecordLocalUsers(t, private, &api.Policy{Rules: []api.PolicyRule{readRule}}, boundTo)
 			resp := resource.UpdateResponse{State: state}
 			r.update(ctx, resource.UpdateRequest{Plan: plan, Config: config, State: state}, private, &resp)
-			if gets != tc.wantGets {
-				t.Errorf("expected %d reads before the write, found %d", tc.wantGets, gets)
+			if want := tc.wantGets + map[bool]int{true: 1}[tc.readsBack]; gets != want {
+				t.Errorf("expected %d reads, found %d", want, gets)
 			}
 			if tc.wantError != "" {
 				if !resp.Diagnostics.HasError() || !strings.Contains(diagErr(resp.Diagnostics).Error(), tc.wantError) {
@@ -534,6 +564,15 @@ func Test_Policy_Update_keepsLiveAuthorizedGroups(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tc.wantSent) {
 				t.Errorf("sent authorized_groups %v, expected %v", got, tc.wantSent)
+			}
+			// NetBird, here a server that stores nothing, kept the previous
+			// order of a reorder: the update warns about it (#243).
+			warned := false
+			for _, d := range resp.Diagnostics.Warnings() {
+				warned = warned || d.Summary() == "Order not stored: netbird_policy rule[0].authorized_groups"
+			}
+			if warned != tc.readsBack {
+				t.Errorf("expected the warning %v, found %v", tc.readsBack, resp.Diagnostics)
 			}
 		})
 	}
@@ -747,8 +786,12 @@ func Test_localUsersNotVouched(t *testing.T) {
 		// for the map NetBird keeps.
 		"two keys merged, kept": {live: map[string][]string{"g1": {"root"}, "dev\U000105D2\u0307": {"ops"}, "dev\U000105C9": {"dev"}},
 			stored: map[string][]string{"g1": {"root"}, "dev\U000105C9": {"ops"}}, refused: true, summary: "Ambiguous authorized_groups keys in NetBird"},
+		// Another number of names under one key, or a key in NFC the state
+		// lacks, does not tell a merge (#243).
 		"names per key differ, kept": {live: map[string][]string{"g1": {"root"}, "g2": {"ops", "dev"}},
-			stored: map[string][]string{"g1": {"root"}, "g2": {"ops"}}, refused: true, summary: "Ambiguous authorized_groups keys in NetBird"},
+			stored: map[string][]string{"g1": {"root"}, "g2": {"ops"}}},
+		"key in NFC added, kept": {live: map[string][]string{"g1": {"root"}, "g2": {"ops"}},
+			stored: map[string][]string{"g1": {"root"}}},
 		"same shape, kept": {live: map[string][]string{"g1": {"root"}, "g2": {"ops", "dev"}},
 			stored: map[string][]string{"g1": {"root"}, "g2": {"ops", "dev"}}},
 		"two keys merged, unknown": {live: map[string][]string{"g1": {"root"}, "dev\U000105D2\u0307": {"ops"}, "dev\U000105C9": {"dev"}},
@@ -907,10 +950,11 @@ func Test_policyAPIToTerraform_localUsersRaw(t *testing.T) {
 		live  []string
 		want  []string
 	}{
-		"prior not composed by Terraform": {prior: &map[string][]string{"g1": {"zed", "Jose\u0301"}}, live: []string{"Jose\u0301", "zed"}, want: []string{"zed", "Jose\u0301"}},
-		"no prior, NetBird's order":       {live: []string{"\u212Aate", "root"}, want: []string{"\u212Aate", "root"}},
-		"no prior, one name":              {live: []string{"Jose\u0301"}, want: []string{"Jose\u0301"}},
-		"prior with other names":          {prior: &map[string][]string{"g1": {"admin"}}, live: []string{"\u212Aate", "root"}, want: []string{"\u212Aate", "root"}},
+		// NetBird's order and bytes, never the prior's (#243).
+		"prior in another order":    {prior: &map[string][]string{"g1": {"zed", "Jose\u0301"}}, live: []string{"Jose\u0301", "zed"}, want: []string{"Jose\u0301", "zed"}},
+		"no prior, NetBird's order": {live: []string{"\u212Aate", "root"}, want: []string{"\u212Aate", "root"}},
+		"no prior, one name":        {live: []string{"Jose\u0301"}, want: []string{"Jose\u0301"}},
+		"prior with other names":    {prior: &map[string][]string{"g1": {"admin"}}, live: []string{"\u212Aate", "root"}, want: []string{"\u212Aate", "root"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
@@ -954,6 +998,7 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 		unknown  bool                // the plan leaves the map unknown
 		boundTo  map[string][]string // the state the record was written with, if not the prior one
 		unbound  bool                // the record was written by a build that did not bind it
+		changed  map[string][]string // the planned map, if the plan changes it
 	}{
 		"unknown, changed on the server": {read: &map[string][]string{"g1": {"root"}}, live: map[string][]string{"g1": {"admin"}}, recorded: true, unknown: true},
 		"unchanged":                      {read: &map[string][]string{"g1": {"root", "Kate"}}, live: map[string][]string{"g1": {"root", "Kate"}}, recorded: true},
@@ -972,8 +1017,15 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 		// a downgrade to v0.2.0 does: the record no longer describes it.
 		"recorded for another state": {read: &map[string][]string{"g1": {"root", "Kate"}}, stored: map[string][]string{"g1": {"Kate", "root"}},
 			boundTo: map[string][]string{"g1": {"root", "Kate"}}, live: map[string][]string{"g1": {"root", "Kate"}}, recorded: true, want: "Policy not recorded"},
+		// Without a record that matches the state, a map the plan keeps as
+		// NetBird holds it is sent as NetBird holds it; a changed one waits
+		// for a refresh.
 		"recorded without the state": {read: &map[string][]string{"g1": {"root"}}, stored: map[string][]string{"g1": {"root"}},
+			live: map[string][]string{"g1": {"root"}}, recorded: true, unbound: true},
+		"recorded without the state, changed": {read: &map[string][]string{"g1": {"root"}}, stored: map[string][]string{"g1": {"root"}}, changed: map[string][]string{"g1": {"admin"}},
 			live: map[string][]string{"g1": {"root"}}, recorded: true, unbound: true, want: "Policy not recorded"},
+		"recorded for another state, kept": {read: &map[string][]string{"g1": {"root", "Kate"}}, stored: map[string][]string{"g1": {"root", "Kate"}},
+			boundTo: map[string][]string{"g1": {"Kate", "root"}}, live: map[string][]string{"g1": {"root", "Kate"}}, recorded: true},
 		// Terraform holds the state in its own NFC: the record still counts.
 		"recorded with NetBird's bytes": {read: &map[string][]string{"g1": {"\u212Aate"}}, stored: map[string][]string{"g1": {"Kate"}},
 			boundTo: map[string][]string{"g1": {"\u212Aate"}}, live: map[string][]string{"g1": {"\u212Aate"}}, recorded: true},
@@ -992,14 +1044,12 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 				if tc.boundTo != nil {
 					written = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.boundTo) }))
 				}
-				if d := saveLocalUsersRead(ctx, private, policy(*tc.read), written.Rules); d.HasError() {
-					t.Fatal(d)
-				}
+				testRecordLocalUsers(t, private, policy(*tc.read), written.Rules)
 				if tc.unbound {
 					delete(private, policyLocalUsersStateKey)
 				}
 			}
-			record, _, d := localUsersReadOf(ctx, private, prior.Rules, policy(tc.live))
+			record, d := localUsersReadOf(ctx, private, prior.Rules, policy(tc.live))
 			if d.HasError() {
 				t.Fatal(d)
 			}
@@ -1009,6 +1059,9 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 			}
 			var diags diag.Diagnostics
 			planned := prior
+			if tc.changed != nil {
+				planned = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(tc.changed) }))
+			}
 			if tc.unknown {
 				planned = testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 					r.AuthorizedGroups = types.MapUnknown(types.ListType{ElemType: types.StringType})
@@ -1037,45 +1090,13 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 	if d := saveLocalUsersRead(context.Background(), private, policy(map[string][]string{"g1": {"Kate"}}), written.Rules); d.HasError() {
 		t.Fatal(d)
 	}
-	for _, key := range []string{policyLocalUsersReadKey, policyLocalUsersOrderKey, policyLocalUsersStateKey} {
+	for _, key := range []string{policyLocalUsersReadKey, policyLocalUsersStateKey} {
 		if raw := string(private[key]); raw == "" || strings.Contains(raw, "Kate") || strings.Contains(raw, "g1") {
 			t.Errorf("the record %s is missing or shows a name or a group: %s", key, raw)
 		}
 	}
 	if d := saveLocalUsersRead(context.Background(), private, nil, written.Rules); d.HasError() || len(private[policyLocalUsersReadKey]) != 0 || len(private[policyLocalUsersStateKey]) != 0 {
 		t.Errorf("expected the record removed, found %q (%v)", private[policyLocalUsersReadKey], d)
-	}
-}
-
-// Test_localUsersInPriorOrder (#234, #243): the prior order when prior
-// holds the same names byte for byte, NetBird's otherwise; the names are
-// NetBird's bytes.
-func Test_localUsersInPriorOrder(t *testing.T) {
-	for _, tc := range []struct {
-		prior, live, want []string
-	}{
-		{[]string{"Kate", "\u212Aate"}, []string{"\u212Aate", "Kate"}, []string{"Kate", "\u212Aate"}},
-		{[]string{"\u212Aate", "Kate"}, []string{"Kate", "\u212Aate"}, []string{"\u212Aate", "Kate"}},
-		{[]string{"root", "admin"}, []string{"admin", "root"}, []string{"root", "admin"}},
-		{[]string{"root", "root", "admin"}, []string{"admin", "root", "root"}, []string{"root", "root", "admin"}},
-		// No prior (an import): NetBird's order.
-		{nil, []string{"root", "\u212Aate", "admin"}, []string{"root", "\u212Aate", "admin"}},
-		{[]string{"root"}, []string{}, []string{}},
-		// Other names: NetBird's order, so an index names the user NetBird
-		// holds there. [charlie, alice] in the state, NetBird [bob, alice]:
-		// ignore_changes on index 0 keeps bob instead of planning
-		// [alice, alice].
-		{[]string{"charlie", "alice"}, []string{"bob", "alice"}, []string{"bob", "alice"}},
-		{[]string{"root"}, []string{"admin", "root"}, []string{"admin", "root"}},
-		{[]string{"root", "admin"}, []string{"admin", "root", "root"}, []string{"admin", "root", "root"}},
-		// A name prior holds in another form, one in the provider's NFC but
-		// not in the CLI's, is another name: it is not matched in NFC.
-		{[]string{"Kate", "zed"}, []string{"zed", "\u212Aate"}, []string{"zed", "\u212Aate"}},
-		{[]string{"zed", "Kate"}, []string{"\u212Aate", "zed"}, []string{"\u212Aate", "zed"}},
-	} {
-		if got := localUsersInPriorOrder(tc.prior, tc.live); !slices.Equal(got, tc.want) {
-			t.Errorf("localUsersInPriorOrder(%+q, %+q) = %+q, expected %+q", tc.prior, tc.live, got, tc.want)
-		}
 	}
 }
 
@@ -1098,23 +1119,32 @@ func Test_policyDataSourceLocalUsersSorted(t *testing.T) {
 	}
 }
 
-// Test_Policy_recordLocalUsersWritten (#234): after a write the policy is
-// read back, and its local user names are recorded only when the read back
-// holds what the write answered; otherwise the record is removed, so the next
-// update without a refresh refuses.
+// Test_Policy_recordLocalUsersWritten (#234, #243): after a write the policy
+// is read back, and its local user names are recorded only when the read
+// back holds exactly what the write answered, or the previous order of a
+// group whose reorder alone NetBird did not store; otherwise the record is
+// removed, so the next refresh reads NetBird's order and the next update
+// without a refresh refuses. The server answers the read with another
+// client's reorder made between the write and the read, as a proxy timed
+// it against NetBird.
 func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 	ctx := context.Background()
-	written := &api.Policy{Id: ptr("p1"), Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": {"root", "admin"}}}}}
+	// The answer of an update carries the request, whose rule has no ID.
+	written := &api.Policy{Id: ptr("p1"), Rules: []api.PolicyRule{{AuthorizedGroups: &map[string][]string{"g1": {"root", "admin"}}}}}
 	for name, tc := range map[string]struct {
 		stored     *map[string][]string // what the read back answers; nil fails it
 		wantRecord bool
 	}{
 		"read back as written": {stored: &map[string][]string{"g1": {"root", "admin"}}, wantRecord: true},
 		// An update that only reordered the names, which NetBird does not
-		// store: the order NetBird kept is recorded (#243).
-		"order not stored":  {stored: &map[string][]string{"g1": {"admin", "root"}}, wantRecord: true},
-		"changed meanwhile": {stored: &map[string][]string{"g1": {"admin"}}},
-		"read fails":        {},
+		// store: the state holds an order NetBird does not, which no record
+		// may back, so the rule is recorded unbound (#243).
+		"order not stored": {stored: &map[string][]string{"g1": {"admin", "root"}}},
+		// Another client reordered the names between the write and the
+		// read: recording that order would back the state's (#243).
+		"reordered meanwhile": {stored: &map[string][]string{"g1": {"admin", "root"}}},
+		"changed meanwhile":   {stored: &map[string][]string{"g1": {"admin"}}},
+		"read fails":          {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1131,11 +1161,12 @@ func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 			state := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 				r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"root", "admin"}})
 			}))
-			if d := r.recordLocalUsersWritten(ctx, private, written, state.Rules); d.HasError() {
-				t.Fatal(d)
+			stored, d := r.recordLocalUsersWritten(ctx, private, written, state.Rules, false)
+			if d.HasError() || (stored == nil) != (tc.stored == nil) {
+				t.Fatalf("unexpected read back %v (%v)", stored, d)
 			}
-			record, _, _ := localUsersReadOf(ctx, private, state.Rules, &api.Policy{})
-			if tc.wantRecord != (record != nil) || tc.wantRecord && record["r1"] != localUsersDigest(tc.stored) {
+			record, _ := localUsersReadOf(ctx, private, state.Rules, &api.Policy{})
+			if got, ok := record["r1"]; tc.wantRecord != ok || tc.wantRecord && got != localUsersDigest(tc.stored) {
 				t.Errorf("expected a record %v, found %v", tc.wantRecord, record)
 			}
 		})
@@ -1235,68 +1266,52 @@ func Test_keyNotNFCWarning(t *testing.T) {
 	}
 }
 
-// Test_policyLocalUsersReadInNetBirdOrder (#243): a refresh keeps the
-// state's order of a rule's local users only while the record of the last
-// refresh or write holds NetBird's order; otherwise it reads NetBird's.
-func Test_policyLocalUsersReadInNetBirdOrder(t *testing.T) {
+// Test_policyLocalUsersReadNetBirdOrder (#243): a refresh reads a rule's
+// local users exactly as NetBird holds them, byte for byte and in its order,
+// whatever the state's order and whatever the record: no record backs an
+// order NetBird did not store, so an index names the user NetBird holds
+// there.
+func Test_policyLocalUsersReadNetBirdOrder(t *testing.T) {
 	ctx := context.Background()
-	live := func(users ...string) *api.Policy {
-		groups := map[string][]string{"g1": users}
+	live := func(groups map[string][]string) *api.Policy {
 		return &api.Policy{Id: ptr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
 			Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolNetbirdSsh,
 			Sources: &[]api.GroupMinimum{{Id: "g1"}}, Destinations: &[]api.GroupMinimum{{Id: "g2"}}, AuthorizedGroups: &groups,
 		}}}
 	}
-	state := func(users ...string) types.List {
-		return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
-			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": users})
-		})).Rules
-	}
-	for name, tc := range map[string]struct {
-		record  *api.Policy
-		boundTo types.List // the state the record was written with, if not the prior one
-		want    []string
-	}{
-		// "Order not stored": the record holds NetBird's order.
-		"record of NetBird's order": {record: live("bob", "alice"), want: []string{"alice", "bob"}},
-		// Another client reordered the names after the last refresh.
-		"reordered outside": {record: live("alice", "bob"), want: []string{"bob", "alice"}},
-		"no record":         {want: []string{"bob", "alice"}},
-		// A provider that does not know the record changed the state after
-		// it was written, as a downgrade does: it no longer backs the
-		// state's order.
-		"record of another state": {record: live("bob", "alice"), boundTo: state("bob", "alice"), want: []string{"bob", "alice"}},
+	for name, tc := range map[string]struct{ state, netbird map[string][]string }{
+		"reordered":            {state: map[string][]string{"g1": {"alice", "bob"}}, netbird: map[string][]string{"g1": {"bob", "alice"}}},
+		"other name":           {state: map[string][]string{"g1": {"charlie", "alice"}}, netbird: map[string][]string{"g1": {"bob", "alice"}}},
+		"repeats":              {state: map[string][]string{"g1": {"root", "root", "admin"}}, netbird: map[string][]string{"g1": {"admin", "root", "root"}}},
+		"NetBird's bytes":      {state: map[string][]string{"g1": {"Kate", "zed"}}, netbird: map[string][]string{"g1": {"zed", "\u212Aate"}}},
+		"one group reordered":  {state: map[string][]string{"g1": {"a", "b"}, "g2": {"x", "y"}}, netbird: map[string][]string{"g1": {"b", "a"}, "g2": {"x", "y"}}},
+		"no prior (an import)": {netbird: map[string][]string{"g1": {"root", "admin"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			private := fakePrivate{}
-			if tc.record != nil {
-				bound := tc.boundTo
-				if bound.IsNull() {
-					bound = state("alice", "bob")
-				}
-				saveLocalUsersRead(ctx, private, tc.record, bound)
-			}
 			data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
-				r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"alice", "bob"}})
+				if tc.state != nil {
+					r.AuthorizedGroups = testAuthorizedGroups(tc.state)
+				}
 			}))
-			policy := live("bob", "alice")
-			if d := policyLocalUsersReadInNetBirdOrder(ctx, private, policy, &data); d.HasError() {
-				t.Fatal(d)
-			}
+			// A record of the state's order, as an update NetBird did not
+			// store once left, changes nothing.
+			private := fakePrivate{}
+			saveLocalUsersRead(ctx, private, live(tc.state), data.Rules)
+			policy := live(tc.netbird)
 			if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
 				t.Fatal(d)
 			}
 			got, _ := listElementObject(data.Rules, 0).Attributes()["authorized_groups"].(types.Map)
-			if want := testAuthorizedGroups(map[string][]string{"g1": tc.want}); !got.Equal(want) {
+			if want := testAuthorizedGroups(tc.netbird); !got.Equal(want) {
 				t.Errorf("expected %v, found %v", want, got)
 			}
 		})
 	}
 	// A rule NetBird holds no map for keeps its stored {}.
 	data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{}) }))
-	policy := live()
+	policy := live(nil)
 	policy.Rules[0].AuthorizedGroups = nil
-	if d := policyLocalUsersReadInNetBirdOrder(ctx, fakePrivate{}, policy, &data); d.HasError() {
+	if d := policyAPIToTerraform(ctx, policy, &data); d.HasError() {
 		t.Fatal(d)
 	}
 	if got, _ := listElementObject(data.Rules, 0).Attributes()["authorized_groups"].(types.Map); got.IsNull() {
@@ -1304,40 +1319,24 @@ func Test_policyLocalUsersReadInNetBirdOrder(t *testing.T) {
 	}
 }
 
-// Test_policyLocalUsersReadInNetBirdOrder_byGroup: the record backs each
-// group's order on its own: a group another client reordered is read in
-// NetBird's order, while one whose reorder NetBird did not store keeps the
-// state's.
-func Test_policyLocalUsersReadInNetBirdOrder_byGroup(t *testing.T) {
-	ctx := context.Background()
-	policy := func(groups map[string][]string) *api.Policy {
-		return &api.Policy{Id: ptr("p1"), Name: "p", Enabled: true, Rules: []api.PolicyRule{{
-			Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleActionAccept, Enabled: true, Protocol: api.PolicyRuleProtocolNetbirdSsh,
-			Sources: &[]api.GroupMinimum{{Id: "g1"}, {Id: "g2"}}, Destinations: &[]api.GroupMinimum{{Id: "g3"}}, AuthorizedGroups: &groups,
-		}}}
+// Test_localUsersOrderNotStored (#243): the warning names the rules' maps,
+// no group, and tells that the plan shows the reorder again and how to
+// clear it.
+func Test_localUsersOrderNotStored(t *testing.T) {
+	var d diag.Diagnostics
+	localUsersOrderNotStored(&d, nil)
+	if len(d) != 0 {
+		t.Fatalf("expected no warning, found %v", d)
 	}
-	private := fakePrivate{}
-	// The last write: g1 reordered to [a, b], which NetBird did not store;
-	// g2 as written.
-	data := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
-		r.Sources = testStringList("g1", "g2")
-		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"a", "b"}, "g2": {"x", "y"}})
-	}))
-	saveLocalUsersRead(ctx, private, policy(map[string][]string{"g1": {"b", "a"}, "g2": {"x", "y"}}), data.Rules)
-	// Since then another client reordered g2.
-	live := policy(map[string][]string{"g1": {"b", "a"}, "g2": {"y", "x"}})
-	if d := policyLocalUsersReadInNetBirdOrder(ctx, private, live, &data); d.HasError() {
-		t.Fatal(d)
+	localUsersOrderNotStored(&d, []path.Path{path.Root("rule").AtListIndex(0).AtName("authorized_groups"), path.Root("rule").AtListIndex(2).AtName("authorized_groups")})
+	if len(d) != 1 || d.HasError() || d[0].Summary() != "Order not stored: netbird_policy rule[0].authorized_groups, rule[2].authorized_groups" {
+		t.Fatalf("unexpected diagnostics %v", d)
 	}
-	if d := policyAPIToTerraform(ctx, live, &data); d.HasError() {
-		t.Fatal(d)
-	}
-	got, _ := listElementObject(data.Rules, 0).Attributes()["authorized_groups"].(types.Map)
-	if want := testAuthorizedGroups(map[string][]string{"g1": {"a", "b"}, "g2": {"y", "x"}}); !got.Equal(want) {
-		t.Errorf("expected %v, found %v", want, got)
-	}
-	if raw := string(private[policyLocalUsersOrderKey]); strings.Contains(raw, "g1") || strings.Contains(raw, "\"a\"") {
-		t.Errorf("the order record holds a name in clear: %s", raw)
+	for _, want := range []string{"NetBird ignores a change of only the order", "  - rule[2].authorized_groups", "shows the reorder again",
+		"change the order together with another attribute", "use NetBird's order in the configuration"} {
+		if !strings.Contains(d[0].Detail(), want) {
+			t.Errorf("expected the detail to hold %q: %s", want, d[0].Detail())
+		}
 	}
 }
 
@@ -1351,8 +1350,10 @@ func Test_reorderedLocalUsers(t *testing.T) {
 	live := &api.Policy{Rules: []api.PolicyRule{rule(map[string][]string{"g1": {"a", "b"}, "g2": {"x", "y"}, "g3": {"m"}, "g4": {"p", "q"}})}}
 	// g3 changes its names and g4 is sent as NetBird holds it: neither is
 	// a reorder.
-	sent := []api.PolicyRuleUpdate{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": {"b", "a"}, "g2": {"y", "x"}, "g3": {"m", "n"}, "g4": {"p", "q"}}}}
-	reordered := reorderedLocalUsers(sent, live)
+	// The request carries no rule ID, as the plan leaves it unknown: the
+	// rule is taken by the prior state's ID.
+	sent := []api.PolicyRuleUpdate{{AuthorizedGroups: &map[string][]string{"g1": {"b", "a"}, "g2": {"y", "x"}, "g3": {"m", "n"}, "g4": {"p", "q"}}}}
+	reordered := reorderedLocalUsers(sent, []string{"r1"}, live)
 	if len(reordered) != 2 || reordered[0].key != "g1" || reordered[1].key != "g2" {
 		t.Fatalf("expected g1 and g2 reordered, found %+v", reordered)
 	}
@@ -1364,143 +1365,175 @@ func Test_reorderedLocalUsers(t *testing.T) {
 	if kept := keptLocalUsersOrder(reordered, stored); len(kept) != 0 {
 		t.Errorf("expected nothing kept, found %v", kept)
 	}
-	// A rule without an ID (a new one) or a map is left out.
-	if got := reorderedLocalUsers([]api.PolicyRuleUpdate{{AuthorizedGroups: sent[0].AuthorizedGroups}, {Id: ptr("r1")}}, live); len(got) != 0 {
+	// A rule without a prior ID (a new one) or a map is left out.
+	if got := reorderedLocalUsers([]api.PolicyRuleUpdate{{AuthorizedGroups: sent[0].AuthorizedGroups}, {}}, []string{"", "r1"}, live); len(got) != 0 {
 		t.Errorf("expected nothing, found %+v", got)
 	}
 }
 
-// Test_localUsersStateDigest (#243): the digest binding the records to the
-// state holds the order of keys' names and survives Terraform's NFC, also
-// by other tables, but not a reorder or another name.
-func Test_localUsersStateDigest(t *testing.T) {
-	ctx := context.Background()
-	digest := func(groups map[string][]string) string {
-		t.Helper()
-		d, ok := localUsersStateDigest(ctx, testAuthorizedGroups(groups), localUsersStateString)
-		if !ok {
-			t.Fatal("expected a digest")
-		}
-		return d
-	}
-	long := "e" + strings.Repeat("\u0301", 31)
-	same := [][2]map[string][]string{
-		{{"g1": {"\u212Aate", "root"}}, {"g1": {"Kate", "root"}}},
-		{{"g1": {"e\u0301"}}, {"g1": {"\u00e9"}}},
-		// A CLI with other tables may change these: only their position counts.
-		{{"g1": {"dev\u0378", "root"}}, {"g1": {"dev\u0379", "root"}}},
-		{{"g1": {long}}, {"g1": {"x\u0379"}}},
-		{{"\u212Aey": {"root"}}, {"Key": {"root"}}},
-		// Two keys that take one form: the digest does not depend on
-		// which one a map visits first.
-		{{"dev\u0378": {"a"}, "dev\u0379": {"b"}}, {"dev\u0379": {"a"}, "dev\u0378": {"b"}}},
-	}
-	for _, c := range same {
-		if digest(c[0]) != digest(c[1]) {
-			t.Errorf("expected one digest for %+q and %+q", c[0], c[1])
-		}
-	}
-	differ := [][2]map[string][]string{
-		{{"g1": {"alice", "bob"}}, {"g1": {"bob", "alice"}}},
-		{{"g1": {"dev\u0378", "root"}}, {"g1": {"root", "dev\u0378"}}},
-		{{"g1": {"alice"}}, {"g1": {"bob"}}},
-		{{"g1": {"alice"}}, {"g2": {"alice"}}},
-		{{"g1": {}}, nil},
-	}
-	for _, c := range differ {
-		if digest(c[0]) == digest(c[1]) {
-			t.Errorf("expected other digests for %+q and %+q", c[0], c[1])
-		}
-	}
-	colliding := map[string][]string{"dev\u0378": {"a"}, "dev\u0379": {"b"}}
-	first := digest(colliding)
-	for range 20 {
-		if digest(colliding) != first {
-			t.Fatal("expected a stable digest")
-		}
-	}
-	if _, ok := localUsersStateDigest(ctx, types.MapUnknown(types.ListType{ElemType: types.StringType}), localUsersStateString); ok {
-		t.Error("expected no digest of an unknown map")
-	}
-}
-
-// Test_localUsersSkeleton (#243): the skeleton two provider builds with
-// other Unicode tables agree on: the forms Terraform may hold of one string
-// share it, another order or another ASCII letter does not.
-func Test_localUsersSkeleton(t *testing.T) {
-	for _, c := range [][2]string{
-		{"\u212Aate", "Kate"},
-		{"e\u0301", "\u00e9"},
-		{"dev\U000105d2\u0307", "dev\U000105c9"},
-		{"e" + strings.Repeat("\u0301", 31), "e" + strings.Repeat("\u0301", 30) + "\u034f\u0301"},
-		// A character the provider's tables do not assign, which newer ones
-		// may decompose into two.
-		{"dev\u0378", "dev\u0378\u0307"},
-	} {
-		if localUsersSkeleton(c[0]) != localUsersSkeleton(c[1]) {
-			t.Errorf("expected one skeleton for %+q and %+q", c[0], c[1])
-		}
-	}
-	for _, c := range [][2]string{{"alice", "bob"}, {"Kate", "Mate"}, {"ab", "ba"}} {
-		if localUsersSkeleton(c[0]) == localUsersSkeleton(c[1]) {
-			t.Errorf("expected other skeletons for %+q and %+q", c[0], c[1])
-		}
-	}
-}
-
-// Test_localUsersBound_otherTables (#243): a record written by a provider
-// build with other Unicode tables is compared by the skeleton, so switching
-// builds keeps it, while a reorder still does not.
-func Test_localUsersBound_otherTables(t *testing.T) {
+// Test_localUsersBound (#243): the records of a rule count only while the
+// prior state holds the map they were written with, byte for byte, or as
+// the exact NFC of the bytes NetBird holds there; another order, another
+// name, or a form the provider's tables do not give, leaves the rule
+// unrecorded.
+func Test_localUsersBound(t *testing.T) {
 	ctx := context.Background()
 	rules := func(users ...string) types.List {
 		return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": users})
 		})).Rules
 	}
-	written := localUsersStateRecord(ctx, rules("dev\U000105d2\u0307", "root"))
-	written.Tables = "other"
+	ivan, petr := "\u0438\u0432\u0430\u043d", "\u043f\u0435\u0442\u0440"
 	for name, tc := range map[string]struct {
-		prior types.List
-		want  bool
+		written []string // as written to the state
+		prior   []string // as the state holds it now
+		live    []string // as NetBird holds it now
+		want    bool
 	}{
-		"same map, other form":  {prior: rules("dev\U000105c9", "root"), want: true},
-		"same map, other order": {prior: rules("root", "dev\U000105c9")},
+		"as written":        {written: []string{ivan, petr}, prior: []string{ivan, petr}, live: []string{ivan, petr}, want: true},
+		"reordered":         {written: []string{ivan, petr}, prior: []string{petr, ivan}, live: []string{ivan, petr}},
+		"other name":        {written: []string{"alice", "bob"}, prior: []string{"carol", "bob"}, live: []string{"alice", "bob"}},
+		"accents reordered": {written: []string{"Jos\u00e9", "Jos\u00e8"}, prior: []string{"Jos\u00e8", "Jos\u00e9"}, live: []string{"Jos\u00e9", "Jos\u00e8"}},
+		"han reordered":     {written: []string{"\u5c71\u7530", "\u4f50\u85e4"}, prior: []string{"\u4f50\u85e4", "\u5c71\u7530"}, live: []string{"\u5c71\u7530", "\u4f50\u85e4"}},
+		"Terraform's NFC":   {written: []string{"\u212Aate", "root"}, prior: []string{"Kate", "root"}, live: []string{"\u212Aate", "root"}, want: true},
+		// The state is the exact NFC of what was written: bound, and the
+		// record then tells NetBird's change after the plan.
+		"NFC, NetBird changed since": {written: []string{"\u212Aate", "root"}, prior: []string{"Kate", "root"}, live: []string{"Kate", "root"}, want: true},
+		// The state holds the bytes written, not their NFC.
+		"bytes written, NetBird changed since": {written: []string{"\u212Aate", "root"}, prior: []string{"\u212Aate", "root"}, live: []string{"carol", "root"}, want: true},
+		"NFC, moved":                           {written: []string{"root", "\u212Aate"}, prior: []string{"Kate", "root"}, live: []string{"root", "\u212Aate"}},
+		// D and C are one string in NFC from Unicode 16 on: a state that
+		// holds D for C written is not the state written.
+		"D for C": {written: []string{"dev\U000105c9", "bob"}, prior: []string{"dev\U000105d2\u0307", "bob"}, live: []string{"dev\U000105c9", "bob"}},
+		// Characters the provider's tables do not assign count by their
+		// bytes, not only by their position.
+		"unassigned, reordered": {written: []string{"a\u0378", "b\u0378"}, prior: []string{"b\u0378", "a\u0378"}, live: []string{"a\u0378", "b\u0378"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			raw, err := json.Marshal(written)
+			raw, err := json.Marshal(localUsersStateRecord(ctx, rules(tc.written...)))
 			if err != nil {
 				t.Fatal(err)
 			}
 			private := fakePrivate{policyLocalUsersStateKey: raw}
-			bound, d := localUsersBound(ctx, private, tc.prior)
+			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": tc.live}}}}
+			bound, d := localUsersBound(ctx, private, rules(tc.prior...), live)
 			if d.HasError() || bound["r1"] != tc.want {
 				t.Errorf("expected bound %v, found %v (%v)", tc.want, bound, d)
 			}
 		})
 	}
-}
-
-// Test_localUsersBound_sameTables: a record the provider's tables wrote is
-// compared in NFC, which tells apart names the skeleton does not.
-func Test_localUsersBound_sameTables(t *testing.T) {
-	ctx := context.Background()
-	rules := func(users ...string) types.List {
+	// A key: the state holds the NFC of NetBird's key.
+	keyed := func(key string) types.List {
 		return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
-			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": users})
+			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{key: {"root"}})
 		})).Rules
 	}
-	raw, err := json.Marshal(localUsersStateRecord(ctx, rules("\u0438\u0432\u0430\u043d", "\u043f\u0435\u0442\u0440")))
-	if err != nil {
-		t.Fatal(err)
+	raw, _ := json.Marshal(localUsersStateRecord(ctx, keyed("\u212Aey")))
+	live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"\u212Aey": {"root"}}}}}
+	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, keyed("Key"), live); !bound["r1"] {
+		t.Error("expected the NFC of NetBird's key bound")
 	}
-	private := fakePrivate{policyLocalUsersStateKey: raw}
-	for prior, want := range map[*types.List]bool{
-		ptr(rules("\u0438\u0432\u0430\u043d", "\u043f\u0435\u0442\u0440")): true,
-		ptr(rules("\u043f\u0435\u0442\u0440", "\u0438\u0432\u0430\u043d")): false,
-	} {
-		if bound, d := localUsersBound(ctx, private, *prior); d.HasError() || bound["r1"] != want {
-			t.Errorf("expected bound %v, found %v (%v)", want, bound, d)
+	// D for the C written and held: the provider's NFC takes them for one,
+	// the state does not.
+	raw, _ = json.Marshal(localUsersStateRecord(ctx, keyed("dev\U000105c9")))
+	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"dev\U000105c9": {"root"}}}}}
+	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, keyed("dev\U000105d2\u0307"), live); bound["r1"] {
+		t.Error("expected a key D for C unbound")
+	}
+	// A key the state holds beside another form of it NetBird holds is not
+	// replaced by NetBird's: that would merge two keys of the state.
+	raw, _ = json.Marshal(localUsersStateRecord(ctx, testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"\u212Ax": {"b"}})
+	})).Rules))
+	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"\u212Ax": {"b"}}}}}
+	two := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"\u212Ax": {"a"}, "Kx": {"b"}})
+	})).Rules
+	for range 20 { // map order decides which key a merge would keep
+		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, two, live); bound["r1"] {
+			t.Fatal("expected a state with two forms of NetBird's key unbound")
 		}
+	}
+	// Two keys NetBird holds that the CLI merged: the map written has no
+	// exact NFC, and a state that holds one of them is not it.
+	merged := map[string][]string{"Kx": {"root"}, "\u212Ax": {"ops"}}
+	both := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(merged) })).Rules
+	raw, _ = json.Marshal(localUsersStateRecord(ctx, both))
+	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &merged}}}
+	for _, names := range []string{"root", "ops"} {
+		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, keyed("Kx"), live); bound["r1"] {
+			t.Errorf("expected a merged key holding %s unbound", names)
+		}
+		keyed = func(key string) types.List {
+			return testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{key: {"ops"}})
+			})).Rules
+		}
+	}
+	// A build with Unicode 15 tables wrote D, which it does not compose, and
+	// a CLI with newer tables holds C: the exact NFC of NetBird's D by this
+	// build's tables, so the state is the one written.
+	if norm.Version >= "16" {
+		d := localUsersStateDigest(&map[string][]string{"g1": {"dev\U000105d2\u0307", "bob"}})
+		raw, _ = json.Marshal(map[string]localUsersStateDigests{"r1": {Bytes: d, NFC: d}})
+		live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": {"dev\U000105d2\u0307", "bob"}}}}}
+		private := fakePrivate{policyLocalUsersStateKey: raw}
+		if bound, _ := localUsersBound(ctx, private, rules("dev\U000105c9", "bob"), live); !bound["r1"] {
+			t.Error("expected the CLI's NFC of the D written bound")
+		}
+		if bound, _ := localUsersBound(ctx, private, rules("bob", "dev\U000105c9"), live); bound["r1"] {
+			t.Error("expected the CLI's NFC of the D written, reordered, unbound")
+		}
+	}
+	// A record a build wrote before the binding counts as absent, also one
+	// in the format of an unreleased build.
+	for _, old := range []string{"", `{"tables":"15.0.0/15.0.0","rules":{"r1":{"nfc":"x","skeleton":"y"}}}`} {
+		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: []byte(old)}, rules("a"), live); bound["r1"] {
+			t.Errorf("expected %q to count as absent", old)
+		}
+	}
+}
+
+// Test_saveLocalUsersRead_binding (#243): a rule is bound only while its
+// state holds NetBird's map in NetBird's order, byte for byte or as the
+// exact NFC of NetBird's bytes; a state in another order, as "Order not
+// stored" leaves it, is recorded unbound, so no record backs it.
+func Test_saveLocalUsersRead_binding(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		state, netbird map[string][]string
+		want           bool
+	}{
+		"NetBird's order":        {state: map[string][]string{"g1": {"bob", "alice"}}, netbird: map[string][]string{"g1": {"bob", "alice"}}, want: true},
+		"order not stored":       {state: map[string][]string{"g1": {"alice", "bob"}}, netbird: map[string][]string{"g1": {"bob", "alice"}}},
+		"one group of two":       {state: map[string][]string{"g1": {"a", "b"}, "g2": {"x", "y"}}, netbird: map[string][]string{"g1": {"a", "b"}, "g2": {"y", "x"}}},
+		"NFC of NetBird's bytes": {state: map[string][]string{"g1": {"Kate", "root"}}, netbird: map[string][]string{"g1": {"\u212Aate", "root"}}, want: true},
+		"NFC, other order":       {state: map[string][]string{"g1": {"root", "Kate"}}, netbird: map[string][]string{"g1": {"\u212Aate", "root"}}},
+		"other name":             {state: map[string][]string{"g1": {"carol"}}, netbird: map[string][]string{"g1": {"bob"}}},
+		"{} for none":            {state: map[string][]string{}, want: true},
+		"none":                   {want: true},
+		"none in the state":      {netbird: map[string][]string{"g1": {"bob"}}},
+		"a key NetBird does not": {state: map[string][]string{"g1": {"bob"}, "g2": {"x"}}, netbird: map[string][]string{"g1": {"bob"}}},
+		"NetBird's key, its NFC": {state: map[string][]string{"Key": {"root"}}, netbird: map[string][]string{"\u212Aey": {"root"}}, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				r.AuthorizedGroups = types.MapNull(types.ListType{ElemType: types.StringType})
+				if tc.state != nil {
+					r.AuthorizedGroups = testAuthorizedGroups(tc.state)
+				}
+			})).Rules
+			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1")}}}
+			if tc.netbird != nil {
+				live.Rules[0].AuthorizedGroups = &tc.netbird
+			}
+			private := fakePrivate{}
+			if d := saveLocalUsersRead(ctx, private, live, state); d.HasError() {
+				t.Fatal(d)
+			}
+			if bound, _ := localUsersBound(ctx, private, state, live); bound["r1"] != tc.want {
+				t.Errorf("expected bound %v, found %v", tc.want, bound)
+			}
+		})
 	}
 }
