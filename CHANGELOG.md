@@ -357,8 +357,14 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
 - `netbird_account_settings`: an update no longer rewrites a `jwt_allow_groups` name NetBird holds
   in another Unicode spelling (`cafe\u0301` sent as `caf\u00e9`). Names keep NetBird's bytes;
   equivalent names are matched by class, not by index; a write that cannot tell them apart stops
-  before writing (rename or remove one name in NetBird). Names with characters newer than Unicode
-  15.0 may be refused whenever the CLI's and the provider's Unicode tables differ (#257).
+  before writing (rename or remove one name in NetBird), as NetBird's `K` written as U+212A KELVIN
+  SIGN with a plan of `["K", "K"]`. Names with characters newer than Unicode 15.0 may be refused
+  whenever the CLI's and the provider's Unicode tables differ (#257).
+- `netbird_account_settings`: the description says that the settings are a singleton, so a
+  create, also that of a replacement (`-replace`, a taint, `replace_triggered_by`), writes the
+  planned settings over what NetBird holds at that moment, including a change made after the
+  plan, while an update refuses it; prefer an import followed by an update to a `-replace`
+  (#262).
 - `netbird_policy`: a rule's `sources` that list a group twice are refused ("Source group listed
   twice", naming the indexes, not the group): in the configuration at the plan, and in the final
   plan, after `ignore_changes`, before the write (the plan may warn). `ignore_changes` on one
@@ -389,7 +395,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   change ("Order not stored"). Data sources still sort (#76, #242, #243, #254).
 - `netbird_group`: peers keep their index in the state, so `ignore_changes` on one index keeps the
   peer NetBird holds there; an update whose final plan lists a peer twice stops before writing,
-  and a create or replacement sends each peer once and warns (#243, #264).
+  and a create or replacement sends each peer once and may warn (#243, #264).
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird

@@ -73,7 +73,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"peers": schema.ListAttribute{
-				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird keeps a group's peers as memberships and returns them in an order of its own, so the read keeps each peer at its index in the state while that index exists, and puts the other peers, sorted, at the indexes left: `ignore_changes` on one index then keeps the peer the group holds there, also after a peer is added or removed outside Terraform. An import reads the peers sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird. A peer listed twice is the provider's own rule, as NetBird keeps one membership per peer, and it checks the final plan, after `ignore_changes`. A create, also that of a replacement (`-replace`, a taint, `replace_triggered_by`), stores each peer once and keeps the configured list in the state, and its plan warns: the next refresh reads one membership per peer, so the plan shows a difference until the configuration lists each peer once. An in-place update whose final plan lists a peer twice, as `ignore_changes` on one index can plan when the configuration lists the peer the group holds there at another index too, stops before writing the group, and its plan warns; a destroy is not checked.",
+				MarkdownDescription: "List of peers ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird keeps a group's peers as memberships and returns them in an order of its own, so the read keeps each peer at its index in the state while that index exists, and puts the other peers, sorted, at the indexes left: `ignore_changes` on one index then keeps the peer the group holds there, also after a peer is added or removed outside Terraform. An import reads the peers sorted: a configuration that lists them in another order plans one update, which changes nothing in NetBird. A peer listed twice is the provider's own rule, as NetBird keeps one membership per peer, and it checks the final plan, after `ignore_changes`. A create, also that of a replacement (`-replace`, a taint, `replace_triggered_by`), stores each peer once and keeps the configured list in the state, and its plan may warn (for a replacement, the warning may show only at apply): the next refresh reads one membership per peer, so the plan shows a difference until the configuration lists each peer once. An in-place update whose final plan lists a peer twice, as `ignore_changes` on one index can plan when the configuration lists the peer the group holds there at another index too, stops before writing the group, and its plan may warn; a destroy is not checked. With `ignore_changes` on an index, correcting a repeat may also need the configuration in the order of the refreshed state: the final plan keeps the peer the group holds at the ignored index, so `[A, B, C]` configured over a refreshed `[A, C, B]` with `peers[1]` ignored plans `[A, C, C]`, and `[A, C, B]` plans nothing.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -536,8 +536,10 @@ const duplicatePeer = "Peer listed twice"
 
 // groupResourceIDLists are the IDs of a group's resources, at resources. The
 // peers are left out: NetBird keeps no order of them, so there is none to
-// record, and the check for changes after the plan compares them as a set,
-// which is what NetBird holds (guardChangedAfterPlan).
+// record, and the check for changes after the plan compares them as a
+// multiset, in any order but each as often as listed (guardChangedAfterPlan):
+// a state that still holds a repeat from a create, as an update applied with
+// -refresh=false sees it, stops that update.
 func groupResourceIDLists(resources *[]api.Resource) []idListOrder {
 	if resources == nil {
 		return nil

@@ -290,8 +290,9 @@ needed"). A group's `peers` keep their index in the state; peers added
 outside Terraform take, sorted, the indexes left. The data sources sort the
 posture check lists, the models, the access restrictions and the peers.
 
-`jwt_allow_groups` of `netbird_account_settings` hold group names, which
-NetBird matches by their bytes, and have a rule of their own: a write never
+`jwt_allow_groups` of `netbird_account_settings` are not such a list: they
+hold group names, which NetBird matches by their bytes, and NetBird stores a
+change of only their order. They have a rule of their own: a write never
 rewrites a name NetBird holds, so a name NetBird holds in another spelling
 keeps it, and switching between two spellings of one name has to be done in
 NetBird. Names are matched by class of equivalent names, not by index, and a
