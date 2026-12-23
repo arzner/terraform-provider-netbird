@@ -686,8 +686,9 @@ func keptPreviousOrder(previous, stored []idListOrder) []path.Path {
 // lists and a policy's ID lists, ports and port ranges ignoring their order
 // and skips a write that changes nothing else, answering with the request (Group.Equal, Policy.Equal;
 // v0.85.2 and v0.84.1), so only a read after the write shows it. The state
-// keeps the planned order, which the plan promised; the warning says why an
-// import reads another. It has no path, so Terraform prints no configuration
+// keeps the planned order, which the plan promised; the warning says why the
+// next plan shows the reorder again: the next refresh reads NetBird's order
+// (#254). It has no path, so Terraform prints no configuration
 // line, which would quote the IDs. Terraform merges warnings with one summary
 // across resources, so the summary names the resource type and the paths.
 func orderNotStored(diags *diag.Diagnostics, paths []path.Path, typeName, object, advice string) {
@@ -701,9 +702,10 @@ func orderNotStored(diags *diag.Diagnostics, paths []path.Path, typeName, object
 		lines[i] = "  - " + at.String()
 	}
 	diags.AddWarning(fmt.Sprintf("Order not stored: %s %s", typeName, strings.Join(names, ", ")),
-		fmt.Sprintf("NetBird does not store a change of the order of a %[1]s's lists alone, so it keeps the "+
-			"previous order of:\n%[2]s\nThe state holds the configured order and plans nothing; an import reads "+
-			"NetBird's order. %[3]s", object, strings.Join(lines, "\n"), advice))
+		fmt.Sprintf("NetBird ignores a change of only the order of a %[1]s's lists, so it keeps the previous "+
+			"order of:\n%[2]s\nThe state holds the configured order for now, but the next refresh reads NetBird's, "+
+			"so the next plan shows the reorder again. %[3]s To clear the difference, configure NetBird's order.",
+			object, strings.Join(lines, "\n"), advice))
 }
 
 // atPriorIndex maps a list of IDs the server keeps as a set and returns in an

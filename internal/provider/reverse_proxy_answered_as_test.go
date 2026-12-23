@@ -152,7 +152,7 @@ func Test_reverseProxyService_recordWritten(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			private := fakePrivate{serviceReadKey: []byte(`{"name":"old"}`)}
-			diags := recordWritten(ctx, private, sent, written, tc.stored)
+			diags := recordWritten(ctx, private, sent, written, tc.stored, nil)
 			if diags.HasError() {
 				t.Fatal(diags)
 			}

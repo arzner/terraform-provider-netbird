@@ -174,11 +174,11 @@ func Test_policyIDLists_ports(t *testing.T) {
 	live := policyStoredIDLists(&api.Policy{Rules: []api.PolicyRule{{Ports: &[]string{"443", "8080"}, PortRanges: apiPortRanges(9000, 9100, 8000, 8080)}}})
 	recorded := policyStoredIDLists(&api.Policy{Rules: []api.PolicyRule{{Ports: &[]string{"8080", "443"}, PortRanges: apiPortRanges(9000, 9100, 8000, 8080)}}})
 	private := fakePrivate{}
-	if d := saveIDListOrder(ctx, private, recorded); d.HasError() {
+	if d := saveIDListOrder(ctx, private, recorded, recorded); d.HasError() {
 		t.Fatal(d)
 	}
 	var diags diag.Diagnostics
-	if !idListsChangedAfterPlan(ctx, private, "policy", live, nil, &diags) {
+	if !idListsChangedAfterPlan(ctx, private, "policy", live, recorded, &diags) {
 		t.Error("a reorder of the ports after the plan did not stop the update")
 	}
 }

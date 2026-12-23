@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 
@@ -169,7 +170,19 @@ func stateAccount(accounts []api.Account, id string) *api.Account {
 // included) and the configuration.
 type settingsBaseline struct {
 	prior, planned, config AccountSettingsModel
+	// private holds the record of NetBird's order of the group lists at the
+	// refresh (id_list_order, #254).
+	private privateGetter
 }
+
+// settingsListsChangedError carries the diagnostics of a group list NetBird
+// holds in another order than at the refresh, or with other IDs
+// (idListsChangedAfterPlan). Nothing was written when it is returned.
+type settingsListsChangedError struct {
+	diags diag.Diagnostics
+}
+
+func (e *settingsListsChangedError) Error() string { return diagSummaries(e.diags) }
 
 // settingsChangedError names the settings that changed on the server after
 // the plan was made. Nothing was written when it is returned.
@@ -235,6 +248,10 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 		}
 		if len(names) > 0 {
 			return nil, &settingsChangedError{names: names}
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, base.private, "account settings", accountSettingsIDLists(&current.account), accountSettingsPriorIDLists(ctx, &base.prior), &d) {
+			return nil, &settingsListsChangedError{diags: d}
 		}
 	}
 	if err := checkSettingsKnown(current.settings, data); err != nil {

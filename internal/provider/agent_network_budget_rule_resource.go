@@ -136,7 +136,13 @@ func (r *AgentNetworkBudgetRule) Configure(_ context.Context, req resource.Confi
 // refuses a destroy, which a ValidateConfig check would.
 func (r *AgentNetworkBudgetRule) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	validatePlannedAgentNetworkLimits(ctx, req, resp)
+	if !req.Plan.Raw.IsNull() {
+		resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), budgetRuleDuplicateLists)...)
+	}
 }
+
+// budgetRuleDuplicateLists are the lists of an Agent Network budget rule duplicatesIntroduced checks (#254).
+var budgetRuleDuplicateLists = stringLists("target_groups", "target_users")
 
 // agentNetworkBudgetRuleAPIToTerraform maps a rule. NetBird stores the target
 // lists in the order they are given, so the resource keeps that order
@@ -154,6 +160,17 @@ func agentNetworkBudgetRuleAPIToTerraform(ctx context.Context, rule *api.AgentNe
 	data.TokenLimit, data.BudgetLimit, d = agentNetworkLimitsToTerraform(ctx, rule.Limits)
 	ret.Append(d...)
 	return ret
+}
+
+// agentNetworkBudgetRuleIDLists are the rule's lists NetBird keeps in the
+// order given, at their attributes (#254).
+func agentNetworkBudgetRuleIDLists(r *api.AgentNetworkBudgetRule) []idListOrder {
+	return []idListOrder{{path.Root("target_groups"), r.TargetGroups}, {path.Root("target_users"), r.TargetUsers}}
+}
+
+// agentNetworkBudgetRulePriorIDLists are those lists as the state holds them.
+func agentNetworkBudgetRulePriorIDLists(ctx context.Context, m *AgentNetworkBudgetRuleModel) []idListOrder {
+	return []idListOrder{{path.Root("target_groups"), listIDs(ctx, m.TargetGroups)}, {path.Root("target_users"), listIDs(ctx, m.TargetUsers)}}
 }
 
 // nonNilStrings is s, or an empty list for nil: the server answers [] for
@@ -195,6 +212,7 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
 	apiReq, d := agentNetworkBudgetRuleRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
@@ -210,6 +228,7 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -227,11 +246,13 @@ func (r *AgentNetworkBudgetRule) Read(ctx context.Context, req resource.ReadRequ
 		addAPIError(&resp.Diagnostics, "Error reading Agent Network Budget Rule", err)
 		return
 	}
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, agentNetworkBudgetRuleIDLists(rule), map[string]*types.List{"target_groups": &data.TargetGroups, "target_users": &data.TargetUsers})...)
 	resp.Diagnostics.Append(agentNetworkBudgetRuleAPIToTerraform(ctx, rule, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -240,10 +261,19 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, budgetRuleDuplicateLists)...); resp.Diagnostics.HasError() {
+		return
+	}
 	if guardFromRead(ctx, "netbird_agent_network_budget_rule", "Agent Network budget rule", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkBudgetRuleModel) (diag.Diagnostics, error) {
 		rule, err := r.client.GetBudgetRule(ctx, live.Id.ValueString())
 		if err != nil {
 			return nil, err
+		}
+		var d diag.Diagnostics
+		if idListsChangedAfterPlan(ctx, req.Private, "Agent Network budget rule", agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, live), &d) {
+			return d, nil
 		}
 		return agentNetworkBudgetRuleAPIToTerraform(ctx, rule, live), nil
 	}) {
@@ -264,6 +294,7 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkBudgetRuleIDLists(rule), agentNetworkBudgetRulePriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkBudgetRule) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
