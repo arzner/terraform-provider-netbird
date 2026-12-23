@@ -2,12 +2,20 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -110,5 +118,149 @@ func Test_groupPlanProblems(t *testing.T) {
 		if d := groupPlanProblems(GroupModel{Peers: l}); d.HasError() {
 			t.Errorf("%v: unexpected %v", l, d)
 		}
+	}
+}
+
+// Test_Group_ModifyPlan_duplicatePeer: a peer listed twice never fails the
+// plan (#264). A create, also the create half of a replacement, warns that
+// the group gets each peer once; failing it left a replaced group deposed
+// when the repeat was known only at apply, and failed a destroy of a tainted
+// group. An update warns that an in-place update stops before the write.
+func Test_Group_ModifyPlan_duplicatePeer(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	value := func(id types.String, peers, resources types.List) tfsdk.Plan {
+		p := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+		if d := p.Set(ctx, &GroupModel{Id: id, Name: types.StringValue("n"), Peers: peers, Resources: resources, Issued: types.StringValue("api")}); d.HasError() {
+			t.Fatal(d)
+		}
+		return p
+	}
+	null := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+	none := types.ListValueMust(types.StringType, []attr.Value{})
+	prior := tfsdk.State(value(types.StringValue("g"), strList("peer-a"), none))
+	for name, tc := range map[string]struct {
+		state            tfsdk.State
+		peers, resources types.List
+		errors, warnings int
+	}{
+		"create, repeat":    {null, strList("peer-a", "peer-a"), none, 0, 1},
+		"create, each once": {null, strList("peer-a", "peer-b"), none, 0, 0},
+		"create, unknown":   {null, types.ListValueMust(types.StringType, []attr.Value{types.StringUnknown(), types.StringValue("peer-a")}), none, 0, 0},
+		// The warning about a resource listed twice (#255) stays.
+		"create, repeat, resource twice": {null, strList("peer-a", "peer-a"), strList("res-a", "res-a"), 0, 2},
+		"update, repeat":                 {prior, strList("peer-a", "peer-a"), none, 0, 1},
+		"update, each once":              {prior, strList("peer-a", "peer-b"), none, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := types.StringUnknown()
+			if !tc.state.Raw.IsNull() {
+				id = types.StringValue("g")
+			}
+			plan := value(id, tc.peers, tc.resources)
+			resp := resource.ModifyPlanResponse{Plan: plan}
+			(&Group{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan, State: tc.state}, &resp)
+			if resp.Diagnostics.ErrorsCount() != tc.errors || resp.Diagnostics.WarningsCount() != tc.warnings {
+				t.Errorf("expected %d errors and %d warnings, found %v", tc.errors, tc.warnings, resp.Diagnostics)
+			}
+			for _, d := range resp.Diagnostics {
+				if d.Summary() == duplicatePeer && strings.Contains(d.Detail(), "stops") == tc.state.Raw.IsNull() {
+					t.Errorf("the warning does not fit the plan: %s", d.Detail())
+				}
+				if strings.Contains(d.Detail(), "peer-") || strings.Contains(d.Detail(), "res-") {
+					t.Errorf("the message names a peer: %s", d.Detail())
+				}
+			}
+		})
+	}
+}
+
+// Test_groupCreatePeers: Create sends each peer once, at its first index,
+// and keeps the planned list only when NetBird holds the same peers.
+func Test_groupCreatePeers(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"b", "a", "b", "a"}, []string{"b", "a"}},
+		{[]string{"a"}, []string{"a"}},
+		{[]string{}, []string{}},
+	} {
+		if got := *eachOnce(&tc.in); !slices.Equal(got, tc.want) {
+			t.Errorf("eachOnce(%v) = %v", tc.in, got)
+		}
+	}
+	if eachOnce(nil) != nil {
+		t.Error("eachOnce(nil) is not nil")
+	}
+	for _, tc := range []struct {
+		a, b types.List
+		want bool
+	}{
+		{strList("a", "a", "b"), strList("b", "a"), true},
+		{strList("a", "a"), strList("a"), true},
+		{strList("a", "a"), strList("a", "b"), false},
+		{strList("a", "b"), strList("a"), false},
+		{types.ListNull(types.StringType), strList(), false},
+		{types.ListUnknown(types.StringType), strList("a"), false},
+	} {
+		if got := samePeerSet(ctx, tc.a, tc.b); got != tc.want {
+			t.Errorf("samePeerSet(%v, %v) = %t", tc.a, tc.b, got)
+		}
+	}
+}
+
+// Test_Group_Create_duplicatePeer: Create sends a peer listed twice once
+// and keeps the planned list in the state, which holds the same peers as
+// NetBird's answer (#264); an answer with other peers is what the state gets.
+func Test_Group_Create_duplicatePeer(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	for name, tc := range map[string]struct {
+		answer []string
+		state  string
+	}{
+		"same peers":  {nil, "b a b"},
+		"other peers": {[]string{"b", "c"}, "b c"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sent []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req api.GroupRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.Method != http.MethodPost {
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				sent = *req.Peers
+				answer := tc.answer
+				if answer == nil {
+					answer = sent
+				}
+				g := api.Group{Id: "g", Name: req.Name, Resources: []api.Resource{}}
+				for _, p := range answer {
+					g.Peers = append(g.Peers, api.PeerMinimum{Id: p})
+				}
+				_ = json.NewEncoder(w).Encode(g)
+			}))
+			defer srv.Close()
+			plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+			if d := plan.Set(ctx, &GroupModel{Id: types.StringUnknown(), Name: types.StringValue("n"), Peers: strList("b", "a", "b"),
+				Resources: types.ListValueMust(types.StringType, []attr.Value{}), Issued: types.StringUnknown()}); d.HasError() {
+				t.Fatal(d)
+			}
+			resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}}
+			(&Group{client: netbird.New(srv.URL, "token")}).Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatal(resp.Diagnostics)
+			}
+			if got := strings.Join(sent, " "); got != "b a" {
+				t.Errorf("expected each peer once in the request, found %q", got)
+			}
+			var data GroupModel
+			resp.State.Get(ctx, &data)
+			if got := strings.Join(listStrings(data.Peers), " "); got != tc.state {
+				t.Errorf("expected %q in the state, found %q", tc.state, got)
+			}
+		})
 	}
 }
