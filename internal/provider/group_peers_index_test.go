@@ -125,39 +125,42 @@ func Test_Group_ModifyPlan_duplicatePeer(t *testing.T) {
 	ctx := context.Background()
 	var sch resource.SchemaResponse
 	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
-	value := func(id types.String, peers types.List) tfsdk.Plan {
+	value := func(id types.String, peers, resources types.List) tfsdk.Plan {
 		p := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
-		if d := p.Set(ctx, &GroupModel{Id: id, Name: types.StringValue("n"), Peers: peers, Resources: types.ListNull(types.StringType), Issued: types.StringValue("api")}); d.HasError() {
+		if d := p.Set(ctx, &GroupModel{Id: id, Name: types.StringValue("n"), Peers: peers, Resources: resources, Issued: types.StringValue("api")}); d.HasError() {
 			t.Fatal(d)
 		}
 		return p
 	}
 	null := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
-	prior := tfsdk.State(value(types.StringValue("g"), strList("peer-a")))
+	none := types.ListValueMust(types.StringType, []attr.Value{})
+	prior := tfsdk.State(value(types.StringValue("g"), strList("peer-a"), none))
 	for name, tc := range map[string]struct {
 		state            tfsdk.State
-		peers            types.List
+		peers, resources types.List
 		errors, warnings int
 	}{
-		"create, repeat":    {null, strList("peer-a", "peer-a"), 1, 0},
-		"create, each once": {null, strList("peer-a", "peer-b"), 0, 0},
-		"create, unknown":   {null, types.ListValueMust(types.StringType, []attr.Value{types.StringUnknown(), types.StringValue("peer-a")}), 0, 0},
-		"update, repeat":    {prior, strList("peer-a", "peer-a"), 0, 1},
-		"update, each once": {prior, strList("peer-a", "peer-b"), 0, 0},
+		"create, repeat":    {null, strList("peer-a", "peer-a"), none, 1, 0},
+		"create, each once": {null, strList("peer-a", "peer-b"), none, 0, 0},
+		"create, unknown":   {null, types.ListValueMust(types.StringType, []attr.Value{types.StringUnknown(), types.StringValue("peer-a")}), none, 0, 0},
+		// The warning about a resource listed twice (#255) stays.
+		"create, repeat, resource twice": {null, strList("peer-a", "peer-a"), strList("res-a", "res-a"), 1, 1},
+		"update, repeat":                 {prior, strList("peer-a", "peer-a"), none, 0, 1},
+		"update, each once":              {prior, strList("peer-a", "peer-b"), none, 0, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			id := types.StringUnknown()
 			if !tc.state.Raw.IsNull() {
 				id = types.StringValue("g")
 			}
-			plan := value(id, tc.peers)
+			plan := value(id, tc.peers, tc.resources)
 			resp := resource.ModifyPlanResponse{Plan: plan}
 			(&Group{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan, State: tc.state}, &resp)
 			if resp.Diagnostics.ErrorsCount() != tc.errors || resp.Diagnostics.WarningsCount() != tc.warnings {
 				t.Errorf("expected %d errors and %d warnings, found %v", tc.errors, tc.warnings, resp.Diagnostics)
 			}
 			for _, d := range resp.Diagnostics {
-				if strings.Contains(d.Detail(), "peer-") {
+				if strings.Contains(d.Detail(), "peer-") || strings.Contains(d.Detail(), "res-") {
 					t.Errorf("the message names a peer: %s", d.Detail())
 				}
 			}
