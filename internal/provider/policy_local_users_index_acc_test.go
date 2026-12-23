@@ -471,7 +471,7 @@ func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
 						if how == "v020" && old == "" {
 							t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
 						}
-						luDowngrade{t: t, env: env, writer: bins[pair[0]], reader: bins[pair[1]], old: old, when: when,
+						luDowngrade{t: t, env: env, writer: bins[pair[0]], reader: bins[pair[1]], old: map[bool]string{true: old}[how == "v020"], when: when,
 							initial: []string{n[0], n[1]}, downgraded: []string{n[1], n[0]},
 							config: []string{n[1], "carol"}, want: []string{n[0], "carol"}}.run()
 					})
@@ -496,7 +496,7 @@ func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
 					if how == "v020" && old == "" {
 						t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
 					}
-					luDowngrade{t: t, env: env, writer: bins["head"], reader: bins["head"], old: old, when: when,
+					luDowngrade{t: t, env: env, writer: bins["head"], reader: bins["head"], old: map[bool]string{true: old}[how == "v020"], when: when,
 						initial: []string{r3C, "bob"}, downgraded: []string{r3D, "bob"},
 						config: []string{r3D, "carol"}, want: []string{r3C, "carol"}}.run()
 				})
@@ -516,7 +516,7 @@ func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
 					t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
 				}
 				a, b := "a\U000105C9", "b\U000105C9"
-				luDowngrade{t: t, env: env, writer: bins["head126"], reader: bins["head"], old: old, when: "before plan", pin: true,
+				luDowngrade{t: t, env: env, writer: bins["head126"], reader: bins["head"], old: map[bool]string{true: old}[how == "v020"], when: "before plan", pin: true,
 					initial: []string{a, b}, downgraded: []string{b, a}, config: []string{b, "carol"}, want: []string{a, "carol"}}.run()
 			})
 		}
