@@ -329,16 +329,17 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 // NetBird's bytes or as their NFC by the provider's tables, and a CLI with
 // other tables may hold a third form. Every update of such a policy refuses
 // with "Policy not recorded", also after a refresh, and writes nothing (#243,
-// a known limitation). head is built with the Go of this test (Unicode 17
-// tables), head126 with Go 1.26 (Unicode 15).
+// a known limitation). head is built with the Go of this test, whose
+// tables norm.Version names, head126 with Go 1.26 (Unicode 15).
 func luUnconfirmed(bin string, composes bool, live, state map[string][]string) bool {
+	newTables := bin == "head" && norm.Version >= "16"
 	confirmable := func(netbird, held string) bool {
 		switch {
-		case netbird == held, (bin == "head") == composes:
+		case netbird == held, newTables == composes:
 			return true // NetBird's bytes, or the CLI's tables are the provider's
-		case bin == "head":
+		case newTables: // this test's tables, newer than the CLI's
 			return held == norm.NFC.String(netbird)
-		default: // Go 1.26 tables and a CLI with Unicode 16 or later
+		default: // Unicode 15 tables and a CLI with Unicode 16 or later
 			return !strings.ContainsFunc(netbird, luNewInUnicode16)
 		}
 	}

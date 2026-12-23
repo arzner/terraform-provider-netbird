@@ -22,6 +22,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // The local users of a rule's authorized_groups, which NetBird keeps in the
@@ -486,6 +487,9 @@ func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
 		if r3CLIComposes(t) {
 			t.Skip("the CLI composes D into C")
 		}
+		if norm.Version < "16" {
+			t.Skip("the provider's tables do not compose D into C")
+		}
 		for _, how := range []string{"v020", "edited"} {
 			for _, when := range []string{"before plan", "after plan"} {
 				t.Run(how+"/"+when, func(t *testing.T) {
@@ -503,8 +507,8 @@ func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
 	// with that build after the change pins NetBird's order, not the state's,
 	// so the Go of go.mod then keeps the first user.
 	t.Run("unassigned by Go 1.26, refresh-only", func(t *testing.T) {
-		if bins["head126"] == "" {
-			t.Skip("no Go 1.26 build")
+		if bins["head126"] == "" || norm.Version < "16" {
+			t.Skip("needs a Go 1.26 build and a head build with Unicode 16 or later tables")
 		}
 		for _, how := range []string{"v020", "edited"} {
 			t.Run(how, func(t *testing.T) {
