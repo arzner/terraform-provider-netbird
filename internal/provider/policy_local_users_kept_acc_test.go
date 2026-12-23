@@ -60,7 +60,7 @@ func r4State(c *luCLI) (map[string][]string, bool) {
 			if err != nil {
 				c.t.Fatal(err)
 			}
-			return i.Attributes.Rule[0].Groups, strings.Contains(string(raw), policyLocalUsersReadKey)
+			return i.Attributes.Rule[0].Groups, strings.Contains(string(raw), policyLocalUsersRecordKey)
 		}
 	}
 	c.t.Fatal("no state for policy")

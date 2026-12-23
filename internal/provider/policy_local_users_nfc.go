@@ -318,13 +318,54 @@ func vouchedAuthorizedGroups(groups *map[string][]string) bool {
 	return true
 }
 
-// policyLocalUsersReadKey is the private state key of a digest of each
-// rule's authorized_groups as NetBird last returned them, by rule ID,
-// recorded by Read and, after a write, from the read back. Terraform keeps
-// the names in its own NFC, which may not be the provider's, so the state
-// cannot stand for the bytes; the update compares the live bytes with the
-// record instead (localUsersChangedAfterPlan). Only digests are recorded.
-const policyLocalUsersReadKey = "policy_local_users_read"
+// policyLocalUsersRecordKey is the private state key of the record of each
+// rule's authorized_groups (localUsersPrivateRecord), by rule ID: a digest
+// of the map as NetBird last returned it, recorded by Read and, after a
+// write, from the read back, and the binding of that digest to the state it
+// was written with. Terraform keeps the names in its own NFC, which may not
+// be the provider's, so the state cannot stand for the bytes; the update
+// compares the live bytes with the record instead
+// (localUsersChangedAfterPlan). Only digests are recorded. Both parts are in
+// one versioned record, so they always come from one writer: Terraform keeps
+// the private state across provider versions, and a key another version
+// writes differently (as the earlier policy_local_users_read, with the names
+// sorted) would otherwise validate with a binding it did not write. The
+// earlier keys are never read, and each save clears them.
+const policyLocalUsersRecordKey = "policy_local_users_record"
+
+// localUsersRecordVersion is the version of localUsersPrivateRecord; a
+// record of another version counts as absent.
+const localUsersRecordVersion = 1
+
+// legacyLocalUsersKeys are the private state keys earlier builds recorded
+// the local users under (#234, #243), which a save clears.
+var legacyLocalUsersKeys = []string{"policy_local_users_read", "policy_local_users_order", "policy_local_users_state"}
+
+// localUsersPrivateRecord is the record under policyLocalUsersRecordKey.
+type localUsersPrivateRecord struct {
+	Version int                             `json:"version"`
+	Rules   map[string]localUsersRuleRecord `json:"rules"`
+}
+
+// localUsersRuleRecord is a rule's record: the digest of NetBird's map
+// (localUsersDigest) and, when bound, the digests of the map as written to
+// the state (localUsersStateDigests); an unbound rule has none, and no
+// digest is empty, so it matches no state.
+type localUsersRuleRecord struct {
+	Read string `json:"read"`
+	localUsersStateDigests
+}
+
+// loadLocalUsersRecord is the record of the private state by rule ID, nil
+// when there is none, or one of another version or format.
+func loadLocalUsersRecord(ctx context.Context, private privateGetter) (map[string]localUsersRuleRecord, diag.Diagnostics) {
+	raw, diags := private.GetKey(ctx, policyLocalUsersRecordKey)
+	var record localUsersPrivateRecord
+	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &record) != nil || record.Version != localUsersRecordVersion {
+		return nil, diags
+	}
+	return record.Rules, diags
+}
 
 // localUsersDigest is a digest of a rule's authorized_groups: the bytes of
 // each name, by group, in NetBird's order, which it keeps as given (#243), so
@@ -417,7 +458,7 @@ func sortedLocalUsers(ctx context.Context, rules types.List) (types.List, diag.D
 }
 
 // saveLocalUsersRead records p, as a GET answered it, in the private state,
-// bound to the rules written to the state with it (policyLocalUsersStateKey)
+// bound to the rules written to the state with it (localUsersStateDigests)
 // whose map there is p's, in its order (localUsersStateIs); without p (a read
 // back that failed or answered something else than the write) it removes the
 // record, and the next update refuses until a refresh records it again. A
@@ -429,10 +470,8 @@ func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Polic
 	if isNilPrivate(private) {
 		return nil
 	}
-	var raw, bound []byte
+	var raw []byte
 	if p != nil {
-		var err, boundErr error
-		raw, err = json.Marshal(localUsersRecord(p))
 		states := localUsersStateRecord(ctx, state)
 		for i := range len(state.Elements()) {
 			rule := listElementObject(state, i)
@@ -442,21 +481,27 @@ func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Polic
 				delete(states, id.ValueString())
 			}
 		}
-		bound, boundErr = json.Marshal(states)
-		if err != nil || boundErr != nil {
+		rules := map[string]localUsersRuleRecord{}
+		for id, read := range localUsersRecord(p) {
+			rules[id] = localUsersRuleRecord{Read: read, localUsersStateDigests: states[id]}
+		}
+		var err error
+		if raw, err = json.Marshal(localUsersPrivateRecord{Version: localUsersRecordVersion, Rules: rules}); err != nil {
 			var diags diag.Diagnostics
 			addAPIError(&diags, "Provider error", providerError("cannot record the policy in the private state"))
 			return diags
 		}
 	}
-	diags := private.SetKey(ctx, policyLocalUsersReadKey, raw)
-	diags.Append(private.SetKey(ctx, policyLocalUsersStateKey, bound)...)
+	diags := private.SetKey(ctx, policyLocalUsersRecordKey, raw)
+	for _, key := range legacyLocalUsersKeys {
+		diags.Append(private.SetKey(ctx, key, nil)...)
+	}
 	return diags
 }
 
-// policyLocalUsersStateKey is the private state key of digests of each
-// rule's authorized_groups as written to the state with the records, by
-// their bytes and their exact NFC (localUsersStateDigests), by rule ID. Terraform keeps the private state of a resource
+// The binding of the record (localUsersStateDigests) holds digests of each
+// rule's authorized_groups as written to the state with it, by their bytes
+// and their exact NFC. Terraform keeps the private state of a resource
 // across a provider version that does not know these keys, which may change
 // the state, as a downgrade to v0.2.0 does: the records then describe
 // another state than the prior one, and a record would back an order the
@@ -465,14 +510,13 @@ func saveLocalUsersRead(ctx context.Context, private privateSetter, p *api.Polic
 // were written with (localUsersBound); otherwise the rule is not recorded: a
 // refresh reads NetBird's order, and an update without a refresh that
 // changes the map refuses ("Policy not recorded").
-const policyLocalUsersStateKey = "policy_local_users_state"
 
 // localUsersStateDigests is the record of a rule's map as written to the
 // state: the digest of its bytes, and of their exact NFC by the provider's
 // tables, the form Terraform may keep instead.
 type localUsersStateDigests struct {
-	Bytes string `json:"bytes"`
-	NFC   string `json:"nfc"`
+	Bytes string `json:"bytes,omitempty"`
+	NFC   string `json:"nfc,omitempty"`
 }
 
 // localUsersStateRecord is the record of each rule's authorized_groups in
@@ -615,16 +659,15 @@ func localUsersStateIs(groups, live *map[string][]string) bool {
 }
 
 // localUsersBound is the IDs of the rules whose map in prior is the one the
-// records were written with (policyLocalUsersStateKey): byte for byte, as
+// records were written with (localUsersStateDigests): byte for byte, as
 // the exact NFC of those bytes by the tables of the provider that wrote
 // them, or as the exact NFC by this provider's tables of the bytes live,
 // NetBird's policy, holds there, when those are the bytes written
 // (localUsersAsWritten); none without that record, as a build before it
 // wrote. The prior state is never normalized.
 func localUsersBound(ctx context.Context, private privateGetter, prior types.List, live *api.Policy) (map[string]bool, diag.Diagnostics) {
-	raw, diags := private.GetKey(ctx, policyLocalUsersStateKey)
-	var record map[string]localUsersStateDigests
-	if diags.HasError() || len(raw) == 0 || json.Unmarshal(raw, &record) != nil {
+	record, diags := loadLocalUsersRecord(ctx, private)
+	if record == nil {
 		return nil, diags
 	}
 	bound := map[string]bool{}
@@ -660,17 +703,18 @@ func localUsersReadOf(ctx context.Context, private privateGetter, prior types.Li
 	if isNilPrivate(private) {
 		return nil, nil
 	}
-	raw, diags := private.GetKey(ctx, policyLocalUsersReadKey)
-	if diags.HasError() || len(raw) == 0 {
-		return nil, diags
-	}
-	var record map[string]string
-	if err := json.Unmarshal(raw, &record); err != nil {
+	rules, diags := loadLocalUsersRecord(ctx, private)
+	if rules == nil {
 		return nil, diags
 	}
 	bound, d := localUsersBound(ctx, private, prior, live)
 	diags.Append(d...)
-	maps.DeleteFunc(record, func(id string, _ string) bool { return !bound[id] })
+	record := map[string]string{}
+	for id, r := range rules {
+		if bound[id] {
+			record[id] = r.Read
+		}
+	}
 	return record, diags
 }
 

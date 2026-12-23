@@ -33,15 +33,43 @@ import (
 // saveLocalUsersRead does not write for a state that is not p's.
 func testRecordLocalUsers(t *testing.T, private fakePrivate, p *api.Policy, state types.List) {
 	t.Helper()
-	raw, err := json.Marshal(localUsersRecord(p))
+	states := localUsersStateRecord(context.Background(), state)
+	rules := map[string]localUsersRuleRecord{}
+	for id, read := range localUsersRecord(p) {
+		rules[id] = localUsersRuleRecord{Read: read, localUsersStateDigests: states[id]}
+	}
+	raw, err := json.Marshal(localUsersPrivateRecord{Version: localUsersRecordVersion, Rules: rules})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound, err := json.Marshal(localUsersStateRecord(context.Background(), state))
+	private[policyLocalUsersRecordKey] = raw
+}
+
+// testBinding is a record that binds each rule of states, with a digest of
+// NetBird's map that matches none.
+func testBinding(states map[string]localUsersStateDigests) ([]byte, error) {
+	rules := map[string]localUsersRuleRecord{}
+	for id, d := range states {
+		rules[id] = localUsersRuleRecord{Read: "x", localUsersStateDigests: d}
+	}
+	return json.Marshal(localUsersPrivateRecord{Version: localUsersRecordVersion, Rules: rules})
+}
+
+// testUnbind removes the binding of every rule from the record.
+func testUnbind(t *testing.T, private fakePrivate) {
+	t.Helper()
+	var record localUsersPrivateRecord
+	if err := json.Unmarshal(private[policyLocalUsersRecordKey], &record); err != nil {
+		t.Fatal(err)
+	}
+	for id, r := range record.Rules {
+		record.Rules[id] = localUsersRuleRecord{Read: r.Read}
+	}
+	raw, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
 	}
-	private[policyLocalUsersReadKey], private[policyLocalUsersStateKey] = raw, bound
+	private[policyLocalUsersRecordKey] = raw
 }
 
 // testPolicyRule is a netbird-ssh rule from g1 to g2; edit changes it before
@@ -1046,7 +1074,7 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 				}
 				testRecordLocalUsers(t, private, policy(*tc.read), written.Rules)
 				if tc.unbound {
-					delete(private, policyLocalUsersStateKey)
+					testUnbind(t, private)
 				}
 			}
 			record, d := localUsersReadOf(ctx, private, prior.Rules, policy(tc.live))
@@ -1090,13 +1118,11 @@ func Test_localUsersChangedAfterPlan(t *testing.T) {
 	if d := saveLocalUsersRead(context.Background(), private, policy(map[string][]string{"g1": {"Kate"}}), written.Rules); d.HasError() {
 		t.Fatal(d)
 	}
-	for _, key := range []string{policyLocalUsersReadKey, policyLocalUsersStateKey} {
-		if raw := string(private[key]); raw == "" || strings.Contains(raw, "Kate") || strings.Contains(raw, "g1") {
-			t.Errorf("the record %s is missing or shows a name or a group: %s", key, raw)
-		}
+	if raw := string(private[policyLocalUsersRecordKey]); raw == "" || strings.Contains(raw, "Kate") || strings.Contains(raw, "g1") {
+		t.Errorf("the record is missing or shows a name or a group: %s", raw)
 	}
-	if d := saveLocalUsersRead(context.Background(), private, nil, written.Rules); d.HasError() || len(private[policyLocalUsersReadKey]) != 0 || len(private[policyLocalUsersStateKey]) != 0 {
-		t.Errorf("expected the record removed, found %q (%v)", private[policyLocalUsersReadKey], d)
+	if d := saveLocalUsersRead(context.Background(), private, nil, written.Rules); d.HasError() || len(private[policyLocalUsersRecordKey]) != 0 {
+		t.Errorf("expected the record removed, found %q (%v)", private[policyLocalUsersRecordKey], d)
 	}
 }
 
@@ -1157,7 +1183,7 @@ func Test_Policy_recordLocalUsersWritten(t *testing.T) {
 			}))
 			defer srv.Close()
 			r := &Policy{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"))}
-			private := fakePrivate{policyLocalUsersReadKey: []byte(`{"r1":"old"}`)}
+			private := fakePrivate{"policy_local_users_read": []byte(`{"r1":"old"}`)}
 			state := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 				r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"root", "admin"}})
 			}))
@@ -1319,6 +1345,44 @@ func Test_policyLocalUsersReadNetBirdOrder(t *testing.T) {
 	}
 }
 
+// Test_localUsersRecord_otherWriter (#243 review round 3): Terraform keeps
+// the private state across provider versions, and a build before this
+// record wrote policy_local_users_read with the names sorted, next to a
+// binding of this branch's earlier builds that survives its writes. Those
+// keys are never read, so an earlier record cannot validate with another
+// writer's binding; the record of this build holds both parts and stays
+// what it described; a save clears the earlier keys.
+func Test_localUsersRecord_otherWriter(t *testing.T) {
+	ctx := context.Background()
+	groups := func(users ...string) *map[string][]string { return &map[string][]string{"g1": users} }
+	state := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"g1": {"bob", "alice"}})
+	})).Rules
+	// Another client reordered the names after the plan.
+	live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: groups("alice", "bob")}}}
+	legacyRead, _ := json.Marshal(map[string]string{"r1": localUsersSetDigest(live.Rules[0].AuthorizedGroups)})
+	legacyState, _ := json.Marshal(localUsersStateRecord(ctx, state))
+	private := fakePrivate{"policy_local_users_read": legacyRead, "policy_local_users_state": legacyState}
+	if record, _ := localUsersReadOf(ctx, private, state, live); len(record) != 0 {
+		t.Errorf("expected an earlier record next to a binding not trusted, found %v", record)
+	}
+	// A record of this build, written before an older build applied a
+	// description: it still holds the order NetBird had, so the reorder
+	// tells.
+	testRecordLocalUsers(t, private, &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: groups("bob", "alice")}}}, state)
+	if record, _ := localUsersReadOf(ctx, private, state, live); record["r1"] != localUsersDigest(groups("bob", "alice")) || record["r1"] == localUsersDigest(live.Rules[0].AuthorizedGroups) {
+		t.Errorf("expected the record of NetBird's earlier order, found %v", record)
+	}
+	if d := saveLocalUsersRead(ctx, private, live, state); d.HasError() {
+		t.Fatal(d)
+	}
+	for _, key := range legacyLocalUsersKeys {
+		if len(private[key]) != 0 {
+			t.Errorf("expected %s cleared", key)
+		}
+	}
+}
+
 // Test_localUsersOrderNotStored (#243): the warning names the rules' maps,
 // no group, and tells that the plan shows the reorder again and how to
 // clear it.
@@ -1410,11 +1474,11 @@ func Test_localUsersBound(t *testing.T) {
 		"unassigned, reordered": {written: []string{"a\u0378", "b\u0378"}, prior: []string{"b\u0378", "a\u0378"}, live: []string{"a\u0378", "b\u0378"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			raw, err := json.Marshal(localUsersStateRecord(ctx, rules(tc.written...)))
+			raw, err := testBinding(localUsersStateRecord(ctx, rules(tc.written...)))
 			if err != nil {
 				t.Fatal(err)
 			}
-			private := fakePrivate{policyLocalUsersStateKey: raw}
+			private := fakePrivate{policyLocalUsersRecordKey: raw}
 			live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": tc.live}}}}
 			bound, d := localUsersBound(ctx, private, rules(tc.prior...), live)
 			if d.HasError() || bound["r1"] != tc.want {
@@ -1428,21 +1492,21 @@ func Test_localUsersBound(t *testing.T) {
 			r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{key: {"root"}})
 		})).Rules
 	}
-	raw, _ := json.Marshal(localUsersStateRecord(ctx, keyed("\u212Aey")))
+	raw, _ := testBinding(localUsersStateRecord(ctx, keyed("\u212Aey")))
 	live := &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"\u212Aey": {"root"}}}}}
-	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, keyed("Key"), live); !bound["r1"] {
+	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersRecordKey: raw}, keyed("Key"), live); !bound["r1"] {
 		t.Error("expected the NFC of NetBird's key bound")
 	}
 	// D for the C written and held: the provider's NFC takes them for one,
 	// the state does not.
-	raw, _ = json.Marshal(localUsersStateRecord(ctx, keyed("dev\U000105c9")))
+	raw, _ = testBinding(localUsersStateRecord(ctx, keyed("dev\U000105c9")))
 	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"dev\U000105c9": {"root"}}}}}
-	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, keyed("dev\U000105d2\u0307"), live); bound["r1"] {
+	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersRecordKey: raw}, keyed("dev\U000105d2\u0307"), live); bound["r1"] {
 		t.Error("expected a key D for C unbound")
 	}
 	// A key the state holds beside another form of it NetBird holds is not
 	// replaced by NetBird's: that would merge two keys of the state.
-	raw, _ = json.Marshal(localUsersStateRecord(ctx, testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+	raw, _ = testBinding(localUsersStateRecord(ctx, testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
 		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"\u212Ax": {"b"}})
 	})).Rules))
 	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"\u212Ax": {"b"}}}}}
@@ -1450,7 +1514,7 @@ func Test_localUsersBound(t *testing.T) {
 		r.AuthorizedGroups = testAuthorizedGroups(map[string][]string{"\u212Ax": {"a"}, "Kx": {"b"}})
 	})).Rules
 	for range 20 { // map order decides which key a merge would keep
-		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, two, live); bound["r1"] {
+		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersRecordKey: raw}, two, live); bound["r1"] {
 			t.Fatal("expected a state with two forms of NetBird's key unbound")
 		}
 	}
@@ -1458,10 +1522,10 @@ func Test_localUsersBound(t *testing.T) {
 	// exact NFC, and a state that holds one of them is not it.
 	merged := map[string][]string{"Kx": {"root"}, "\u212Ax": {"ops"}}
 	both := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) { r.AuthorizedGroups = testAuthorizedGroups(merged) })).Rules
-	raw, _ = json.Marshal(localUsersStateRecord(ctx, both))
+	raw, _ = testBinding(localUsersStateRecord(ctx, both))
 	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &merged}}}
 	for _, names := range []string{"root", "ops"} {
-		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: raw}, keyed("Kx"), live); bound["r1"] {
+		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersRecordKey: raw}, keyed("Kx"), live); bound["r1"] {
 			t.Errorf("expected a merged key holding %s unbound", names)
 		}
 		keyed = func(key string) types.List {
@@ -1475,9 +1539,9 @@ func Test_localUsersBound(t *testing.T) {
 	// build's tables, so the state is the one written.
 	if norm.Version >= "16" {
 		d := localUsersStateDigest(&map[string][]string{"g1": {"dev\U000105d2\u0307", "bob"}})
-		raw, _ = json.Marshal(map[string]localUsersStateDigests{"r1": {Bytes: d, NFC: d}})
+		raw, _ = testBinding(map[string]localUsersStateDigests{"r1": {Bytes: d, NFC: d}})
 		live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": {"dev\U000105d2\u0307", "bob"}}}}}
-		private := fakePrivate{policyLocalUsersStateKey: raw}
+		private := fakePrivate{policyLocalUsersRecordKey: raw}
 		if bound, _ := localUsersBound(ctx, private, rules("dev\U000105c9", "bob"), live); !bound["r1"] {
 			t.Error("expected the CLI's NFC of the D written bound")
 		}
@@ -1485,10 +1549,19 @@ func Test_localUsersBound(t *testing.T) {
 			t.Error("expected the CLI's NFC of the D written, reordered, unbound")
 		}
 	}
+	// A record of another version counts as absent, also one that would
+	// bind.
+	other, _ := testBinding(localUsersStateRecord(ctx, rules("a")))
+	other = []byte(strings.Replace(string(other), fmt.Sprintf(`"version":%d`, localUsersRecordVersion), `"version":99`, 1))
+	live = &api.Policy{Rules: []api.PolicyRule{{Id: ptr("r1"), AuthorizedGroups: &map[string][]string{"g1": {"a"}}}}}
+	if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersRecordKey: other}, rules("a"), live); bound["r1"] || !strings.Contains(string(other), "99") {
+		t.Error("expected a record of another version absent")
+	}
 	// A record a build wrote before the binding counts as absent, also one
 	// in the format of an unreleased build.
-	for _, old := range []string{"", `{"tables":"15.0.0/15.0.0","rules":{"r1":{"nfc":"x","skeleton":"y"}}}`} {
-		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersStateKey: []byte(old)}, rules("a"), live); bound["r1"] {
+	for _, old := range []string{"", `{"tables":"15.0.0/15.0.0","rules":{"r1":{"nfc":"x","skeleton":"y"}}}`, `{"r1":{"bytes":"x","nfc":"y"}}`,
+		`{"version":2,"rules":{"r1":{"read":"x","bytes":"y"}}}`} {
+		if bound, _ := localUsersBound(ctx, fakePrivate{policyLocalUsersRecordKey: []byte(old)}, rules("a"), live); bound["r1"] {
 			t.Errorf("expected %q to count as absent", old)
 		}
 	}
