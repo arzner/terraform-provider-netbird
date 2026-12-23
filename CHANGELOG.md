@@ -858,7 +858,7 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   shows no change, or, when the state holds the same IDs in another order than NetBird, one update
   of the order. A key created with `revoked = true` records the order the revoking update
   answered, or the read back when its answer is lost, so a later update without a refresh is not
-  refused. A state written by an older version has no record; with `-refresh=false` the update
+  refused, unless NetBird holds the groups in another order than the state (#254). A state written by an older version has no record; with `-refresh=false` the update
   compares NetBird's order with the state and asks for a refresh when they differ ("... not
   recorded"). The reverse proxy service's record of the whole service (#205) does this already. A
   group's `peers` stay sorted: NetBird returns them in an order of its own, so a configuration

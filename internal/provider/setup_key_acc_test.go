@@ -607,8 +607,10 @@ resource "netbird_setup_key" %[2]q {
 // true is revoked by an update right after the create, and the order record
 // follows the key that update answered, or the read back after a lost
 // answer, not the create's answer. So a later update planned without a
-// refresh goes through: a group assigned between the create and the revoke,
-// groups NetBird reordered there, and a lost answer of the revoke.
+// refresh goes through after a group assigned between the create and the
+// revoke. Groups NetBird reordered there leave the state in another order
+// than NetBird, which no record backs (#254), so such an update asks for a
+// refresh and changes nothing, also after a lost answer of the revoke.
 func Test_SetupKey_CreateRevokedOrderRecord(t *testing.T) {
 	env := testE2E(t)
 	proxy := newSetupKeyFaultProxy(t, env.ManagementURL)
@@ -638,12 +640,23 @@ resource "netbird_setup_key" %[2]q {
 		fault          string
 		assign, create []string // assigned after the create; configured
 		held, then     []string // held after the apply; configured next
+		refused        bool     // the next update asks for a refresh
 	}{
 		"group assigned between create and revoke": {fault: "group", assign: []string{a}, held: []string{a}, then: []string{b}},
-		"reordered between create and revoke":      {fault: "group", create: []string{b, a}, assign: []string{a, b}, held: []string{a, b}, then: []string{b}},
-		"revoke answer lost, reordered":            {fault: "group lose", create: []string{b, a}, assign: []string{a, b}, held: []string{a, b}, then: []string{b}},
+		"reordered between create and revoke":      {fault: "group", create: []string{b, a}, assign: []string{a, b}, held: []string{a, b}, then: []string{b}, refused: true},
+		"revoke answer lost, reordered":            {fault: "group lose", create: []string{b, a}, assign: []string{a, b}, held: []string{a, b}, then: []string{b}, refused: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			next := resource.TestStep{
+				Config: config(tc.then...),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(address, "revoked", "true"),
+					checkSetupKeyRevokedOnServer(&proxy.createID, tc.then...),
+				),
+			}
+			if tc.refused {
+				next = resource.TestStep{Config: config(tc.then...), ExpectError: regexp.MustCompile(`Setup key not recorded`)}
+			}
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -665,13 +678,7 @@ resource "netbird_setup_key" %[2]q {
 							checkSetupKeyRevokedOnServer(&proxy.createID, tc.held...),
 						),
 					},
-					{
-						Config: config(tc.then...),
-						Check: resource.ComposeAggregateTestCheckFunc(
-							resource.TestCheckResourceAttr(address, "revoked", "true"),
-							checkSetupKeyRevokedOnServer(&proxy.createID, tc.then...),
-						),
-					},
+					next,
 				},
 			})
 		})
