@@ -203,13 +203,16 @@ func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 		during, want                            users
 		declarative, noRefresh, sameDescription bool
 		noWrite                                 bool
+		replans                                 bool // the next plan shows the reorder NetBird did not store
 	}{
 		// The import reads the names as NetBird holds them, sorted by their
 		// bytes, which Terraform holds in NFC: the configuration matches,
 		// and nothing is planned or written.
 		{name: "reorder_raw", before: group("root", k), config: entry(`["root","Kate"]`), sameDescription: true, want: group("root", k), noWrite: true},
 		{name: "replace_second_occurrence", before: group("root", k), config: entry(`["Kate","Kate"]`), deny: refusal},
-		{name: "reorder_NFC_only", before: group("admin", "root"), config: entry(`["root","admin"]`), sameDescription: true, want: group("root", "admin")},
+		// NetBird does not store a reorder alone, and no record backs the
+		// state's order then: the next plan shows the reorder again (#243).
+		{name: "reorder_NFC_only", before: group("admin", "root"), config: entry(`["root","admin"]`), sameDescription: true, want: group("root", "admin"), replans: true},
 		{name: "duplicate_raw_to_one", before: group(k, k), config: entry(`["Kate"]`), deny: refusal},
 		{name: "duplicate_NFC_to_one", before: group("Kate", "Kate"), config: entry(`["Kate"]`), want: group("Kate")},
 		{name: "omitted", before: group(k), want: group(k)},
@@ -307,7 +310,7 @@ func Test_Policy_LocalUsersReviewRound2(t *testing.T) {
 				if err := testPolicyServerHas(&id, p.Name, tc.want)(nil); err != nil {
 					t.Error(err)
 				}
-				c.run(0, "plan", "-detailed-exitcode")
+				c.run(map[bool]int{true: 2}[tc.replans], "plan", "-detailed-exitcode")
 			}
 		})
 	}

@@ -4,7 +4,7 @@
 //go:build e2e
 
 // The scenarios of the fifth review of #234: the order of local user names
-// a refresh reads does not depend on NetBird's order when Terraform holds
+// a refresh reads is NetBird's (#243) and stays stable when Terraform holds
 // names the provider takes for one in another form, and a planned group key
 // the result could not hold is refused before the write. Each test runs the
 // provider built with the Go of go.mod and, where that toolchain can be
@@ -32,13 +32,14 @@ const (
 
 // Test_Policy_LocalUsersOrderStable: an unchanged list keeps its order
 // through a refresh, and an update that keeps the map writes it as NetBird
-// holds it, also when the plan was made without a refresh, when NetBird
-// reordered the names after the plan, and when the configuration is
-// sensitive.
+// holds it, also when the plan was made without a refresh and when the
+// configuration is sensitive. A reorder by NetBird after the plan stops the
+// update without a write, as the record holds NetBird's order (#243).
 func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
 	src := e2eGroupNotAllID()
+	composes := r3CLIComposes(t)
 	for bin, dir := range r3Providers(t) {
 		for _, mode := range []string{"no_refresh", "reordered_after_plan", "normal", "refresh_only", "sensitive"} {
 			t.Run(bin+"/"+mode, func(t *testing.T) {
@@ -47,10 +48,11 @@ func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 					users = []string{r5C, r5D}
 				}
 				p, req := luPolicy(t, map[string][]string{src: users})
+				created := slices.Clone(users)
 				c := luNewCLI(t, env, dir)
 				entry := ""
 				if mode == "sensitive" {
-					entry = fmt.Sprintf("authorized_groups = { %q = sensitive([%+q,%+q]) }", src, "K"+r3C, "K"+r3D)
+					entry = fmt.Sprintf("authorized_groups = { %q = sensitive([%+q,%+q]) }", src, "K"+r3D, "K"+r3C)
 				}
 				c.write("main.tf", luPreamble+luConfig(p.Name, entry, ""))
 				c.run(0, "import", "netbird_policy.test", *p.Id)
@@ -78,6 +80,18 @@ func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 				code, out := r3Cmd(c, "apply", "saved")
 				live := r3Live(t, p)
 				t.Logf("exit=%d writes=%d %s", code, c.writes.Load(), r4Reason(out))
+				if luUnconfirmed(bin, composes, map[string][]string{src: created}, map[string][]string{src: before}) {
+					if code != 1 || !slices.Equal(live, users) || c.writes.Load() != 0 || !strings.Contains(out, "Policy not recorded") {
+						t.Errorf("expected the update stopped without a write (#243 known limitation)\n%s", out)
+					}
+					return
+				}
+				if mode == "reordered_after_plan" {
+					if code != 1 || !slices.Equal(live, users) || c.writes.Load() != 0 || !strings.Contains(out, "Policy changed after the plan") {
+						t.Errorf("expected the update stopped without a write\n%s", out)
+					}
+					return
+				}
 				if code != 0 || !slices.Equal(live, users) || c.writes.Load() != 1 {
 					t.Errorf("expected the description written and the names kept\n%s", out)
 				}
@@ -87,20 +101,21 @@ func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 }
 
 // Test_Policy_LocalUsersOrderConfigured: a configuration with the names in
-// the order they were imported plans no change of them, and the update
+// the order they were imported, NetBird's (#243), plans no change of them, and the update
 // keeps the names and their order, also with the map ignored or with an
 // output that takes the first name.
 func Test_Policy_LocalUsersOrderConfigured(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
 	src := e2eGroupNotAllID()
+	composes := r3CLIComposes(t)
 	for bin, dir := range r3Providers(t) {
 		for _, mode := range []string{"configured", "keep_first", "ignored", "indexed"} {
 			t.Run(bin+"/"+mode, func(t *testing.T) {
 				users := []string{r5D, r5C}
 				p, _ := luPolicy(t, map[string][]string{src: users})
 				c := luNewCLI(t, env, dir)
-				entry := fmt.Sprintf("authorized_groups = { %q = [%+q,%+q] }", src, "K"+r3C, "K"+r3D)
+				entry := fmt.Sprintf("authorized_groups = { %q = [%+q,%+q] }", src, "K"+r3D, "K"+r3C)
 				lc := ""
 				switch mode {
 				case "ignored":
@@ -124,6 +139,12 @@ func Test_Policy_LocalUsersOrderConfigured(t *testing.T) {
 				}
 				code, out := r3Cmd(c, "apply", "saved")
 				t.Logf("plan=%d exit=%d writes=%d %s", planCode, code, c.writes.Load(), r4Reason(out))
+				if planCode == 2 && luUnconfirmed(bin, composes, map[string][]string{src: users}, map[string][]string{src: before}) {
+					if code != 1 || c.writes.Load() != 0 || !slices.Equal(r3Live(t, p), users) || !strings.Contains(out, "Policy not recorded") {
+						t.Errorf("expected the update stopped without a write (#243 known limitation)\n%s", out)
+					}
+					return
+				}
 				if code != 0 || !slices.Equal(r3Live(t, p), users) || !slices.Equal(before, r3Read(c)) || (mode == "keep_first" && planCode != 0) {
 					t.Errorf("expected the imported order kept\n%s", out)
 				}

@@ -253,6 +253,23 @@ elements. A plan from A to B stops there also when the server already
 holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
 
+The local user names of a `netbird_policy` rule's `authorized_groups` are
+compared by their bytes, as NetBird matches them. Known limitation: the
+provider confirms a state only when each key and name is NetBird's bytes or
+their NFC by the provider's Unicode tables, so a provider and a CLI with
+different tables (the release builds use Go 1.26, with Unicode 15; OpenTofu
+may normalize with newer tables, and Terraform with older ones than a Go
+1.27 build) cannot confirm a rule whose map NetBird holds with a key or
+name the CLI normalizes into a third form. With an older provider than the
+CLI, that is any character Unicode 16 or later composes or gave a combining
+class; with a newer one, such a character in a string the CLI changes for
+another reason too, such as a K written as U+212A KELVIN SIGN. An update of
+that policy then stops with "Policy not recorded", also after a refresh,
+and writes nothing; only an update with `-refresh=false` whose record a
+build with the tables of the CLI wrote can still confirm the state, and it
+then sends NetBird's bytes. Correct the spelling in NetBird, or use a
+provider built with the Unicode tables of the CLI.
+
 `netbird_reverse_proxy_service` is checked as a whole and more strictly. The
 provider records the service as NetBird last returned it, on every refresh
 and after each of its own writes. An update goes ahead only when the live

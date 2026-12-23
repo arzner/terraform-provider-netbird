@@ -187,8 +187,9 @@ func Test_policyAPIToTerraform(t *testing.T) {
 					"port_ranges":          types.ListNull(PolicyRulePortRangeModel{}.TFType()),
 					"source_resource":      types.ObjectNull(PolicyRuleResourceModel{}.TFType().AttrTypes),
 					"destination_resource": types.ObjectNull(PolicyRuleResourceModel{}.TFType().AttrTypes),
+					// Without a prior list, in NetBird's order (#243).
 					"authorized_groups": types.MapValueMust(types.ListType{ElemType: types.StringType}, map[string]attr.Value{
-						"g1": types.ListValueMust(types.StringType, []attr.Value{types.StringValue("admin"), types.StringValue("root")}),
+						"g1": types.ListValueMust(types.StringType, []attr.Value{types.StringValue("root"), types.StringValue("admin")}),
 					}),
 				})}),
 			},

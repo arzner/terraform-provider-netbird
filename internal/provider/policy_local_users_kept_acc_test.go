@@ -60,7 +60,7 @@ func r4State(c *luCLI) (map[string][]string, bool) {
 			if err != nil {
 				c.t.Fatal(err)
 			}
-			return i.Attributes.Rule[0].Groups, strings.Contains(string(raw), policyLocalUsersReadKey)
+			return i.Attributes.Rule[0].Groups, strings.Contains(string(raw), policyLocalUsersRecordKey)
 		}
 	}
 	c.t.Fatal("no state for policy")
@@ -100,6 +100,7 @@ func Test_Policy_LocalUsersKeptKeys(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
 	src := e2eGroupNotAllID()
+	composes := r3CLIComposes(t)
 	for bin, dir := range r3Providers(t) {
 		for _, tc := range []string{"single", "raw_user", "two_keys", "ignored"} {
 			t.Run(bin+"/"+tc, func(t *testing.T) {
@@ -145,6 +146,15 @@ func Test_Policy_LocalUsersKeptKeys(t *testing.T) {
 					}
 					return
 				}
+				if luUnconfirmed(bin, composes, g, state) {
+					if code != 1 || c.writes.Load() != 0 || !strings.Contains(out, "Policy not recorded") {
+						t.Errorf("expected a refusal before any write (#243 known limitation)\n%s", out)
+					}
+					if err := testPolicyServerHas(p.Id, p.Name, g)(nil); err != nil {
+						t.Error(err)
+					}
+					return
+				}
 				if code != 0 || c.writes.Load() != 1 || next != 0 {
 					t.Errorf("expected the description written and an empty plan\n%s", out)
 				}
@@ -170,6 +180,7 @@ func Test_Policy_LocalUsersKeptLongRun(t *testing.T) {
 	src := e2eGroupNotAllID()
 	raw := "dev\u0897" + strings.Repeat("\u0301", 31)
 	older := "dev\u0897" + strings.Repeat("\u0301", 30) + "\u034F\u0301"
+	composes := r3CLIComposes(t)
 	for bin, dir := range r3Providers(t) {
 		for _, tc := range []string{"omitted", "ignored", "collision", "drop", "remove_then_set"} {
 			t.Run(bin+"/"+tc, func(t *testing.T) {
@@ -188,7 +199,8 @@ func Test_Policy_LocalUsersKeptLongRun(t *testing.T) {
 				p, _ := luPolicy(t, g)
 				c.write("main.tf", luPreamble+luConfig(p.Name, entry, lc))
 				imported := c.run(0, "import", "netbird_policy.test", *p.Id)
-				if _, record := r4State(c); !record {
+				importedState, record := r4State(c)
+				if !record {
 					t.Fatal("the import recorded nothing")
 				}
 				plan := c.run(0, "plan", "-out=saved")
@@ -197,6 +209,10 @@ func Test_Policy_LocalUsersKeptLongRun(t *testing.T) {
 					// The rule is disabled while it has no map, which would
 					// let every user log in as any local user.
 					c.write("main.tf", luPreamble+strings.Replace(luConfig(p.Name, "authorized_groups = {}", ""), "    enabled = true", "    enabled = false", 1))
+					if luUnconfirmed(bin, composes, g, importedState) {
+						luExpectUnconfirmed(c, p, g[src], "apply", "-auto-approve")
+						return
+					}
 					c.run(0, "apply", "-auto-approve")
 					if now, err := testClient().Policies.Get(context.Background(), *p.Id); err != nil || len(r4Live(t, p)) != 0 || now.Rules[0].Enabled {
 						t.Fatal("expected the map removed and the rule disabled")
@@ -213,6 +229,13 @@ func Test_Policy_LocalUsersKeptLongRun(t *testing.T) {
 				t.Logf("exit=%d writes=%d next=%d warning=%t %s", code, c.writes.Load(), next, warning, r4Reason(out))
 				if !warning {
 					t.Error("expected a warning about the name")
+				}
+				if luUnconfirmed(bin, composes, g, importedState) {
+					if code != 1 || c.writes.Load() != 0 || !slices.Equal(live[src], g[src]) ||
+						!strings.Contains(out, "Policy not recorded") && !strings.Contains(out, "Local user name not representable") {
+						t.Errorf("expected a refusal before any write (#243 known limitation)\n%s", out)
+					}
+					return
 				}
 				switch tc {
 				case "drop":
