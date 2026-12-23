@@ -35,6 +35,11 @@ import (
 //     lists change with it;
 //   - asserts on every object of a kind (a list, a count, a query, or a
 //     generated configuration) rather than on the objects it created;
+//   - lists every policy, as the netbird_policy and netbird_policies data
+//     sources do: NetBird loads the policies and their rules in separate
+//     queries, so a policy another test deletes in between comes back
+//     without rules, and the whole list fails ("no rules in the policy",
+//     #258);
 //   - changes the deployment itself (stops or reconfigures a container).
 //
 // A test that creates its own objects, under random names, and reads them
@@ -86,6 +91,19 @@ var e2eSerialTests = map[string]string{
 	"Test_Groups_DataSource":   "compares the data source with every group of an issuer",
 	"Test_Users_DataSource":    "compares the data source with every user",
 	"Test_Users_InvitedStatus": "compares the data source with every user",
+
+	// Every policy (#258).
+	"Test_DataSource_SelectsByName":                        "reads netbird_policy, which lists every policy",
+	"Test_DataSource_RejectsDisagreeingSelectorsOnTheRest": "reads netbird_policy, which lists every policy",
+	"Test_Policies_DataSource":                             "reads netbird_policies, which lists every policy",
+	"Test_Policy_AuthorizedGroups":                         "reads netbird_policy, which lists every policy",
+	"Test_Policy_EmptyGroupLists":                          "reads netbird_policy, which lists every policy",
+	"Test_Policy_EmptyPorts":                               "reads netbird_policy, which lists every policy",
+	"Test_Policy_ImportKeepsIDOrder":                       "reads netbird_policy, which lists every policy",
+	"Test_Policy_ImportKeepsPortOrder":                     "reads netbird_policy, which lists every policy",
+	"Test_Policy_ImportKeepsPortRangeOrder":                "reads netbird_policy, which lists every policy",
+	"Test_Policy_LocalUsersReviewDataOrder":                "reads netbird_policy and netbird_policies, which list every policy",
+	"Test_ListOrder_PolicyRuleGroups":                      "reads netbird_policy, which lists every policy",
 }
 
 // e2eParallel holds the tests testParallelUnlessSerial has made parallel:
@@ -124,17 +142,33 @@ func e2eSerial(name string) bool {
 	return false
 }
 
+// policyListingDataSource matches a configuration that declares a data
+// source listing every policy: netbird_policy, which looks a policy up in
+// the list, or netbird_policies.
+var policyListingDataSource = regexp.MustCompile(`data\s+\\?"netbird_polic(y|ies)\\?"`)
+
 // Test_e2eSerialTests keeps the serial list honest without a deployment: each
 // entry names a test that exists, so a rename does not quietly make a serial
-// test parallel, and a test that calls Setenv is on the list, since it would
-// otherwise panic when it is made parallel. It reads the test sources, so a
-// test that reaches testE2E only through a helper is not seen.
+// test parallel; a test that calls Setenv (or testLegacyProvider, which does)
+// is on the list, since it would otherwise panic when it is made parallel;
+// and so is a test whose configuration reads a data source that lists every
+// policy (#258). It reads the test sources and follows the helpers a test
+// calls by name one level deep, so a test that reaches testE2E, or builds
+// its configuration, through a deeper helper is not seen.
 func Test_e2eSerialTests(t *testing.T) {
 	fset := token.NewFileSet()
 	files, err := filepath.Glob("*_test.go")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// What a function does itself, and the functions it calls by name: a
+	// test counts with what the helpers it calls do, one level deep.
+	type facts struct {
+		file                               string
+		setsEnv, acceptance, listsPolicies bool
+		calls                              []string
+	}
+	funcs := map[string]*facts{}
 	var tests []string
 	for _, f := range files {
 		file, err := parser.ParseFile(fset, f, nil, parser.SkipObjectResolution)
@@ -143,25 +177,44 @@ func Test_e2eSerialTests(t *testing.T) {
 		}
 		for _, d := range file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") || fn.Body == nil {
+			if !ok || fn.Recv != nil || fn.Body == nil {
 				continue
 			}
-			tests = append(tests, fn.Name.Name)
-			// Only a test that reaches testE2E is made parallel; a unit test
-			// may set what it likes.
-			setsEnv, acceptance := false, false
+			if strings.HasPrefix(fn.Name.Name, "Test") {
+				tests = append(tests, fn.Name.Name)
+			}
+			fc := &facts{file: f}
+			funcs[fn.Name.Name] = fc
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch n := n.(type) {
 				case *ast.SelectorExpr:
-					setsEnv = setsEnv || n.Sel.Name == "Setenv"
+					fc.setsEnv = fc.setsEnv || n.Sel.Name == "Setenv"
 				case *ast.Ident:
-					acceptance = acceptance || n.Name == "testE2E" || n.Name == "testEnsureManagementRunning"
+					fc.acceptance = fc.acceptance || n.Name == "testE2E" || n.Name == "testEnsureManagementRunning"
+					fc.setsEnv = fc.setsEnv || n.Name == "testLegacyProvider"
+					fc.calls = append(fc.calls, n.Name)
+				case *ast.BasicLit:
+					fc.listsPolicies = fc.listsPolicies || n.Kind == token.STRING && policyListingDataSource.MatchString(n.Value)
 				}
 				return true
 			})
-			if setsEnv && acceptance && !e2eSerial(fn.Name.Name) {
-				t.Errorf("%s (%s) sets an environment variable but is not in e2eSerialTests", fn.Name.Name, f)
+		}
+	}
+	for _, name := range tests {
+		fc := funcs[name]
+		setsEnv, acceptance, listsPolicies := fc.setsEnv, fc.acceptance, fc.listsPolicies
+		for _, called := range fc.calls {
+			if h, ok := funcs[called]; ok && !strings.HasPrefix(called, "Test") {
+				setsEnv, acceptance, listsPolicies = setsEnv || h.setsEnv, acceptance || h.acceptance, listsPolicies || h.listsPolicies
 			}
+		}
+		// Only a test that reaches testE2E is made parallel; a unit test
+		// may set what it likes.
+		if setsEnv && acceptance && !e2eSerial(name) {
+			t.Errorf("%s (%s) sets an environment variable but is not in e2eSerialTests", name, fc.file)
+		}
+		if listsPolicies && acceptance && !e2eSerial(name) {
+			t.Errorf("%s (%s) reads a data source that lists every policy but is not in e2eSerialTests (#258)", name, fc.file)
 		}
 	}
 	for pattern := range e2eSerialTests {
