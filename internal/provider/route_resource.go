@@ -225,8 +225,9 @@ func routeAPIToTerraform(ctx context.Context, route *api.Route, data *RouteModel
 	return ret
 }
 
-// ModifyPlan warns about a value the final plan lists twice, which Create
-// and Update refuse before any API call (duplicatesIntroduced).
+// ModifyPlan warns about a value the final plan lists twice: one the
+// update introduces, which Update refuses before any API call, or one the
+// configuration of a create lists (duplicatesIntroduced).
 func (r *Route) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -244,11 +245,6 @@ func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *re
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// The plan only warned about this (ModifyPlan); nothing is written.
-	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, routeDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 

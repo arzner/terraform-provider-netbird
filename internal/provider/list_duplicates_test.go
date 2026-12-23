@@ -103,6 +103,22 @@ func Test_duplicatesIntroduced(t *testing.T) {
 			if len(warnings) != len(tc.want) || warnings.WarningsCount() != len(tc.want) {
 				t.Errorf("expected %d warnings, got %v", len(tc.want), warnings)
 			}
+			for i, w := range warnings {
+				detail := w.Detail()
+				if !strings.HasPrefix(detail, tc.want[i]) {
+					t.Errorf("unexpected warning %q", detail)
+				}
+				if prior == nil {
+					// A create's repeat is the configuration's own: no
+					// ignore_changes, and nothing is replaced.
+					if !strings.Contains(detail, "the configuration lists a value twice, and NetBird stores it as given") ||
+						strings.Contains(detail, "ignore_changes") || strings.Contains(detail, "gone") {
+						t.Errorf("unexpected warning for a create: %q", detail)
+					}
+				} else if !strings.Contains(detail, "ignore_changes") || !strings.Contains(detail, "An update stops before writing") {
+					t.Errorf("unexpected warning for an update: %q", detail)
+				}
+			}
 		})
 	}
 }

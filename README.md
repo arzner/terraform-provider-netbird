@@ -262,7 +262,13 @@ only the order of such a list is not stored by NetBird, and the apply warns
 refresh, which reads NetBird's, so the next plan shows the reorder again.
 Change the order together with another attribute to store it, or configure
 NetBird's order to clear the difference. An update without a refresh asks
-for one when NetBird's order differs from the state's. A plan from A
+for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an
+index keeps NetBird's element there, so a configuration that lists that
+element at another index too plans it twice: for these lists (except the
+policy's, which have their own rules) such an update is refused before the
+write ("Value listed twice"), unless the state already holds the repeat.
+A create, also that of a replacement, stores a value the configuration lists
+twice as given, and the plan warns. A plan from A
 to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
 

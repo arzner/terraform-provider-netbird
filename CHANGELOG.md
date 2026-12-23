@@ -474,16 +474,19 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   (`resources`), `netbird_agent_network_budget_rule` (`target_groups`, `target_users`),
   `netbird_account_settings` (`jwt_allow_groups`, `ipv6_enabled_groups`, `peer_expose_groups`)
   or `netbird_reverse_proxy_service` (`access_groups`, a bearer auth's `distribution_groups`) is
-  refused before the write ("Value listed twice", naming the indexes, not the value); the plan
-  warns about it (#254). Since a refresh reads these lists in NetBird's order, `ignore_changes`
+  refused before an update writes it ("Value listed twice", naming the indexes, not the value);
+  the plan warns about it (#254). Since a refresh reads these lists in NetBird's order, `ignore_changes`
   on one index keeps the value NetBird holds there, and when the configuration lists that value
   at another index too, the plan repeats it in place of another one: with NetBird at `[A, B]`
   and a configuration `[B, A]` that ignores index 0, the apply wrote `[A, A]`, B was gone and the
   next plan was empty. Configuring the list in NetBird's order or dropping the index from
   `ignore_changes` avoids it. A repeat the state already holds as often, as after an import or a
   change in NetBird, still passes, so it does not block other updates; an ID a group holds with
-  different types is in the state as often as NetBird holds it. A list that repeats a value in
-  the configuration is refused on create too. "Order of peer_groups not stored" is no longer
+  different types is in the state as often as NetBird holds it. A create, also that of a
+  replacement, is not refused: Terraform creates from the configuration, without
+  `ignore_changes`, so a value the configuration lists twice is created as given, as before, and
+  the plan only warns that NetBird stores it so; a replacement of an object that holds a repeat
+  therefore does not destroy it and then fail. "Order of peer_groups not stored" is no longer
   tied to `peer_groups`, so Terraform no longer prints that configuration line, with its IDs.
 - `netbird_group`: `ignore_changes` on one index of `peers` keeps the peer the group holds there
   after a change outside Terraform, instead of planning the peer at another index twice (#243).

@@ -80,7 +80,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone. The apply warns when that happens: the state holds the new order until the next refresh, which reads NetBird's, so the next plan shows the reorder again. Changing another attribute in the same apply stores the new order, and configuring NetBird's order clears the difference. `ignore_changes` on an index keeps the element NetBird holds there. A value the final plan lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone. The apply warns when that happens: the state holds the new order until the next refresh, which reads NetBird's, so the next plan shows the reorder again. Changing another attribute in the same apply stores the new order, and configuring NetBird's order clears the difference. `ignore_changes` on an index keeps the element NetBird holds there. A value the final plan of an update lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often. A create, also that of a replacement, stores a value the configuration lists twice as given; the plan warns.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -284,9 +284,6 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// The plan only warned about these (ModifyPlan); nothing is created.
 	if resp.Diagnostics.Append(groupPlanProblems(data)...); resp.Diagnostics.HasError() {
-		return
-	}
-	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, groupDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 

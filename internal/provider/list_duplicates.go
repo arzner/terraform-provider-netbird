@@ -17,14 +17,18 @@ import (
 // given. Since a refresh reads such a list in NetBird's order (#254),
 // ignore_changes on one index keeps the value NetBird holds there, and when
 // the configuration lists that value at another index too, the final plan
-// repeats it in place of the value it replaces: the apply would store the
-// repeat, the replaced value would be gone, and the next plan would be
-// empty. The provider therefore refuses a repeat the final plan introduces,
-// before any API call (duplicatesIntroduced), and ModifyPlan warns about it
-// at plan time (warnDuplicatesIntroduced). A repeat the prior state already
-// holds as often passes, so a list imported or read with a repeat does not
-// block unrelated updates. The diagnostics are resource-level and name
-// indexes only: Terraform would print the configuration line, with its
+// of an update repeats it in place of the value it replaces: the apply would
+// store the repeat, the replaced value would be gone, and the next plan
+// would be empty. Update therefore refuses a repeat the final plan
+// introduces, before any API call (duplicatesIntroduced), and ModifyPlan
+// warns about it at plan time (warnDuplicatesIntroduced). A repeat the prior
+// state already holds as often passes, so a list imported or read with a
+// repeat does not block unrelated updates. Create refuses nothing: Terraform
+// creates from the configuration, without ignore_changes, so a repeat there
+// is the configuration's own, and a replacement destroys the current object
+// before the create, which a refusal would then lose. The plan of a create
+// only warns about such a repeat. The diagnostics are resource-level and
+// name indexes only: Terraform would print the configuration line, with its
 // values, for a diagnostic tied to the attribute.
 
 // duplicateList is one string list the check covers, by its path.
@@ -37,14 +41,21 @@ type attributeGetter interface {
 	GetAttribute(ctx context.Context, p path.Path, target interface{}) diag.Diagnostics
 }
 
-// duplicateListedTwice is the summary of the diagnostic.
+// duplicateListedTwice is the summary of the diagnostics.
 const duplicateListedTwice = "Value listed twice"
 
-// duplicatesIntroduced is an error for each element of a list in plan that
-// repeats an earlier one, unless prior (nil for none, as for a create)
-// holds that value at least as many times.
-func duplicatesIntroduced(ctx context.Context, plan, prior attributeGetter, lists []duplicateList) diag.Diagnostics {
-	var diags diag.Diagnostics
+// listRepeat is an element at index of the list at at that repeats the one
+// at first.
+type listRepeat struct {
+	at           path.Path
+	index, first int
+}
+
+// repeatsIntroduced are the elements of the lists in plan that repeat an
+// earlier one, unless prior (nil for none, as for a create) holds that
+// value at least as many times.
+func repeatsIntroduced(ctx context.Context, plan, prior attributeGetter, lists []duplicateList) []listRepeat {
+	var repeats []listRepeat
 	for _, l := range lists {
 		planned, ok := duplicateKeys(ctx, plan, l)
 		if !ok {
@@ -75,24 +86,46 @@ func duplicatesIntroduced(ctx context.Context, plan, prior attributeGetter, list
 			if seen[k.key] <= held[k.key] {
 				continue
 			}
-			diags.AddError(duplicateListedTwice, fmt.Sprintf(
-				"%[1]s[%[2]d] repeats %[1]s[%[3]d]. NetBird would store the value twice, and the value the plan "+
-					"replaces at %[1]s[%[2]d] would be gone. This usually comes from ignore_changes on an index of "+
-					"%[1]s after NetBird's order of it changed: the ignored index keeps the value NetBird holds "+
-					"there, which the configuration also lists at another index. Put the list in NetBird's order in "+
-					"the configuration, or drop the index from ignore_changes.", l.at, i, j))
+			repeats = append(repeats, listRepeat{l.at, i, j})
 		}
+	}
+	return repeats
+}
+
+// introducedText is the detail about a repeat an update introduces.
+func introducedText(r listRepeat) string {
+	return fmt.Sprintf("%[1]s[%[2]d] repeats %[1]s[%[3]d]. NetBird would store the value twice, and the value the plan "+
+		"replaces at %[1]s[%[2]d] would be gone. This usually comes from ignore_changes on an index of "+
+		"%[1]s after NetBird's order of it changed: the ignored index keeps the value NetBird holds "+
+		"there, which the configuration also lists at another index. Put the list in NetBird's order in "+
+		"the configuration, or drop the index from ignore_changes.", r.at, r.index, r.first)
+}
+
+// duplicatesIntroduced is an error for each repeat the plan of an update
+// introduces against prior, the state it updates (repeatsIntroduced).
+func duplicatesIntroduced(ctx context.Context, plan, prior attributeGetter, lists []duplicateList) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for _, r := range repeatsIntroduced(ctx, plan, prior, lists) {
+		diags.AddError(duplicateListedTwice, introducedText(r))
 	}
 	return diags
 }
 
-// warnDuplicatesIntroduced is duplicatesIntroduced as warnings, for
-// ModifyPlan: the plan does not fail on it, as a replacement is planned
-// first as an update the provider cannot tell from a real one.
+// warnDuplicatesIntroduced warns, for ModifyPlan, about the repeats of
+// repeatsIntroduced: for an update, as duplicatesIntroduced, which the plan
+// does not fail on, as a replacement is planned first as an update the
+// provider cannot tell from a real one; for a create (prior nil), that the
+// configuration lists a value twice, which NetBird stores as given.
 func warnDuplicatesIntroduced(ctx context.Context, plan, prior attributeGetter, lists []duplicateList) diag.Diagnostics {
 	var diags diag.Diagnostics
-	for _, d := range duplicatesIntroduced(ctx, plan, prior, lists) {
-		diags.AddWarning(d.Summary(), d.Detail()+" The provider stops the apply before writing.")
+	for _, r := range repeatsIntroduced(ctx, plan, prior, lists) {
+		if prior == nil {
+			diags.AddWarning(duplicateListedTwice, fmt.Sprintf("%[1]s[%[2]d] repeats %[1]s[%[3]d]: the configuration lists "+
+				"a value twice, and NetBird stores it as given.", r.at, r.index, r.first))
+			continue
+		}
+		diags.AddWarning(duplicateListedTwice, introducedText(r)+" An update stops before writing; a replacement "+
+			"creates the object as configured.")
 	}
 	return diags
 }

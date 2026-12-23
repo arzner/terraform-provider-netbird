@@ -102,7 +102,7 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 					"refresh, which reads NetBird's, so the next plan shows the reorder again. Changing another attribute in " +
 					"the same apply stores the new order, and configuring NetBird's order clears the difference. " +
 					"`ignore_changes` on an index keeps the element NetBird holds there." +
-					" A value the final plan lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often. " +
+					" A value the final plan of an update lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often. A create, also that of a replacement, stores a value the configuration lists twice as given; the plan warns. " +
 					"Left out of the configuration, the router uses `peer`; the two are exclusive.",
 				Optional:    true,
 				ElementType: types.StringType,
@@ -149,8 +149,9 @@ func networkRouterAPIToTerraform(ctx context.Context, networkRouter *api.Network
 	return ret
 }
 
-// ModifyPlan warns about a value the final plan lists twice, which Create
-// and Update refuse before any API call (duplicatesIntroduced).
+// ModifyPlan warns about a value the final plan lists twice: one the
+// update introduces, which Update refuses before any API call, or one the
+// configuration of a create lists (duplicatesIntroduced).
 func (r *NetworkRouter) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
@@ -168,11 +169,6 @@ func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// The plan only warned about this (ModifyPlan); nothing is written.
-	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, networkRouterDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 

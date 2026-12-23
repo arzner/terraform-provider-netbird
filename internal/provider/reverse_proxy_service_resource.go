@@ -1697,11 +1697,6 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	// The plan only warned about this (ModifyPlan); nothing is written.
-	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, reverseProxyServiceDuplicateLists)...); resp.Diagnostics.HasError() {
-		return
-	}
-
 	serviceReq, d := reverseProxyServiceTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {

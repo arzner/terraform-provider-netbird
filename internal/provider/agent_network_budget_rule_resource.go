@@ -213,10 +213,6 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 		return
 	}
 
-	// The plan only warned about this (ModifyPlan); nothing is written.
-	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, budgetRuleDuplicateLists)...); resp.Diagnostics.HasError() {
-		return
-	}
 	apiReq, d := agentNetworkBudgetRuleRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
