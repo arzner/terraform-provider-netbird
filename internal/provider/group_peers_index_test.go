@@ -45,6 +45,7 @@ func Test_atPriorIndex(t *testing.T) {
 		"none left":                     {strList("c", "a"), []string{}, ""},
 		"empty prior":                   {types.ListValueMust(types.StringType, []attr.Value{}), []string{"b", "a"}, "a b"},
 		"duplicate in the prior":        {strList("a", "a", "c"), []string{"a", "b", "c"}, "a b c"},
+		"repeat kept by a create":       {strList("a", "a", "b", "c"), []string{"a", "b", "c"}, "a c b"},
 		"import":                        {types.ListNull(types.StringType), []string{"c", "a", "b"}, "a b c"},
 		"unknown prior":                 {types.ListUnknown(types.StringType), []string{"c", "a"}, "a c"},
 	} {

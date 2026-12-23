@@ -27,12 +27,12 @@ func jwtNameList(names []string) types.List {
 // alphabet of equivalent and table-dependent names (lists of up to two names
 // in the normal unit run, up to three with NB_JWT_EXHAUSTIVE_FULL=1, which CI
 // runs on its own), for a create and an
-// update with and without a trusted record, under three models of how a CLI
-// shows raw strings: NFC by Unicode 15 tables, by Unicode 17 tables (which
-// compose D into C), and Terraform 1.17 (which keeps D). Every result is a
-// refusal or (i) sends each NetBird name the intended configuration still
-// holds at least as often as both hold it, and (ii) sends no NetBird name the
-// intended configuration dropped, unless the CLI shows that name's class the
+// update with and without a trusted record, under two models of how a CLI
+// shows raw strings: NFC by Unicode 15 tables, as Terraform 1.17 does (it
+// keeps D), and by Unicode 17 tables, which compose D into C. Every result
+// is a refusal or (i) sends each NetBird name the intended configuration
+// still holds at least as often as both hold it, (ii) sends no NetBird name
+// the intended configuration dropped, unless the CLI shows that name's class the
 // same before and after, so it cannot show the change, or the name is
 // table-independent and the intended configuration holds a name of its class.
 // That exemption is no leniency: the CLI has normalized a table-independent
@@ -41,8 +41,12 @@ func jwtNameList(names []string) types.List {
 // [Kelvin sign, Kelvin sign] both reach it as [K, K]; the first must not be
 // refused, and any write would break (ii) for the second, so no rule could
 // pass (ii) without it. (i) has no exemption, and (ii) stays strict for
-// table-dependent names. Lists of ordinary names, spelled as their NFC and
-// none table-dependent, are never refused (#259 review round 4).
+// table-dependent names. (iii) A class NetBird holds no name of is sent as
+// planned, byte for byte and as often. (iv) A table-independent class NetBird
+// holds in one spelling is refused when the plan lists more names of it than
+// NetBird holds in other bytes: NetBird's [Kelvin sign] with the plan [K, K]
+// cannot tell which name is new. Lists of ordinary names, spelled as their
+// NFC and none table-dependent, are never refused.
 func Test_matchJWTGroups_exhaustive(t *testing.T) {
 	alphabet := []string{"\u212a", "K", jwtNFD, jwtNFC, jwtD, jwtC, "a", "b"}
 	maxLen := 2
@@ -78,7 +82,6 @@ func Test_matchJWTGroups_exhaustive(t *testing.T) {
 			}
 			return nfc15(s)
 		},
-		"terraform-1.17": nfc15,
 	}
 	count := func(l []string, n string) int {
 		c := 0
@@ -138,6 +141,18 @@ func Test_matchJWTGroups_exhaustive(t *testing.T) {
 						sent, err = jwtGroupsRequest(jwtNameList(planned), jwtNameList(prior), jwtRecordOf(live...), live, false)
 					}
 					checked++
+					var problems []string
+					// (iv) The plan lists more names of a one-spelling class
+					// than NetBird holds, in other bytes.
+					for _, c := range classesOf(live) {
+						held, shown := namesOf(live, c), namesOf(planned, c)
+						if !tableIndependent(held[0]) || len(slices.Compact(slices.Clone(held))) != 1 || len(shown) <= len(held) {
+							continue
+						}
+						if slices.ContainsFunc(shown, func(n string) bool { return n != held[0] }) && err == nil {
+							problems = append(problems, fmt.Sprintf("class %+q: %d planned for %d held in other bytes, not refused", c, len(shown), len(held)))
+						}
+					}
 					if err != nil {
 						if ordinary(live) && ordinary(intended) {
 							ordinaryRefusals++
@@ -145,7 +160,13 @@ func Test_matchJWTGroups_exhaustive(t *testing.T) {
 						}
 						continue
 					}
-					var problems []string
+					// (iii) A class NetBird holds no name of is sent as
+					// planned.
+					for _, c := range classesOf(planned) {
+						if len(namesOf(live, c)) == 0 && !slices.Equal(namesOf(sent, c), namesOf(planned, c)) {
+							problems = append(problems, fmt.Sprintf("new class %+q sent as %+q, planned %+q", c, namesOf(sent, c), namesOf(planned, c)))
+						}
+					}
 					for _, l := range slices.Compact(slices.Sorted(slices.Values(live))) {
 						in, have, got := count(intended, l), count(live, l), count(sent, l)
 						switch {
@@ -169,4 +190,26 @@ func Test_matchJWTGroups_exhaustive(t *testing.T) {
 		t.Error(f.text)
 	}
 	t.Logf("%d results checked, %d failures, %d refusals of ordinary lists", checked, len(failures), ordinaryRefusals)
+}
+
+// classesOf is the classes (jwtGroupClass) of the names of l, each once.
+func classesOf(l []string) []string {
+	var out []string
+	for _, n := range l {
+		if c := jwtGroupClass(n); !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// namesOf is the names of class c in l, in list order.
+func namesOf(l []string, c string) []string {
+	var out []string
+	for _, n := range l {
+		if jwtGroupClass(n) == c {
+			out = append(out, n)
+		}
+	}
+	return out
 }

@@ -360,8 +360,10 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   names and order, and the provider records in the private state a digest of what it wrote.
   Planned names are matched to NetBird's by class, for an update and a create (as for a
   replacement), never by index: the names whose NFC is one string form a class, and NetBird's
-  names of a class are sent for the planned ones when that is unambiguous (one spelling, or as
-  many planned names as NetBird holds), and refused otherwise. Names with a character assigned
+  names of a class are sent for the planned ones when that is unambiguous, and refused otherwise:
+  in one spelling when the plan lists no more names of the class than NetBird holds or lists
+  them in that spelling's bytes (NetBird's `K` written as U+212A KELVIN SIGN with a plan of
+  `["K", "K"]` is refused), in several spellings when the plan lists as many as NetBird holds. Names with a character assigned
   after Unicode 15.0, such as `dev\U000105D2\u0307`, with an unassigned character or with a long
   run of combining characters have an NFC that depends on the CLI's Unicode tables; they form one
   class, written only when the plan lists NetBird's names of it byte for byte, or, after a refresh
@@ -379,6 +381,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   state, a plan without a refresh can take a name NetBird holds again in its original bytes for
   the one the state holds. A replacement writes the settings as planned, also over a change made
   after the plan.
+- `netbird_account_settings`: the description now says that the settings are a singleton, so a
+  create, also that of a replacement (`-replace`, a taint, `replace_triggered_by`), writes the
+  planned settings over what NetBird holds at that moment, including a change made after the plan,
+  while an update refuses in that case ("Account settings changed after the plan"); prefer an
+  import followed by an update to a `-replace` (#262). Create cannot refuse such a change: the
+  plugin framework does not pass the planned private state to Create, so it cannot tell what the
+  plan was based on.
 - `netbird_policy`: a rule's `sources` that list a group twice are refused ("Source group listed
   twice", naming the indexes, not the group): in the configuration at the plan, and in the final
   plan, after `ignore_changes`, before the write (the plan may warn). `ignore_changes` on one
@@ -528,17 +537,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   puts the other peers, sorted, at the indexes left, so a peer added, removed or deleted outside
   Terraform moves no peer that keeps its index; an import and the data sources still read the
   peers sorted. An update whose final plan lists a peer twice, as `ignore_changes` on one index
-  can plan, now stops before the provider sends it, and the plan warns: NetBird keeps one
+  can plan, now stops before the provider sends it, and the plan may warn: NetBird keeps one
   membership per peer. A create, also that of a replacement (`-replace`, a taint,
   `replace_triggered_by`), never refuses a peer listed twice (#264): it sends each peer once and
-  keeps the configured list in the state, and its plan warns; the next refresh reads one
+  keeps the configured list in the state, and its plan may warn; the next refresh reads one
   membership per peer, so the plan shows a difference until the configuration lists each peer
   once. Refusing the create destroyed the current group before the new one was refused, and
   failing its plan left the group deposed when the repeat was known only at apply with
   `create_before_destroy`, and failed a destroy of a tainted group. The warnings and the error
   name indexes, not the configuration line, which holds the peer IDs. Like the rules from #218,
   this checks the plan after `ignore_changes`, and a destroy and an import work as before. The
-  check for changes after the plan compares the peers as the set NetBird holds.
+  check for changes after the plan compares the peers in any order, each as often as listed.
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird

@@ -270,7 +270,7 @@ func dependentNames(names []string) []string {
 // planned names as the CLI holds them, against live, NetBird's names. It
 // decides per class of equivalent names (jwtGroupClass), never by index, as
 // an index does not say which of two equivalent names the configuration
-// keeps (#259 review round 4). For each class, with NetBird's names of it
+// keeps (#259). For each class, with NetBird's names of it
 // and the planned ones in list order:
 //  1. No planned name: NetBird's names of the class are removed. No NetBird
 //     name: the planned names are new, sent as planned.
