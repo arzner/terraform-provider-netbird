@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -375,41 +374,11 @@ func Test_Policy_LocalUsersIndexRefreshFalse(t *testing.T) {
 // ignored index keeps bob.
 //
 // It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
-// of its binary, which a filesystem mirror serves as arzner/netbird 0.2.0.
+// of its binary, which testLegacyProvider serves as arzner/netbird 0.2.0.
 func Test_Policy_LocalUsersIndexOldState(t *testing.T) {
-	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
-	if dir == "" {
-		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
-	}
-	// The CLI resolves the provider at the registry host the harness uses
-	// (registry.opentofu.org under OpenTofu), so the mirror and the sources
-	// name that host. A mirror, unlike dev_overrides, also answers the
-	// package query OpenTofu's init makes for a version constraint.
-	host := os.Getenv("TF_ACC_PROVIDER_HOST")
-	if host == "" {
-		host = "registry.terraform.io"
-	}
-	source := host + "/arzner/netbird"
-	bin, err := os.ReadFile(filepath.Join(dir, "terraform-provider-netbird"))
-	if err != nil {
-		t.Fatalf("NB_E2E_V020_PROVIDER_DIR holds no provider binary: %v", err)
-	}
-	mirror := t.TempDir()
-	pkg := filepath.Join(mirror, host, "arzner", "netbird", "0.2.0", runtime.GOOS+"_"+runtime.GOARCH)
-	if err := os.MkdirAll(pkg, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkg, "terraform-provider-netbird_v0.2.0"), bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rc := filepath.Join(t.TempDir(), "v020.tfrc")
-	cfg := fmt.Sprintf("provider_installation {\n  filesystem_mirror {\n    path    = %q\n    include = [%q]\n  }\n  direct {\n    exclude = [%q]\n  }\n}\n", mirror, source, source)
-	if err := os.WriteFile(rc, []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TF_CLI_CONFIG_FILE", rc)
+	legacy := testLegacyProvider(t)
 	testE2E(t)
-	legacy := map[string]resource.ExternalProvider{"netbird": {Source: source, VersionConstraint: "0.2.0"}}
+	source := legacy["netbird"].Source
 	required := fmt.Sprintf("terraform {\n  required_providers {\n    netbird = { source = %q }\n  }\n}\n", source)
 	c := newLocalUsersIndexCase(t)
 	resource.Test(t, resource.TestCase{

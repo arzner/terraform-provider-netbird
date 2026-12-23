@@ -256,11 +256,15 @@ func r6Saved(c *luCLI) (before, after []string) {
 
 // Test_Policy_LocalUsersCLISwitch: a list [D, "a"] written with a CLI that
 // keeps D, then a description change planned without a refresh by a CLI
-// that composes D into C, so the plan holds [C, "a"]. The update sends
-// NetBird's bytes and returns the planned list, so the apply is consistent;
-// with a refresh, an omitted or ignored map, and the same CLI throughout it
-// works as well. NB_E2E_COMPOSING_CLI names the second CLI (OpenTofu 1.13 or
-// another one built with Go 1.27); TF_ACC_TERRAFORM_PATH the first.
+// that composes D into C, so the plan holds [C, "a"]. With a provider whose
+// tables compose D, the update sends NetBird's bytes and returns the planned
+// list, so the apply is consistent, also with a refresh or an omitted or
+// ignored map. With one whose tables do not, it cannot confirm the state the
+// second CLI holds, and those variants stop with "Policy not recorded"
+// without a write (#243, a known limitation). With the same CLI throughout,
+// the update is written with either. NB_E2E_COMPOSING_CLI names the second
+// CLI (OpenTofu 1.13 or another one built with Go 1.27);
+// TF_ACC_TERRAFORM_PATH the first.
 func Test_Policy_LocalUsersCLISwitch(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
