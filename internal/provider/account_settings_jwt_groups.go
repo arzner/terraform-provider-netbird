@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // jwt_allow_groups holds group names, which NetBird matches against a user's
@@ -26,26 +27,30 @@ import (
 // state as "caf\u00e9", and an update that sent the state would rewrite it,
 // so that NetBird no longer matched the claim (#257).
 //
-// The provider therefore records, in the private state, a digest of the list
-// as NetBird last returned it and which of its names each index of the state
-// stands for (jwtGroupsRecord). An update sends a planned name that is a
-// name of the state as the NetBird name that index stands for, byte for
-// byte: an unchanged name, and one ignore_changes keeps, whether one index or
-// the whole list (jwtGroupsRequest). It compares the list NetBird holds with
-// the record by its bytes, instead of the state, which the CLI may hold in
-// another form, so a name NetBird holds in another form than the CLI's is no
-// change. The diagnostics are resource-level and name indexes, never names:
-// Terraform would print the configuration's line.
+// A write of a name is authorized only by an exact match. The provider writes
+// the list into the state exactly as NetBird returns it, names and order, and
+// records in the private state a digest of those bytes (jwtGroupsRecord). The
+// record stands for the prior state only while NetBird still holds those
+// bytes and each index of the prior state holds the name written there, by
+// its bytes or by their NFC under the provider's tables (jwtGroupsTrusted):
+// another provider version, such as v0.2.0, keeps the record but may write
+// another list. Then an update sends a planned name that is a name of the
+// state as the NetBird name at that index, byte for byte, and a refresh keeps
+// the state. Without a trusted record a refresh reads NetBird's names and
+// order, and an update writes only when NetBird holds exactly the prior or
+// the planned list, by bytes and positions, and refuses otherwise
+// (jwtGroupsRequest). A refusal or a recurring diff is the price of doubt; a
+// rewritten name is not. The diagnostics are resource-level and name
+// indexes, never names: Terraform would print the configuration's line.
 
 // accountJWTGroupsReadKey is the private state key of the record.
 const accountJWTGroupsReadKey = "account_jwt_allow_groups_read"
 
-// jwtGroupsRecord is a digest of jwt_allow_groups as NetBird last returned
-// them, and, for each index of the state, the index of the NetBird name it
-// stands for. Only the digest and indexes are recorded.
+// jwtGroupsRecord is a digest of jwt_allow_groups, by their bytes and in
+// their order, as the provider last wrote them into the state: NetBird's
+// answer. Only the digest is recorded.
 type jwtGroupsRecord struct {
 	Digest string `json:"digest"`
-	Order  []int  `json:"order"`
 }
 
 // jwtGroupsDigest is a digest of names, by their bytes, in their order.
@@ -83,57 +88,34 @@ func listStringsKnown(l types.List) ([]string, bool) {
 	return out, true
 }
 
-// newJWTGroupsRecord is the record of live, the names NetBird returned, for
-// a state that holds names, each one of live by its bytes: the state as the
-// provider wrote it, before the CLI normalized it. It is nil when a name of
-// names is not one of live.
-func newJWTGroupsRecord(names, live []string) *jwtGroupsRecord {
-	used := make([]bool, len(live))
-	order := make([]int, len(names))
-	for i, n := range names {
-		order[i] = -1
-		for j, l := range live {
-			if !used[j] && l == n {
-				order[i], used[j] = j, true
-				break
-			}
-		}
-		if order[i] < 0 {
-			return nil
-		}
-	}
-	return &jwtGroupsRecord{Digest: jwtGroupsDigest(live), Order: order}
-}
-
-// holds reports whether NetBird still holds the list r was recorded from, by
-// its bytes, for a state of n names.
-func (r *jwtGroupsRecord) holds(live []string, n int) bool {
-	if r == nil || r.Digest != jwtGroupsDigest(live) || len(r.Order) != n {
+// jwtGroupsTrusted reports whether record stands for prior, the list of the
+// prior state: NetBird holds live, the bytes the provider wrote, and each
+// index of prior holds the name written there, by its bytes or by their NFC
+// under the provider's tables, which is how the CLI may hold it. The prior
+// value is compared as it is, never normalized.
+func jwtGroupsTrusted(record *jwtGroupsRecord, prior []string, priorKnown bool, live []string) bool {
+	if record == nil || !priorKnown || record.Digest != jwtGroupsDigest(live) || len(prior) != len(live) {
 		return false
 	}
-	for _, j := range r.Order {
-		if j < 0 || j >= len(live) {
+	for i, p := range prior {
+		if p != live[i] && p != norm.NFC.String(live[i]) {
 			return false
 		}
 	}
 	return true
 }
 
-// saveJWTGroupsRecord stores r in the private state, or removes the record
-// when r is nil: the next update then refuses a list NetBird holds in another
-// form than the CLI may, until a refresh records it again.
-func saveJWTGroupsRecord(ctx context.Context, private privateSetter, r *jwtGroupsRecord) diag.Diagnostics {
+// saveJWTGroupsRecord records names, the list just written into the state,
+// in the private state.
+func saveJWTGroupsRecord(ctx context.Context, private privateSetter, names []string) diag.Diagnostics {
 	if isNilPrivate(private) {
 		return nil
 	}
-	var raw []byte
-	if r != nil {
-		var err error
-		if raw, err = json.Marshal(r); err != nil {
-			var diags diag.Diagnostics
-			addAPIError(&diags, "Provider error", providerError("cannot record jwt_allow_groups in the private state"))
-			return diags
-		}
+	raw, err := json.Marshal(jwtGroupsRecord{Digest: jwtGroupsDigest(names)})
+	if err != nil {
+		var diags diag.Diagnostics
+		addAPIError(&diags, "Provider error", providerError("cannot record jwt_allow_groups in the private state"))
+		return diags
 	}
 	return private.SetKey(ctx, accountJWTGroupsReadKey, raw)
 }
@@ -149,89 +131,107 @@ func jwtGroupsReadOf(ctx context.Context, private privateGetter) (*jwtGroupsReco
 		return nil, diags
 	}
 	var r jwtGroupsRecord
-	if err := json.Unmarshal(raw, &r); err != nil {
+	if err := json.Unmarshal(raw, &r); err != nil || r.Digest == "" {
 		return nil, diags
 	}
 	return &r, diags
 }
 
-// readJWTGroups maps the jwt_allow_groups NetBird returned onto data, which
-// holds the prior state, and records them. While NetBird holds the list the
-// record was made from, the state keeps the prior list as the CLI holds it,
-// and the record stays: the bytes NetBird holds are the record's. Otherwise
-// data holds the list accountAPIToTerraform read, NetBird's bytes, and the
-// record is made from it.
+// readJWTGroups sets data's jwt_allow_groups from account, NetBird's answer
+// to a read or a write. With a record that stands for prior, the state keeps
+// prior as the CLI holds it. Otherwise it takes NetBird's names and order
+// exactly, so a refresh shows any difference, and records them.
 func readJWTGroups(ctx context.Context, private privateSetter, prior types.List, record *jwtGroupsRecord, account *api.Account, data *AccountSettingsModel) diag.Diagnostics {
 	live := liveJWTGroups(account)
-	if priorNames, ok := listStringsKnown(prior); ok && record.holds(live, len(priorNames)) {
+	priorNames, priorKnown := listStringsKnown(prior)
+	if jwtGroupsTrusted(record, priorNames, priorKnown, live) {
 		data.JwtAllowGroups = prior
 		return nil
 	}
-	names, _ := listStringsKnown(data.JwtAllowGroups)
-	return saveJWTGroupsRecord(ctx, private, newJWTGroupsRecord(names, live))
+	var diags diag.Diagnostics
+	if account != nil && account.Settings.JwtAllowGroups != nil {
+		var d diag.Diagnostics
+		data.JwtAllowGroups, d = types.ListValueFrom(ctx, types.StringType, live)
+		diags.Append(d...)
+	}
+	diags.Append(saveJWTGroupsRecord(ctx, private, live)...)
+	return diags
 }
 
-// jwtGroupsRefusal is an update of jwt_allow_groups refused before the
-// write. Its text names indexes, never names.
+// jwtGroupsRefusal is a write of jwt_allow_groups refused before the PUT. Its
+// text names indexes, never names.
 type jwtGroupsRefusal struct {
 	summary, detail string
 }
 
 func (e *jwtGroupsRefusal) Error() string { return e.summary + ": " + e.detail }
 
-// jwtGroupsRequest is the jwt_allow_groups the update sends for planned,
-// the planned list, against prior, the state the plan was made from, the
-// record of that state, and live, the list NetBird holds now. A planned name
-// that is a name of the state is sent as the NetBird name the record says
-// that index stands for; one that is no name of the state, a name the
-// configuration adds, is sent as planned. It is nil when planned is not
-// known, so the request keeps NetBird's list, and when keepLive tells that the
-// request sends NetBird's list anyway (jwt_allow_groups left out of the
-// configuration), which only the first check below applies to. It refuses:
-//   - a list NetBird changed, by its bytes, after the plan was made, unless
-//     NetBird already holds the planned list;
-//   - a planned name that stands for more than one NetBird name: NetBird
-//     holds names the CLI takes for one;
-//   - without a record (a state from an older provider version, or a list
-//     NetBird changed since it was recorded), a list NetBird holds with a
-//     name the CLI may hold with other bytes (vouchedString).
+// jwtGroupsRequest is the jwt_allow_groups an update sends for planned, the
+// planned list, against prior, the state the plan was made from, record, its
+// record, and live, the list NetBird holds now. keepLive tells that the
+// request sends NetBird's list (jwt_allow_groups left out of the
+// configuration). It is nil when the request sends NetBird's list.
+//
+// With a record that stands for prior (jwtGroupsTrusted), a planned name
+// that is a name of the state is sent as the NetBird name at that index, and
+// one that is no name of the state, a name the configuration adds, as
+// planned; a planned name that stands for more than one NetBird name is
+// refused. Without one, NetBird must hold exactly the planned list, or,
+// unless a record shows NetBird changed since, exactly the prior list, by
+// bytes and positions: the planned list is then sent as it is. Anything else
+// is refused, as changed after the plan when a record shows NetBird changed,
+// and as not recorded otherwise.
 func jwtGroupsRequest(planned, prior types.List, record *jwtGroupsRecord, live []string, keepLive bool) ([]string, error) {
-	plannedNames, ok := listStringsKnown(planned)
-	if !ok {
-		return nil, nil
-	}
-	if record != nil && record.Digest != jwtGroupsDigest(live) {
-		if sameNames(plannedNames, live) {
-			return plannedNames, nil
-		}
-		return nil, &jwtGroupsRefusal{"Account settings changed after the plan",
-			"The account's jwt_allow_groups changed on the server after the plan was made, compared by their bytes, " +
-				"as NetBird matches them. Nothing was changed. Run plan again."}
-	}
-	if keepLive {
-		return nil, nil
-	}
+	plannedNames, plannedKnown := listStringsKnown(planned)
 	priorNames, priorKnown := listStringsKnown(prior)
-	if !priorKnown || !record.holds(live, len(priorNames)) {
-		if slices.ContainsFunc(live, func(n string) bool { return !vouchedString(n) }) {
-			return nil, &jwtGroupsRefusal{"Account settings not recorded",
-				"NetBird holds a name in jwt_allow_groups in another Unicode form than NFC (normal form C), or one whose " +
-					"normal form depends on the Unicode version, and the state holds no record of the list as NetBird " +
-					"last returned it, which a state written by an older provider version lacks. Terraform keeps every " +
-					"string in NFC by its own Unicode tables, so the state may show the name with other bytes, and the " +
-					"update could rewrite it. Nothing was changed. Run plan again with refresh (without -refresh=false): " +
-					"the refresh records the list."}
+	if jwtGroupsTrusted(record, priorNames, priorKnown, live) {
+		if keepLive || !plannedKnown {
+			return nil, nil
 		}
-		// Every name NetBird holds is one the CLI holds with its bytes.
-		return plannedNames, nil
+		return jwtGroupsFromState(plannedNames, priorNames, live)
 	}
-	sent := make([]string, len(plannedNames))
+	// NetBird changed since the record: the list the plan was made from is
+	// the recorded one, so only a NetBird that already holds the planned
+	// list loses nothing to the write.
+	changed := record != nil && record.Digest != jwtGroupsDigest(live)
+	asPlanned := plannedKnown && slices.Equal(live, plannedNames)
+	// A state without the list stands for NetBird holding none.
+	asPrior := !changed && (priorKnown && slices.Equal(live, priorNames) || prior.IsNull() && len(live) == 0)
+	switch {
+	case keepLive || !plannedKnown:
+		// The request sends NetBird's list, which rewrites no name; a
+		// change after the plan is refused, here or by the shared
+		// comparison.
+		if changed && !asPlanned {
+			return nil, jwtGroupsChanged()
+		}
+		return nil, nil
+	case asPrior || asPlanned:
+		return plannedNames, nil
+	case changed:
+		return nil, jwtGroupsChanged()
+	default:
+		return nil, &jwtGroupsRefusal{"Account settings not recorded",
+			"The state holds no record of jwt_allow_groups as this provider version last read them from NetBird, which " +
+				"a state written by another provider version, or a list NetBird changed since the refresh, lacks, and " +
+				"NetBird holds another list than the state, by bytes or positions. Terraform keeps every string in " +
+				"Unicode normal form C (NFC) by its own Unicode tables, so the update could rewrite a name NetBird " +
+				"matches by its bytes. Nothing was changed. Run plan again with refresh (without -refresh=false); a CLI " +
+				"whose Unicode tables differ from the provider's may keep refusing a name whose normal form they " +
+				"disagree on."}
+	}
+}
+
+// jwtGroupsFromState maps planned names to NetBird's bytes through the state
+// a trusted record stands for: prior[j] stands for live[j].
+func jwtGroupsFromState(planned, prior, live []string) ([]string, error) {
+	sent := make([]string, len(planned))
 	var ambiguous []string
-	for i, p := range plannedNames {
+	for i, p := range planned {
 		var candidates []string
-		for j, s := range priorNames {
-			if n := live[record.Order[j]]; s == p && !slices.Contains(candidates, n) {
-				candidates = append(candidates, n)
+		for j, s := range prior {
+			if s == p && !slices.Contains(candidates, live[j]) {
+				candidates = append(candidates, live[j])
 			}
 		}
 		switch len(candidates) {
@@ -244,20 +244,59 @@ func jwtGroupsRequest(planned, prior types.List, record *jwtGroupsRecord, live [
 		}
 	}
 	if len(ambiguous) > 0 {
-		return nil, &jwtGroupsRefusal{"Ambiguous jwt_allow_groups name",
-			strings.Join(ambiguous, ", ") + " in the plan stands for more than one group name NetBird holds: NetBird holds " +
-				"names that Terraform, in Unicode normal form C (NFC), shows as one, and matches JWT group claims by their " +
-				"bytes, so the provider cannot tell which one to send. Nothing was changed. Rename or remove one of these " +
-				"names in NetBird, then run plan again."}
+		return nil, ambiguousJWTGroups(ambiguous)
 	}
 	return sent, nil
 }
 
-// sameNames reports whether a and b hold the same names, by their bytes, in
-// any order.
-func sameNames(a, b []string) bool {
-	x, y := slices.Clone(a), slices.Clone(b)
-	slices.Sort(x)
-	slices.Sort(y)
-	return slices.Equal(x, y)
+// jwtGroupsCreateRequest is the jwt_allow_groups a create sends for planned
+// against live, the list NetBird holds: the account settings are a
+// singleton, so a create, as for a replacement, writes over them. A planned
+// name equal to exactly one NetBird name, by its bytes or by their NFC under
+// the provider's tables, is sent with NetBird's bytes; one equal to several
+// is refused. It is nil when planned is not known.
+func jwtGroupsCreateRequest(planned types.List, live []string) ([]string, error) {
+	plannedNames, ok := listStringsKnown(planned)
+	if !ok {
+		return nil, nil
+	}
+	sent := make([]string, len(plannedNames))
+	var ambiguous []string
+	for i, p := range plannedNames {
+		var candidates []string
+		for _, l := range live {
+			if (l == p || norm.NFC.String(l) == norm.NFC.String(p)) && !slices.Contains(candidates, l) {
+				candidates = append(candidates, l)
+			}
+		}
+		switch len(candidates) {
+		case 0:
+			sent[i] = p
+		case 1:
+			sent[i] = candidates[0]
+		default:
+			ambiguous = append(ambiguous, fmt.Sprintf("jwt_allow_groups[%d]", i))
+		}
+	}
+	if len(ambiguous) > 0 {
+		return nil, ambiguousJWTGroups(ambiguous)
+	}
+	return sent, nil
+}
+
+// jwtGroupsChanged refuses a list NetBird changed after the plan.
+func jwtGroupsChanged() error {
+	return &jwtGroupsRefusal{"Account settings changed after the plan",
+		"The account's jwt_allow_groups changed on the server after the plan was made, compared by their bytes and " +
+			"positions, as NetBird matches them. Nothing was changed. Run plan again."}
+}
+
+// ambiguousJWTGroups refuses planned names, at indexes, that stand for more
+// than one name NetBird holds.
+func ambiguousJWTGroups(indexes []string) error {
+	return &jwtGroupsRefusal{"Ambiguous jwt_allow_groups name",
+		strings.Join(indexes, ", ") + " in the plan stands for more than one group name NetBird holds: NetBird holds " +
+			"names that Terraform, in Unicode normal form C (NFC), shows as one, and matches JWT group claims by their " +
+			"bytes, so the provider cannot tell which one to send. Nothing was changed. Rename or remove one of these " +
+			"names in NetBird, then run plan again."}
 }

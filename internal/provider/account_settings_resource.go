@@ -114,7 +114,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"jwt_allow_groups": schema.ListAttribute{
-				MarkdownDescription: "List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has. NetBird matches these names against a user's JWT group claim by their bytes, and Terraform shows every string in Unicode normal form C (NFC), so a name NetBird holds in another form shows in another spelling. A name the configuration keeps, also through `ignore_changes`, is sent as NetBird holds it. An update stops before writing when a name the plan keeps stands for more than one name NetBird holds, or when NetBird holds a name in another form and the state has no record of the list from a refresh by this provider version: run plan again with refresh.",
+				MarkdownDescription: "List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has. NetBird matches these names against a user's JWT group claim by their bytes, and Terraform shows every string in Unicode normal form C (NFC), so a name NetBird holds in another form shows in another spelling. While the state is the list this provider version last read from NetBird, and NetBird still holds it, an update sends a name the plan keeps, also through `ignore_changes`, with NetBird's bytes, and stops before writing when such a name stands for more than one name NetBird holds. Otherwise, as after an apply by another provider version, a refresh reads NetBird's names and order, and an update without a refresh writes only when NetBird holds exactly the prior list or the planned list, and stops before writing otherwise. A replacement sends a planned name that equals exactly one name NetBird holds, by its bytes or in NFC, with NetBird's bytes. A provider build whose Unicode tables differ from the CLI's on a name may refuse every update while NetBird holds that name.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -495,7 +495,14 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config), nil)
+	planned := data.JwtAllowGroups
+	base := &settingsBaseline{create: true}
+	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config), base)
+	var refused *jwtGroupsRefusal
+	if errors.As(err, &refused) {
+		resp.Diagnostics.AddError(refused.summary, refused.detail)
+		return
+	}
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating AccountSettings", err)
 		return
@@ -506,7 +513,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, types.ListNull(types.StringType), nil, account, &data)...)
+	resp.Diagnostics.Append(writtenJWTGroups(ctx, resp.Private, planned, base.sentJWT, account, &data)...)
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -585,8 +592,10 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	var changed *settingsChangedError
 	if errors.As(err, &changed) {
+		// Resource-level: Terraform would print the configuration's line,
+		// which may hold group names.
 		for _, name := range changed.names {
-			resp.Diagnostics.AddAttributeError(path.Root(name), "Account settings changed after the plan",
+			resp.Diagnostics.AddError("Account settings changed after the plan",
 				"The account's "+name+" changed on the server after the plan was made. Nothing was changed. Run plan again.")
 		}
 		return
@@ -601,12 +610,13 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// A request that kept NetBird's list reads as a refresh does; after one
-	// that sent a list, which the request sends in the plan's order, the
-	// read takes NetBird's answer and records it.
-	if base.sentJWT == nil && planned.Equal(prior.JwtAllowGroups) {
+	switch {
+	case base.sentJWT != nil:
+		resp.Diagnostics.Append(writtenJWTGroups(ctx, resp.Private, planned, base.sentJWT, account, &data)...)
+	case planned.Equal(prior.JwtAllowGroups):
+		// The request kept NetBird's list: as a refresh reads it.
 		resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, planned, record, account, &data)...)
-	} else {
+	default:
 		resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, types.ListNull(types.StringType), nil, account, &data)...)
 	}
 
