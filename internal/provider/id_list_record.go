@@ -232,9 +232,10 @@ func idListsChangedAfterRecord(record map[string]idListMark, noun string, live, 
 	if len(unrecorded) > 0 {
 		summary := strings.ToUpper(noun[:1]) + noun[1:] + " not recorded"
 		diags.AddError(summary,
-			fmt.Sprintf("The state holds no record of the order in which NetBird held the lists of the %[1]s at the last "+
-				"refresh, or one of another state than this one, as a state written or refreshed by an older provider "+
-				"version has, and NetBird holds them in another order than the state or that record at:\n\n%[2]s\n\nso the update cannot "+
+			fmt.Sprintf("The state holds no record of the order in which NetBird held the lists of the %[1]s that "+
+				"matches this state: NetBird kept another order than the state, as after an update that changed only "+
+				"the order (\"Order not stored\"), or a state written or refreshed by an older provider version left "+
+				"the record behind. NetBird holds them in another order than the state or that record at:\n\n%[2]s\n\nso the update cannot "+
 				"check whether they changed after the plan. Nothing was changed. Run plan again with refresh (without "+
 				"-refresh=false): the refresh records them.",
 				noun, strings.Join(idListLines(unrecorded), "\n")))

@@ -1697,6 +1697,11 @@ func (r *ReverseProxyService) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, reverseProxyServiceDuplicateLists)...); resp.Diagnostics.HasError() {
+		return
+	}
+
 	serviceReq, d := reverseProxyServiceTerraformToAPI(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
@@ -1845,6 +1850,11 @@ func (r *ReverseProxyService) update(ctx context.Context, req resource.UpdateReq
 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, reverseProxyServiceDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -2230,10 +2240,18 @@ func (r *ReverseProxyService) ValidateConfig(ctx context.Context, req resource.V
 // before they existed, planned without a refresh) stay unknown on a real
 // update through UseNonNullStateForUnknown, and the update sends their live
 // values.
+// reverseProxyServiceDuplicateLists are the lists of a service
+// duplicatesIntroduced checks (#254).
+var reverseProxyServiceDuplicateLists = []duplicateList{
+	{at: path.Root("access_groups")},
+	{at: path.Root("auth").AtName("bearer_auth").AtName("distribution_groups")},
+}
+
 func (r *ReverseProxyService) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return
 	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), reverseProxyServiceDuplicateLists)...)
 	create := req.State.Raw.IsNull()
 	var plan, config, state ReverseProxyServiceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)

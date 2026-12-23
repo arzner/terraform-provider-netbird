@@ -32,6 +32,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &AccountSettings{}
 var _ resource.ResourceWithImportState = &AccountSettings{}
+var _ resource.ResourceWithModifyPlan = &AccountSettings{}
 var _ resource.ResourceWithValidateConfig = &AccountSettings{}
 
 // dashboardFeaturesTypes are the attributes of dashboard_features.
@@ -479,6 +480,18 @@ func anySet(values ...attr.Value) bool {
 	return false
 }
 
+// ModifyPlan warns about a value the final plan lists twice, which Create
+// and Update refuse before any API call (duplicatesIntroduced).
+func (r *AccountSettings) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), accountSettingsDuplicateLists)...)
+}
+
+// accountSettingsDuplicateLists are the lists of the account settings duplicatesIntroduced checks (#254).
+var accountSettingsDuplicateLists = stringLists("jwt_allow_groups", "ipv6_enabled_groups", "peer_expose_groups")
+
 func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data AccountSettingsModel
 
@@ -486,6 +499,11 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, accountSettingsDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -554,6 +572,11 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, accountSettingsDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 

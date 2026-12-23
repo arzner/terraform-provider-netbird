@@ -80,7 +80,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone. The apply warns when that happens: the state holds the new order until the next refresh, which reads NetBird's, so the next plan shows the reorder again. Changing another attribute in the same apply stores the new order, and configuring NetBird's order clears the difference. `ignore_changes` on an index keeps the element NetBird holds there. A value the final plan lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -286,6 +286,9 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 	if resp.Diagnostics.Append(groupPlanProblems(data)...); resp.Diagnostics.HasError() {
 		return
 	}
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, groupDuplicateLists)...); resp.Diagnostics.HasError() {
+		return
+	}
 
 	resources, diags := r.groupRequestResources(ctx, data.Resources, nil)
 	resp.Diagnostics.Append(diags...)
@@ -366,6 +369,9 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 
 	// The plan only warned about these (ModifyPlan); nothing is written.
 	if resp.Diagnostics.Append(groupPlanProblems(data)...); resp.Diagnostics.HasError() {
+		return
+	}
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, groupDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -454,7 +460,13 @@ func (r *Group) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, 
 	for _, d := range groupPlanProblems(data) {
 		resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+" The provider stops the apply before writing this group. A replacement that creates such a group destroys the current one first unless create_before_destroy is set.")
 	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), groupDuplicateLists)...)
 }
+
+// groupDuplicateLists are the lists of a group duplicatesIntroduced checks.
+// An ID NetBird holds more than once with different types is in the state
+// as often, so listing it as often again passes.
+var groupDuplicateLists = stringLists("resources")
 
 // groupPlanProblems lists what a planned group cannot hold: a peer listed
 // more than once, reported at its later index. The diagnostics are

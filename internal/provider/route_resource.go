@@ -26,6 +26,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &Route{}
 var _ resource.ResourceWithImportState = &Route{}
+var _ resource.ResourceWithModifyPlan = &Route{}
 
 func NewRoute() resource.Resource {
 	return &Route{}
@@ -224,6 +225,18 @@ func routeAPIToTerraform(ctx context.Context, route *api.Route, data *RouteModel
 	return ret
 }
 
+// ModifyPlan warns about a value the final plan lists twice, which Create
+// and Update refuse before any API call (duplicatesIntroduced).
+func (r *Route) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), routeDuplicateLists)...)
+}
+
+// routeDuplicateLists are the lists of a route duplicatesIntroduced checks (#254).
+var routeDuplicateLists = stringLists("groups", "peer_groups", "access_control_groups", "domains")
+
 func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data RouteModel
 
@@ -231,6 +244,11 @@ func (r *Route) Create(ctx context.Context, req resource.CreateRequest, resp *re
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, routeDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -309,6 +327,11 @@ func (r *Route) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, routeDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 

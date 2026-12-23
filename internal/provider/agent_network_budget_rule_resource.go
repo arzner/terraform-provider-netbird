@@ -136,7 +136,13 @@ func (r *AgentNetworkBudgetRule) Configure(_ context.Context, req resource.Confi
 // refuses a destroy, which a ValidateConfig check would.
 func (r *AgentNetworkBudgetRule) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	validatePlannedAgentNetworkLimits(ctx, req, resp)
+	if !req.Plan.Raw.IsNull() {
+		resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), budgetRuleDuplicateLists)...)
+	}
 }
+
+// budgetRuleDuplicateLists are the lists of an Agent Network budget rule duplicatesIntroduced checks (#254).
+var budgetRuleDuplicateLists = stringLists("target_groups", "target_users")
 
 // agentNetworkBudgetRuleAPIToTerraform maps a rule. NetBird stores the target
 // lists in the order they are given, so the resource keeps that order
@@ -206,6 +212,11 @@ func (r *AgentNetworkBudgetRule) Create(ctx context.Context, req resource.Create
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, budgetRuleDuplicateLists)...); resp.Diagnostics.HasError() {
+		return
+	}
 	apiReq, d := agentNetworkBudgetRuleRequest(ctx, &data)
 	resp.Diagnostics.Append(d...)
 	if resp.Diagnostics.HasError() {
@@ -252,6 +263,11 @@ func (r *AgentNetworkBudgetRule) Update(ctx context.Context, req resource.Update
 	var data AgentNetworkBudgetRuleModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, budgetRuleDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 	if guardFromRead(ctx, "netbird_agent_network_budget_rule", "Agent Network budget rule", req, &resp.Diagnostics, changedAfterPlanOptions{}, func(live *AgentNetworkBudgetRuleModel) (diag.Diagnostics, error) {

@@ -28,6 +28,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &NetworkRouter{}
 var _ resource.ResourceWithImportState = &NetworkRouter{}
+var _ resource.ResourceWithModifyPlan = &NetworkRouter{}
 
 func NewNetworkRouter() resource.Resource {
 	return &NetworkRouter{}
@@ -96,9 +97,13 @@ func (r *NetworkRouter) Schema(ctx context.Context, req resource.SchemaRequest, 
 			},
 			"peer_groups": schema.ListAttribute{
 				MarkdownDescription: "Peers Group Identifier associated with route. This property can not be set together with peer. " +
-					"NetBird keeps the groups in the order they are given, but does not store a change of their order alone: " +
-					"the state then holds the new order while NetBird keeps the old one, which an import reads. The apply " +
-					"warns when that happens. Left out of the configuration, the router uses `peer`; the two are exclusive.",
+					"NetBird keeps the groups in the order they are given, which an import reads, but does not store a change " +
+					"of their order alone. The apply warns when that happens: the state holds the new order until the next " +
+					"refresh, which reads NetBird's, so the next plan shows the reorder again. Changing another attribute in " +
+					"the same apply stores the new order, and configuring NetBird's order clears the difference. " +
+					"`ignore_changes` on an index keeps the element NetBird holds there." +
+					" A value the final plan lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often. " +
+					"Left out of the configuration, the router uses `peer`; the two are exclusive.",
 				Optional:    true,
 				ElementType: types.StringType,
 				Validators:  []validator.List{listvalidator.NoNullValues(), listvalidator.ConflictsWith(path.MatchRelative().AtParent().AtName("peer"))},
@@ -144,6 +149,18 @@ func networkRouterAPIToTerraform(ctx context.Context, networkRouter *api.Network
 	return ret
 }
 
+// ModifyPlan warns about a value the final plan lists twice, which Create
+// and Update refuse before any API call (duplicatesIntroduced).
+func (r *NetworkRouter) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), networkRouterDuplicateLists)...)
+}
+
+// networkRouterDuplicateLists are the lists of a network router duplicatesIntroduced checks (#254).
+var networkRouterDuplicateLists = stringLists("peer_groups")
+
 func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data NetworkRouterModel
 
@@ -151,6 +168,11 @@ func (r *NetworkRouter) Create(ctx context.Context, req resource.CreateRequest, 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, nil, networkRouterDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -219,6 +241,11 @@ func (r *NetworkRouter) Update(ctx context.Context, req resource.UpdateRequest, 
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, networkRouterDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -295,8 +322,9 @@ func networkRouterPriorIDLists(ctx context.Context, m *NetworkRouterModel) []idL
 }
 
 // peerGroupOrderNotStored warns when NetBird did not store a new order of
-// the peer groups. It compares them ignoring their order and skips a write
-// that changes nothing else, answering with the request (NetworkRouter.Equal,
+// the peer groups, for the resource rather than peer_groups, whose
+// configuration line Terraform would print with its IDs. NetBird compares
+// them ignoring their order and skips a write that changes nothing else, answering with the request (NetworkRouter.Equal,
 // UpdateNetworkRouter; v0.85.2 and v0.84.1), so only a read shows it. The
 // state keeps the planned order, which the plan promised; the warning says
 // why the next plan shows the reorder again: the order NetBird kept is
@@ -326,7 +354,7 @@ func peerGroupOrderNotStored(ctx context.Context, routers *netbird.NetworkRouter
 	if diags.HasError() || !sameElements(data.PeerGroups, storedList) {
 		return written, diags
 	}
-	diags.AddAttributeWarning(path.Root("peer_groups"), "Order of peer_groups not stored",
+	diags.AddWarning("Order of peer_groups not stored",
 		"NetBird ignores a change of only the order of a router's peer groups, so it keeps the previous "+
 			"order. The state holds the configured order for now, but the next refresh reads NetBird's, so "+
 			"the next plan shows the reorder again. To store the new order, change it together with another "+
