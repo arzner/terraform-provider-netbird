@@ -83,6 +83,7 @@ func Test_jwtGroupsRequest(t *testing.T) {
 		"record of another length":           {strList("a"), strList("a"), jwtRecordOf("a", "b"), []string{"a", "b"}, false, "", "Account settings not recorded"},
 		"no record, NetBird holds the prior": {strList("team", "other"), strList("team"), nil, []string{"team"}, false, "team|other", ""},
 		"no record, left out, as the prior":  {strList("a", "b"), strList("a", "b"), nil, []string{"a", "b"}, true, "", ""},
+		"no record, left out, reordered":     {strList("a", "b"), strList("a", "b"), nil, []string{"b", "a"}, true, "", "Account settings not recorded"},
 		"no record, NFD on the server":       {strList(jwtNFC, "other"), strList(jwtNFC), nil, []string{jwtNFD}, false, "", "Account settings not recorded"},
 		"no record, another name":            {strList("dev", "x"), strList("dev"), nil, []string{"dew"}, false, "", "Account settings not recorded"},
 	} {
@@ -106,33 +107,90 @@ func Test_jwtGroupsRequest(t *testing.T) {
 	}
 }
 
-// Test_jwtGroupsRequest_ambiguous: NetBird holding a name in two forms the
-// CLI shows as one refuses the update, naming the planned indexes.
-func Test_jwtGroupsRequest_ambiguous(t *testing.T) {
-	live := []string{jwtNFC, jwtNFD}
-	_, err := jwtGroupsRequest(strList(jwtNFC, "x", jwtNFC), strList(jwtNFC, jwtNFC), jwtRecordOf(live...), live, false)
+const (
+	jwtD = "dev\U000105D2\u0307" // composes to jwtC from Unicode 16 on
+	jwtC = "dev\U000105C9"
+)
+
+// Test_jwtGroupsRequest_oneToOne: a planned name equal to a NetBird name by
+// its bytes takes it before another planned name may stand for it through
+// the record, so two distinct names are never merged; and a name that two
+// NetBird spellings stand for is refused (#259 review round 2).
+func Test_jwtGroupsRequest_oneToOne(t *testing.T) {
+	// OpenTofu wrote [C, team] for NetBird's [D, team]; Terraform plans
+	// [D, C], adding C.
+	live := []string{jwtD, "team"}
+	sent, err := jwtGroupsFromState([]string{jwtD, jwtC}, []string{jwtC, "team"}, live)
+	if err != nil || strings.Join(sent, "|") != jwtD+"|"+jwtC {
+		t.Errorf("expected [D, C], found %+q, %v", sent, err)
+	}
+	// The CLI holds NetBird's [D, C] as [C, C]: each index keeps its name,
+	// C at its own index first.
+	sent, err = jwtGroupsFromState([]string{jwtC, jwtC}, []string{jwtC, jwtC}, []string{jwtD, jwtC})
+	if err != nil || strings.Join(sent, "|") != jwtD+"|"+jwtC {
+		t.Errorf("expected [D, C] in order, found %+q, %v", sent, err)
+	}
+	// OpenTofu holds NetBird's [D, C] as [C, C]; a plan that keeps index 0
+	// and changes index 1 cannot say which of the two it keeps.
+	if _, err := jwtGroupsFromState([]string{jwtC, "other"}, []string{jwtC, jwtC}, []string{jwtD, jwtC}); err == nil {
+		t.Error("expected [C, other] against [D, C] to be ambiguous")
+	}
+	// Two equal names stay two.
+	kelvin := []string{"\u212a", "\u212a"}
+	sent, err = jwtGroupsFromState([]string{"K", "K"}, []string{"K", "K"}, kelvin)
+	if err != nil || strings.Join(sent, "|") != "\u212a|\u212a" {
+		t.Errorf("expected two Kelvin signs, found %+q, %v", sent, err)
+	}
+	// The state holds two names in NetBird's two spellings of one name.
+	live = []string{"\u212b", "A\u030a"}
+	_, err = jwtGroupsRequest(strList("\u00c5"), strList("\u00c5", "\u00c5"), jwtRecordOf(live...), live, false)
 	var refused *jwtGroupsRefusal
 	if !errors.As(err, &refused) || refused.summary != "Ambiguous jwt_allow_groups name" ||
-		!strings.HasPrefix(refused.detail, "jwt_allow_groups[0], jwt_allow_groups[2] in the plan") {
-		t.Fatalf("expected the ambiguous indexes, found %v", err)
+		!strings.HasPrefix(refused.detail, "jwt_allow_groups[0] in the plan") {
+		t.Fatalf("expected the ambiguous index, found %v", err)
 	}
 }
 
-// Test_jwtGroupsCreateRequest: a create writes over the singleton, so a
-// planned name equal to exactly one NetBird name, by bytes or by NFC, is sent
-// with NetBird's bytes, and one equal to several is refused.
+// Test_jwtGroupsCreateRequest: a create writes over the singleton, so planned
+// names are matched to NetBird's one to one, by bytes first, then by NFC,
+// and sent with NetBird's bytes; an ambiguous name, and a new name while a
+// NetBird name the CLI may hold in other bytes is left over, are refused.
 func Test_jwtGroupsCreateRequest(t *testing.T) {
-	sent, err := jwtGroupsCreateRequest(strList("team", jwtNFC, "new"), []string{"team", jwtNFD})
-	if err != nil || strings.Join(sent, "|") != "team|"+jwtNFD+"|new" {
-		t.Errorf("found %q, %v", sent, err)
-	}
-	if sent, err := jwtGroupsCreateRequest(types.ListUnknown(types.StringType), []string{"a"}); sent != nil || err != nil {
-		t.Errorf("an unknown plan keeps NetBird's list, found %q, %v", sent, err)
-	}
-	_, err = jwtGroupsCreateRequest(strList("K"), []string{"\u212a", "K"})
-	var refused *jwtGroupsRefusal
-	if !errors.As(err, &refused) || refused.summary != "Ambiguous jwt_allow_groups name" {
-		t.Errorf("expected a refusal, found %v", err)
+	for name, tc := range map[string]struct {
+		planned types.List
+		live    []string
+		want    string
+		refused string
+	}{
+		"kept and added":            {strList("team", jwtNFC, "new"), []string{"team", jwtNFD}, "team|" + jwtNFD + "|new", ""},
+		"distinct names not merged": {strList(jwtD, jwtC), []string{jwtD}, jwtD + "|" + jwtC, ""},
+		"bytes and NFC disagree":    {strList("K"), []string{"\u212a", "K"}, "", "Ambiguous jwt_allow_groups name"},
+		"bytes at its own index":    {strList("K"), []string{"K", "\u212a"}, "K", ""},
+		"two equal names":           {strList("K", "K"), []string{"\u212a", "\u212a"}, "\u212a|\u212a", ""},
+		"unknown plan":              {types.ListUnknown(types.StringType), []string{"a"}, "", ""},
+		"two spellings":             {strList("\u00c5"), []string{"\u212b", "A\u030a"}, "", "Ambiguous jwt_allow_groups name"},
+		// What a provider whose tables do not compose D sees when the
+		// CLI holds it as C.
+		"left over, not vouched": {strList("x", "team"), []string{jwtNFD, "team"}, "", "jwt_allow_groups name not representable"},
+		"left over, vouched":     {strList("x", "team"), []string{"old", "team"}, "x|team", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent, err := jwtGroupsCreateRequest(tc.planned, tc.live)
+			var refused *jwtGroupsRefusal
+			switch {
+			case tc.refused != "":
+				if !errors.As(err, &refused) || refused.summary != tc.refused {
+					t.Fatalf("expected %q, found %v", tc.refused, err)
+				}
+				if strings.Contains(refused.detail, "team") {
+					t.Errorf("the message names a group: %s", refused.detail)
+				}
+			case err != nil:
+				t.Fatal(err)
+			case strings.Join(sent, "|") != tc.want:
+				t.Errorf("expected %q, found %q", tc.want, strings.Join(sent, "|"))
+			}
+		})
 	}
 }
 

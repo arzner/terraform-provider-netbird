@@ -198,19 +198,17 @@ func jwtGroupsRequest(planned, prior types.List, record *jwtGroupsRecord, live [
 	// A state without the list stands for NetBird holding none.
 	asPrior := !changed && (priorKnown && slices.Equal(live, priorNames) || prior.IsNull() && len(live) == 0)
 	switch {
-	case keepLive || !plannedKnown:
-		// The request sends NetBird's list, which rewrites no name; a
-		// change after the plan is refused, here or by the shared
-		// comparison.
-		if changed && !asPlanned {
-			return nil, jwtGroupsChanged()
-		}
-		return nil, nil
 	case asPrior || asPlanned:
+		if keepLive || !plannedKnown {
+			// The request sends NetBird's list, which the plan holds.
+			return nil, nil
+		}
 		return plannedNames, nil
 	case changed:
 		return nil, jwtGroupsChanged()
 	default:
+		// Also with the list left out: NetBird's list would be sent, and
+		// the state could not stand for it.
 		return nil, &jwtGroupsRefusal{"Account settings not recorded",
 			"The state holds no record of jwt_allow_groups as this provider version last read them from NetBird, which " +
 				"a state written by another provider version, or a list NetBird changed since the refresh, lacks, and " +
@@ -222,27 +220,86 @@ func jwtGroupsRequest(planned, prior types.List, record *jwtGroupsRecord, live [
 	}
 }
 
-// jwtGroupsFromState maps planned names to NetBird's bytes through the state
-// a trusted record stands for: prior[j] stands for live[j].
-func jwtGroupsFromState(planned, prior, live []string) ([]string, error) {
-	sent := make([]string, len(planned))
-	var ambiguous []string
+// matchJWTGroups maps planned names to the NetBird names in live, one to
+// one. A planned name equal to a NetBird name by its bytes takes it first,
+// at its own index before any other, and is ambiguous when, taking it at
+// another index, a remaining NetBird name in another spelling stands for it
+// too; a remaining planned name then takes a remaining NetBird name that
+// stands for it (standsFor) when the remaining ones that do hold a single
+// spelling, and it is ambiguous when they hold several. A planned name no remaining
+// NetBird name stands for, also one whose only candidate another planned
+// name took, is a new name, sent as planned. It returns the names to send,
+// the indexes of the ambiguous planned names, whether a planned name is new,
+// and the NetBird names left over.
+func matchJWTGroups(planned, live []string, standsFor func(p string, k int) bool) (sent []string, ambiguous []string, anyNew bool, left []string) {
+	sent = make([]string, len(planned))
+	used := make([]bool, len(live))
+	done := make([]bool, len(planned))
+	take := func(i, k int) {
+		sent[i], used[k], done[i] = live[k], true, true
+	}
+	exact := func(p string, k int) bool { return live[k] == p }
+	// The same bytes at the same index first, so two names that NetBird
+	// holds in their order keep it.
 	for i, p := range planned {
-		var candidates []string
-		for j, s := range prior {
-			if s == p && !slices.Contains(candidates, live[j]) {
-				candidates = append(candidates, live[j])
-			}
-		}
-		switch len(candidates) {
-		case 0:
-			sent[i] = p
-		case 1:
-			sent[i] = candidates[0]
-		default:
-			ambiguous = append(ambiguous, fmt.Sprintf("jwt_allow_groups[%d]", i))
+		if i < len(live) && exact(p, i) {
+			take(i, i)
 		}
 	}
+	for _, match := range []func(string, int) bool{exact, standsFor} {
+		for i, p := range planned {
+			if done[i] {
+				continue
+			}
+			first := -1
+			var spellings []string
+			for k, l := range live {
+				if used[k] || !match(p, k) {
+					continue
+				}
+				if first < 0 {
+					first = k
+				}
+				if !slices.Contains(spellings, l) {
+					spellings = append(spellings, l)
+				}
+			}
+			// A name equal by its bytes to a NetBird name at another index,
+			// while another spelling NetBird holds stands for it too, can
+			// mean either: the CLI holds both as one string.
+			if len(spellings) == 1 && match(p, first) && live[first] == p {
+				for k, l := range live {
+					if !used[k] && l != p && standsFor(p, k) && !slices.Contains(spellings, l) {
+						spellings = append(spellings, l)
+					}
+				}
+			}
+			switch {
+			case len(spellings) == 1:
+				take(i, first)
+			case len(spellings) > 1:
+				ambiguous = append(ambiguous, fmt.Sprintf("jwt_allow_groups[%d]", i))
+				done[i] = true
+			}
+		}
+	}
+	for i, p := range planned {
+		if !done[i] {
+			sent[i], anyNew = p, true
+		}
+	}
+	for k, l := range live {
+		if !used[k] {
+			left = append(left, l)
+		}
+	}
+	return sent, ambiguous, anyNew, left
+}
+
+// jwtGroupsFromState maps planned names to NetBird's bytes through the state
+// a trusted record stands for: prior[k] stands for live[k].
+func jwtGroupsFromState(planned, prior, live []string) ([]string, error) {
+	sent, ambiguous, _, _ := matchJWTGroups(planned, live, func(p string, k int) bool { return prior[k] == p })
 	if len(ambiguous) > 0 {
 		return nil, ambiguousJWTGroups(ambiguous)
 	}
@@ -252,34 +309,31 @@ func jwtGroupsFromState(planned, prior, live []string) ([]string, error) {
 // jwtGroupsCreateRequest is the jwt_allow_groups a create sends for planned
 // against live, the list NetBird holds: the account settings are a
 // singleton, so a create, as for a replacement, writes over them. A planned
-// name equal to exactly one NetBird name, by its bytes or by their NFC under
-// the provider's tables, is sent with NetBird's bytes; one equal to several
-// is refused. It is nil when planned is not known.
+// name is matched to NetBird's one to one, by its bytes or by their NFC
+// under the provider's tables (matchJWTGroups), and sent with NetBird's
+// bytes. It refuses an ambiguous name, and a new planned name while a
+// NetBird name the CLI may hold in other bytes is left over: the provider
+// cannot tell whether the plan keeps that name in the CLI's spelling. It is
+// nil when planned is not known.
 func jwtGroupsCreateRequest(planned types.List, live []string) ([]string, error) {
 	plannedNames, ok := listStringsKnown(planned)
 	if !ok {
 		return nil, nil
 	}
-	sent := make([]string, len(plannedNames))
-	var ambiguous []string
-	for i, p := range plannedNames {
-		var candidates []string
-		for _, l := range live {
-			if (l == p || norm.NFC.String(l) == norm.NFC.String(p)) && !slices.Contains(candidates, l) {
-				candidates = append(candidates, l)
-			}
-		}
-		switch len(candidates) {
-		case 0:
-			sent[i] = p
-		case 1:
-			sent[i] = candidates[0]
-		default:
-			ambiguous = append(ambiguous, fmt.Sprintf("jwt_allow_groups[%d]", i))
-		}
-	}
+	sent, ambiguous, anyNew, left := matchJWTGroups(plannedNames, live, func(p string, k int) bool {
+		return norm.NFC.String(live[k]) == norm.NFC.String(p)
+	})
 	if len(ambiguous) > 0 {
 		return nil, ambiguousJWTGroups(ambiguous)
+	}
+	if anyNew && slices.ContainsFunc(left, func(n string) bool { return !vouchedString(n) }) {
+		return nil, &jwtGroupsRefusal{"jwt_allow_groups name not representable",
+			"NetBird holds a name in jwt_allow_groups in another Unicode form than NFC (normal form C), or one whose normal " +
+				"form depends on the Unicode version, that the planned list does not hold by its bytes, while the planned " +
+				"list holds a name NetBird does not. Terraform keeps every string in NFC by its own Unicode tables, so " +
+				"the provider cannot tell whether that planned name is the NetBird name in Terraform's spelling, which " +
+				"the create would rewrite. Nothing was changed. Remove or rename the name in NetBird first, then run " +
+				"plan again."}
 	}
 	return sent, nil
 }
