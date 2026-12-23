@@ -39,6 +39,7 @@ func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
 	src := e2eGroupNotAllID()
+	composes := r3CLIComposes(t)
 	for bin, dir := range r3Providers(t) {
 		for _, mode := range []string{"no_refresh", "reordered_after_plan", "normal", "refresh_only", "sensitive"} {
 			t.Run(bin+"/"+mode, func(t *testing.T) {
@@ -47,6 +48,7 @@ func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 					users = []string{r5C, r5D}
 				}
 				p, req := luPolicy(t, map[string][]string{src: users})
+				created := slices.Clone(users)
 				c := luNewCLI(t, env, dir)
 				entry := ""
 				if mode == "sensitive" {
@@ -78,6 +80,12 @@ func Test_Policy_LocalUsersOrderStable(t *testing.T) {
 				code, out := r3Cmd(c, "apply", "saved")
 				live := r3Live(t, p)
 				t.Logf("exit=%d writes=%d %s", code, c.writes.Load(), r4Reason(out))
+				if luUnconfirmed(bin, composes, map[string][]string{src: created}, map[string][]string{src: before}) {
+					if code != 1 || !slices.Equal(live, users) || c.writes.Load() != 0 || !strings.Contains(out, "Policy not recorded") {
+						t.Errorf("expected the update stopped without a write (#243 known limitation)\n%s", out)
+					}
+					return
+				}
 				if mode == "reordered_after_plan" {
 					if code != 1 || !slices.Equal(live, users) || c.writes.Load() != 0 || !strings.Contains(out, "Policy changed after the plan") {
 						t.Errorf("expected the update stopped without a write\n%s", out)
@@ -100,6 +108,7 @@ func Test_Policy_LocalUsersOrderConfigured(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
 	src := e2eGroupNotAllID()
+	composes := r3CLIComposes(t)
 	for bin, dir := range r3Providers(t) {
 		for _, mode := range []string{"configured", "keep_first", "ignored", "indexed"} {
 			t.Run(bin+"/"+mode, func(t *testing.T) {
@@ -130,6 +139,12 @@ func Test_Policy_LocalUsersOrderConfigured(t *testing.T) {
 				}
 				code, out := r3Cmd(c, "apply", "saved")
 				t.Logf("plan=%d exit=%d writes=%d %s", planCode, code, c.writes.Load(), r4Reason(out))
+				if planCode == 2 && luUnconfirmed(bin, composes, map[string][]string{src: users}, map[string][]string{src: before}) {
+					if code != 1 || c.writes.Load() != 0 || !slices.Equal(r3Live(t, p), users) || !strings.Contains(out, "Policy not recorded") {
+						t.Errorf("expected the update stopped without a write (#243 known limitation)\n%s", out)
+					}
+					return
+				}
 				if code != 0 || !slices.Equal(r3Live(t, p), users) || !slices.Equal(before, r3Read(c)) || (mode == "keep_first" && planCode != 0) {
 					t.Errorf("expected the imported order kept\n%s", out)
 				}

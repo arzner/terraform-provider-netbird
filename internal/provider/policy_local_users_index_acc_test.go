@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -248,20 +249,25 @@ func Test_Policy_LocalUsersIndexAfterServerChange(t *testing.T) {
 		)
 	})
 	// An update that only reorders the names, which NetBird does not store
-	// (Policy.Equal): the state keeps the configured order, as the record of
-	// that apply backs it, and the next plan is empty.
+	// (Policy.Equal): the state keeps the configured order, which the
+	// framework requires, but no record backs it, so the refresh reads
+	// NetBird's order and the plan shows the reorder again; ignore_changes
+	// on index 0 then keeps alice, whom NetBird holds there.
 	t.Run("order not stored", func(t *testing.T) {
 		c := newLocalUsersIndexCase(t)
 		c.run(
 			resource.TestStep{Config: c.config("d", -1, "alice", "bob"), Check: c.created("alice", "bob")},
 			resource.TestStep{
-				Config: c.config("d", -1, "bob", "alice"),
+				Config:             c.config("d", -1, "bob", "alice"),
+				ExpectNonEmptyPlan: true,
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(c.address, "rule.0.authorized_groups."+c.source+".0", "bob"),
 					func(*terraform.State) error { return c.onServer("alice", "bob") },
 				),
 			},
-			resource.TestStep{Config: c.config("d", -1, "bob", "alice"), PlanOnly: true},
+			resource.TestStep{Config: c.config("d", -1, "bob", "alice"), PlanOnly: true, ExpectNonEmptyPlan: true},
+			resource.TestStep{Config: c.config("d", 0, "bob", "carol"), Check: c.holds("alice", "carol")},
+			resource.TestStep{Config: c.config("d", -1, "alice", "bob"), Check: c.holds("alice", "bob")},
 			// Changed with another attribute, the order is stored.
 			resource.TestStep{Config: c.config("e", -1, "bob", "alice"), Check: c.holds("bob", "alice")},
 		)
@@ -368,20 +374,42 @@ func Test_Policy_LocalUsersIndexRefreshFalse(t *testing.T) {
 // ignored index keeps bob.
 //
 // It needs v0.2.0 built locally: NB_E2E_V020_PROVIDER_DIR is the directory
-// of its binary, which a dev_overrides block serves for arzner/netbird.
+// of its binary, which a filesystem mirror serves as arzner/netbird 0.2.0.
 func Test_Policy_LocalUsersIndexOldState(t *testing.T) {
 	dir := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
 	if dir == "" {
 		t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
 	}
+	// The CLI resolves the provider at the registry host the harness uses
+	// (registry.opentofu.org under OpenTofu), so the mirror and the sources
+	// name that host. A mirror, unlike dev_overrides, also answers the
+	// package query OpenTofu's init makes for a version constraint.
+	host := os.Getenv("TF_ACC_PROVIDER_HOST")
+	if host == "" {
+		host = "registry.terraform.io"
+	}
+	source := host + "/arzner/netbird"
+	bin, err := os.ReadFile(filepath.Join(dir, "terraform-provider-netbird"))
+	if err != nil {
+		t.Fatalf("NB_E2E_V020_PROVIDER_DIR holds no provider binary: %v", err)
+	}
+	mirror := t.TempDir()
+	pkg := filepath.Join(mirror, host, "arzner", "netbird", "0.2.0", runtime.GOOS+"_"+runtime.GOARCH)
+	if err := os.MkdirAll(pkg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkg, "terraform-provider-netbird_v0.2.0"), bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	rc := filepath.Join(t.TempDir(), "v020.tfrc")
-	if err := os.WriteFile(rc, []byte(fmt.Sprintf("provider_installation {\n  dev_overrides {\n    \"arzner/netbird\" = %q\n  }\n  direct {}\n}\n", dir)), 0o600); err != nil {
+	cfg := fmt.Sprintf("provider_installation {\n  filesystem_mirror {\n    path    = %q\n    include = [%q]\n  }\n  direct {\n    exclude = [%q]\n  }\n}\n", mirror, source, source)
+	if err := os.WriteFile(rc, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TF_CLI_CONFIG_FILE", rc)
 	testE2E(t)
-	legacy := map[string]resource.ExternalProvider{"netbird": {Source: "registry.terraform.io/arzner/netbird", VersionConstraint: "0.2.0"}}
-	required := "terraform {\n  required_providers {\n    netbird = { source = \"arzner/netbird\" }\n  }\n}\n"
+	legacy := map[string]resource.ExternalProvider{"netbird": {Source: source, VersionConstraint: "0.2.0"}}
+	required := fmt.Sprintf("terraform {\n  required_providers {\n    netbird = { source = %q }\n  }\n}\n", source)
 	c := newLocalUsersIndexCase(t)
 	resource.Test(t, resource.TestCase{
 		PreCheck:     func() { testEnsureManagementRunning(t) },
@@ -409,82 +437,200 @@ func Test_Policy_LocalUsersIndexOldState(t *testing.T) {
 
 // Test_Policy_LocalUsersIndexDowngrade (#243): Terraform keeps the private
 // state across a provider that does not know its keys, which may change the
-// state: here v0.2.0 applies ["bob", "alice"], and another client then
-// restores ["alice", "bob"], the order the record of the first apply holds.
-// The record describes another state than the prior one, so it backs
-// nothing: a refresh reads NetBird's order, and ignore_changes on index 0
-// keeps alice, and an update from a saved plan without a refresh refuses
-// ("Policy not recorded") instead of writing ["bob", "carol"]. "edited"
-// changes the state as v0.2.0 would, also where it is not built (CI).
+// state: here v0.2.0 applies the names reordered, and another client then
+// restores the order the record of the last apply holds. The record
+// describes another state than the prior one, so it backs nothing: a
+// refresh reads NetBird's order, and ignore_changes on index 0 keeps the
+// first user, and an update from a saved plan without a refresh refuses
+// ("Policy not recorded") instead of writing the second user twice. The
+// state is bound by its bytes, so names that only differ outside ASCII, and
+// provider builds with other Unicode tables (Go 1.26 and the Go of go.mod,
+// each way), change nothing. "edited" changes the state as v0.2.0 would,
+// also where it is not built (CI).
 func Test_Policy_LocalUsersIndexDowngrade(t *testing.T) {
 	env := testE2E(t)
 	testEnsureManagementRunning(t)
-	head := luProvider(t)
+	bins := r3Providers(t)
 	old := os.Getenv("NB_E2E_V020_PROVIDER_DIR")
-	src := e2eGroupNotAllID()
+	pairs := [][2]string{{"head", "head"}}
+	if bins["head126"] != "" {
+		pairs = append(pairs, [2]string{"head126", "head"}, [2]string{"head", "head126"})
+	}
+	names := [][2]string{
+		{"alice", "bob"},
+		{"\u0438\u0432\u0430\u043d", "\u043f\u0435\u0442\u0440"},
+		{"Jos\u00e9", "Jos\u00e8"},
+		{"\u5c71\u7530", "\u4f50\u85e4"},
+	}
 	for _, how := range []string{"v020", "edited"} {
-		for _, when := range []string{"before plan", "after plan"} {
-			t.Run(how+"/"+when, func(t *testing.T) {
+		for _, pair := range pairs {
+			for i, n := range names {
+				for _, when := range []string{"before plan", "after plan"} {
+					t.Run(fmt.Sprintf("%s/%s-%s/names%d/%s", how, pair[0], pair[1], i, when), func(t *testing.T) {
+						if how == "v020" && old == "" {
+							t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
+						}
+						luDowngrade{t: t, env: env, writer: bins[pair[0]], reader: bins[pair[1]], old: old, when: when,
+							initial: []string{n[0], n[1]}, downgraded: []string{n[1], n[0]},
+							config: []string{n[1], "carol"}, want: []string{n[0], "carol"}}.run()
+					})
+				}
+			}
+		}
+	}
+	// D and C are one string in NFC from Unicode 16 on, and a CLI that does
+	// not compose D holds them apart: a state v0.2.0 wrote with D for the C
+	// NetBird holds again is not the state recorded, though the provider's
+	// NFC takes them for one.
+	t.Run("D for C", func(t *testing.T) {
+		if r3CLIComposes(t) {
+			t.Skip("the CLI composes D into C")
+		}
+		for _, how := range []string{"v020", "edited"} {
+			for _, when := range []string{"before plan", "after plan"} {
+				t.Run(how+"/"+when, func(t *testing.T) {
+					if how == "v020" && old == "" {
+						t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
+					}
+					luDowngrade{t: t, env: env, writer: bins["head"], reader: bins["head"], old: old, when: when,
+						initial: []string{r3C, "bob"}, downgraded: []string{r3D, "bob"},
+						config: []string{r3D, "carol"}, want: []string{r3C, "carol"}}.run()
+				})
+			}
+		}
+	})
+	// Names the Go 1.26 build's tables do not assign: a refresh-only apply
+	// with that build after the change pins NetBird's order, not the state's,
+	// so the Go of go.mod then keeps the first user.
+	t.Run("unassigned by Go 1.26, refresh-only", func(t *testing.T) {
+		if bins["head126"] == "" {
+			t.Skip("no Go 1.26 build")
+		}
+		for _, how := range []string{"v020", "edited"} {
+			t.Run(how, func(t *testing.T) {
 				if how == "v020" && old == "" {
 					t.Skip("NB_E2E_V020_PROVIDER_DIR is not set")
 				}
-				p, req := luPolicy(t, map[string][]string{src: {"alice", "bob"}})
-				c := luNewCLI(t, env, head)
-				use := func(dir string) {
-					c.write("override.tfrc", fmt.Sprintf("provider_installation {\n dev_overrides {\n  \"arzner/netbird\" = %q\n }\n direct {}\n}\n", dir))
-				}
-				description := "after"
-				config := func(names, lc string) {
-					c.write("main.tf", luPreamble+strings.Replace(luConfig(p.Name, fmt.Sprintf("authorized_groups = { %q = %s }", src, names), lc), `"after"`, fmt.Sprintf("%q", description), 1))
-				}
-				config(`["alice", "bob"]`, "")
-				c.run(0, "import", "netbird_policy.test", *p.Id)
-				c.run(0, "apply", "-auto-approve")
-				if how == "v020" {
-					// With another description, so NetBird stores the order.
-					use(old)
-					description = "downgraded"
-					config(`["bob", "alice"]`, "")
-					c.run(0, "apply", "-auto-approve")
-					use(head)
-				} else {
-					luSetStateUsers(c, src, "bob", "alice")
-				}
-				if got := r3Read(c); !slices.Equal(got, []string{"bob", "alice"}) {
-					t.Fatalf("expected the state reordered, found %d names in another order", len(got))
-				}
-				restore := func() {
-					req.Description = ptr("temporary")
-					r3Edit(t, p, req, "alice", "bob")
-					req.Description = ptr(description)
-					r3Edit(t, p, req, "alice", "bob")
-				}
-				config(`["bob", "carol"]`, fmt.Sprintf("lifecycle { ignore_changes = [rule[0].authorized_groups[%q][0]] }", src))
-				if when == "before plan" {
-					restore()
-					c.run(0, "apply", "-auto-approve")
-					if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "carol"}) {
-						t.Fatalf("expected the ignored index to keep alice, NetBird holds %d names in another order or other ones", len(got))
-					}
-					return
-				}
-				c.run(2, "plan", "-refresh=false", "-detailed-exitcode", "-out=saved")
-				restore()
-				before := c.writes.Load()
-				code, out := r3Cmd(c, "apply", "saved")
-				if code != 1 || c.writes.Load() != before || !strings.Contains(out, "Policy not recorded") {
-					t.Fatalf("expected the update refused without a write (exit %d, %d writes): %s", code, c.writes.Load()-before, r4Reason(out))
-				}
-				if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "bob"}) {
-					t.Fatalf("NetBird holds %d names in another order or other ones than expected", len(got))
-				}
-				c.run(0, "apply", "-auto-approve")
-				if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "carol"}) {
-					t.Fatalf("expected the ignored index to keep alice, NetBird holds %d names in another order or other ones", len(got))
-				}
+				a, b := "a\U000105C9", "b\U000105C9"
+				luDowngrade{t: t, env: env, writer: bins["head126"], reader: bins["head"], old: old, when: "before plan", pin: true,
+					initial: []string{a, b}, downgraded: []string{b, a}, config: []string{b, "carol"}, want: []string{a, "carol"}}.run()
 			})
 		}
+	})
+}
+
+// luDowngrade is a downgrade scenario of Test_Policy_LocalUsersIndexDowngrade.
+type luDowngrade struct {
+	t                   *testing.T
+	env                 *e2eStack
+	writer, reader, old string // provider directories; old empty edits the state
+	when                string // "before plan" or "after plan": when NetBird gets initial back
+	pin                 bool   // a refresh-only apply by the writer after that
+	initial, downgraded []string
+	config, want        []string // configured with index 0 ignored, and the result
+}
+
+func (d luDowngrade) run() {
+	t := d.t
+	src := e2eGroupNotAllID()
+	p, req := luPolicy(t, map[string][]string{src: d.initial})
+	c := luNewCLI(t, d.env, d.writer)
+	use := func(dir string) {
+		c.write("override.tfrc", fmt.Sprintf("provider_installation {\n dev_overrides {\n  \"arzner/netbird\" = %q\n }\n direct {}\n}\n", dir))
 	}
+	description := "after"
+	config := func(names []string, lc string) {
+		c.write("main.tf", luPreamble+strings.Replace(luConfig(p.Name, fmt.Sprintf("authorized_groups = { %q = %s }", src, hclList(names)), lc), `"after"`, fmt.Sprintf("%q", description), 1))
+	}
+	config(d.initial, "")
+	c.run(0, "import", "netbird_policy.test", *p.Id)
+	c.run(0, "apply", "-auto-approve")
+	if d.old != "" {
+		// With another description, so NetBird stores the change.
+		use(d.old)
+		description = "downgraded"
+		config(d.downgraded, "")
+		c.run(0, "apply", "-auto-approve")
+	} else {
+		luSetStateUsers(c, src, d.downgraded...)
+	}
+	if got := r3Read(c); !slices.Equal(got, d.downgraded) {
+		t.Fatalf("expected the state changed, found %d names in another order or other ones", len(got))
+	}
+	restore := func() {
+		req.Description = ptr("temporary")
+		r3Edit(t, p, req, d.initial...)
+		req.Description = ptr(description)
+		r3Edit(t, p, req, d.initial...)
+	}
+	config(d.config, fmt.Sprintf("lifecycle { ignore_changes = [rule[0].authorized_groups[%q][0]] }", src))
+	if d.when == "before plan" {
+		restore()
+		if d.pin {
+			use(d.writer)
+			c.run(0, "apply", "-refresh-only", "-auto-approve")
+		}
+		use(d.reader)
+		c.run(0, "apply", "-auto-approve")
+		if got := r3Live(t, p); !slices.Equal(got, d.want) {
+			t.Fatalf("expected the ignored index to keep its user, NetBird holds %d names in another order or other ones", len(got))
+		}
+		return
+	}
+	use(d.reader)
+	c.run(2, "plan", "-refresh=false", "-detailed-exitcode", "-out=saved")
+	restore()
+	before := c.writes.Load()
+	code, out := r3Cmd(c, "apply", "saved")
+	if code != 1 || c.writes.Load() != before || !strings.Contains(out, "Policy not recorded") {
+		t.Fatalf("expected the update refused without a write (exit %d, %d writes): %s", code, c.writes.Load()-before, r4Reason(out))
+	}
+	if got := r3Live(t, p); !slices.Equal(got, d.initial) {
+		t.Fatalf("NetBird holds %d names in another order or other ones than expected", len(got))
+	}
+	c.run(0, "apply", "-auto-approve")
+	if got := r3Live(t, p); !slices.Equal(got, d.want) {
+		t.Fatalf("expected the ignored index to keep its user, NetBird holds %d names in another order or other ones", len(got))
+	}
+}
+
+// Test_Policy_LocalUsersOrderNotStoredWarning (#243): an update that only
+// reorders a group's names, which NetBird does not store, warns about it,
+// naming the rule's map without the group and telling how to clear the
+// difference, and the next plan shows the reorder again; changing another
+// attribute then stores the order.
+func Test_Policy_LocalUsersOrderNotStoredWarning(t *testing.T) {
+	env := testE2E(t)
+	testEnsureManagementRunning(t)
+	src := e2eGroupNotAllID()
+	p, _ := luPolicy(t, map[string][]string{src: {"alice", "bob"}})
+	c := luNewCLI(t, env, luProvider(t))
+	config := func(description, names string) {
+		c.write("main.tf", luPreamble+strings.Replace(luConfig(p.Name, fmt.Sprintf("authorized_groups = { %q = %s }", src, names), ""), `"after"`, fmt.Sprintf("%q", description), 1))
+	}
+	config("before", `["alice", "bob"]`)
+	c.run(0, "import", "netbird_policy.test", *p.Id)
+	config("before", `["bob", "alice"]`)
+	out := strings.Join(strings.Fields(c.run(0, "apply", "-auto-approve")), " ")
+	_, warning, found := strings.Cut(out, "Warning: Order not stored: netbird_policy rule[0].authorized_groups")
+	warning, _, _ = strings.Cut(warning, "Warning:")
+	if !found || strings.Contains(warning, src) || !strings.Contains(warning, "NetBird ignores a change of only the order of a rule's authorized_groups local users") ||
+		!strings.Contains(warning, "change the order together with another attribute") || !strings.Contains(warning, "use NetBird's order in the configuration") {
+		t.Fatalf("expected the warning, naming no group: %s", out)
+	}
+	if got := r3Live(t, p); !slices.Equal(got, []string{"alice", "bob"}) {
+		t.Fatalf("NetBird holds %d names in another order or other ones than expected", len(got))
+	}
+	c.run(2, "plan", "-detailed-exitcode")
+	config("after", `["bob", "alice"]`)
+	out = c.run(0, "apply", "-auto-approve")
+	if strings.Contains(out, "Order not stored") {
+		t.Fatalf("expected no warning: %s", out)
+	}
+	if got := r3Live(t, p); !slices.Equal(got, []string{"bob", "alice"}) {
+		t.Fatalf("NetBird holds %d names in another order or other ones than expected", len(got))
+	}
+	c.run(0, "plan", "-detailed-exitcode")
 }
 
 // luSetStateUsers changes the local users of the source group of the

@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/netbirdio/netbird/shared/management/http/api"
+	"golang.org/x/text/unicode/norm"
 )
 
 // r3D and r3C are one string from Unicode 16 on.
@@ -268,6 +269,10 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 				}
 				if tc == "remove_then_set" {
 					c.write("main.tf", luPreamble+luConfig(p.Name, "authorized_groups = {}", ""))
+					if g != nil && luUnconfirmed(bin, true, map[string][]string{src: {r3D}}, map[string][]string{src: before}) {
+						luExpectUnconfirmed(c, p, []string{r3D}, "apply", "-auto-approve")
+						return
+					}
 					c.run(0, "apply", "-auto-approve")
 					if len(r4Live(t, p)) != 0 {
 						t.Fatal("expected the map removed")
@@ -282,6 +287,13 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 				reason, _, _ = strings.Cut(reason, "\n")
 				warning := strings.Contains(imported+plan, "Local user name not in Unicode normal form C")
 				t.Logf("warning=%v writes=%d exit=%d prior=%+q live=%+q state=%+q %s", warning, c.writes.Load(), code, before, live, after, reason)
+				if g != nil && luUnconfirmed(bin, true, map[string][]string{src: {r3D}}, map[string][]string{src: before}) {
+					if code != 1 || c.writes.Load() != 0 || !slices.Equal(live, []string{r3D}) ||
+						!strings.Contains(out, "Policy not recorded") && !strings.Contains(out, "Local user name not representable") {
+						t.Errorf("expected a refusal before PUT (#243 known limitation)\n%s", out)
+					}
+					return
+				}
 				switch tc {
 				case "keep":
 					if !warning || code != 0 || c.writes.Load() != 1 || !slices.Equal(live, []string{r3D}) {
@@ -308,5 +320,70 @@ func Test_Policy_LocalUsersUnicodeComposingCLI(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// luUnconfirmed reports whether the provider build bin cannot confirm
+// state, the map the CLI (which composes D when composes) holds after a
+// refresh of live, NetBird's map: the binding takes a key or name only as
+// NetBird's bytes or as their NFC by the provider's tables, and a CLI with
+// other tables may hold a third form. Every update of such a policy refuses
+// with "Policy not recorded", also after a refresh, and writes nothing (#243,
+// a known limitation). head is built with the Go of this test (Unicode 17
+// tables), head126 with Go 1.26 (Unicode 15).
+func luUnconfirmed(bin string, composes bool, live, state map[string][]string) bool {
+	confirmable := func(netbird, held string) bool {
+		switch {
+		case netbird == held, (bin == "head") == composes:
+			return true // NetBird's bytes, or the CLI's tables are the provider's
+		case bin == "head":
+			return held == norm.NFC.String(netbird)
+		default: // Go 1.26 tables and a CLI with Unicode 16 or later
+			return !strings.ContainsFunc(netbird, luNewInUnicode16)
+		}
+	}
+	for key, names := range state {
+		var netbird []string
+		found := 0
+		netbirdKey := key
+		if v, ok := live[key]; ok {
+			netbird, found = v, 1
+		} else {
+			for k, v := range live {
+				if norm.NFC.String(k) == key {
+					netbirdKey, netbird, found = k, v, found+1
+				}
+			}
+		}
+		if found != 1 || !confirmable(netbirdKey, key) || len(netbird) != len(names) {
+			return true
+		}
+		for i := range names {
+			if !confirmable(netbird[i], names[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// luNewInUnicode16 reports whether r is one of the characters of these tests
+// that Unicode 16 added or gave a combining class: U+0897 and the Todhri
+// letters, such as U+105C9 and U+105D2.
+func luNewInUnicode16(r rune) bool {
+	return r == 0x0897 || r >= 0x105C0 && r <= 0x105FF
+}
+
+// luExpectUnconfirmed runs the CLI command and checks that it refuses as
+// luUnconfirmed tells, with NetBird still holding users.
+func luExpectUnconfirmed(c *luCLI, p *api.Policy, users []string, cmd string, args ...string) {
+	c.t.Helper()
+	before := c.writes.Load()
+	code, out := r3Cmd(c, cmd, args...)
+	if code != 1 || c.writes.Load() != before || !strings.Contains(out, "Policy not recorded") {
+		c.t.Errorf("expected \"Policy not recorded\" before any write (#243 known limitation), exit %d, %d writes: %s", code, c.writes.Load()-before, r4Reason(out))
+	}
+	if got := r3Live(c.t, p); !slices.Equal(got, users) {
+		c.t.Errorf("NetBird holds %+q", got)
 	}
 }
