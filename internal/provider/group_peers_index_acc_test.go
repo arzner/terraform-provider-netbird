@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -72,8 +71,9 @@ func testOwnPeer(t *testing.T, name string) string {
 // peer at its index in the state (#243). With ignore_changes on peers[0], a
 // peer changed there outside Terraform stays at index 0: the next plan is
 // empty and an update keeps it, instead of planning the peer at index 1
-// twice. A planned peer listed twice, also through ignore_changes, is refused
-// before the write; the check for changes after the plan compares the peers
+// twice. An update whose planned peers list one twice, also through
+// ignore_changes, is refused before the write (a create is not:
+// Test_Group_ReplaceDuplicatePeer); the check for changes after the plan compares the peers
 // as the set NetBird holds. The review of #241 found it with A < B < C,
 // configured as [C, A], and the server changed to [B, A].
 func Test_Group_PeersIndexIgnoreChanges(t *testing.T) {
@@ -127,33 +127,13 @@ func Test_Group_PeersIndexIgnoreChanges(t *testing.T) {
 		}
 		return resource.ComposeAggregateTestCheckFunc(checks...)
 	}
-	named := func() int {
-		groups, err := testClient().Groups.List(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n := 0
-		for _, g := range groups {
-			if strings.HasPrefix(g.Name, rName+"-") {
-				n++
-			}
-		}
-		return n
-	}
 	duplicate := regexp.MustCompile(`(?s)peers\[1\]\s+is\s+the\s+peer\s+at\s+peers\[0\]`)
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             testCheckGone(testClient().Groups.Get, &id),
 		Steps: []resource.TestStep{
-			// A create with a peer listed twice is refused before the POST.
-			{Config: config(rName+"-1", false, a, a), ExpectError: duplicate},
 			{
-				PreConfig: func() {
-					if n := named(); n != 0 {
-						t.Fatalf("the refused create wrote %d groups", n)
-					}
-				},
 				Config: config(rName+"-1", true, c, a),
 				Check:  resource.ComposeAggregateTestCheckFunc(testRecordID(address, &id), state(c, a), server(rName+"-1", a, c)),
 			},

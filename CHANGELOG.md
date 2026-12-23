@@ -524,16 +524,18 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   membership. The read now keeps each peer at its index in the state while that index exists, and
   puts the other peers, sorted, at the indexes left, so a peer added, removed or deleted outside
   Terraform moves no peer that keeps its index; an import and the data sources still read the
-  peers sorted. A planned peer listed twice, also through `ignore_changes`, now stops the apply
-  before the provider sends a create or update, and the plan may warn: NetBird keeps one
-  membership per peer. The warning and the error name indexes, not the configuration line, which
-  holds the peer IDs. Like the rules from #218, this checks the plan after `ignore_changes`, and a
-  destroy and an import work as before. The plan never fails on it, so for a `-replace` or
-  `replace_triggered_by` the plan may not warn, and a replacement whose new group lists a peer
-  twice destroys the current one before the create is refused; set `lifecycle {
-  create_before_destroy = true }` (with a new `name`, as NetBird refuses two groups with one name)
-  to keep the current one. The check for changes after the plan compares the peers as the set
-  NetBird holds.
+  peers sorted. An update whose final plan lists a peer twice, as `ignore_changes` on one index
+  can plan, now stops before the provider sends it, and the plan warns: NetBird keeps one
+  membership per peer. A create, also that of a replacement (`-replace`, a taint,
+  `replace_triggered_by`), never refuses a peer listed twice (#264): it sends each peer once and
+  keeps the configured list in the state, and its plan warns; the next refresh reads one
+  membership per peer, so the plan shows a difference until the configuration lists each peer
+  once. Refusing the create destroyed the current group before the new one was refused, and
+  failing its plan left the group deposed when the repeat was known only at apply with
+  `create_before_destroy`, and failed a destroy of a tainted group. The warnings and the error
+  name indexes, not the configuration line, which holds the peer IDs. Like the rules from #218,
+  this checks the plan after `ignore_changes`, and a destroy and an import work as before. The
+  check for changes after the plan compares the peers as the set NetBird holds.
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird
