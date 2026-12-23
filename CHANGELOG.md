@@ -444,11 +444,13 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   before the provider sends a create or update, and the plan may warn: NetBird keeps one
   membership per peer. The warning and the error name indexes, not the configuration line, which
   holds the peer IDs. Like the rules from #218, this checks the plan after `ignore_changes`, and a
-  destroy and an import work as before. The plan never fails on it, so for a `-replace` or
-  `replace_triggered_by` the plan may not warn, and a replacement whose new group lists a peer
-  twice destroys the current one before the create is refused; set `lifecycle {
-  create_before_destroy = true }` (with a new `name`, as NetBird refuses two groups with one name)
-  to keep the current one. The check for changes after the plan compares the peers as the set
+  destroy and an import work as before. The plan of a create fails on it, and so does the plan of
+  the new group of a replacement (`-replace`, a taint, `replace_triggered_by`), so the current
+  group is no longer destroyed before the create is refused (#264); the plan of an update only
+  warns, as `ignore_changes` on one index can repeat a peer there. A repeat known only at apply
+  passes the plan and is refused by the create, for a replacement after the current group is
+  destroyed; set `lifecycle { create_before_destroy = true }` (with a new `name`, as NetBird
+  refuses two groups with one name) to keep it. The check for changes after the plan compares the peers as the set
   NetBird holds.
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider

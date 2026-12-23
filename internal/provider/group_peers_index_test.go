@@ -7,7 +7,10 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -110,5 +113,54 @@ func Test_groupPlanProblems(t *testing.T) {
 		if d := groupPlanProblems(GroupModel{Peers: l}); d.HasError() {
 			t.Errorf("%v: unexpected %v", l, d)
 		}
+	}
+}
+
+// Test_Group_ModifyPlan_duplicatePeer: a peer listed twice fails the plan of
+// a create, which is also the plan Terraform makes for the new group of a
+// replacement, so the current group is not destroyed first (#264). The plan
+// of an update only warns, as ignore_changes on one index can repeat a peer
+// there.
+func Test_Group_ModifyPlan_duplicatePeer(t *testing.T) {
+	ctx := context.Background()
+	var sch resource.SchemaResponse
+	(&Group{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	value := func(id types.String, peers types.List) tfsdk.Plan {
+		p := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+		if d := p.Set(ctx, &GroupModel{Id: id, Name: types.StringValue("n"), Peers: peers, Resources: types.ListNull(types.StringType), Issued: types.StringValue("api")}); d.HasError() {
+			t.Fatal(d)
+		}
+		return p
+	}
+	null := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+	prior := tfsdk.State(value(types.StringValue("g"), strList("peer-a")))
+	for name, tc := range map[string]struct {
+		state            tfsdk.State
+		peers            types.List
+		errors, warnings int
+	}{
+		"create, repeat":    {null, strList("peer-a", "peer-a"), 1, 0},
+		"create, each once": {null, strList("peer-a", "peer-b"), 0, 0},
+		"create, unknown":   {null, types.ListValueMust(types.StringType, []attr.Value{types.StringUnknown(), types.StringValue("peer-a")}), 0, 0},
+		"update, repeat":    {prior, strList("peer-a", "peer-a"), 0, 1},
+		"update, each once": {prior, strList("peer-a", "peer-b"), 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := types.StringUnknown()
+			if !tc.state.Raw.IsNull() {
+				id = types.StringValue("g")
+			}
+			plan := value(id, tc.peers)
+			resp := resource.ModifyPlanResponse{Plan: plan}
+			(&Group{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan, State: tc.state}, &resp)
+			if resp.Diagnostics.ErrorsCount() != tc.errors || resp.Diagnostics.WarningsCount() != tc.warnings {
+				t.Errorf("expected %d errors and %d warnings, found %v", tc.errors, tc.warnings, resp.Diagnostics)
+			}
+			for _, d := range resp.Diagnostics {
+				if strings.Contains(d.Detail(), "peer-") {
+					t.Errorf("the message names a peer: %s", d.Detail())
+				}
+			}
+		})
 	}
 }
