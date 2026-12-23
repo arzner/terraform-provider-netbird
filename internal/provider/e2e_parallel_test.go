@@ -66,6 +66,7 @@ var e2eSerialTests = map[string]string{
 	"Test_PostureCheck_ListOrderOldState":                 "sets TF_CLI_CONFIG_FILE",
 	"Test_Policy_LocalUsersIndexOldState":                 "sets TF_CLI_CONFIG_FILE",
 	"Test_Policy_ListOrderOldState":                       "sets TF_CLI_CONFIG_FILE",
+	"Test_IDListOrder_OldStateReorderedOutside":           "sets TF_CLI_CONFIG_FILE",
 	"Test_Policy_LocalUsersCLISwitch":                     "sets TF_ACC_TERRAFORM_PATH to switch the CLI",
 
 	// Account-wide singletons.

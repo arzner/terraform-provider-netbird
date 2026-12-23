@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -273,9 +274,10 @@ data "netbird_policy" "read" {
 // Test_Policy_ReorderOnlyNotStored: NetBird compares a policy's ID lists
 // ignoring their order and skips a write that changes only the order
 // (Policy.Equal, SavePolicy; v0.85.2 and v0.84.1), and answers with the
-// request. The state then holds the new order while NetBird keeps the old
-// one, which an import reads; the apply warns. The test notices when NetBird
-// starts storing the new order.
+// request. The apply warns and the state holds the new order until the next
+// refresh, which reads NetBird's old order, as an import does; the plan then
+// shows the reorder again. The test notices when NetBird starts storing the
+// new order.
 func Test_Policy_ReorderOnlyNotStored(t *testing.T) {
 	testE2E(t)
 	pair, first, second := unsortedPair()
@@ -312,15 +314,22 @@ func Test_Policy_ReorderOnlyNotStored(t *testing.T) {
 			},
 			{
 				// The update plans and applies; NetBird keeps the old order.
+				// The refresh after it reads NetBird's order, so the plan
+				// shows the reorder again (#254).
 				Config: testPolicyIDListsConfig(rName, reordered),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					checkOrder(address, "rule.0.sources", second, first),
 					serverOrder(first, second),
 				),
+				ExpectNonEmptyPlan: true,
 			},
-			// The record of that apply backs the state's order, so the
-			// refresh keeps it and the next plan is empty (#243).
-			{Config: testPolicyIDListsConfig(rName, reordered), PlanOnly: true},
+			{Config: testPolicyIDListsConfig(rName, reordered), PlanOnly: true, ExpectNonEmptyPlan: true},
+			// Configured in NetBird's order, the difference clears: the
+			// refreshed plan is empty.
+			{
+				Config:           testPolicyIDListsConfig(rName, pair),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+			},
 			{
 				ResourceName: address,
 				ImportState:  true,

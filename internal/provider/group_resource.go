@@ -80,7 +80,7 @@ func (r *Group) Schema(ctx context.Context, req resource.SchemaRequest, resp *re
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1))},
 			},
 			"resources": schema.ListAttribute{
-				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone: the state then holds the new order while NetBird keeps the old one. The apply warns when that happens; changing another attribute in the same apply stores the new order. Until then the state keeps the new order, as the record of that apply backs it, so `ignore_changes` added later on an index where the state and NetBird differ keeps the state's element there, not NetBird's: first apply a configuration in NetBird's order, or the reorder together with another change.",
+				MarkdownDescription: "List of network resource ids. Left out of the configuration, a new object gets NetBird's value and an existing one keeps the value it has. NetBird can hold one ID more than once with different types (such as `host` and `domain`): listed as many times as NetBird holds it, such an ID keeps the types NetBird holds, and left out it is removed; another count is refused, as the provider would have to choose a type. NetBird keeps the IDs in the order they are given, which an import reads, but does not store a change of their order alone. The apply warns when that happens: the state holds the new order until the next refresh, which reads NetBird's, so the next plan shows the reorder again. Changing another attribute in the same apply stores the new order, and configuring NetBird's order clears the difference. `ignore_changes` on an index keeps the element NetBird holds there. A value the final plan of an update lists twice, as `ignore_changes` on an index can plan when the configuration lists NetBird's element there at another index too, is refused before the write (the plan warns), unless the state already holds it as often. A create, also that of a replacement, stores a value the configuration lists twice as given; the plan warns.",
 				ElementType:         types.StringType,
 				Computed:            true,
 				Optional:            true,
@@ -314,7 +314,7 @@ func (r *Group) Create(ctx context.Context, req resource.CreateRequest, resp *re
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data))...)
 }
 
 func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -347,7 +347,7 @@ func (r *Group) Read(ctx context.Context, req resource.ReadRequest, resp *resour
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data))...)
 }
 
 func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -369,6 +369,9 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	if resp.Diagnostics.Append(groupPlanProblems(data)...); resp.Diagnostics.HasError() {
 		return
 	}
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, groupDuplicateLists)...); resp.Diagnostics.HasError() {
+		return
+	}
 
 	// The live group already knows the types of its resources, which spares a scan of
 	// every network on the common update that leaves them unchanged.
@@ -379,7 +382,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	}
 	var live GroupModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &live)...)
-	priorResources := []idListOrder{{path.Root("resources"), listIDs(ctx, live.Resources)}}
+	priorResources := groupPriorIDLists(ctx, &live)
 	resp.Diagnostics.Append(groupAPIToTerraform(ctx, currentGroup, &live)...)
 	if resp.Diagnostics.HasError() || guardChangedAfterPlan(ctx, "netbird_group", "group", req, &live, &resp.Diagnostics, changedAfterPlanOptions{}) ||
 		idListsChangedAfterPlan(ctx, req.Private, "group", groupResourceIDLists(&currentGroup.Resources), priorResources, &resp.Diagnostics) {
@@ -416,7 +419,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 	// not store. A failed read warns about nothing, as the update itself
 	// succeeded, and removes the record of the order.
 	if len(reordered) == 0 {
-		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources))...)
+		resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, groupResourceIDLists(&group.Resources), groupPriorIDLists(ctx, &data))...)
 		return
 	}
 	stored, getErr := r.client.Groups.Get(ctx, data.Id.ValueString())
@@ -426,7 +429,7 @@ func (r *Group) Update(ctx context.Context, req resource.UpdateRequest, resp *re
 		orderNotStored(&resp.Diagnostics, keptPreviousOrder(reordered, storedLists), "netbird_group", "group",
 			"To store the new order, change another attribute of the group, such as its name, in the same apply.")
 	}
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, writtenIDLists(groupResourceIDLists(groupReq.Resources), reordered, storedLists), groupPriorIDLists(ctx, &data))...)
 }
 
 // ModifyPlan checks the planned group for a peer listed more than once, and
@@ -456,12 +459,18 @@ func (r *Group) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, 
 	problems := groupPlanProblems(data)
 	if req.State.Raw.IsNull() {
 		resp.Diagnostics.Append(problems...)
-		return
+	} else {
+		for _, d := range problems {
+			resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+" The provider stops the apply before writing this group.")
+		}
 	}
-	for _, d := range problems {
-		resp.Diagnostics.AddWarning(d.Summary(), d.Detail()+" The provider stops the apply before writing this group.")
-	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), groupDuplicateLists)...)
 }
+
+// groupDuplicateLists are the lists of a group duplicatesIntroduced checks.
+// An ID NetBird holds more than once with different types is in the state
+// as often, so listing it as often again passes.
+var groupDuplicateLists = stringLists("resources")
 
 // groupPlanProblems lists what a planned group cannot hold: a peer listed
 // more than once, reported at its later index. The diagnostics are
@@ -503,6 +512,11 @@ func groupResourceIDLists(resources *[]api.Resource) []idListOrder {
 		ids[i] = res.Id
 	}
 	return []idListOrder{{path.Root("resources"), ids}}
+}
+
+// groupPriorIDLists are groupResourceIDLists as the state holds them.
+func groupPriorIDLists(ctx context.Context, m *GroupModel) []idListOrder {
+	return []idListOrder{{path.Root("resources"), listIDs(ctx, m.Resources)}}
 }
 
 func (r *Group) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

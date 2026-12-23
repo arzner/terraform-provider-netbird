@@ -320,7 +320,7 @@ func (r *AgentNetworkPolicy) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -344,7 +344,7 @@ func (r *AgentNetworkPolicy) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -381,7 +381,7 @@ func (r *AgentNetworkPolicy) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p))...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, agentNetworkPolicyIDLists(p), agentNetworkPolicyPriorIDLists(ctx, &data))...)
 }
 
 func (r *AgentNetworkPolicy) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

@@ -32,6 +32,7 @@ import (
 // Ensure provider defined types fully satisfy framework interfaces.
 var _ resource.Resource = &AccountSettings{}
 var _ resource.ResourceWithImportState = &AccountSettings{}
+var _ resource.ResourceWithModifyPlan = &AccountSettings{}
 var _ resource.ResourceWithValidateConfig = &AccountSettings{}
 
 // dashboardFeaturesTypes are the attributes of dashboard_features.
@@ -479,6 +480,19 @@ func anySet(values ...attr.Value) bool {
 	return false
 }
 
+// ModifyPlan warns about a value the final plan lists twice: one the
+// update introduces, which Update refuses before any API call, or one the
+// configuration of a create lists (duplicatesIntroduced).
+func (r *AccountSettings) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	resp.Diagnostics.Append(warnDuplicatesIntroduced(ctx, req.Plan, priorState(req.State), accountSettingsDuplicateLists)...)
+}
+
+// accountSettingsDuplicateLists are the lists of the account settings duplicatesIntroduced checks (#254).
+var accountSettingsDuplicateLists = stringLists("jwt_allow_groups", "ipv6_enabled_groups", "peer_expose_groups")
+
 func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data AccountSettingsModel
 
@@ -509,6 +523,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -532,6 +547,9 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, accountSettingsIDLists(account), map[string]*types.List{
+		"jwt_allow_groups": &data.JwtAllowGroups, "ipv6_enabled_groups": &data.Ipv6EnabledGroups, "peer_expose_groups": &data.PeerExposeGroups,
+	})...)
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 
 	if resp.Diagnostics.HasError() {
@@ -540,6 +558,7 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
 }
 
 func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -549,6 +568,11 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// The plan only warned about this (ModifyPlan); nothing is written.
+	if resp.Diagnostics.Append(duplicatesIntroduced(ctx, req.Plan, req.State, accountSettingsDuplicateLists)...); resp.Diagnostics.HasError() {
 		return
 	}
 
@@ -569,7 +593,12 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config})
+	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config, private: req.Private})
+	var listsChanged *settingsListsChangedError
+	if errors.As(err, &listsChanged) {
+		resp.Diagnostics.Append(listsChanged.diags...)
+		return
+	}
 	var changed *settingsChangedError
 	if errors.As(err, &changed) {
 		for _, name := range changed.names {
@@ -589,6 +618,25 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(saveIDListOrder(ctx, resp.Private, accountSettingsIDLists(account), accountSettingsPriorIDLists(ctx, &data))...)
+}
+
+// accountSettingsIDLists are the account's group lists NetBird keeps in the
+// order given, at their attributes (#254). Not network_traffic_logs_groups,
+// which stays sorted.
+func accountSettingsIDLists(a *api.Account) []idListOrder {
+	return []idListOrder{
+		{path.Root("jwt_allow_groups"), idsOf(a.Settings.JwtAllowGroups)}, {path.Root("ipv6_enabled_groups"), idsOf(a.Settings.Ipv6EnabledGroups)},
+		{path.Root("peer_expose_groups"), a.Settings.PeerExposeGroups},
+	}
+}
+
+// accountSettingsPriorIDLists are those lists as the state holds them.
+func accountSettingsPriorIDLists(ctx context.Context, m *AccountSettingsModel) []idListOrder {
+	return []idListOrder{
+		{path.Root("jwt_allow_groups"), listIDs(ctx, m.JwtAllowGroups)}, {path.Root("ipv6_enabled_groups"), listIDs(ctx, m.Ipv6EnabledGroups)},
+		{path.Root("peer_expose_groups"), listIDs(ctx, m.PeerExposeGroups)},
+	}
 }
 
 func (r *AccountSettings) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

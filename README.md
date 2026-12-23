@@ -244,13 +244,32 @@ next plan and apply set it. This applies to the updates of
 One exception: the ID lists NetBird keeps in the order it was given
 (`auto_groups` of `netbird_setup_key` and `netbird_user`, `groups` and
 `domains` of `netbird_nameserver_group`, `disabled_management_groups` of
-`netbird_dns_settings`, the lists of `netbird_policy`, a rule's `ports` and
-`port_ranges` included, `resources` of
-`netbird_group`, and the lists of `netbird_agent_network_policy`) are
+`netbird_dns_settings`, `source_posture_checks` and a rule's `sources`,
+`destinations`, `ports` and `port_ranges` of `netbird_policy`, `resources` of
+`netbird_group`, the lists of `netbird_agent_network_policy`, `groups`,
+`peer_groups`, `access_control_groups` and `domains` of `netbird_route`,
+`peer_groups` of `netbird_network_router`, `jwt_allow_groups`,
+`ipv6_enabled_groups` and `peer_expose_groups` of
+`netbird_account_settings`, and `target_groups` and `target_users` of
+`netbird_agent_network_budget_rule`) are
 compared with NetBird's order as the refresh before the plan read it,
-position by position, since the state keeps its own order of the same
-elements. A plan from A to B stops there also when the server already
-holds B, writing nothing. The next plan shows no change, or, when the state
+position by position. A refresh reads these lists in NetBird's order, and
+the provider records that order; the record counts only for a state that
+holds the same order (an older provider version that writes the state leaves
+the record behind, which then no longer counts). An update that changes
+only the order of such a list is not stored by NetBird, and the apply warns
+("Order not stored"): the state holds the configured order until the next
+refresh, which reads NetBird's, so the next plan shows the reorder again.
+Change the order together with another attribute to store it, or configure
+NetBird's order to clear the difference. An update without a refresh asks
+for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an
+index keeps NetBird's element there, so a configuration that lists that
+element at another index too plans it twice: for these lists (except the
+policy's, which have their own rules) such an update is refused before the
+write ("Value listed twice"), unless the state already holds the repeat.
+A create, also that of a replacement, stores a value the configuration lists
+twice as given, and the plan warns. A plan from A
+to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
 
 The local user names of a `netbird_policy` rule's `authorized_groups` are

@@ -205,6 +205,8 @@ func Test_NetworkRouter_ReorderOnlyNotStored(t *testing.T) {
 					checkOrder(address, "peer_groups", second, first),
 					serverOrder(first, second),
 				),
+				// The refresh after the apply reads NetBird's order (#254).
+				ExpectNonEmptyPlan: true,
 			},
 			{
 				ResourceName:      address,
