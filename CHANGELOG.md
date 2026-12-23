@@ -356,22 +356,26 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   an update that kept such a name, unchanged or held by `ignore_changes` on its index or on the
   whole list, sent `caf\u00e9` for NetBird's `cafe\u0301`, and the user lost access. The state now
   takes NetBird's names and order, and the provider records in the private state a digest of what
-  it wrote. Planned names are matched to NetBird's one to one, by their bytes first, so two
-  distinct names are never merged. While the state is that list, by its bytes or by their NFC, and
-  NetBird still holds it, an update sends a name the plan keeps with NetBird's bytes, and stops
-  before the write when such a name stands for more than one name NetBird holds. Otherwise, as
-  after an apply by another provider version such as v0.2.0, a refresh reads NetBird's names and
-  order, and an update without a refresh writes only when NetBird holds exactly the prior or the
-  planned list, by bytes and positions, also with the list left out of the configuration, and
-  stops before the write otherwise; a reorder outside Terraform after a saved plan stops it too. A
-  replacement sends a planned name equal to exactly one name NetBird holds, by its bytes or in
-  NFC, with NetBird's bytes, and stops on several, or when it cannot tell a kept name from a new
-  one. The errors are resource-level and name indexes, never names; the other "Account settings
-  changed after the plan" errors are resource-level as well. With OpenTofu 1.13 and a provider
-  built with Go 1.26, an update of another setting no longer fails as changed after the plan for a
-  name both normalize alike, but still stops, as not recorded, while NetBird holds a name whose
-  normal form their Unicode tables disagree on. After v0.2.0 wrote the state, a plan without a
-  refresh can take a name NetBird holds again in its original bytes for the one the state holds.
+  it wrote. One rule matches planned names to NetBird's, for an update and a create (as for a
+  replacement): a plan that keeps the list a trusted record stands for sends NetBird's list; a
+  planned name equal to NetBird's name at its index is sent as it is; a name whose NFC every
+  Unicode version from 15.0 on agrees on stands for the NetBird names it is the NFC of and is sent
+  with their bytes, or refused when they hold several spellings and none at its index. A name with
+  characters assigned after Unicode 15.0, such as `dev\U000105D2\u0307`, has an NFC that depends
+  on the CLI: while NetBird holds such a name the plan does not keep at its index, a plan that
+  lists another such name stops before the write until the name is renamed or removed in NetBird;
+  with OpenTofu this includes keeping that name while changing the rest of the list. Without a
+  trusted record, as after an apply by another provider version such as v0.2.0, a refresh reads
+  NetBird's names and order, and an update without a refresh writes only when NetBird holds
+  exactly the prior or the planned list, by bytes and positions, also with the list left out, and
+  stops before the write otherwise; a reorder outside Terraform after a saved plan stops it too.
+  The errors are resource-level and name indexes, never names; the other "Account settings changed
+  after the plan" errors are resource-level as well. With OpenTofu 1.13 and a provider built with
+  Go 1.26, an update of another setting no longer fails as changed after the plan for a name both
+  normalize alike, but still stops, as not recorded, while NetBird holds a name whose normal form
+  their Unicode tables disagree on. After v0.2.0 wrote the state, a plan without a refresh can
+  take a name NetBird holds again in its original bytes for the one the state holds. A replacement
+  writes the settings as planned, also over a change made after the plan.
 - `netbird_policy`: a rule's `sources` that list a group twice are refused ("Source group listed
   twice", naming the indexes, not the group): in the configuration at the plan, and in the final
   plan, after `ignore_changes`, before the write (the plan may warn). `ignore_changes` on one

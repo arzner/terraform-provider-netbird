@@ -260,10 +260,10 @@ only the order of such a list is not stored by NetBird, and the apply warns
 ("Order not stored"): the state holds the configured order until the next
 refresh, which reads NetBird's, so the next plan shows the reorder again.
 `jwt_allow_groups` of `netbird_account_settings` hold group names, which
-NetBird matches by their bytes, and have a rule of their own: an update writes
-them only by an exact match, by bytes and positions, with NetBird's list as
-the refresh read it, and refuses before writing otherwise (see the
-attribute's description).
+NetBird matches by their bytes, and have a rule of their own: a write never
+rewrites a name NetBird holds, and refuses before writing when it cannot tell
+a kept name from a new one, as for names whose Unicode normal form depends on
+the CLI's Unicode tables (see the attribute's description).
 Change the order together with another attribute to store it, or configure
 NetBird's order to clear the difference. An update without a refresh asks
 for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an

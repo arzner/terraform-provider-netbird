@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"unicode"
+
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
@@ -78,6 +80,7 @@ func Test_jwtGroupsRequest(t *testing.T) {
 		"reordered after the plan":           {state, state, record, []string{"team", jwtNFD}, false, "", "Account settings changed after the plan"},
 		"left out, reordered":                {state, state, record, []string{"team", jwtNFD}, true, "", "Account settings changed after the plan"},
 		"NetBird holds the planned list":     {strList("team", "x"), state, record, []string{"team", "x"}, false, "team|x", ""},
+		"OpenTofu's state of D and C, kept":  {strList(jwtC, jwtC), strList(jwtC, jwtC), jwtRecordOf(jwtD, jwtC), []string{jwtD, jwtC}, false, jwtD + "|" + jwtC, ""},
 		"NetBird holds the plan reordered":   {strList("team", "x"), state, record, []string{"x", "team"}, false, "", "Account settings changed after the plan"},
 		"record from a downgraded state":     {strList(jwtNFC, "other"), strList("team", jwtNFC), record, live, false, "", "Account settings not recorded"},
 		"record of another length":           {strList("a"), strList("a"), jwtRecordOf("a", "b"), []string{"a", "b"}, false, "", "Account settings not recorded"},
@@ -112,85 +115,89 @@ const (
 	jwtC = "dev\U000105C9"
 )
 
-// Test_jwtGroupsRequest_oneToOne: a planned name equal to a NetBird name by
-// its bytes takes it before another planned name may stand for it through
-// the record, so two distinct names are never merged; and a name that two
-// NetBird spellings stand for is refused (#259 review round 2).
-func Test_jwtGroupsRequest_oneToOne(t *testing.T) {
-	// OpenTofu wrote [C, team] for NetBird's [D, team]; Terraform plans
-	// [D, C], adding C.
-	live := []string{jwtD, "team"}
-	sent, err := jwtGroupsFromState([]string{jwtD, jwtC}, []string{jwtC, "team"}, live)
-	if err != nil || strings.Join(sent, "|") != jwtD+"|"+jwtC {
-		t.Errorf("expected [D, C], found %+q, %v", sent, err)
-	}
-	// The CLI holds NetBird's [D, C] as [C, C]: each index keeps its name,
-	// C at its own index first.
-	sent, err = jwtGroupsFromState([]string{jwtC, jwtC}, []string{jwtC, jwtC}, []string{jwtD, jwtC})
-	if err != nil || strings.Join(sent, "|") != jwtD+"|"+jwtC {
-		t.Errorf("expected [D, C] in order, found %+q, %v", sent, err)
-	}
-	// OpenTofu holds NetBird's [D, C] as [C, C]; a plan that keeps index 0
-	// and changes index 1 cannot say which of the two it keeps.
-	if _, err := jwtGroupsFromState([]string{jwtC, "other"}, []string{jwtC, jwtC}, []string{jwtD, jwtC}); err == nil {
-		t.Error("expected [C, other] against [D, C] to be ambiguous")
-	}
-	// Two equal names stay two.
-	kelvin := []string{"\u212a", "\u212a"}
-	sent, err = jwtGroupsFromState([]string{"K", "K"}, []string{"K", "K"}, kelvin)
-	if err != nil || strings.Join(sent, "|") != "\u212a|\u212a" {
-		t.Errorf("expected two Kelvin signs, found %+q, %v", sent, err)
-	}
-	// The state holds two names in NetBird's two spellings of one name.
-	live = []string{"\u212b", "A\u030a"}
-	_, err = jwtGroupsRequest(strList("\u00c5"), strList("\u00c5", "\u00c5"), jwtRecordOf(live...), live, false)
-	var refused *jwtGroupsRefusal
-	if !errors.As(err, &refused) || refused.summary != "Ambiguous jwt_allow_groups name" ||
-		!strings.HasPrefix(refused.detail, "jwt_allow_groups[0] in the plan") {
-		t.Fatalf("expected the ambiguous index, found %v", err)
-	}
-}
-
-// Test_jwtGroupsCreateRequest: a create writes over the singleton, so planned
-// names are matched to NetBird's one to one, by bytes first, then by NFC,
-// and sent with NetBird's bytes; an ambiguous name, and a new name while a
-// NetBird name the CLI may hold in other bytes is left over, are refused.
-func Test_jwtGroupsCreateRequest(t *testing.T) {
+// Test_matchJWTGroups: the one rule an update and a create match planned
+// names to NetBird's by (#259 review round 3). The rows give the same result
+// with any provider build: the rule depends on a fixed Unicode 15.0 baseline,
+// not on the build's tables.
+func Test_matchJWTGroups(t *testing.T) {
+	const refusedDependent, refusedAmbiguous = "jwt_allow_groups name depends on the Unicode version", "Ambiguous jwt_allow_groups name"
 	for name, tc := range map[string]struct {
-		planned types.List
-		live    []string
-		want    string
-		refused string
+		planned, live []string
+		want          string
+		refused       string
 	}{
-		"kept and added":            {strList("team", jwtNFC, "new"), []string{"team", jwtNFD}, "team|" + jwtNFD + "|new", ""},
-		"distinct names not merged": {strList(jwtD, jwtC), []string{jwtD}, jwtD + "|" + jwtC, ""},
-		"bytes and NFC disagree":    {strList("K"), []string{"\u212a", "K"}, "", "Ambiguous jwt_allow_groups name"},
-		"bytes at its own index":    {strList("K"), []string{"K", "\u212a"}, "K", ""},
-		"two equal names":           {strList("K", "K"), []string{"\u212a", "\u212a"}, "\u212a|\u212a", ""},
-		"unknown plan":              {types.ListUnknown(types.StringType), []string{"a"}, "", ""},
-		"two spellings":             {strList("\u00c5"), []string{"\u212b", "A\u030a"}, "", "Ambiguous jwt_allow_groups name"},
-		// What a provider whose tables do not compose D sees when the
-		// CLI holds it as C.
-		"left over, not vouched": {strList("x", "team"), []string{jwtNFD, "team"}, "", "jwt_allow_groups name not representable"},
-		"left over, vouched":     {strList("x", "team"), []string{"old", "team"}, "x|team", ""},
+		"NetBird holds the plan":                  {[]string{jwtD, jwtC}, []string{jwtD, jwtC}, jwtD + "|" + jwtC, ""},
+		"OpenTofu keeps D as C, C lost (P1.1)":    {[]string{jwtC}, []string{jwtD, jwtC}, "", refusedDependent},
+		"D, D planned D, C (P1.2)":                {[]string{jwtD, jwtC}, []string{jwtD, jwtD}, "", refusedDependent},
+		"D, team replaced by C, team (P1.3)":      {[]string{jwtC, "team"}, []string{jwtD, "team"}, "", refusedDependent},
+		"OpenTofu keeps D, changes the rest":      {[]string{jwtC, "ops"}, []string{jwtD, "team"}, "", refusedDependent},
+		"C added next to D at its index":          {[]string{jwtD, jwtC}, []string{jwtD, "team"}, jwtD + "|" + jwtC, ""},
+		"one D removed":                           {[]string{jwtD}, []string{jwtD, jwtD}, jwtD, ""},
+		"D kept, an ASCII name changed":           {[]string{jwtD, "ops"}, []string{jwtD, "team"}, jwtD + "|ops", ""},
+		"D dropped for ASCII names":               {[]string{"ops", "team"}, []string{jwtD, "team"}, "ops|team", ""},
+		"a new D, no D in NetBird":                {[]string{"team", jwtD}, []string{"team"}, "team|" + jwtD, ""},
+		"NFD kept":                                {[]string{jwtNFC, "team"}, []string{jwtNFD, "team"}, jwtNFD + "|team", ""},
+		"NFD replaced through a create":           {[]string{"ops", "team"}, []string{jwtNFD, "team"}, "ops|team", ""},
+		"NFD moved":                               {[]string{"team", jwtNFC}, []string{jwtNFD, "team"}, "team|" + jwtNFD, ""},
+		"Kelvin sign and K kept":                  {[]string{"K", "K"}, []string{"\u212a", "K"}, "\u212a|K", ""},
+		"two Kelvin signs":                        {[]string{"K", "K"}, []string{"\u212a", "\u212a"}, "\u212a|\u212a", ""},
+		"one K of a Kelvin sign and K":            {[]string{"K"}, []string{"\u212a", "K"}, "\u212a", ""},
+		"two spellings, one at the index":         {[]string{"\u00c5"}, []string{"\u212b", "A\u030a"}, "\u212b", ""},
+		"two spellings, none at the index":        {[]string{"\u00c5"}, []string{"x", "\u212b", "A\u030a"}, "", refusedAmbiguous},
+		"Cyrillic and accented Latin, as planned": {[]string{"\u0434\u0435\u0432", "\u00e9t\u00e9"}, []string{"a"}, "\u0434\u0435\u0432|\u00e9t\u00e9", ""},
+		"empty": {[]string{}, []string{jwtD}, "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sent, err := jwtGroupsCreateRequest(tc.planned, tc.live)
+			sent, err := matchJWTGroups(tc.planned, tc.live)
 			var refused *jwtGroupsRefusal
 			switch {
 			case tc.refused != "":
 				if !errors.As(err, &refused) || refused.summary != tc.refused {
-					t.Fatalf("expected %q, found %v", tc.refused, err)
+					t.Fatalf("expected %q, found %+q, %v", tc.refused, sent, err)
 				}
-				if strings.Contains(refused.detail, "team") {
+				if strings.Contains(refused.detail, "team") || strings.Contains(refused.detail, "dev") {
 					t.Errorf("the message names a group: %s", refused.detail)
 				}
 			case err != nil:
 				t.Fatal(err)
 			case strings.Join(sent, "|") != tc.want:
-				t.Errorf("expected %q, found %q", tc.want, strings.Join(sent, "|"))
+				t.Errorf("expected %+q, found %+q", tc.want, strings.Join(sent, "|"))
 			}
 		})
+	}
+}
+
+// Test_tableIndependent: names every Unicode version from 15.0 on normalizes
+// alike, whatever the build's tables.
+func Test_tableIndependent(t *testing.T) {
+	long := "a" + strings.Repeat("\u0301", maxSafeNonStarters+1)
+	for s, want := range map[string]bool{
+		"team": true, jwtNFC: true, jwtNFD: true, "\u212a": true, "K": true, "\u0434\u0435\u0432": true, "\u212b": true,
+		jwtD: false, jwtC: false, "\u0897": false, "\U000e0080": false, long: false,
+	} {
+		if got := tableIndependent(s); got != want {
+			t.Errorf("%+q: expected %v, found %v", s, want, got)
+		}
+	}
+}
+
+// Test_assignedAfterUnicode15: the generated table holds exactly what Go
+// 1.27's tables (Unicode 17.0.0) assign and Go 1.26's (Unicode 15.0.0) do
+// not: under 15.0.0 none of it is assigned, under 17.0.0 all of it is. A Go
+// with other tables fails, so that the table is generated again.
+func Test_assignedAfterUnicode15(t *testing.T) {
+	assigned := func(r rune) bool {
+		return unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
+	}
+	switch unicode.Version {
+	case "15.0.0", "17.0.0":
+	default:
+		t.Fatalf("Unicode %s: generate assignedAfterUnicode15 for these tables", unicode.Version)
+	}
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if unicode.Is(assignedAfterUnicode15, r) && assigned(r) != (unicode.Version == "17.0.0") {
+			t.Fatalf("U+%04X: assigned %v under Unicode %s", r, assigned(r), unicode.Version)
+		}
 	}
 }
 

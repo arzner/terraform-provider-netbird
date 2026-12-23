@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -34,14 +35,17 @@ import (
 // bytes and each index of the prior state holds the name written there, by
 // its bytes or by their NFC under the provider's tables (jwtGroupsTrusted):
 // another provider version, such as v0.2.0, keeps the record but may write
-// another list. Then an update sends a planned name that is a name of the
-// state as the NetBird name at that index, byte for byte, and a refresh keeps
-// the state. Without a trusted record a refresh reads NetBird's names and
-// order, and an update writes only when NetBird holds exactly the prior or
-// the planned list, by bytes and positions, and refuses otherwise
-// (jwtGroupsRequest). A refusal or a recurring diff is the price of doubt; a
-// rewritten name is not. The diagnostics are resource-level and name
-// indexes, never names: Terraform would print the configuration's line.
+// another list. Then a refresh keeps the state, and an update that keeps the
+// list sends NetBird's. Without a trusted record a refresh reads NetBird's
+// names and order, and an update without a refresh writes only when NetBird
+// holds exactly the prior or the planned list, by bytes and positions, and
+// refuses otherwise (jwtGroupsRequest). Planned names are matched to
+// NetBird's by one rule for an update and a create (matchJWTGroups), which
+// tells table-independent names, normalized alike by every Unicode version
+// from 15.0 on, from table-dependent ones (tableIndependent). A refusal or a
+// recurring diff is the price of doubt; a rewritten name is not. The
+// diagnostics are resource-level and name indexes, never names: Terraform
+// would print the configuration's line.
 
 // accountJWTGroupsReadKey is the private state key of the record.
 const accountJWTGroupsReadKey = "account_jwt_allow_groups_read"
@@ -172,11 +176,9 @@ func (e *jwtGroupsRefusal) Error() string { return e.summary + ": " + e.detail }
 // request sends NetBird's list (jwt_allow_groups left out of the
 // configuration). It is nil when the request sends NetBird's list.
 //
-// With a record that stands for prior (jwtGroupsTrusted), a planned name
-// that is a name of the state is sent as the NetBird name at that index, and
-// one that is no name of the state, a name the configuration adds, as
-// planned; a planned name that stands for more than one NetBird name is
-// refused. Without one, NetBird must hold exactly the planned list, or,
+// With a record that stands for prior (jwtGroupsTrusted), a plan that keeps
+// the prior list sends NetBird's list unchanged, and any other one is matched
+// to NetBird's names (matchJWTGroups). Without one, NetBird must hold exactly the planned list, or,
 // unless a record shows NetBird changed since, exactly the prior list, by
 // bytes and positions: the planned list is then sent as it is. Anything else
 // is refused, as changed after the plan when a record shows NetBird changed,
@@ -185,10 +187,14 @@ func jwtGroupsRequest(planned, prior types.List, record *jwtGroupsRecord, live [
 	plannedNames, plannedKnown := listStringsKnown(planned)
 	priorNames, priorKnown := listStringsKnown(prior)
 	if jwtGroupsTrusted(record, priorNames, priorKnown, live) {
-		if keepLive || !plannedKnown {
+		switch {
+		case keepLive || !plannedKnown:
 			return nil, nil
+		case slices.Equal(plannedNames, priorNames):
+			// Step 1: the plan keeps the list the record stands for.
+			return slices.Clone(live), nil
 		}
-		return jwtGroupsFromState(plannedNames, priorNames, live)
+		return matchJWTGroups(plannedNames, live)
 	}
 	// NetBird changed since the record: the list the plan was made from is
 	// the recorded one, so only a NetBird that already holds the planned
@@ -220,86 +226,91 @@ func jwtGroupsRequest(planned, prior types.List, record *jwtGroupsRecord, live [
 	}
 }
 
-// matchJWTGroups maps planned names to the NetBird names in live, one to
-// one. A planned name equal to a NetBird name by its bytes takes it first,
-// at its own index before any other, and is ambiguous when, taking it at
-// another index, a remaining NetBird name in another spelling stands for it
-// too; a remaining planned name then takes a remaining NetBird name that
-// stands for it (standsFor) when the remaining ones that do hold a single
-// spelling, and it is ambiguous when they hold several. A planned name no remaining
-// NetBird name stands for, also one whose only candidate another planned
-// name took, is a new name, sent as planned. It returns the names to send,
-// the indexes of the ambiguous planned names, whether a planned name is new,
-// and the NetBird names left over.
-func matchJWTGroups(planned, live []string, standsFor func(p string, k int) bool) (sent []string, ambiguous []string, anyNew bool, left []string) {
-	sent = make([]string, len(planned))
-	used := make([]bool, len(live))
-	done := make([]bool, len(planned))
-	take := func(i, k int) {
-		sent[i], used[k], done[i] = live[k], true, true
-	}
-	exact := func(p string, k int) bool { return live[k] == p }
-	// The same bytes at the same index first, so two names that NetBird
-	// holds in their order keep it.
-	for i, p := range planned {
-		if i < len(live) && exact(p, i) {
-			take(i, i)
+// tableIndependent reports whether every Unicode version from 15.0 on
+// normalizes s the same way, so that every CLI and every provider build holds
+// the same NFC of it: each rune was assigned in Unicode 15.0, whose
+// normalization later versions keep, and no run of non-starters is long
+// enough for the stream-safe format to break it up differently. It does not
+// depend on the provider's own tables: a rune assigned later, such as U+105C9
+// of Unicode 16, is table-dependent for every build.
+func tableIndependent(s string) bool {
+	for _, r := range s {
+		if !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs) ||
+			unicode.Is(assignedAfterUnicode15, r) {
+			return false
 		}
 	}
-	for _, match := range []func(string, int) bool{exact, standsFor} {
-		for i, p := range planned {
-			if done[i] {
-				continue
+	return !longNonStarterRun(s)
+}
+
+// matchJWTGroups is the jwt_allow_groups a write sends for planned, the
+// planned names as the CLI holds them, against live, NetBird's names. One
+// rule for an update and a create (#259 review round 3):
+//  1. An update whose plan keeps the list a trusted record stands for sends
+//     NetBird's list before it comes here. NetBird already holding exactly
+//     the planned list is step 2 at every index.
+//  2. A planned name equal by its bytes to NetBird's name at its index is
+//     sent.
+//  3. While a table-dependent NetBird name (tableIndependent) is left by step
+//     2, a table-dependent planned name left by step 2 is refused: the CLI may
+//     hold that NetBird name in another spelling, so the provider cannot tell
+//     a kept name from a new one. A table-independent planned name never
+//     stands for such a NetBird name.
+//  4. A table-independent planned name stands for each table-independent
+//     NetBird name whose NFC it equals, which is how every CLI holds it: one
+//     spelling of those is sent; of several, the one at the planned name's
+//     index, and none otherwise is refused. Several planned copies of one
+//     name may all take one spelling.
+//  5. Anything else is a new name, sent as planned.
+func matchJWTGroups(planned, live []string) ([]string, error) {
+	sent := make([]string, len(planned))
+	done := make([]bool, len(planned))
+	kept := make([]bool, len(live))
+	for i, p := range planned {
+		if i < len(live) && live[i] == p {
+			sent[i], done[i], kept[i] = p, true, true
+		}
+	}
+	liveDependent := false
+	for k, l := range live {
+		liveDependent = liveDependent || !kept[k] && !tableIndependent(l)
+	}
+	var dependent, ambiguous []string
+	for i, p := range planned {
+		switch {
+		case done[i]:
+		case !tableIndependent(p):
+			if liveDependent {
+				dependent = append(dependent, fmt.Sprintf("jwt_allow_groups[%d]", i))
 			}
-			first := -1
+			sent[i] = p
+		default:
 			var spellings []string
-			for k, l := range live {
-				if used[k] || !match(p, k) {
-					continue
-				}
-				if first < 0 {
-					first = k
-				}
-				if !slices.Contains(spellings, l) {
+			for _, l := range live {
+				if tableIndependent(l) && norm.NFC.String(l) == p && !slices.Contains(spellings, l) {
 					spellings = append(spellings, l)
 				}
 			}
-			// A name equal by its bytes to a NetBird name at another index,
-			// while another spelling NetBird holds stands for it too, can
-			// mean either: the CLI holds both as one string.
-			if len(spellings) == 1 && match(p, first) && live[first] == p {
-				for k, l := range live {
-					if !used[k] && l != p && standsFor(p, k) && !slices.Contains(spellings, l) {
-						spellings = append(spellings, l)
-					}
-				}
-			}
 			switch {
+			case len(spellings) == 0:
+				sent[i] = p
 			case len(spellings) == 1:
-				take(i, first)
-			case len(spellings) > 1:
+				sent[i] = spellings[0]
+			case i < len(live) && slices.Contains(spellings, live[i]):
+				sent[i] = live[i]
+			default:
 				ambiguous = append(ambiguous, fmt.Sprintf("jwt_allow_groups[%d]", i))
-				done[i] = true
 			}
 		}
 	}
-	for i, p := range planned {
-		if !done[i] {
-			sent[i], anyNew = p, true
-		}
+	if len(dependent) > 0 {
+		return nil, &jwtGroupsRefusal{"jwt_allow_groups name depends on the Unicode version",
+			strings.Join(dependent, ", ") + " in the plan is a name whose Unicode normal form (NFC) depends on the Unicode " +
+				"version, and NetBird holds another such name the plan does not keep at its index. NetBird matches JWT " +
+				"group claims by their bytes, and Terraform keeps every string in NFC by the Unicode tables of the CLI, " +
+				"so the provider cannot tell whether that planned name keeps the NetBird name in the CLI's spelling or is " +
+				"a new one. Nothing was changed. Rename or remove that name in NetBird first, or keep the list as it is."}
 	}
-	for k, l := range live {
-		if !used[k] {
-			left = append(left, l)
-		}
-	}
-	return sent, ambiguous, anyNew, left
-}
-
-// jwtGroupsFromState maps planned names to NetBird's bytes through the state
-// a trusted record stands for: prior[k] stands for live[k].
-func jwtGroupsFromState(planned, prior, live []string) ([]string, error) {
-	sent, ambiguous, _, _ := matchJWTGroups(planned, live, func(p string, k int) bool { return prior[k] == p })
 	if len(ambiguous) > 0 {
 		return nil, ambiguousJWTGroups(ambiguous)
 	}
@@ -308,34 +319,15 @@ func jwtGroupsFromState(planned, prior, live []string) ([]string, error) {
 
 // jwtGroupsCreateRequest is the jwt_allow_groups a create sends for planned
 // against live, the list NetBird holds: the account settings are a
-// singleton, so a create, as for a replacement, writes over them. A planned
-// name is matched to NetBird's one to one, by its bytes or by their NFC
-// under the provider's tables (matchJWTGroups), and sent with NetBird's
-// bytes. It refuses an ambiguous name, and a new planned name while a
-// NetBird name the CLI may hold in other bytes is left over: the provider
-// cannot tell whether the plan keeps that name in the CLI's spelling. It is
-// nil when planned is not known.
+// singleton, so a create, as for a replacement, writes over them, matching
+// the planned names to NetBird's (matchJWTGroups). It is nil when planned is
+// not known.
 func jwtGroupsCreateRequest(planned types.List, live []string) ([]string, error) {
 	plannedNames, ok := listStringsKnown(planned)
 	if !ok {
 		return nil, nil
 	}
-	sent, ambiguous, anyNew, left := matchJWTGroups(plannedNames, live, func(p string, k int) bool {
-		return norm.NFC.String(live[k]) == norm.NFC.String(p)
-	})
-	if len(ambiguous) > 0 {
-		return nil, ambiguousJWTGroups(ambiguous)
-	}
-	if anyNew && slices.ContainsFunc(left, func(n string) bool { return !vouchedString(n) }) {
-		return nil, &jwtGroupsRefusal{"jwt_allow_groups name not representable",
-			"NetBird holds a name in jwt_allow_groups in another Unicode form than NFC (normal form C), or one whose normal " +
-				"form depends on the Unicode version, that the planned list does not hold by its bytes, while the planned " +
-				"list holds a name NetBird does not. Terraform keeps every string in NFC by its own Unicode tables, so " +
-				"the provider cannot tell whether that planned name is the NetBird name in Terraform's spelling, which " +
-				"the create would rewrite. Nothing was changed. Remove or rename the name in NetBird first, then run " +
-				"plan again."}
-	}
-	return sent, nil
+	return matchJWTGroups(plannedNames, live)
 }
 
 // jwtGroupsChanged refuses a list NetBird changed after the plan.

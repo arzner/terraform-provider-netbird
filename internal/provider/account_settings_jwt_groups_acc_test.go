@@ -164,7 +164,9 @@ func (j *jwtGroupsTest) sameForCLI(a, b string) bool {
 		}
 		return s
 	}
-	return norm.NFC.String(cli(a)) == norm.NFC.String(cli(b))
+	a, b = cli(a), cli(b)
+	// The test build's NFC is the CLI's only for a table-independent name.
+	return a == b || tableIndependent(a) && tableIndependent(b) && norm.NFC.String(a) == norm.NFC.String(b)
 }
 
 // expectWriteOrRefusal applies the saved plan and checks it either wrote want
@@ -180,7 +182,10 @@ func (j *jwtGroupsTest) expectWriteOrRefusal(want []string, reasons ...string) (
 	j.t.Logf("exit %d, %d writes, NetBird holds %+q: %s", code, puts, got, r4Reason(out))
 	switch {
 	case code == 0:
-		if puts != 1 || !slices.Equal(got, want) || !slices.EqualFunc(j.state(), want, j.sameForCLI) {
+		// The state holds the planned list, which may be the state as
+		// another CLI wrote it.
+		st := j.state()
+		if puts != 1 || !slices.Equal(got, want) || !slices.EqualFunc(st, want, j.sameForCLI) && !slices.Equal(st, state) {
 			j.t.Errorf("expected %+q written once, found %d writes, NetBird %+q, state %+q", want, puts, got, j.state())
 		}
 		if code, out := r3Cmd(j.c, "plan", "-detailed-exitcode"); code != 0 {
@@ -189,7 +194,9 @@ func (j *jwtGroupsTest) expectWriteOrRefusal(want []string, reasons ...string) (
 	case code == 1 && slices.Contains(reasons, r4Reason(out)):
 		// A replacement without create_before_destroy has removed the
 		// settings from the state before the create was refused.
-		if st := j.state(); puts != 0 || !slices.Equal(got, live) || st != nil && !slices.EqualFunc(st, state, j.sameForCLI) {
+		// The state may hold the refresh of the saved plan, NetBird's list.
+		if st := j.state(); puts != 0 || !slices.Equal(got, live) ||
+			st != nil && !slices.EqualFunc(st, state, j.sameForCLI) && !slices.EqualFunc(st, live, j.sameForCLI) {
 			j.t.Errorf("the refusal wrote: %d writes, NetBird %+q, state %+q", puts, got, j.state())
 		}
 	default:
@@ -337,10 +344,13 @@ func Test_Account_JWTAllowGroupsKeptBytes(t *testing.T) {
 						}
 						return
 					}
-					// The CLI holds newD as C, which a Go 1.26 build cannot
-					// tell from another name: it refuses, every time.
-					if composes && !buildComposes(bin) && tc.name == "newD" {
-						if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, before) || r4Reason(out) != "Account settings not recorded" {
+					// The CLI holds newD as C. A Go 1.26 build cannot tell C
+					// from another name and refuses every time; any build
+					// refuses a plan that keeps it at an index where NetBird
+					// does not hold it, as ignore0 after the reorder does.
+					reason := map[bool]string{true: "jwt_allow_groups name depends on the Unicode version", false: "Account settings not recorded"}[buildComposes(bin)]
+					if composes && tc.name == "newD" && (!buildComposes(bin) || mode == "ignore0") {
+						if code != 1 || j.puts.Load() != 0 || !slices.Equal(got, before) || r4Reason(out) != reason {
 							t.Fatalf("expected a refusal before the write, exit %d, %d writes, NetBird holds %+q: %s", code, j.puts.Load(), got, r4Reason(out))
 						}
 						return
@@ -513,9 +523,9 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 		{"Kelvin", []string{"\u212a", "K"}, []string{"K", "team"}, jwtList("K", "other"), "Account settings not recorded"},
 		// A CLI that composes D holds [C, C] before and after the
 		// downgrade, so for a build that composes D too the record stands
-		// for the state, and the planned C stands for both names NetBird
-		// holds; a build that does not finds no record.
-		{"Unicode16", []string{r3D, r3C}, []string{r3C, r3D}, jwtList(r3D, "other"), map[bool]string{true: "Ambiguous jwt_allow_groups name", false: "Account settings not recorded"}[composes && buildComposes("head")]},
+		// for the state, and the planned C, a table-dependent name, comes
+		// next to NetBird's D and C; a build that does not finds no record.
+		{"Unicode16", []string{r3D, r3C}, []string{r3C, r3D}, jwtList(r3D, "other"), map[bool]string{true: "jwt_allow_groups name depends on the Unicode version", false: "Account settings not recorded"}[composes && buildComposes("head")]},
 	} {
 		t.Run("downgrade/"+tc.name, func(t *testing.T) {
 			j := newJWTGroupsTest(t, env, head, tc.live...)
@@ -639,7 +649,7 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 			j := newJWTGroupsTest(t, env, head, r3D, "team")
 			j.config(jwtList(r3D, "team") + "\nlifecycle { ignore_changes = [jwt_allow_groups] }")
 			create(j)
-			j.expectWriteOrRefusal([]string{r3D, "team"}, "jwt_allow_groups name not representable")
+			j.expectWriteOrRefusal([]string{r3D, "team"}, "jwt_allow_groups name depends on the Unicode version", "Account settings not recorded")
 		})
 		t.Run(action+"_add_distinct", func(t *testing.T) {
 			if composes {
@@ -674,12 +684,12 @@ func Test_Account_JWTAllowGroupsOtherWriter(t *testing.T) {
 		j.expectWriteOrRefusal([]string{"\u212a", "K"})
 	})
 	t.Run("replace_ambiguous", func(t *testing.T) {
-		j := newJWTGroupsTest(t, env, head, "\u212b", "A\u030a")
+		j := newJWTGroupsTest(t, env, head, "x", "\u212b", "A\u030a")
 		j.config(jwtList("\u00c5"))
 		j.c.run(2, "plan", "-out=saved", "-detailed-exitcode", "-replace=netbird_account_settings.test")
 		j.puts.Store(0)
 		code, out := r3Cmd(j.c, "apply", "saved")
-		if got := j.get(); code != 1 || j.puts.Load() != 0 || !slices.Equal(got, []string{"\u212b", "A\u030a"}) || r4Reason(out) != "Ambiguous jwt_allow_groups name" {
+		if got := j.get(); code != 1 || j.puts.Load() != 0 || !slices.Equal(got, []string{"x", "\u212b", "A\u030a"}) || r4Reason(out) != "Ambiguous jwt_allow_groups name" {
 			t.Fatalf("exit %d, %d writes, NetBird holds %+q: %s", code, j.puts.Load(), got, r4Reason(out))
 		}
 	})
@@ -698,7 +708,7 @@ func Test_Account_JWTAllowGroupsCLISwitch(t *testing.T) {
 		t.Skip("set NB_E2E_SWITCH_CLI to a second CLI")
 	}
 	first := testCLI()
-	refusals := []string{"Account settings not recorded", "Ambiguous jwt_allow_groups name"}
+	refusals := []string{"Account settings not recorded", "Ambiguous jwt_allow_groups name", "jwt_allow_groups name depends on the Unicode version"}
 	for bin, dir := range r3Providers(t) {
 		for _, refresh := range []bool{true, false} {
 			for _, names := range [][]string{{r3D, "team"}, {r3D, r3C}} {
@@ -744,5 +754,75 @@ func Test_Account_JWTAllowGroupsCLISwitch(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Test_Account_JWTAllowGroupsRound3: cases of the #259 review round 3, for a
+// create and a replacement over NetBird's D and C and for an update after a
+// CLI switch. Each apply writes the planned names or stops before the write.
+func Test_Account_JWTAllowGroupsRound3(t *testing.T) {
+	env := testE2E(t)
+	testEnsureManagementRunning(t)
+	head := luProvider(t)
+	composes := r3CLIComposes(t)
+	refusals := []string{"jwt_allow_groups name depends on the Unicode version", "Ambiguous jwt_allow_groups name", duplicateListedTwice}
+	d, c := r3D, r3C
+	for _, tc := range []struct {
+		name          string
+		live, desired []string
+		replace       bool
+	}{
+		{"create_distinct_from_duplicate", []string{d, d}, []string{d, c}, false},
+		{"replace_distinct_from_duplicate", []string{d, d}, []string{c, d}, true},
+		{"create_change_name", []string{d, "team"}, []string{c, "team"}, false},
+		{"replace_change_name", []string{d, "team"}, []string{c, "team"}, true},
+		{"replace_change_reverse", []string{c, "team"}, []string{d, "team"}, true},
+		{"create_keep_first", []string{d, c}, []string{d}, false},
+		{"replace_keep_first", []string{d, c}, []string{d}, true},
+		{"replace_keep_first_and_team", []string{d, c, "team"}, []string{d, "team"}, true},
+		{"replace_keep_first_among_three", []string{d, c, "team"}, []string{d, c}, true},
+		{"replace_nfd_by_new_name", []string{jwtNFD, "team"}, []string{"ops", "team"}, true},
+	} {
+		if composes && !strings.Contains(tc.name, "keep_first") && !strings.Contains(tc.name, "nfd") {
+			continue // the CLI holds D and C as one name
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			j := newJWTGroupsTest(t, env, head, tc.live...)
+			args := []string{"-out=saved", "-detailed-exitcode"}
+			if tc.replace {
+				args = append(args, "-replace=netbird_account_settings.test")
+			} else {
+				j.c.run(0, "destroy", "-auto-approve")
+			}
+			j.config(jwtList(tc.desired...))
+			j.c.run(2, "plan", args...)
+			want := tc.desired
+			if strings.Contains(tc.name, "nfd") {
+				j.expectWriteOrRefusal(want)
+				return
+			}
+			j.expectWriteOrRefusal(want, refusals...)
+		})
+	}
+	second := os.Getenv("NB_E2E_SWITCH_CLI")
+	if second == "" || !composes {
+		return
+	}
+	first := testCLI()
+	for _, extra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("switch_update_duplicate_extra_%v", extra), func(t *testing.T) {
+			t.Setenv("TF_ACC_TERRAFORM_PATH", first)
+			live, desired := []string{d, d}, []string{d, c}
+			if extra {
+				live, desired = []string{d, d, "old"}, []string{c, d, "new"}
+			}
+			j := newJWTGroupsTestAt(t, env, "registry.opentofu.org/arzner/netbird", head, live...)
+			t.Setenv("TF_ACC_TERRAFORM_PATH", second)
+			j.config(jwtList(desired...))
+			if code, out := r3Cmd(j.c, "plan", "-out=saved"); code != 0 {
+				t.Fatalf("plan: %s", r4Reason(out))
+			}
+			j.expectWriteOrRefusal(desired, append(refusals, "Account settings not recorded")...)
+		})
 	}
 }
