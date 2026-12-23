@@ -263,10 +263,12 @@ may normalize with newer tables, and Terraform with older ones than a Go
 name the CLI normalizes into a third form. With an older provider than the
 CLI, that is any character Unicode 16 or later composes or gave a combining
 class; with a newer one, such a character in a string the CLI changes for
-another reason too, such as a K written as U+212A KELVIN SIGN. Every update
-of that policy then stops with "Policy not recorded", also after a refresh,
-and writes nothing. Correct the spelling in NetBird, or use a provider
-built with the Unicode tables of the CLI.
+another reason too, such as a K written as U+212A KELVIN SIGN. An update of
+that policy then stops with "Policy not recorded", also after a refresh,
+and writes nothing; only an update with `-refresh=false` whose record a
+build with the tables of the CLI wrote can still confirm the state, and it
+then sends NetBird's bytes. Correct the spelling in NetBird, or use a
+provider built with the Unicode tables of the CLI.
 
 `netbird_reverse_proxy_service` is checked as a whole and more strictly. The
 provider records the service as NetBird last returned it, on every refresh
