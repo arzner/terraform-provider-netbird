@@ -83,7 +83,7 @@ terraform {
   required_providers {
     netbird = {
       source  = "arzner/netbird"
-      version = "~> 0.2"
+      version = "~> 0.3"
     }
   }
 }
@@ -170,7 +170,7 @@ NetBird refuses to change it.
   through a filesystem mirror. Verify the release first (below), then put the
   archive for your platform, unchanged, into
   `<mirror>/registry.terraform.io/arzner/netbird/` (for example
-  `terraform-provider-netbird_0.2.0_linux_amd64.zip`) and point the CLI at it in
+  `terraform-provider-netbird_0.3.0_linux_amd64.zip`) and point the CLI at it in
   `~/.terraformrc`:
 
   ```hcl
@@ -204,6 +204,7 @@ may work but are not promised.
 
 | Provider | Tested with NetBird | Supported NetBird |
 | --- | --- | --- |
+| 0.3.x | v0.85.2, v0.84.1 | 0.85, 0.84 |
 | 0.2.x | v0.85.0, v0.84.1 | 0.85, 0.84 |
 | 0.1.x | v0.83.2, v0.82.1 | 0.83, 0.82 |
 
@@ -255,20 +256,13 @@ compared with NetBird's order as the refresh before the plan read it,
 position by position. A refresh reads these lists in NetBird's order, and
 the provider records that order; the record counts only for a state that
 holds the same order (an older provider version that writes the state leaves
-the record behind, which then no longer counts). An update that changes
-only the order of such a list is not stored by NetBird, and the apply warns
-("Order not stored"): the state holds the configured order until the next
-refresh, which reads NetBird's, so the next plan shows the reorder again.
-`jwt_allow_groups` of `netbird_account_settings` hold group names, which
-NetBird matches by their bytes, and have a rule of their own: a write never
-rewrites a name NetBird holds, so a name NetBird holds in another spelling
-keeps it, and switching between two spellings of one name has to be done in
-NetBird. Names are matched by class of equivalent names, not by index, and a
-write that cannot tell which of NetBird's names the plan keeps stops before
-writing: rename or remove one of them in NetBird (see the attribute's
-description).
-Change the order together with another attribute to store it, or configure
-NetBird's order to clear the difference. An update without a refresh asks
+the record behind, which then no longer counts). NetBird does not store an
+update that changes only the order of a `netbird_policy` list, of a
+`netbird_group`'s `resources` or of a `netbird_network_router`'s
+`peer_groups`, and the apply warns ("Order not stored"): the state holds the
+configured order until the next refresh, which reads NetBird's, so the next
+plan shows the reorder again. Change the order together with another
+attribute to store it, or configure NetBird's order to clear the difference. An update without a refresh asks
 for one when NetBird's order differs from the state's. With NetBird's order read, `ignore_changes` on an
 index keeps NetBird's element there, so a configuration that lists that
 element at another index too plans it twice: for these lists (except the
@@ -278,6 +272,32 @@ A create, also that of a replacement, stores a value the configuration lists
 twice as given, and the plan warns. A plan from A
 to B stops there also when the server already holds B, writing nothing. The next plan shows no change, or, when the state
 holds the same IDs in another order than NetBird, one update of the order.
+
+The lists of `netbird_posture_check`, a guardrail's `model_allowlist.models`
+and the `access_restrictions` lists of `netbird_reverse_proxy_service` are
+read in exactly the order NetBird holds them, without the record of the ID lists: a reorder
+outside Terraform is a change the next plan shows, and the apply writes the
+configuration's order. With `ignore_changes` on an index, Terraform keeps the
+position, not the element: a configuration `[A, C]` with index 0 ignored plans
+`[C, C]` after NetBird reordered the list to `[C, A]`, and a configuration
+changed to `[C, A]` plans nothing. A reverse proxy service's `targets` are read
+in NetBird's order as well; values the state keeps beyond NetBird's answer,
+such as a configured path spelling or a `host` left out of a cluster or subnet
+target, stay with the target they belong to, not the one at the same index.
+Where several targets share their `target_type` and `target_id`, a host left
+out cannot be told apart, and an in-place update stops before it writes ("Host
+needed"). A group's `peers` keep their index in the state; peers added
+outside Terraform take, sorted, the indexes left. The data sources sort the
+posture check lists, the models, the access restrictions and the peers.
+
+`jwt_allow_groups` of `netbird_account_settings` hold group names, which
+NetBird matches by their bytes, and have a rule of their own: a write never
+rewrites a name NetBird holds, so a name NetBird holds in another spelling
+keeps it, and switching between two spellings of one name has to be done in
+NetBird. Names are matched by class of equivalent names, not by index, and a
+write that cannot tell which of NetBird's names the plan keeps stops before
+writing: rename or remove one of them in NetBird (see the attribute's
+description).
 
 The local user names of a `netbird_policy` rule's `authorized_groups` are
 compared by their bytes, as NetBird matches them. Known limitation: the
