@@ -498,17 +498,17 @@ below without its NetBird bump, since the fork is on v0.85 (#124).
   puts the other peers, sorted, at the indexes left, so a peer added, removed or deleted outside
   Terraform moves no peer that keeps its index; an import and the data sources still read the
   peers sorted. An update whose final plan lists a peer twice, as `ignore_changes` on one index
-  can plan, now stops before the provider sends it, and the plan warns: NetBird keeps one
+  can plan, now stops before the provider sends it, and the plan may warn: NetBird keeps one
   membership per peer. A create, also that of a replacement (`-replace`, a taint,
   `replace_triggered_by`), never refuses a peer listed twice (#264): it sends each peer once and
-  keeps the configured list in the state, and its plan warns; the next refresh reads one
+  keeps the configured list in the state, and its plan may warn; the next refresh reads one
   membership per peer, so the plan shows a difference until the configuration lists each peer
   once. Refusing the create destroyed the current group before the new one was refused, and
   failing its plan left the group deposed when the repeat was known only at apply with
   `create_before_destroy`, and failed a destroy of a tainted group. The warnings and the error
   name indexes, not the configuration line, which holds the peer IDs. Like the rules from #218,
   this checks the plan after `ignore_changes`, and a destroy and an import work as before. The
-  check for changes after the plan compares the peers as the set NetBird holds.
+  check for changes after the plan compares the peers in any order, each as often as listed.
 - `netbird_posture_check`: a create or an update with `geo_location_check.locations[*].city_name =
   ""` or with an IPv6 range in another spelling than NetBird's no longer ends with "Provider
   produced inconsistent result after apply" after NetBird stored the posture check (#244). NetBird

@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 )
 
 // A create never refuses a peer listed twice (#264). Create refused it, so a
@@ -118,8 +119,8 @@ func checkGroupServer(t *testing.T, id, name, peer string) {
 
 func checkGroupGone(t *testing.T, id string) {
 	t.Helper()
-	if _, err := testClient().Groups.Get(context.Background(), id); err == nil {
-		t.Fatal("the replaced group is still on the server")
+	if _, err := testClient().Groups.Get(context.Background(), id); !netbird.IsNotFound(err) {
+		t.Fatalf("expected the replaced group to be gone, found error %v", err)
 	}
 }
 
@@ -130,12 +131,14 @@ func checkGroupGone(t *testing.T, id string) {
 // next plan shows the difference, an update with the repeat is refused, and
 // a configuration that lists the peer once plans nothing.
 func Test_Group_ReplaceDuplicatePeer(t *testing.T) {
+	// Before the first t.Run: subtests are never made parallel, so the
+	// parent runs in parallel with the other tests.
+	env := testE2E(t)
+	a := testPeerID(t, "peer1")
+	pa := fmt.Sprintf("%q", a)
 	for _, how := range []string{"replace", "taint", "replace_triggered_by"} {
 		for _, cbd := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, create_before_destroy %t", how, cbd), func(t *testing.T) {
-				env := testE2E(t)
-				a := testPeerID(t, "peer1")
-				pa := fmt.Sprintf("%q", a)
 				rName := "g" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 				address := "netbird_group." + rName
 				// NetBird refuses two groups with one name, and with

@@ -716,7 +716,11 @@ func orderNotStored(diags *diag.Diagnostics, paths []path.Path, typeName, object
 // end. So a removal outside Terraform moves no ID that keeps its index, and
 // ignore_changes on that index still names the ID the server holds there,
 // instead of a neighbour shifted into it. Without a prior list (an import, a
-// data source) the IDs are sorted.
+// data source) the IDs are sorted. A prior list that repeats an ID, as a
+// create keeps it (#264), keeps it at its first index only: [A, A, B, C]
+// over {A, B, C} reads [A, C, B], so a configuration corrected to
+// [A, B, C] with ignore_changes on index 1 plans [A, C, C], and only the
+// refreshed order plans nothing.
 func atPriorIndex(ctx context.Context, prior types.List, ids []string) (types.List, diag.Diagnostics) {
 	if prior.IsNull() || prior.IsUnknown() {
 		return sortedStringList(ctx, prior, ids)
