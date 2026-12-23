@@ -316,11 +316,12 @@ func Test_IDListOrder_KeptOrderWrittenByOlderVersion(t *testing.T) {
 	}
 }
 
-// Test_AccountSettings_IDListOrderUnboundRecordGuards: where the record
-// cannot be bound to the state, as when the CLI's Unicode tables differ from
-// the provider's, it still guards the update byte by byte: another client
+// Test_AccountSettings_IDListOrderUnboundRecordGuards: where no record
+// stands for the state, as when the CLI's Unicode tables differ from the
+// provider's, the update is still guarded byte by byte: another client
 // respelling a JWT group after the plan, which the state's NFC does not
-// show, stops the update, and a refresh then lets it through.
+// show, stops the update, and a refresh then lets it through. jwt_allow_groups
+// have the record of #257 (jwtGroupsRecord), not the one of the ID lists.
 func Test_AccountSettings_IDListOrderUnboundRecordGuards(t *testing.T) {
 	env := testE2E(t)
 	bin := luProvider(t)
@@ -336,24 +337,21 @@ func Test_AccountSettings_IDListOrderUnboundRecordGuards(t *testing.T) {
 	c.write("main.tf", luPreamble+s.config(hclList([]string{"team", composed}), false))
 	c.run(0, "apply", "-auto-approve")
 	t.Cleanup(func() { c.run(0, "destroy", "-auto-approve") })
-	// The record's state order cannot be confirmed.
+	// No record stands for the state.
 	downgradeInstance(c, func(_ map[string]any, private map[string][]byte) {
-		var record map[string]idListEntry
-		if err := json.Unmarshal(private[idListOrderKey], &record); err != nil {
-			t.Fatal(err)
-		}
-		e, ok := record["jwt_allow_groups"]
-		if !ok {
+		if _, ok := private[accountJWTGroupsReadKey]; !ok {
 			t.Fatal("jwt_allow_groups not recorded")
 		}
-		e.StateRaw = idListDigest([]string{"other tables"})
-		e.StateNFC = e.StateRaw
-		record["jwt_allow_groups"] = e
-		b, err := json.Marshal(record)
-		if err != nil {
-			t.Fatal(err)
+		if _, ok := private[idListOrderKey]; ok {
+			var record map[string]idListEntry
+			if err := json.Unmarshal(private[idListOrderKey], &record); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := record["jwt_allow_groups"]; ok {
+				t.Fatal("jwt_allow_groups is in the record of the ID lists")
+			}
 		}
-		private[idListOrderKey] = b
+		delete(private, accountJWTGroupsReadKey)
 	})
 	c.write("main.tf", luPreamble+s.config(hclList([]string{"team", "other"}), false))
 	c.run(2, "plan", "-refresh=false", "-out=p", "-detailed-exitcode")

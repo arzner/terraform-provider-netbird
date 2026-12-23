@@ -115,7 +115,7 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"jwt_allow_groups": schema.ListAttribute{
-				MarkdownDescription: "List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has.",
+				MarkdownDescription: "List of groups to which users are allowed access. Left out of the configuration, the account keeps the value it has. NetBird matches these names against a user's JWT group claim by their bytes, and Terraform shows every string in Unicode normal form C (NFC), so a name NetBird holds in another form shows in another spelling. A write never rewrites a name: a group name NetBird holds in another spelling keeps that spelling, and switching between two spellings of one name has to be done in NetBird. Names are matched by class, not by index: the names whose NFC is one string form a class, and NetBird's names of a class are sent for the planned ones when that is unambiguous (one spelling, or as many planned names as NetBird holds), and refused otherwise. Names with a character assigned after Unicode 15.0, such as `dev\\U000105D2\\u0307`, with an unassigned character, or with a long run of combining characters, have an NFC that depends on the CLI's Unicode tables; they form one class, which is written only when the plan lists NetBird's names of it byte for byte, or, after a refresh by this provider version, the names of the state, as when OpenTofu keeps such a name in its own spelling while other names change, and is refused otherwise. After a refusal, rename or remove one of the names in NetBird, then plan again. Without a record of the list from a refresh by this provider version that still stands for the state, as after an apply by another provider version, a refresh reads NetBird's names and order, and an update without a refresh writes only when NetBird holds exactly the prior or the planned list, also with the list left out, and stops otherwise. A provider build whose Unicode tables differ from the CLI's on a name may refuse every update while NetBird holds that name. After another provider version wrote the state, a plan without a refresh can take a name NetBird holds again in its original bytes for the one the state holds. A replacement writes the settings as planned, also over a change made after the plan.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
@@ -509,7 +509,14 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config), nil)
+	planned := data.JwtAllowGroups
+	base := &settingsBaseline{create: true}
+	account, err := updateAccountSettings(ctx, r.client, "", nullUnconfigured(data, config), base)
+	var refused *jwtGroupsRefusal
+	if errors.As(err, &refused) {
+		resp.Diagnostics.AddError(refused.summary, refused.detail)
+		return
+	}
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating AccountSettings", err)
 		return
@@ -520,6 +527,7 @@ func (r *AccountSettings) Create(ctx context.Context, req resource.CreateRequest
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(writtenJWTGroups(ctx, resp.Private, planned, base.sentJWT, account, &data)...)
 
 	// Save data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -547,14 +555,20 @@ func (r *AccountSettings) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
+	prior := data.JwtAllowGroups
+	record, d := jwtGroupsReadOf(ctx, req.Private)
+	resp.Diagnostics.Append(d...)
+	// jwt_allow_groups are read by readJWTGroups below, not in the
+	// recorded order.
 	resp.Diagnostics.Append(readInNetBirdOrder(ctx, req.Private, accountSettingsIDLists(account), map[string]*types.List{
-		"jwt_allow_groups": &data.JwtAllowGroups, "ipv6_enabled_groups": &data.Ipv6EnabledGroups, "peer_expose_groups": &data.PeerExposeGroups,
+		"ipv6_enabled_groups": &data.Ipv6EnabledGroups, "peer_expose_groups": &data.PeerExposeGroups,
 	})...)
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, prior, record, account, &data)...)
 
 	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -593,7 +607,15 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
-	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), &settingsBaseline{prior: prior, planned: data, config: config, private: req.Private})
+	record, d := jwtGroupsReadOf(ctx, req.Private)
+	resp.Diagnostics.Append(d...)
+	base := &settingsBaseline{prior: prior, planned: data, config: config, jwtRecord: record, private: req.Private}
+	account, err := updateAccountSettings(ctx, r.client, data.Id.ValueString(), nullUnconfigured(data, config), base)
+	var refused *jwtGroupsRefusal
+	if errors.As(err, &refused) {
+		resp.Diagnostics.AddError(refused.summary, refused.detail)
+		return
+	}
 	var listsChanged *settingsListsChangedError
 	if errors.As(err, &listsChanged) {
 		resp.Diagnostics.Append(listsChanged.diags...)
@@ -601,8 +623,10 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	var changed *settingsChangedError
 	if errors.As(err, &changed) {
+		// Resource-level: Terraform would print the configuration's line,
+		// which may hold group names.
 		for _, name := range changed.names {
-			resp.Diagnostics.AddAttributeError(path.Root(name), "Account settings changed after the plan",
+			resp.Diagnostics.AddError("Account settings changed after the plan",
 				"The account's "+name+" changed on the server after the plan was made. Nothing was changed. Run plan again.")
 		}
 		return
@@ -612,9 +636,19 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 		return
 	}
 
+	planned := data.JwtAllowGroups
 	resp.Diagnostics.Append(accountAPIToTerraform(ctx, account, &data)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	switch {
+	case base.sentJWT != nil:
+		resp.Diagnostics.Append(writtenJWTGroups(ctx, resp.Private, planned, base.sentJWT, account, &data)...)
+	case planned.Equal(prior.JwtAllowGroups):
+		// The request kept NetBird's list: as a refresh reads it.
+		resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, planned, record, account, &data)...)
+	default:
+		resp.Diagnostics.Append(readJWTGroups(ctx, resp.Private, types.ListNull(types.StringType), nil, account, &data)...)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -623,10 +657,12 @@ func (r *AccountSettings) Update(ctx context.Context, req resource.UpdateRequest
 
 // accountSettingsIDLists are the account's group lists NetBird keeps in the
 // order given, at their attributes (#254). Not network_traffic_logs_groups,
-// which stays sorted.
+// which stays sorted, and not jwt_allow_groups: they hold names NetBird
+// matches by their bytes, whose order and bytes the record of
+// jwtGroupsRecord alone decides (#257).
 func accountSettingsIDLists(a *api.Account) []idListOrder {
 	return []idListOrder{
-		{path.Root("jwt_allow_groups"), idsOf(a.Settings.JwtAllowGroups)}, {path.Root("ipv6_enabled_groups"), idsOf(a.Settings.Ipv6EnabledGroups)},
+		{path.Root("ipv6_enabled_groups"), idsOf(a.Settings.Ipv6EnabledGroups)},
 		{path.Root("peer_expose_groups"), a.Settings.PeerExposeGroups},
 	}
 }
@@ -634,7 +670,7 @@ func accountSettingsIDLists(a *api.Account) []idListOrder {
 // accountSettingsPriorIDLists are those lists as the state holds them.
 func accountSettingsPriorIDLists(ctx context.Context, m *AccountSettingsModel) []idListOrder {
 	return []idListOrder{
-		{path.Root("jwt_allow_groups"), listIDs(ctx, m.JwtAllowGroups)}, {path.Root("ipv6_enabled_groups"), listIDs(ctx, m.Ipv6EnabledGroups)},
+		{path.Root("ipv6_enabled_groups"), listIDs(ctx, m.Ipv6EnabledGroups)},
 		{path.Root("peer_expose_groups"), listIDs(ctx, m.PeerExposeGroups)},
 	}
 }
