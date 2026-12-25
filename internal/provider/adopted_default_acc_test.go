@@ -199,8 +199,8 @@ func Test_Adopted_Route(t *testing.T) {
 }
 
 func Test_Adopted_ExitNode(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peers := testExitPeers(t, rName, 1)
 	adoptedCase(t, adoptedSpec{

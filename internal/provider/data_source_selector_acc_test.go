@@ -69,7 +69,7 @@ data "netbird_network" "%[1]s" {
 	})
 
 	t.Run("exit node by name", func(t *testing.T) {
-		testRequireExitNodes(t)
+		testRequireNetBird(t, "0.86")
 		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 		cfg := testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...) + fmt.Sprintf(`
 data "netbird_exit_node" "%[1]s" {
@@ -80,7 +80,7 @@ data "netbird_exit_node" "%[1]s" {
 	})
 
 	t.Run("policy with an exit node destination", func(t *testing.T) {
-		testRequireExitNodes(t)
+		testRequireNetBird(t, "0.86")
 		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 		cfg := testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...) +
 			testExitPolicyConfig(rName, "netbird_exit_node."+rName+".id") + dataSourceByID("policy", rName)
@@ -305,7 +305,7 @@ func Test_DataSource_RejectsNoMatch(t *testing.T) {
 	} {
 		t.Run(kind, func(t *testing.T) {
 			if kind == "exit_node" {
-				testRequireExitNodes(t)
+				testRequireNetBird(t, "0.86")
 			}
 			rejects(t, fmt.Sprintf(`
 data "netbird_%s" "missing" {
@@ -343,7 +343,7 @@ data "netbird_group" "%[1]s" {
 	})
 
 	t.Run("exit node id and name", func(t *testing.T) {
-		testRequireExitNodes(t)
+		testRequireNetBird(t, "0.86")
 		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 		rejects(t, testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...)+fmt.Sprintf(`
 data "netbird_exit_node" "%[1]s" {

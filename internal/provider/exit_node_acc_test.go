@@ -17,7 +17,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,31 +30,6 @@ import (
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
-
-// testServerHasExitNodes is whether the NetBird server under test has exit
-// nodes, which v0.86 added. A run against an older server names its version
-// in NB_SPEC_VERSION; without it the server is the one go.mod pins.
-func testServerHasExitNodes(t *testing.T) bool {
-	t.Helper()
-	v := os.Getenv("NB_SPEC_VERSION")
-	if v == "" {
-		return true
-	}
-	ok, err := specScope{since: "v0.86.0"}.holds(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ok
-}
-
-// testRequireExitNodes skips a test of exit nodes on a server without them;
-// Test_ExitNode_OlderServer covers what the provider does there.
-func testRequireExitNodes(t *testing.T) {
-	t.Helper()
-	if !testServerHasExitNodes(t) {
-		t.Skip("exit nodes need NetBird 0.86 or newer")
-	}
-}
 
 func testExitNodesAPI() exitNodesAPI { return exitNodesAPI{testClient()} }
 
@@ -199,8 +173,8 @@ func testExitNodeGone(id *string) func(*terraform.State) error {
 }
 
 func Test_ExitNode_Create(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	address := "netbird_exit_node." + rName
 	peers := testExitPeers(t, rName, 2)
@@ -265,8 +239,8 @@ func Test_ExitNode_Create(t *testing.T) {
 // peer another exit node has and a peer that does not exist, fails with its
 // message, and nothing is created.
 func Test_ExitNode_RefusedByServer(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "e" + strings.ToLower(acctest.RandStringFromCharSet(10, acctest.CharSetAlpha))
 	peers := testExitPeers(t, rName, 2)
 	first := testExitNodeConfig(rName, rName, "", peers[0])
@@ -308,8 +282,8 @@ func Test_ExitNode_RefusedByServer(t *testing.T) {
 // after it, imports, keeps the destination through an update, and a destroy
 // removes both.
 func Test_ExitNode_WithPolicy(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	node, policy := "netbird_exit_node."+rName, "netbird_policy."+rName
 	peers := testExitPeers(t, rName, 1)
@@ -361,8 +335,8 @@ func Test_ExitNode_WithPolicy(t *testing.T) {
 // on the server too. Whoever gets to a policy first, the destroy succeeds and
 // leaves nothing, also a policy Terraform does not manage.
 func Test_ExitNode_DestroyUnordered(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	ctx := context.Background()
 	rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peers := testExitPeers(t, rName, 1)
@@ -404,8 +378,8 @@ func Test_ExitNode_DestroyUnordered(t *testing.T) {
 // and plans as before and can be updated, with the deleted peer and to drop
 // it; it cannot be added again.
 func Test_ExitNode_DeletedPeer(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "e" + strings.ToLower(acctest.RandStringFromCharSet(10, acctest.CharSetAlpha))
 	address := "netbird_exit_node." + rName
 	var nodeID string
@@ -571,24 +545,32 @@ func testLoginToken(t *testing.T, email, password string) string {
 	return ""
 }
 
-// Test_ExitNode_OlderServer runs against a server without exit nodes only:
-// every operation names the version needed, and a policy that targets an exit
-// node, which such a server stores without effect, is not written.
-func Test_ExitNode_OlderServer(t *testing.T) {
+// Test_ExitNode_NotThere runs on both supported lines: an exit node that is not
+// there, and a server that has none. Each operation says which of the two it
+// is, and a policy that targets such an exit node, which every server stores
+// unchecked, is not written.
+func Test_ExitNode_NotThere(t *testing.T) {
 	testE2E(t)
-	if testServerHasExitNodes(t) {
-		t.Skip("for a server before NetBird 0.86; Test_exitNode_olderServer covers it without one")
-	}
 	rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-	// Why the provider stops the policy itself: the server stores it.
+	// Why the provider stops the policy itself: the server stores it, on
+	// either line.
 	stored, err := testClient().Policies.Create(context.Background(), api.PostApiPoliciesJSONRequestBody{Name: rName + "-api", Enabled: true,
 		Rules: []api.PolicyRuleUpdate{{Name: "r", Enabled: true, Action: api.PolicyRuleUpdateActionAccept, Protocol: api.PolicyRuleUpdateProtocolAll,
 			Sources: &[]string{e2eGroupNotAllID()}, DestinationResource: &api.Resource{Id: "e1", Type: api.ResourceTypeExitNode}}}})
 	if err != nil {
-		t.Fatalf("expected an older server to store a policy with an exit node destination, found %v", err)
+		t.Fatalf("expected the server to store a policy with an exit node destination, found %v", err)
 	}
 	t.Cleanup(func() { _ = testClient().Policies.Delete(context.Background(), *stored.Id) })
-	needs := regexp.MustCompile(`(?s)exit\s+nodes\s+need\s+NetBird\s+0\.86\s+or\s+newer`)
+	// want is the error on a server with exit nodes; an older one names the
+	// version every time.
+	has := testNetBirdHas(t, "0.86")
+	want := func(newer string) *regexp.Regexp {
+		if has {
+			return regexp.MustCompile(newer)
+		}
+		return regexp.MustCompile(`(?s)exit\s+nodes\s+need\s+NetBird\s+0\.86\s+or\s+newer`)
+	}
+	noNode := want(`(?s)Exit\s+node\s+not\s+found`)
 	node := testExitNodeConfig(rName, rName, "", "p1")
 	groups := testDestinationPolicyConfig(rName+"g", fmt.Sprintf("destinations  = [%q]", e2eGroupAllID()))
 	var groupPolicy string
@@ -596,14 +578,14 @@ func Test_ExitNode_OlderServer(t *testing.T) {
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
-			{Config: node, ExpectError: needs},
-			{Config: node, ResourceName: "netbird_exit_node." + rName, ImportState: true, ImportStateId: "e1", ExpectError: needs},
-			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  id = \"e1\"\n}", rName), ExpectError: needs},
-			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  name = \"e1\"\n}", rName), ExpectError: needs},
-			{Config: testExitPolicyConfig(rName, `"e1"`), ExpectError: needs},
+			{Config: node, ExpectError: want(`(?s)peer\s+p1\s+not\s+found`)},
+			{Config: node, ResourceName: "netbird_exit_node." + rName, ImportState: true, ImportStateId: "e1", ExpectError: want(gone.String())},
+			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  id = \"e1\"\n}", rName), ExpectError: want(noMatch.String())},
+			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  name = \"e1\"\n}", rName), ExpectError: want(noMatch.String())},
+			{Config: testExitPolicyConfig(rName, `"e1"`), ExpectError: noNode},
 			// A policy that is there stays as it is.
 			{Config: groups, Check: testRecordID("netbird_policy."+rName+"g", &groupPolicy)},
-			{Config: testExitPolicyConfig(rName+"g", `"e1"`), ExpectError: needs},
+			{Config: testExitPolicyConfig(rName+"g", `"e1"`), ExpectError: noNode},
 			{Config: groups, PlanOnly: true},
 			{Config: groups, Check: func(*terraform.State) error {
 				p, err := testClient().Policies.Get(context.Background(), groupPolicy)

@@ -374,7 +374,7 @@ resource "netbird_agent_network_policy" "%[1]s" {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if strings.HasPrefix(c.address, "netbird_exit_node.") {
-				testRequireExitNodes(t)
+				testRequireNetBird(t, "0.86")
 			}
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },

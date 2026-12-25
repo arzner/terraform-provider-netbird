@@ -124,8 +124,8 @@ func Test_Route_DataSource(t *testing.T) {
 }
 
 func Test_ExitNode_DataSource(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	cfg := testExitNodeConfig(rName, rName, "  description = \"d\"\n  auto_apply  = false", testExitPeers(t, rName, 2)...)
 	dsCase(t, cfg+dataSourceByID("exit_node", rName),

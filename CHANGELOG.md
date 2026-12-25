@@ -16,11 +16,12 @@ it is based on.
   server every operation fails with an error that says so. The state drops an exit node only when
   NetBird's list of exit nodes does not hold it (#269).
 - `netbird_policy`: `exit_node` as a type of `destination_resource`, with the ID of a
-  `netbird_exit_node`. The apply writes such a policy only after it found the exit node, and warns
-  instead when the token may not read exit nodes: NetBird checks neither the type nor the ID, and an
-  older server would store the policy without effect. When the destination changes in the same apply
-  that destroys or replaces the exit node, NetBird deletes the policy with it, and the update creates
-  the policy again under a new ID; the plan shows `id` as known after apply (#269).
+  `netbird_exit_node`. The type requires NetBird 0.86 or newer. The apply writes such a policy only
+  after it found the exit node, and warns instead when the token may not read exit nodes: NetBird
+  checks neither the type nor the ID, and an older server would store the policy without effect.
+  When the destination changes in the same apply that destroys or replaces the exit node, NetBird
+  deletes the policy with it, and the update creates the policy again under a new ID; the plan shows
+  `id` as known after apply (#269).
 
 ### Changed
 

@@ -330,8 +330,8 @@ func Test_ChangedAfterPlan_DNSZone(t *testing.T) {
 }
 
 func Test_ChangedAfterPlan_ExitNode(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peers := testExitPeers(t, rName, 1)
 	update := func(id string, change func(*api.ExitNodeRequest)) error {

@@ -172,8 +172,8 @@ func Test_Drift_Route(t *testing.T) {
 }
 
 func Test_Drift_ExitNode(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peers := testExitPeers(t, rName, 2)
 	address := "netbird_exit_node." + rName

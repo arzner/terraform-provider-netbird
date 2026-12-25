@@ -55,8 +55,8 @@ func identityFollows(address string) []statecheck.StateCheck {
 // node goes in the same apply, for another exit node, for a group and when the
 // exit node is replaced, and is updated under its ID when the exit node stays.
 func Test_ExitNode_PolicyLeavesIt(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "x" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peers := testExitPeers(t, rName, 2)
 	policy, nodeA, nodeB := "netbird_policy."+rName, "netbird_exit_node."+rName+"a", "netbird_exit_node."+rName+"b"
@@ -114,8 +114,8 @@ func Test_ExitNode_PolicyLeavesIt(t *testing.T) {
 // replaced exit node leaves the whole rule list unknown in the plan. What the
 // configuration leaves out survives that the policy is created again.
 func Test_ExitNode_PolicyRulesUnknown(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	ctx := context.Background()
 	rName := "x" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peer := testExitPeers(t, rName, 1)[0]
@@ -187,8 +187,8 @@ func Test_ExitNode_PolicyRulesUnknown(t *testing.T) {
 // apply can turn out null, which keeps the stored one, or the same exit node.
 // Neither interrupts the policy: nothing is written to it.
 func Test_ExitNode_PolicyDestinationUnknown(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	env := testE2E(t)
-	testRequireExitNodes(t)
 	rName := "x" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peer := testExitPeers(t, rName, 1)[0]
 	proxy := newPolicyWrites(t, env.ManagementURL)
@@ -261,8 +261,8 @@ data "netbird_exit_node" "read" {
 // node with the name and the peer of the first, and nothing is deleted: the
 // policy, which is not create_before_destroy, stays too.
 func Test_ExitNode_CreateBeforeDestroyConflict(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "x" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	peers := testExitPeers(t, rName, 2)
 	policy, node := "netbird_policy."+rName, "netbird_exit_node."+rName
@@ -293,8 +293,8 @@ func Test_ExitNode_CreateBeforeDestroyConflict(t *testing.T) {
 // node is still there was deleted by someone else, and is not created again
 // behind the plan's back.
 func Test_ExitNode_PolicyDeletedElsewhere(t *testing.T) {
+	testRequireNetBird(t, "0.86")
 	testE2E(t)
-	testRequireExitNodes(t)
 	rName := "x" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 	policy, node := "netbird_policy."+rName, "netbird_exit_node."+rName
 	exitNode := testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...)

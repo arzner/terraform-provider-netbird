@@ -103,7 +103,7 @@ func exitNodeWithoutID(rules types.List) diag.Diagnostics {
 // written only after an answer that proves the exit node exists. NetBird
 // checks neither the type nor the ID: a server before v0.86 stores the policy
 // (policies_handler.go, v0.85.2), and every version matches the ID against
-// the network resources whatever the type says (GetPolicies in
+// the network resources whatever the type says (convertPolicyRow in
 // network_map_db, v0.86.0 and v0.85.2), so a wrong ID can open one of those.
 // NetBird's denial proves only that the API is there; a token may manage
 // policies without reading exit nodes, so that is a warning.
