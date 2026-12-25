@@ -31,6 +31,11 @@ resource "netbird_account_settings" "example" {
 
   # Requires NetBird 0.85 or newer.
   pq_mlkem_mode = "permissive"
+
+  # For an identity provider that rejects a login hint together with an account
+  # picker, such as Microsoft Entra ID. Applies to registered peers that log in
+  # again, not to the first login of a new device. Requires NetBird 0.86 or newer.
+  peer_login_select_account_enabled = true
 }
 ```
 
@@ -65,6 +70,7 @@ resource "netbird_account_settings" "example" {
 - `peer_inactivity_expiration_enabled` (Boolean) Enables or disables peer inactivity expiration globally. After peer's session has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login). Left out of the configuration, the account keeps the value it has.
 - `peer_login_expiration` (Number) Period of time after which peer login expires (seconds). Left out of the configuration, the account keeps the value it has.
 - `peer_login_expiration_enabled` (Boolean) Enables or disables peer login expiration globally. After peer's login has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login). Left out of the configuration, the account keeps the value it has.
+- `peer_login_select_account_enabled` (Boolean) Shows the identity provider's account picker (`prompt=select_account`) instead of sending a login hint when an already registered peer logs in again with SSO through the PKCE flow. For identity providers that reject the two together, such as Microsoft Entra ID. The first login of a new device is not covered: NetBird does not know its account yet, so it keeps the default login. The device authorization flow is not covered either and still sends a login hint. Clients that do not support the setting keep the default login. Left out of the configuration, the account keeps the value it has. An older management server ignores the setting: the attribute is null there, and an apply that sets it stops before it writes anything. Requires NetBird 0.86 or newer.
 - `pq_mlkem_mode` (String) Minimum ML-KEM post-quantum mode for peers that support it: `off`, `permissive` or `strict`. A peer runs the stricter of this mode and its local setting, so `off` leaves the local setting in charge and never turns ML-KEM off on a peer. `strict` blocks traffic to a peer until the ML-KEM key is established; embedded proxy peers run at most `permissive`. Experimental in NetBird. Left out, the account's mode is kept. An older management server ignores the mode: the attribute is null there, and an apply that sets it stops before it writes anything. Requires NetBird 0.85 or newer.
 - `regular_users_view_blocked` (Boolean) Allows blocking regular users from viewing parts of the system. Left out of the configuration, the account keeps the value it has.
 - `routing_peer_dns_resolution_enabled` (Boolean) Enables or disables DNS resolution on the routing peers. Left out of the configuration, the account keeps the value it has.
