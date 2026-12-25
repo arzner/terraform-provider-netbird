@@ -40,8 +40,14 @@ it is based on.
     service also limits how fast it checks values it has not cached, so a correct value can get a
     429 too. The proxy's `NB_PROXY_AUTH_*` variables tune this; see the
     [NetBird v0.86.0 release notes](https://github.com/netbirdio/netbird/releases/tag/v0.86.0).
-  - NetBird accepts more than three nameservers in a group; `netbird_nameserver_group` still
-    allows up to three (#155).
+  - NetBird accepts more than three nameservers in a group, and so does
+    `netbird_nameserver_group` (see below, #155).
+- `netbird_nameserver_group`: `nameservers` takes any number of nameservers from one up; the
+  plan refused more than three. More than three require NetBird 0.86 or newer: a 0.85 server
+  refuses the create or update, writes nothing, and the error says which release takes more.
+  Ported from the open upstream pull request
+  [#294](https://github.com/netbirdio/terraform-provider-netbird/pull/294) by Janek Härtter
+  (#155).
 
 ## [0.3.0] - 2026-12-23
 

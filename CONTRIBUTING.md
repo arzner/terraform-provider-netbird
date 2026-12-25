@@ -29,7 +29,8 @@ Coding conventions, the test rules and the review checklist are in
    suite with every supported CLI line. `Acceptance tests (previous NetBird
    minor)` runs the suite against the newest release of the previous NetBird
    minor line; it is not a required check, but a failure there needs a fix or a
-   stated reason before merging (see
+   stated reason before merging; its summary lists the tests skipped because
+   they cover a feature that line lacks (see
    [Compatibility with NetBird](README.md#compatibility-with-netbird)). A pull
    request that changes only `README.md` starts none of these workflows, so its
    required checks never report and it cannot be merged; put such a change into
