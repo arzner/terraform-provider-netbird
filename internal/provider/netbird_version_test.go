@@ -3,7 +3,9 @@
 package provider
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +22,11 @@ import (
 // other.
 func serverNetBird(t *testing.T) string {
 	t.Helper()
-	v, err := serverVersion(os.Getenv("NB_SPEC_VERSION"), os.Getenv("NB_E2E_COMBINED_IMAGE"), moduleNetBird(t))
+	module, err := moduleNetBird(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := serverVersion(os.Getenv("NB_SPEC_VERSION"), os.Getenv("NB_E2E_COMBINED_IMAGE"), module)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,26 +43,38 @@ func serverNetBird(t *testing.T) string {
 // The harness uses an image (NB_E2E_COMBINED_IMAGE) as it is only when it
 // contains a "/", and builds the server from the module otherwise
 // (resolveImage in e2e/harness/combined.go). Then spec cannot be another
-// version: a gate would skip a test the server could run.
+// version: a gate would skip a test the server could run. Nor is there a
+// version to go by when module is "", the source being a local directory.
 func serverVersion(spec, image, module string) (string, error) {
+	if spec != "" && strings.Contains(image, "/") {
+		return spec, nil
+	}
+	if module == "" {
+		return "", errors.New("the netbird module is a local directory, which does not say which release it is: " +
+			"set NB_E2E_COMBINED_IMAGE to an image that contains a \"/\" and NB_SPEC_VERSION to its release")
+	}
 	if spec == "" {
 		return module, nil
 	}
-	if spec != module && !strings.Contains(image, "/") {
+	if spec != module {
 		return "", fmt.Errorf("NB_SPEC_VERSION is %s, but the harness builds the server from the netbird module, %s: "+
 			"set NB_E2E_COMBINED_IMAGE to an image of %[1]s that contains a \"/\", or unset NB_SPEC_VERSION", spec, module)
 	}
 	return spec, nil
 }
 
-// moduleNetBird is the version of the netbird module this checkout builds with.
-func moduleNetBird(t *testing.T) string {
-	t.Helper()
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Version}}", "github.com/netbirdio/netbird").Output()
+// moduleNetBird is the version of the netbird source the module in dir builds
+// with: under a replace the replacement's, which is what the harness builds the
+// server from too. It is "" for a local directory, named by a replace or a
+// go.work.
+func moduleNetBird(dir string) (string, error) {
+	cmd := exec.Command("go", "list", "-m", "-f", "{{with .Replace}}{{.Version}}{{else}}{{.Version}}{{end}}", "github.com/netbirdio/netbird")
+	cmd.Dir = dir
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("read the netbird module version: %v", err)
+		return "", fmt.Errorf("read the netbird module version: %w", err)
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(string(out)), nil
 }
 
 // netBirdSince is how a test names the release that brought a feature, as the
@@ -94,6 +112,9 @@ func versionHas(v, first string) (bool, error) {
 		return false, fmt.Errorf("a NetBird version must look like v1.2.3, found %q", v)
 	}
 	if module.IsPseudoVersion(v) {
+		if _, err := module.PseudoVersionTime(v); err != nil {
+			return false, err
+		}
 		if base, err := module.PseudoVersionBase(v); err == nil && base != "" && semver.Compare(base, first) >= 0 {
 			return true, nil
 		}
@@ -153,6 +174,8 @@ func Test_netBirdHas(t *testing.T) {
 			"v0.86.1-0.20261215144349-e13290061ce1", "v0.86.1", "0.86.1"},
 		"a pseudo-version after a pre-release": {
 			"v0.86.0-rc.1.0.20261215144349-e13290061ce1", "v0.86.0", "0.86"},
+		"a pseudo-version with a month 13": {
+			"v0.86.1-0.20261332144349-e13290061ce1", "v0.86.0", "0.86"},
 		"a pseudo-version without a base": {"v0.0.0-20261215144349-e13290061ce1", "v0.86.0", "0.86"},
 		"pinned to a pseudo-version before the release": {
 			"v0.85.2", "v0.85.3-0.20261215144349-e13290061ce1", "0.86"},
@@ -166,21 +189,95 @@ func Test_netBirdHas(t *testing.T) {
 // Test_serverVersion: NB_SPEC_VERSION names the server only when the run
 // supplies its image; the harness builds any other server from the module.
 func Test_serverVersion(t *testing.T) {
-	for name, tc := range map[string]struct{ spec, image, want string }{
-		"the module":                           {"", "", "v0.86.0"},
-		"a published image of the module":      {"", "ghcr.io/x/e2e-combined@sha256:0", "v0.86.0"},
-		"an image of another release":          {"v0.85.2", "local/netbird-e2e-combined:v0.85.2", "v0.85.2"},
-		"the module, named":                    {"v0.86.0", "", "v0.86.0"},
-		"another release, built from module":   {"v0.85.2", "", ""},
-		"another release, a tag built locally": {"v0.85.2", "netbird-combined:v0.85.2", ""},
+	const image = "local/netbird-e2e-combined:v0.85.2"
+	for name, tc := range map[string]struct{ spec, image, module, want string }{
+		"the module":                           {"", "", "v0.86.0", "v0.86.0"},
+		"a published image of the module":      {"", "ghcr.io/x/e2e-combined@sha256:0", "v0.86.0", "v0.86.0"},
+		"an image of another release":          {"v0.85.2", image, "v0.86.0", "v0.85.2"},
+		"the module, named":                    {"v0.86.0", "", "v0.86.0", "v0.86.0"},
+		"another release, built from module":   {"v0.85.2", "", "v0.86.0", ""},
+		"another release, a tag built locally": {"v0.85.2", "netbird-combined:v0.85.2", "v0.86.0", ""},
+		"a directory":                          {"", "", "", ""},
+		"a directory, an image left unnamed":   {"", image, "", ""},
+		"a directory, given a release":         {"v0.86.0", "", "", ""},
+		"an image next to a directory":         {"v0.85.2", image, "", "v0.85.2"},
 	} {
-		got, err := serverVersion(tc.spec, tc.image, "v0.86.0")
+		got, err := serverVersion(tc.spec, tc.image, tc.module)
 		if got != tc.want || (err == nil) != (tc.want != "") {
 			t.Errorf("%s: expected %q, found %q, %v", name, tc.want, got, err)
 		}
-		if err != nil && !strings.Contains(err.Error(), "NB_E2E_COMBINED_IMAGE to an image of v0.85.2") {
+		if err != nil && !strings.Contains(err.Error(), "set NB_E2E_COMBINED_IMAGE to an image") {
 			t.Errorf("%s: expected the error to say what to set, found %v", name, err)
 		}
+	}
+}
+
+// Test_moduleNetBird asks the go command about modules that take NetBird from
+// somewhere else than the version they require. A proxy directory stands in
+// for the network.
+func Test_moduleNetBird(t *testing.T) {
+	const requires = "module test\n\ngo 1.25\n\nrequire github.com/netbirdio/netbird v0.86.0\n"
+	const netBirdMod = "module github.com/netbirdio/netbird\n\ngo 1.25\n"
+	write := func(dir string, files map[string]string) {
+		for name, content := range files {
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	proxy := t.TempDir()
+	for _, v := range []string{"v0.86.0", "v0.86.0-rc.1"} {
+		write(proxy, map[string]string{
+			"github.com/netbirdio/netbird/@v/" + v + ".mod":  netBirdMod,
+			"github.com/netbirdio/netbird/@v/" + v + ".info": fmt.Sprintf("{\"Version\":%q}", v),
+		})
+	}
+	t.Setenv("GOPROXY", (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(proxy), "/")}).String())
+	// A GOPRIVATE of the environment would bypass the proxy.
+	t.Setenv("GONOPROXY", "none")
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	for name, tc := range map[string]struct {
+		files map[string]string
+		mod   string // -mod=mod, which go.work refuses, lets go write go.sum
+		want  string
+	}{
+		"required": {map[string]string{"go.mod": requires}, " -mod=mod", "v0.86.0"},
+		"replaced by a release": {map[string]string{
+			"go.mod": requires + "\nreplace github.com/netbirdio/netbird => github.com/netbirdio/netbird v0.86.0-rc.1\n",
+		}, " -mod=mod", "v0.86.0-rc.1"},
+		"replaced by a directory": {map[string]string{
+			"go.mod":         requires + "\nreplace github.com/netbirdio/netbird => ./netbird\n",
+			"netbird/go.mod": netBirdMod,
+		}, " -mod=mod", ""},
+		"a directory in go.work": {map[string]string{
+			"go.mod":         requires,
+			"go.work":        "go 1.25\n\nuse (\n\t.\n\t./netbird\n)\n",
+			"netbird/go.mod": netBirdMod,
+		}, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GOFLAGS", "-modcacherw"+tc.mod)
+			dir := t.TempDir()
+			write(dir, tc.files)
+			// Named, so that go does not find a go.work above the directory.
+			work := "off"
+			if _, ok := tc.files["go.work"]; ok {
+				work = filepath.Join(dir, "go.work")
+			}
+			t.Setenv("GOWORK", work)
+			if got, err := moduleNetBird(dir); err != nil || got != tc.want {
+				t.Errorf("expected %q, found %q, %v", tc.want, got, err)
+			}
+		})
+	}
+	t.Setenv("GOWORK", "off")
+	if got, err := moduleNetBird(t.TempDir()); err == nil {
+		t.Errorf("expected an error outside a module, found %q", got)
 	}
 }
 
@@ -190,8 +287,15 @@ func Test_serverNetBird(t *testing.T) {
 	t.Setenv("NB_SPEC_VERSION", "")
 	t.Setenv("NB_E2E_COMBINED_IMAGE", "")
 	t.Setenv("NB_PINNED_VERSION", "v0.1.0")
-	if got, want := serverNetBird(t), moduleNetBird(t); got != want {
-		t.Errorf("expected the module version %q, found %q", want, got)
+	want, err := moduleNetBird(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A checkout that builds with a local NetBird has no version to compare.
+	if want != "" {
+		if got := serverNetBird(t); got != want {
+			t.Errorf("expected the module version %q, found %q", want, got)
+		}
 	}
 	t.Setenv("NB_SPEC_VERSION", "v0.85.2")
 	t.Setenv("NB_E2E_COMBINED_IMAGE", "local/netbird-e2e-combined:v0.85.2")
@@ -201,8 +305,18 @@ func Test_serverNetBird(t *testing.T) {
 }
 
 // Test_versionSkipsScript runs the script that lists the version skips in the
-// job summary on logs as `go test -v` writes them.
+// job summary on logs as `go test -v` writes them. The unit tests need nothing
+// but Go, so it is skipped where a tool the script uses is missing, except in
+// GitHub Actions, where the script has to work.
 func Test_versionSkipsScript(t *testing.T) {
+	for _, tool := range []string{"bash", "tr", "awk", "sort"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			if os.Getenv("GITHUB_ACTIONS") != "" {
+				t.Fatalf("the script needs %s: %v", tool, err)
+			}
+			t.Skipf("the script needs %s: %v", tool, err)
+		}
+	}
 	const header = "### Tests skipped: the feature needs a newer NetBird\n\n"
 	const table = header + "| Test | Requires NetBird | Server under test |\n| --- | --- | --- |\n"
 	// skipped is what a skipped test leaves in the log, reason quoted by the
