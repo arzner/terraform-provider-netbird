@@ -23,11 +23,11 @@ it is based on.
     NetBird refuses to delete a peer that belongs to one, as destroying `netbird_peer` does, but
     not to delete its user, as destroying `netbird_user` does: that deletes the user's peers too,
     and the exit node can keep a reference to a deleted peer.
-  - The reverse proxy limits failed header credentials (`header_auths` of
-    `netbird_reverse_proxy_service`): by default, five rejected values from one source within five
-    minutes block that source for 15 minutes, and each service checks at most 10 values at once
-    and one more per second, whoever sends them. A value the proxy accepted before is not checked
-    again until the service changes, but a correct value it has not seen yet can get a 429 too.
+  - The reverse proxy limits header credentials (`header_auths` of
+    `netbird_reverse_proxy_service`): repeated wrong values block their source for a while, and a
+    service also limits how fast it checks values it has not cached, so a correct value can get a
+    429 too. The proxy's `NB_PROXY_AUTH_*` variables tune this; see the
+    [NetBird v0.86.0 release notes](https://github.com/netbirdio/netbird/releases/tag/v0.86.0).
   - NetBird accepts more than three nameservers in a group; `netbird_nameserver_group` still
     allows up to three (#155).
 
