@@ -8,6 +8,25 @@ it is based on.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+Based on upstream `22f1edb`, as 0.3.0: upstream `main` has no newer commits.
+
+### Upgrading from 0.3
+
+- **NetBird 0.84 is no longer supported.** The supported lines are 0.86 and 0.85. While the
+  management server runs 0.84, stay on 0.3 with `version = "~> 0.3.0"`: `~> 0.3` also allows 0.4.
+- **A policy with a missing posture check, or a `drop` rule with a missing group, is refused before
+  the write**, unless the token may not read the list of them. Such an apply failed before as
+  well, but only after NetBird had stored the policy without that restriction (#278).
+- **A policy destination of type `exit_node` must be an exit node.** 0.3 warned about the type but
+  wrote the policy, and NetBird matched the ID against its network resources. 0.4 looks for an exit
+  node on every create and update of such a policy. If the ID is one of a network resource, set
+  that resource's own type (`host`, `subnet` or `domain`) before upgrading (#269).
+- Nothing else in a configuration has to change, and no state is migrated. `netbird_exit_node`, the
+  `exit_node` policy destination, `peer_login_select_account_enabled` and more than three
+  nameservers need NetBird 0.86.
+
 ### Added
 
 - `netbird_exit_node`, resource and data source: a named set of peers that route internet traffic,
@@ -20,16 +39,17 @@ it is based on.
   after it found the exit node, and warns instead when the token may not read exit nodes: NetBird, an
   older server included, checks neither the type nor the ID, and matches the ID against its network
   resources. When NetBird deleted the policy with its exit node, an update stops, writes nothing and
-  says how to go on. `replace_triggered_by` on the policy or `create_before_destroy` on the exit
-  node replaces an exit node in one apply; the `netbird_exit_node` documentation describes both
-  (#269).
+  says how to go on. `replace_triggered_by` on the policy, or `create_before_destroy` on an exit
+  node whose replacement has another name and other peers, replaces an exit node in one apply; the
+  `netbird_exit_node` documentation describes both (#269).
 - `netbird_account_settings`: `peer_login_select_account_enabled`, also in the data source. When an
   already registered peer logs in again with SSO through the PKCE flow, its client shows the
   identity provider's account picker instead of sending a login hint, for identity providers that
-  reject the two together, such as Microsoft Entra ID. The first login of a new device and the
-  device authorization flow keep the default behaviour. Left out of the configuration, the account
-  keeps the value it has. Requires NetBird 0.86 or newer: a 0.85 server drops the setting without
-  an error, so an apply that sets it there stops before it writes anything (#270).
+  reject the two together, such as Microsoft Entra ID. The first login of a new device, the
+  device authorization flow and clients that do not support the setting keep the default behaviour.
+  Left out of the configuration, the account keeps the value it has. Requires NetBird 0.86 or newer:
+  a 0.85 server drops the setting without an error, so an apply that sets it there stops before it
+  writes anything (#270).
 
 ### Changed
 
@@ -1237,7 +1257,8 @@ to 1.13.
   `resources` keeps the attached ones instead of detaching them (#5; upstream [#104](https://github.com/netbirdio/terraform-provider-netbird/issues/104), [#150](https://github.com/netbirdio/terraform-provider-netbird/issues/150),
   fix [#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) by Andreas Wapf).
 
-[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/arzner/terraform-provider-netbird/releases/tag/v0.1.0
