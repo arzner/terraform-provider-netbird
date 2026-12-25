@@ -56,8 +56,7 @@ var specNestedFlattened = map[string]bool{
 // reviewer can check; a property that later gets modelled or leaves the spec
 // fails Test_SpecConformance until it is removed here.
 var specUnmodelled = map[string]string{
-	"GroupRequest.resources.type":                       "not configurable: the provider looks up each resource's type from its ID",
-	"AccountSettings.peer_login_select_account_enabled": "new in NetBird v0.86.0, to be modelled by #270; until then an update sends back the value the account holds (mergeSettings)",
+	"GroupRequest.resources.type": "not configurable: the provider looks up each resource's type from its ID",
 }
 
 // specScope limits one entry of a list to the specs of some NetBird releases.
@@ -77,7 +76,6 @@ type specScope struct {
 // Once both lines are past the change the scope says nothing any more, and
 // specScopeProblems asks for its removal.
 var specScopes = []specScope{
-	{list: "specUnmodelled", key: "AccountSettings.peer_login_select_account_enabled", since: "v0.86.0"},
 	{list: "specEnumNotAccepted", key: "Resource.type=exit_node", since: "v0.86.0"},
 	{list: "specEnumAllOfUnion", key: "Resource.type", before: "v0.86.0"},
 }

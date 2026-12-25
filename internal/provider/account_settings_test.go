@@ -399,6 +399,7 @@ func Test_accountTerraformToAPI_keepsUnmodeledSettings(t *testing.T) {
 			MetricsPushEnabled:            &enabled,
 			NetworkRangeV6:                &v6Range,
 			PeerHostnameCollisionRejected: &enabled,
+			PeerLoginSelectAccountEnabled: &enabled,
 			Extra:                         &api.AccountExtraSettings{UserEmailMappingEnabled: &enabled},
 		},
 	}
@@ -417,13 +418,14 @@ func Test_accountTerraformToAPI_keepsUnmodeledSettings(t *testing.T) {
 			out.EmbeddedIdpEnabled, out.LocalAuthDisabled)
 	}
 	for name, v := range map[string]*bool{
-		"agent_network_only":               out.AgentNetworkOnly,
-		"auto_update_always":               out.AutoUpdateAlways,
-		"local_mfa_enabled":                out.LocalMfaEnabled,
-		"metrics_push_enabled":             out.MetricsPushEnabled,
-		"dashboard_features.agent_network": dashboardAgentNetwork(out.DashboardFeatures),
-		"peer_hostname_collision_rejected": out.PeerHostnameCollisionRejected,
-		"extra.user_email_mapping_enabled": out.Extra.UserEmailMappingEnabled,
+		"agent_network_only":                out.AgentNetworkOnly,
+		"auto_update_always":                out.AutoUpdateAlways,
+		"local_mfa_enabled":                 out.LocalMfaEnabled,
+		"metrics_push_enabled":              out.MetricsPushEnabled,
+		"dashboard_features.agent_network":  dashboardAgentNetwork(out.DashboardFeatures),
+		"peer_hostname_collision_rejected":  out.PeerHostnameCollisionRejected,
+		"peer_login_select_account_enabled": out.PeerLoginSelectAccountEnabled,
+		"extra.user_email_mapping_enabled":  out.Extra.UserEmailMappingEnabled,
 	} {
 		if v == nil || !*v {
 			t.Errorf("%s: expected the account's true to be kept, found %v", name, v)
@@ -790,6 +792,43 @@ func Test_pqMlkemModes(t *testing.T) {
 		if !api.AccountSettingsPqMlkemMode(mode).Valid() {
 			t.Errorf("%q is not a mode of the API enum", mode)
 		}
+	}
+}
+
+func Test_accountSettings_peerLoginSelectAccount(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		reported *bool
+		want     types.Bool
+	}{
+		"on":  {valPtr(true), types.BoolValue(true)},
+		"off": {valPtr(false), types.BoolValue(false)},
+		// A server before v0.86 leaves the setting out.
+		"not reported": {nil, types.BoolNull()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var read AccountSettingsModel
+			account := &api.Account{Id: "a", Settings: api.AccountSettings{PeerLoginSelectAccountEnabled: tc.reported}}
+			if d := accountAPIToTerraform(ctx, account, &read); d.HasError() {
+				t.Fatal(d)
+			}
+			if !read.PeerLoginSelectAccountEnabled.Equal(tc.want) {
+				t.Errorf("expected %s, found %s", tc.want, read.PeerLoginSelectAccountEnabled)
+			}
+		})
+	}
+
+	// Configurable on the resource; the data source only reports it.
+	const name = "peer_login_select_account_enabled"
+	var rs resource.SchemaResponse
+	(&AccountSettings{}).Schema(ctx, resource.SchemaRequest{}, &rs)
+	if a, ok := rs.Schema.Attributes[name]; !ok || !a.IsOptional() || !a.IsComputed() {
+		t.Errorf("account settings resource must expose %s as optional and computed", name)
+	}
+	var ds datasource.SchemaResponse
+	(&AccountSettingsDataSource{}).Schema(ctx, datasource.SchemaRequest{}, &ds)
+	if a, ok := ds.Schema.Attributes[name]; !ok || !a.IsComputed() || a.IsOptional() {
+		t.Errorf("account settings data source must expose %s as computed", name)
 	}
 }
 

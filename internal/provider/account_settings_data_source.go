@@ -135,6 +135,10 @@ func (d *AccountSettingsDataSource) Schema(ctx context.Context, req datasource.S
 				MarkdownDescription: "Whether a peer hostname already used in the account is rejected instead of suffixed.",
 				Computed:            true,
 			},
+			"peer_login_select_account_enabled": schema.BoolAttribute{
+				MarkdownDescription: peerLoginSelectAccountDescription + " Null on an older management server, which does not report it." + peerLoginSelectAccountSince,
+				Computed:            true,
+			},
 			"pq_mlkem_mode": schema.StringAttribute{
 				MarkdownDescription: pqMlkemModeDescription + " Null on an older management server, which does not report it." + pqMlkemModeSince,
 				Computed:            true,
