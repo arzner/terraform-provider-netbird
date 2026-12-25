@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -15,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -229,6 +231,32 @@ func Test_nameserverGroupSchemaNameserverCount(t *testing.T) {
 
 		if resp.Diagnostics.HasError() == c.valid {
 			t.Errorf("Expected valid=%t for %d nameservers, found diagnostics: %v", c.valid, c.count, resp.Diagnostics)
+		}
+	}
+}
+
+// Test_addNameserverGroupError: only the older servers' refusal of more than
+// three nameservers is explained; any other error stays as NetBird words it.
+func Test_addNameserverGroupError(t *testing.T) {
+	limit := &netbird.APIError{StatusCode: 422, Message: "the list of nameservers should be 1 or 3, got 4"}
+	other := &netbird.APIError{StatusCode: 422, Message: "group id g not found"}
+	for name, tc := range map[string]struct {
+		err       error
+		count     int
+		explained bool
+	}{
+		"four refused by an older server": {limit, 4, true},
+		"four refused for another reason": {other, 4, false},
+		"three":                           {other, 3, false},
+		"an empty list":                   {&netbird.APIError{StatusCode: 422, Message: "the list of nameservers should be 1 or 3, got 0"}, 0, false},
+	} {
+		var diags diag.Diagnostics
+		addNameserverGroupError(&diags, "Error creating nameserverGroup", tc.err, tc.count)
+		if len(diags) != 1 || diags[0].Summary() != "Error creating nameserverGroup" || !strings.Contains(diags[0].Detail(), tc.err.Error()) {
+			t.Fatalf("%s: expected one error with NetBird's message, found %v", name, diags)
+		}
+		if got := strings.Contains(diags[0].Detail(), "NetBird before 0.86 accepts at most three nameservers"); got != tc.explained {
+			t.Errorf("%s: expected the limit explained %t, found %q", name, tc.explained, diags[0].Detail())
 		}
 	}
 }

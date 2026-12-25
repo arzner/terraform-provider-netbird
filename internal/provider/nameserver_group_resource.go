@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -105,7 +106,7 @@ func (r *NameserverGroup) Schema(ctx context.Context, req resource.SchemaRequest
 				Validators:          []validator.List{listvalidator.NoNullValues(), listvalidator.ValueStringsAre(nameserverDomain{})},
 			},
 			"nameservers": schema.ListNestedAttribute{
-				MarkdownDescription: "Nameserver list",
+				MarkdownDescription: "Nameserver list, with at least one nameserver. More than three nameservers require NetBird 0.86 or newer; an older management server refuses them on apply.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"ip": schema.StringAttribute{
@@ -295,6 +296,25 @@ func nameserverGroupTerraformToAPI(ctx context.Context, data *NameserverGroupMod
 	return nameserverGroupReq, ret
 }
 
+// nameserverLimitRefusal is how NetBird before v0.86.0 refuses a group of more
+// than three nameservers (validateNSList in management/server/nameserver.go).
+// It reads as if two were refused as well, and does not say that a newer
+// release takes more.
+const nameserverLimitRefusal = "the list of nameservers should be 1 or 3"
+
+// addNameserverGroupError is addAPIError for a write of a group with count
+// nameservers: it explains the older servers' refusal of more than three.
+func addNameserverGroupError(diags *diag.Diagnostics, summary string, err error, count int) {
+	var refusal *netbird.APIError
+	if count <= 3 || !errors.As(err, &refusal) || !strings.Contains(refusal.Message, nameserverLimitRefusal) {
+		addAPIError(diags, summary, err)
+		return
+	}
+	diags.AddAttributeError(path.Root("nameservers"), summary, fmt.Sprintf("%s\n\n"+
+		"NetBird before 0.86 accepts at most three nameservers in a group, and this one has %d. "+
+		"Configure three or fewer, or upgrade the management server.", apiErrorDetail(err), count))
+}
+
 func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data NameserverGroupModel
 
@@ -318,7 +338,7 @@ func (r *NameserverGroup) Create(ctx context.Context, req resource.CreateRequest
 
 	nameserverGroup, err := r.client.DNS.CreateNameserverGroup(ctx, nameserverGroupReq)
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Error creating nameserverGroup", err)
+		addNameserverGroupError(&resp.Diagnostics, "Error creating nameserverGroup", err, len(nameserverGroupReq.Nameservers))
 		return
 	}
 
@@ -409,7 +429,7 @@ func (r *NameserverGroup) Update(ctx context.Context, req resource.UpdateRequest
 
 	nameserverGroup, err := r.client.DNS.UpdateNameserverGroup(ctx, data.Id.ValueString(), nameserverGroupReq)
 	if err != nil {
-		addAPIError(&resp.Diagnostics, "Error updating NameserverGroup", err)
+		addNameserverGroupError(&resp.Diagnostics, "Error updating NameserverGroup", err, len(nameserverGroupReq.Nameservers))
 		return
 	}
 
