@@ -7,10 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -107,69 +112,71 @@ func Test_Account_Update(t *testing.T) {
 	})
 }
 
-// Test_Account_Update_KeepsUnmodeledSettings sets settings the resource does
-// not model through the API, then applies a change to a modeled one. The
-// server rebuilds the settings from the update request, so the apply keeps
-// them only if the provider carries them into the request.
+// Test_Account_Update_KeepsUnmodeledSettings applies a change to one setting
+// after others were set outside Terraform. The server rebuilds the settings
+// from the update request, so the apply keeps them only if the provider carries
+// them into the request.
+//
+// metrics_push_enabled and auto_update_always are modeled and left out of the
+// configuration. The resource models every setting the supported servers have,
+// so the unmodeled one is a setting of the server under another name
+// (accountSettingRenamed): the provider sees one it does not know, and the
+// server holds what the provider sent back.
 func Test_Account_Update_KeepsUnmodeledSettings(t *testing.T) {
 	env := testE2E(t)
 	rName := "acc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
 	rNameFull := "netbird_account_settings." + rName
-	original, err := testAccountSettings(env.AccountID)
+	const renamed = "peer_hostname_collision_rejected"
+	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
 	if err != nil {
 		t.Fatalf("could not read the account's settings: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := setUnmodeledAccountSettings(env.AccountID, original.MetricsPushEnabled, original.AutoUpdateAlways); err != nil {
-			t.Errorf("could not restore the unmodeled settings: %v", err)
-		}
-	})
-	// NetBird has peer_login_select_account_enabled since v0.86.0; an older
-	// server drops it from the request and never reports it.
-	hasSelectAccount, err := loadSpec(t).specHasMember("AccountSettings", "peer_login_select_account_enabled")
-	if err != nil {
-		t.Fatalf("the AccountSettings schema in the spec of the server under test: %v", err)
-	}
-	if reported := original.PeerLoginSelectAccountEnabled != nil; reported != hasSelectAccount {
-		t.Fatalf("peer_login_select_account_enabled: in the spec of the server under test: %t, reported by the server: %t", hasSelectAccount, reported)
+	if _, reported := snapshot[renamed]; !reported {
+		t.Fatalf("the server does not report %s, so the provider would see no unmodeled setting", renamed)
 	}
 	t.Cleanup(func() {
-		if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PeerLoginSelectAccountEnabled: original.PeerLoginSelectAccountEnabled}); err != nil {
-			t.Errorf("could not restore peer_login_select_account_enabled: %v", err)
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, []string{"jwt_groups_enabled", "metrics_push_enabled", "auto_update_always", renamed}); err != nil {
+			t.Errorf("could not restore the account settings: %v", err)
 		}
 	})
+	provider := fmt.Sprintf("provider \"netbird\" {\n  management_url = %q\n}\n\n",
+		accountSettingRenamed(t, env.ManagementURL, renamed, "tfacc_unmodeled_setting"))
 	enabled := true
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config: testAccountResourceWithJWT(rName, true),
-				Check:  resource.TestCheckResourceAttr(rNameFull, "jwt_groups_enabled", "true"),
+				Config: provider + testAccountResourceWithJWT(rName, true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "jwt_groups_enabled", "true"),
+					// The provider does not see the setting by its own name.
+					resource.TestCheckNoResourceAttr(rNameFull, renamed),
+				),
 			},
 			{
 				PreConfig: func() {
-					if err := setUnmodeledAccountSettings(env.AccountID, &enabled, &enabled); err != nil {
-						t.Fatalf("could not set the unmodeled settings: %v", err)
-					}
-					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PeerLoginSelectAccountEnabled: &enabled}); err != nil {
-						t.Fatalf("could not set peer_login_select_account_enabled: %v", err)
+					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{
+						MetricsPushEnabled: &enabled, AutoUpdateAlways: &enabled, PeerHostnameCollisionRejected: &enabled,
+					}); err != nil {
+						t.Fatalf("could not set the settings through the API: %v", err)
 					}
 				},
-				Config:           testAccountResourceWithJWT(rName, false),
+				Config:           provider + testAccountResourceWithJWT(rName, false),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(rNameFull, "jwt_groups_enabled", "false"),
+					resource.TestCheckNoResourceAttr(rNameFull, renamed),
 					func(s *terraform.State) error {
 						settings, err := testAccountSettings(env.AccountID)
 						if err != nil {
 							return err
 						}
 						return matchPairs(map[string][]any{
-							"jwt_groups_enabled":                {false, valOr(settings.JwtGroupsEnabled, true)},
-							"metrics_push_enabled":              {true, valOr(settings.MetricsPushEnabled, false)},
-							"auto_update_always":                {true, valOr(settings.AutoUpdateAlways, false)},
-							"peer_login_select_account_enabled": {hasSelectAccount, valOr(settings.PeerLoginSelectAccountEnabled, false)},
+							"jwt_groups_enabled":   {false, valOr(settings.JwtGroupsEnabled, true)},
+							"metrics_push_enabled": {true, valOr(settings.MetricsPushEnabled, false)},
+							"auto_update_always":   {true, valOr(settings.AutoUpdateAlways, false)},
+							renamed:                {true, valOr(settings.PeerHostnameCollisionRejected, false)},
 						})
 					},
 				),
@@ -183,6 +190,43 @@ func Test_Account_Update_KeepsUnmodeledSettings(t *testing.T) {
 	})
 }
 
+// accountSettingRenamed serves the management API at target with one setting
+// under another name: name reads as alias in responses, and alias as name in
+// requests. It returns the URL to give the provider.
+func accountSettingRenamed(t *testing.T, target, name, alias string) string {
+	t.Helper()
+	base, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rename := func(body io.ReadCloser, from, to string) (io.ReadCloser, int, error) {
+		raw, err := io.ReadAll(body)
+		_ = body.Close()
+		raw = bytes.ReplaceAll(raw, []byte(strconv.Quote(from)), []byte(strconv.Quote(to)))
+		return io.NopCloser(bytes.NewReader(raw)), len(raw), err
+	}
+	proxy := httputil.NewSingleHostReverseProxy(base)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		body, n, err := rename(resp.Body, name, alias)
+		resp.Body, resp.ContentLength = body, int64(n)
+		resp.Header.Set("Content-Length", strconv.Itoa(n))
+		return err
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, n, err := rename(r.Body, alias, name)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		r.Body, r.ContentLength = body, int64(n)
+		// The proxy's own transport then decompresses the response.
+		r.Header.Del("Accept-Encoding")
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
 // testAccountSettings reads the account's settings from the server, by ID.
 func testAccountSettings(accountID string) (api.AccountSettings, error) {
 	accounts, err := testClient().Accounts.List(context.Background())
@@ -194,12 +238,6 @@ func testAccountSettings(accountID string) (api.AccountSettings, error) {
 		return api.AccountSettings{}, fmt.Errorf("account %s is not among the %d accounts on the management server", accountID, len(accounts))
 	}
 	return accounts[idx].Settings, nil
-}
-
-// setUnmodeledAccountSettings sets metrics_push_enabled and auto_update_always
-// through the API, keeping every other setting (see setAccountSettingsRaw).
-func setUnmodeledAccountSettings(accountID string, metricsPush, autoUpdateAlways *bool) error {
-	return setAccountSettingsRaw(accountID, api.AccountSettings{MetricsPushEnabled: metricsPush, AutoUpdateAlways: autoUpdateAlways})
 }
 
 // setAccountSettingsRaw sets the fields of change that are not nil, through the
@@ -584,6 +622,177 @@ data "netbird_account_settings" "test" {
 			{Config: config("user_email_mapping_enabled = false"), Check: checkOff},
 			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 			{Config: config(""), Check: checkOff},
+		},
+	})
+}
+
+// Test_Account_PeerLoginSelectAccount covers peer_login_select_account_enabled
+// on both supported server lines. A v0.86 server stores the setting and reports
+// it for every account; an older one drops it from a request without an error
+// and never reports it.
+func Test_Account_PeerLoginSelectAccount(t *testing.T) {
+	known := testNetBirdHas(t, "0.86")
+	env := testE2E(t)
+	rName := "acc" + acctest.RandStringFromCharSet(10, acctest.CharSetAlphaNum)
+	rNameFull := "netbird_account_settings." + rName
+	dsName := "data.netbird_account_settings.test"
+	const attrName = "peer_login_select_account_enabled"
+
+	snapshot, err := snapshotAccountSettingsRaw(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	if _, reported := snapshot[attrName]; reported != known {
+		t.Fatalf("%s: known to the release under test: %t, reported by the server: %t", attrName, known, reported)
+	}
+	t.Cleanup(func() {
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, []string{attrName, "peer_login_expiration"}); err != nil {
+			t.Errorf("could not restore the account settings: %v", err)
+		}
+	})
+	before, err := testAccountSettings(env.AccountID)
+	if err != nil {
+		t.Fatalf("could not read the account's settings: %v", err)
+	}
+	// A second setting, so that an update which leaves this one out has a
+	// change to send.
+	oldExpiration, newExpiration := before.PeerLoginExpiration, before.PeerLoginExpiration+3600
+
+	// config sets the setting to value, or leaves it out for "".
+	config := func(value string, expiration int) string {
+		if value != "" {
+			value = attrName + " = " + value
+		}
+		return fmt.Sprintf(`resource "netbird_account_settings" %q {
+  %s
+  peer_login_expiration = %d
+}
+data "netbird_account_settings" "test" {
+  depends_on = [netbird_account_settings.%s]
+}`, rName, value, expiration, rName)
+	}
+	// holds compares what the server holds; want is nil for a server that does
+	// not report the setting.
+	holds := func(want *bool, expiration int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			settings, err := testAccountSettings(env.AccountID)
+			if err != nil {
+				return err
+			}
+			got := settings.PeerLoginSelectAccountEnabled
+			if (got == nil) != (want == nil) || got != nil && *got != *want {
+				return fmt.Errorf("%s on the server: expected %v, found %v", attrName, valOr(want, false), valOr(got, false))
+			}
+			if settings.PeerLoginExpiration != expiration {
+				return fmt.Errorf("peer_login_expiration on the server: expected %d, found %d", expiration, settings.PeerLoginExpiration)
+			}
+			return nil
+		}
+	}
+
+	if !known {
+		unreported := func(expiration int) resource.TestCheckFunc {
+			return resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckNoResourceAttr(rNameFull, attrName),
+				resource.TestCheckNoResourceAttr(dsName, attrName),
+				holds(nil, expiration),
+			)
+		}
+		// nothingWritten runs before the next step's own apply, which would
+		// put back what a refused one wrote.
+		nothingWritten := func() {
+			if err := holds(nil, oldExpiration)(nil); err != nil {
+				t.Errorf("after the refused apply: %v", err)
+			}
+		}
+		refused := regexp.MustCompile(attrName + `\s+needs\s+NetBird\s+0\.86\s+or\s+newer`)
+		resource.Test(t, resource.TestCase{
+			PreCheck:                 func() { testEnsureManagementRunning(t) },
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			// Destroying the resource only drops it from the state.
+			CheckDestroy: holds(nil, newExpiration),
+			Steps: []resource.TestStep{
+				// Refused on create and on update, and nothing is written, the
+				// other setting of the same plan included.
+				{Config: config("true", newExpiration), ExpectError: refused},
+				{PreConfig: nothingWritten, Config: config("", oldExpiration), Check: unreported(oldExpiration)},
+				{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+				{Config: config("true", newExpiration), ExpectError: refused},
+				{PreConfig: nothingWritten, Config: config("false", newExpiration), ExpectError: refused},
+				{
+					PreConfig: nothingWritten,
+					// Left out, the other setting applies.
+					Config:           config("", newExpiration),
+					ConfigPlanChecks: updatesInPlace(rNameFull),
+					Check:            unreported(newExpiration),
+				},
+			},
+		})
+		return
+	}
+
+	setOutside := func(value bool) error {
+		return setAccountSettingsRaw(env.AccountID, api.AccountSettings{PeerLoginSelectAccountEnabled: &value})
+	}
+	preConfig := func(value bool) func() {
+		return func() {
+			if err := setOutside(value); err != nil {
+				t.Fatalf("could not change the setting through the API: %v", err)
+			}
+		}
+	}
+	check := func(want bool, expiration int) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(rNameFull, attrName, fmt.Sprint(want)),
+			resource.TestCheckResourceAttr(dsName, attrName, fmt.Sprint(want)),
+			holds(&want, expiration),
+		)
+	}
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// Destroying the resource only drops it from the state: the account
+		// keeps the value it had, not NetBird's default.
+		CheckDestroy: holds(valPtr(true), newExpiration),
+		Steps: []resource.TestStep{
+			{Config: config("true", oldExpiration), Check: check(true, oldExpiration)},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
+			// Left out: NetBird would reset it to false if the update did not
+			// send it back.
+			{Config: config("", newExpiration), ConfigPlanChecks: updatesInPlace(rNameFull), Check: check(true, newExpiration)},
+			{Config: config("false", newExpiration), ConfigPlanChecks: updatesInPlace(rNameFull), Check: check(false, newExpiration)},
+			// Left out and enabled outside Terraform: the value is adopted.
+			{
+				PreConfig:        preConfig(true),
+				Config:           config("", oldExpiration),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            check(true, oldExpiration),
+			},
+			// Configured and changed outside Terraform: put back.
+			{
+				PreConfig:        preConfig(false),
+				Config:           config("true", oldExpiration),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            check(true, oldExpiration),
+			},
+			// Left out and changed between plan and apply: the plan promised
+			// the value in the state, so the apply stops before it writes.
+			{
+				Config: config("", newExpiration),
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+					testExpectUpdateInPlace(rNameFull), afterPlan(func() error { return setOutside(false) })}},
+				ExpectError: regexp.MustCompile(`Account settings changed after the plan`),
+			},
+			{
+				PreConfig: func() {
+					if err := holds(valPtr(false), oldExpiration)(nil); err != nil {
+						t.Errorf("after the refused update: %v", err)
+					}
+				},
+				Config:           config("true", newExpiration),
+				ConfigPlanChecks: updatesInPlace(rNameFull),
+				Check:            check(true, newExpiration),
+			},
 		},
 	})
 }

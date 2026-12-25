@@ -23,6 +23,13 @@ it is based on.
   says how to go on. `replace_triggered_by` on the policy or `create_before_destroy` on the exit
   node replaces an exit node in one apply; the `netbird_exit_node` documentation describes both
   (#269).
+- `netbird_account_settings`: `peer_login_select_account_enabled`, also in the data source. When an
+  already registered peer logs in again with SSO through the PKCE flow, its client shows the
+  identity provider's account picker instead of sending a login hint, for identity providers that
+  reject the two together, such as Microsoft Entra ID. The first login of a new device and the
+  device authorization flow keep the default behaviour. Left out of the configuration, the account
+  keeps the value it has. Requires NetBird 0.86 or newer: a 0.85 server drops the setting without
+  an error, so an apply that sets it there stops before it writes anything (#270).
 
 ### Changed
 
@@ -30,8 +37,6 @@ it is based on.
   against a NetBird v0.86.0 server and against the newest v0.85 release (v0.85.2 today). The
   supported NetBird lines are 0.86 and 0.85; 0.84, which 0.3.x supports, is no longer tested
   (#268). What NetBird v0.86.0 changes for objects the provider manages:
-  - The account setting `peer_login_select_account_enabled` is new. `netbird_account_settings`
-    does not have it yet (#270); an update keeps the value the account holds.
   - Exit nodes are objects of their own, which `netbird_exit_node` manages (see Added). Existing
     `0.0.0.0/0` routes stay routes, and `netbird_route` manages them as before. NetBird refuses to
     delete a peer that belongs to an exit node, as destroying `netbird_peer` does, but not to delete

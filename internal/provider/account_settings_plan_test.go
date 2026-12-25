@@ -28,6 +28,88 @@ func nullAccountSettings() AccountSettingsModel {
 	}
 }
 
+// Test_AccountSettings_planPeerLoginSelectAccount plans an update of another
+// setting while the configuration leaves peer_login_select_account_enabled
+// out. As for pq_mlkem_mode below, a state without a value (written before the
+// attribute existed, or read from a server before v0.86) must leave it
+// unknown, since a v0.86 server reports one after the update.
+func Test_AccountSettings_planPeerLoginSelectAccount(t *testing.T) {
+	var accounts []api.Account
+	if err := json.Unmarshal([]byte(stubAccounts), &accounts); err != nil {
+		t.Fatal(err)
+	}
+	read := nullAccountSettings()
+	if d := accountAPIToTerraform(context.Background(), &accounts[0], &read); d.HasError() {
+		t.Fatal(d)
+	}
+	for name, tc := range map[string]struct{ prior, want types.Bool }{
+		"no value in state": {types.BoolNull(), types.BoolUnknown()},
+		"on in state":       {types.BoolValue(true), types.BoolValue(true)},
+		"off in state":      {types.BoolValue(false), types.BoolValue(false)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prior := read
+			prior.PeerLoginSelectAccountEnabled = tc.prior
+			config := nullAccountSettings()
+			config.PeerLoginExpiration = types.Int32Value(3600)
+			proposed := prior
+			proposed.PeerLoginExpiration = config.PeerLoginExpiration
+			planned := planAccountSettings(t, prior, proposed, config)
+			if !planned.PeerLoginSelectAccountEnabled.Equal(tc.want) {
+				t.Errorf("planned peer_login_select_account_enabled: expected %s, found %s", tc.want, planned.PeerLoginSelectAccountEnabled)
+			}
+		})
+	}
+}
+
+// planAccountSettings plans an update from prior to config through the
+// provider server, with proposed as the state Terraform proposes.
+func planAccountSettings(t *testing.T, prior, proposed, config AccountSettingsModel) AccountSettingsModel {
+	t.Helper()
+	ctx := context.Background()
+	server, err := providerserver.NewProtocol6WithError(New("test")())()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	var sch resource.SchemaResponse
+	(&AccountSettings{}).Schema(ctx, resource.SchemaRequest{}, &sch)
+	typ := sch.Schema.Type().TerraformType(ctx)
+	raw := func(m AccountSettingsModel) *tfprotov6.DynamicValue {
+		state := tfsdk.State{Schema: sch.Schema}
+		if d := state.Set(ctx, m); d.HasError() {
+			t.Fatal(d)
+		}
+		v, err := tfprotov6.NewDynamicValue(typ, state.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &v
+	}
+	resp, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName: "netbird_account_settings", PriorState: raw(prior), ProposedNewState: raw(proposed), Config: raw(config),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range resp.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			t.Fatalf("plan: %s: %s", d.Summary, d.Detail)
+		}
+	}
+	plannedRaw, err := resp.PlannedState.Unmarshal(typ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planned AccountSettingsModel
+	if d := (tfsdk.Plan{Schema: sch.Schema, Raw: plannedRaw}).Get(ctx, &planned); d.HasError() {
+		t.Fatal(d)
+	}
+	return planned
+}
+
 // Test_AccountSettings_planPqMlkemMode plans and applies an update of another
 // setting while the configuration leaves pq_mlkem_mode out. A state that holds
 // a mode keeps it in the plan. A state without one (written before the
