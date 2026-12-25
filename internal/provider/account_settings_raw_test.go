@@ -41,6 +41,7 @@ const stubAccounts = `[{
     "auto_update_always": true,
     "ipv6_enabled_groups": ["g-all"],
     "peer_hostname_collision_rejected": true,
+    "peer_login_select_account_enabled": true,
     "future_setting": {"nested": [1, 2]},
     "dashboard_features": {"agent_network": true, "future_feature": true},
     "embedded_idp_enabled": true,
@@ -111,8 +112,10 @@ func Test_updateAccountSettings_keepsSettingsUnknownToTheClient(t *testing.T) {
 		"auto_update_always":               `true`,
 		"ipv6_enabled_groups":              `["g-all"]`,
 		"peer_hostname_collision_rejected": `true`,
-		"future_setting":                   `{"nested":[1,2]}`,
-		"dashboard_features":               `{"agent_network":true,"future_feature":true}`,
+		// The client knows it, the resource does not model it yet (#270).
+		"peer_login_select_account_enabled": `true`,
+		"future_setting":                    `{"nested":[1,2]}`,
+		"dashboard_features":                `{"agent_network":true,"future_feature":true}`,
 	}
 	for k, v := range want {
 		if got := compact(t, settings[k]); got != v {

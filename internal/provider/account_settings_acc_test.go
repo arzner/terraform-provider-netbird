@@ -124,6 +124,20 @@ func Test_Account_Update_KeepsUnmodeledSettings(t *testing.T) {
 			t.Errorf("could not restore the unmodeled settings: %v", err)
 		}
 	})
+	// NetBird has peer_login_select_account_enabled since v0.86.0; an older
+	// server drops it from the request and never reports it.
+	hasSelectAccount, err := loadSpec(t).specHasMember("AccountSettings", "peer_login_select_account_enabled")
+	if err != nil {
+		t.Fatalf("the AccountSettings schema in the spec of the server under test: %v", err)
+	}
+	if reported := original.PeerLoginSelectAccountEnabled != nil; reported != hasSelectAccount {
+		t.Fatalf("peer_login_select_account_enabled: in the spec of the server under test: %t, reported by the server: %t", hasSelectAccount, reported)
+	}
+	t.Cleanup(func() {
+		if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PeerLoginSelectAccountEnabled: original.PeerLoginSelectAccountEnabled}); err != nil {
+			t.Errorf("could not restore peer_login_select_account_enabled: %v", err)
+		}
+	})
 	enabled := true
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -138,6 +152,9 @@ func Test_Account_Update_KeepsUnmodeledSettings(t *testing.T) {
 					if err := setUnmodeledAccountSettings(env.AccountID, &enabled, &enabled); err != nil {
 						t.Fatalf("could not set the unmodeled settings: %v", err)
 					}
+					if err := setAccountSettingsRaw(env.AccountID, api.AccountSettings{PeerLoginSelectAccountEnabled: &enabled}); err != nil {
+						t.Fatalf("could not set peer_login_select_account_enabled: %v", err)
+					}
 				},
 				Config:           testAccountResourceWithJWT(rName, false),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
@@ -149,9 +166,10 @@ func Test_Account_Update_KeepsUnmodeledSettings(t *testing.T) {
 							return err
 						}
 						return matchPairs(map[string][]any{
-							"jwt_groups_enabled":   {false, valOr(settings.JwtGroupsEnabled, true)},
-							"metrics_push_enabled": {true, valOr(settings.MetricsPushEnabled, false)},
-							"auto_update_always":   {true, valOr(settings.AutoUpdateAlways, false)},
+							"jwt_groups_enabled":                {false, valOr(settings.JwtGroupsEnabled, true)},
+							"metrics_push_enabled":              {true, valOr(settings.MetricsPushEnabled, false)},
+							"auto_update_always":                {true, valOr(settings.AutoUpdateAlways, false)},
+							"peer_login_select_account_enabled": {hasSelectAccount, valOr(settings.PeerLoginSelectAccountEnabled, false)},
 						})
 					},
 				),
@@ -230,14 +248,15 @@ func setAccountSettingsRaw(accountID string, change api.AccountSettings) error {
 
 // pointerSettings are the optional settings setAccountSettingsRaw may change.
 var pointerSettings = map[string]struct{}{
-	"network_range_v6":                 {},
-	"ipv6_enabled_groups":              {},
-	"metrics_push_enabled":             {},
-	"auto_update_always":               {},
-	"peer_hostname_collision_rejected": {},
-	"pq_mlkem_mode":                    {},
-	"agent_network_only":               {},
-	"dashboard_features":               {},
+	"network_range_v6":                  {},
+	"ipv6_enabled_groups":               {},
+	"metrics_push_enabled":              {},
+	"auto_update_always":                {},
+	"peer_hostname_collision_rejected":  {},
+	"peer_login_select_account_enabled": {},
+	"pq_mlkem_mode":                     {},
+	"agent_network_only":                {},
+	"dashboard_features":                {},
 }
 
 func testAccountResource(rName string) string {

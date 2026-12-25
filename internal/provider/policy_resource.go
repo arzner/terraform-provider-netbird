@@ -186,8 +186,9 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	}
 }
 
-// policyResourceTypes are the types NetBird v0.85.2 and v0.84.1 know for
-// the resource selector of a rule (ResourceType.Valid). NetBird stores a
+// policyResourceTypes are the types NetBird v0.86.0 and v0.85.2 know for
+// the resource selector of a rule (ResourceType.Valid), without the exit_node
+// destination v0.86.0 adds, which is unsupported until #269. NetBird stores a
 // selector of any type as given. A destination of another type can work by
 // its network resource ID (ResourcePoliciesMap), but may be ignored: when
 // another policy selects the same network resource, NetBird replaces the

@@ -492,7 +492,8 @@ type openAPISpec struct {
 
 // loadSpec reads openapi.yml from the netbird module go.mod pins, or from
 // the release NB_SPEC_VERSION names (the job against the previous NetBird
-// minor sets it, so that line's spec is compared too).
+// minor sets it, so that line's spec is compared too). It limits the lists to
+// the entries for that release until the test ends (scopeSpecLists).
 func loadSpec(t *testing.T) openAPISpec {
 	t.Helper()
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}} {{.Version}}", "github.com/netbirdio/netbird")
@@ -537,7 +538,19 @@ func loadSpec(t *testing.T) openAPISpec {
 		t.Fatal("the OpenAPI spec has no component schemas")
 	}
 	t.Logf("comparing with the OpenAPI spec of NetBird %s", fields[1])
+	scopeSpecLists(t, fields[1])
 	return openAPISpec{version: fields[1], schemas: doc.Components.Schemas}
+}
+
+// pinnedNetBird is the NetBird version go.mod pins, also while NB_SPEC_VERSION
+// names another spec.
+func pinnedNetBird(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Version}}", "github.com/netbirdio/netbird").Output()
+	if err != nil {
+		t.Fatalf("read the pinned netbird version: %v", err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 type schemaDoc struct {
@@ -680,8 +693,8 @@ const (
 // specKeywords classifies every keyword a schema node the walk visits may
 // carry, each once. It is closed: a keyword it does not list is refused, so
 // the test fails when NetBird starts using one, instead of the check
-// comparing less than it seems to. The supported specs (v0.85.2, v0.84.1,
-// v0.83.2) use the followed, annotation and constraint keywords below and
+// comparing less than it seems to. The supported specs (v0.86.0, v0.85.2)
+// use the followed, annotation and constraint keywords below and
 // nothing else. Add a keyword only with a reason: an assertion taken for an
 // annotation hides what it asserts, and one that adds members taken for a
 // constraint hides the members.

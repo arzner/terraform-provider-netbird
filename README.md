@@ -204,6 +204,7 @@ may work but are not promised.
 
 | Provider | Tested with NetBird | Supported NetBird |
 | --- | --- | --- |
+| Unreleased (`main`) | v0.86.0, v0.85.2 | 0.86, 0.85 |
 | 0.3.x | v0.85.2, v0.84.1 | 0.85, 0.84 |
 | 0.2.x | v0.85.0, v0.84.1 | 0.85, 0.84 |
 | 0.1.x | v0.83.2, v0.82.1 | 0.83, 0.82 |
