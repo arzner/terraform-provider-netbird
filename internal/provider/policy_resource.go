@@ -208,7 +208,8 @@ var policySourceResourceTypes = acceptedStrings{values: []string{"peer"}}
 
 // policyResourceTypeRule is how the resource types are checked, for the
 // schema descriptions.
-const policyResourceTypeRule = "A `type` left null in a configured resource would be sent as `\"\"`, so the final plan, after `ignore_changes`, is checked: the plan may warn about it, and the apply stops before writing such a policy; it never fails the plan, so a replacement or a destroy is not blocked by it. " +
+const policyResourceTypeRule = "In a `drop` rule a missing peer, or a missing network resource as the destination, can leave the rule blocking nothing, and NetBird stores its ID unchecked, so the apply looks the ID up and stops before it writes such a policy; if NetBird denies the token the lookup, it warns and writes the policy. " +
+	"A `type` left null in a configured resource would be sent as `\"\"`, so the final plan, after `ignore_changes`, is checked: the plan may warn about it, and the apply stops before writing such a policy; it never fails the plan, so a replacement or a destroy is not blocked by it. " +
 	"For a `-replace` or `replace_triggered_by`, Terraform may show only the diagnostics of the update it plans first, and a replacement whose new policy has a null `type` destroys the current one before the create is refused; set `lifecycle { create_before_destroy = true }` on a policy whose configuration relies on `ignore_changes` to keep the current one."
 
 // policySelectorTypes calls visit with the path and the known type of each

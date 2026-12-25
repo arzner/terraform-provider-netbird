@@ -8,6 +8,15 @@ it is based on.
 
 ## [Unreleased]
 
+### Fixed
+
+- `netbird_policy`: a `drop` rule is refused before the write when its `source_resource` or
+  `destination_resource` is a peer that does not exist, or its `destination_resource` a network
+  resource that does not exist. NetBird stores such an ID unchecked, and the rule can then block
+  nothing. This includes a network resource deleted after the policy was written: NetBird keeps the
+  policy, and the next update of it is refused until the rule names an existing object. If NetBird
+  denies the token the lookup, the apply warns and writes the policy (#280).
+
 ## [0.4.0] - 2026-12-25
 
 Based on upstream `22f1edb`, as 0.3.0: upstream `main` has no newer commits.
