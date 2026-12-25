@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -30,6 +31,7 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 	ctx := context.Background()
 	const checksPath, groupsPath = "/api/posture-checks", "/api/groups"
 	const denied = `{"message":"permission denied","code":403}`
+	const checkFailed = `{"message":"failed to validate user permissions: issue getting user from store","code":403}`
 	existing := map[string][]string{checksPath: {"c1", "c2"}, groupsPath: {"g1", "g2", "g3"}}
 	type policy struct {
 		checks       []string
@@ -44,48 +46,90 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 	accept := policy{sources: []string{"g1"}, destinations: []string{"g2"}}
 	withChecks := func(p policy, ids ...string) policy { p.checks = ids; return p }
 	drop := policy{action: "drop", sources: []string{"g1"}, destinations: []string{"g2"}}
+	missing := func(id string) string { return "with the ID " + id + ", so the policy was not written" }
+	stored := func(id string) string { return "with the ID " + id + " and stored the policy without it" }
+	const checksAt, sourcesAt, destinationsAt = "source_posture_checks", "rule[0].sources", "rule[0].destinations"
+	const unavailable = `{"message":"unavailable","code":500}`
 	for name, tc := range map[string]struct {
 		prior   *policy // nil creates
 		plan    policy
 		list    map[string]answer // replaces the answer for a list
+		lost    []string          // listed, but gone when the policy is written
 		lookups []string
 		written bool
+		errors  []string // where the errors are, "" for one without a path
 		want    []string // in the diagnostics
 	}{
-		"create without posture checks":     {plan: accept, written: true},
-		"create with empty posture checks":  {plan: withChecks(accept, []string{}...), written: true},
-		"create with posture checks":        {plan: withChecks(accept, "c1", "c2"), lookups: []string{checksPath}, written: true},
-		"create with a missing one":         {plan: withChecks(accept, "c1", "gone"), lookups: []string{checksPath}, want: []string{"Posture check not found", "with the ID gone, so the policy was not written"}},
-		"create with two missing":           {plan: withChecks(accept, "gone", "lost", "gone"), lookups: []string{checksPath}, want: []string{"with the IDs gone, lost, so the policy was not written"}},
-		"update without posture checks":     {prior: &accept, plan: accept, written: true},
-		"update keeps the attached":         {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c1"), written: true},
-		"update removes one":                {prior: ptr(withChecks(accept, "c1", "c2")), plan: withChecks(accept, "c2"), written: true},
-		"update adds one":                   {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c1", "c2"), lookups: []string{checksPath}, written: true},
-		"update adds a missing one":         {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c1", "gone"), lookups: []string{checksPath}, want: []string{"with the ID gone, so the policy was not written"}},
-		"update keeps one the list lacks":   {prior: ptr(withChecks(accept, "c9")), plan: withChecks(accept, "c9", "c1"), lookups: []string{checksPath}, written: true, want: []string{"with the ID c9 and stored the policy without it"}},
-		"drop rule, create":                 {plan: drop, lookups: []string{groupsPath}, written: true},
-		"drop rule, both kinds":             {plan: withChecks(drop, "c1"), lookups: []string{checksPath, groupsPath}, written: true},
-		"drop rule, missing source":         {plan: policy{action: "drop", sources: []string{"g1", "gone"}, destinations: []string{"g2"}}, lookups: []string{groupsPath}, want: []string{"Group not found", "with the ID gone, so the policy was not written", "block less"}},
-		"drop rule, missing destination":    {plan: policy{action: "drop", sources: []string{"g1"}, destinations: []string{"gone"}}, lookups: []string{groupsPath}, want: []string{"with the ID gone, so the policy was not written"}},
-		"drop rule, update keeps groups":    {prior: &drop, plan: drop, written: true},
-		"accept becomes drop, same groups":  {prior: &accept, plan: drop, written: true},
-		"drop rule, update to a missing":    {prior: &drop, plan: policy{action: "drop", sources: []string{"gone"}, destinations: []string{"g2"}}, lookups: []string{groupsPath}, want: []string{"with the ID gone, so the policy was not written"}},
-		"accept rule, missing group":        {plan: policy{sources: []string{"g1", "gone"}, destinations: []string{"g2"}}, written: true, want: []string{"with the ID gone and stored the policy without it"}},
-		"list denied":                       {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {403, denied}}, lookups: []string{checksPath}, written: true, want: []string{"Posture checks not checked before the write"}},
-		"list denied, missing one":          {plan: withChecks(accept, "gone"), list: map[string]answer{checksPath: {403, denied}}, lookups: []string{checksPath}, written: true, want: []string{"not checked before the write", "with the ID gone and stored the policy without it"}},
-		"list denied for groups":            {plan: drop, list: map[string]answer{groupsPath: {403, denied}}, lookups: []string{groupsPath}, written: true, want: []string{"Groups not checked before the write"}},
-		"404 is not a missing check":        {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {404, `{"message":"not found","code":404}`}}, lookups: []string{checksPath}, want: []string{"Posture checks not checked:", "the policy was not written"}},
-		"list fails":                        {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {500, `{"message":"unavailable","code":500}`}}, lookups: []string{checksPath}, want: []string{"Posture checks not checked:"}},
-		"list fails, groups not asked":      {plan: withChecks(drop, "c1"), list: map[string]answer{checksPath: {500, `{"message":"unavailable","code":500}`}}, lookups: []string{checksPath}, want: []string{"Posture checks not checked:"}},
-		"null is not an empty list":         {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {200, `null`}}, lookups: []string{checksPath}, want: []string{"without a list of them"}},
-		"entries without an ID are no list": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {200, `[{}]`}}, lookups: []string{checksPath}, want: []string{"without a list of them"}},
-		"empty list":                        {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {200, `[]`}}, lookups: []string{checksPath}, want: []string{"with the ID c1, so the policy was not written"}},
+		"create without posture checks":    {plan: accept, written: true},
+		"create with empty posture checks": {plan: withChecks(accept, []string{}...), written: true},
+		"create with posture checks":       {plan: withChecks(accept, "c1", "c2"), lookups: []string{checksPath}, written: true},
+		"create with a missing one": {plan: withChecks(accept, "c1", "gone"), lookups: []string{checksPath},
+			errors: []string{checksAt}, want: []string{"Posture check not found", missing("gone")}},
+		"create with two missing": {plan: withChecks(accept, "gone", "lost", "gone"), lookups: []string{checksPath},
+			errors: []string{checksAt}, want: []string{"with the IDs gone, lost, so the policy was not written"}},
+		"create, lost in the write": {plan: withChecks(accept, "c1", "c2"), lost: []string{"c2"}, lookups: []string{checksPath}, written: true,
+			errors: []string{checksAt}, want: []string{stored("c2")}},
+		"update without posture checks": {prior: &accept, plan: accept, written: true},
+		"update keeps the attached":     {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c1"), written: true},
+		"update removes one":            {prior: ptr(withChecks(accept, "c1", "c2")), plan: withChecks(accept, "c2"), written: true},
+		"update adds one": {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c1", "c2"),
+			lookups: []string{checksPath}, written: true},
+		"update adds a missing one": {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c1", "gone"),
+			lookups: []string{checksPath}, errors: []string{checksAt}, want: []string{missing("gone")}},
+		"update, lost in the write": {prior: ptr(withChecks(accept, "c1")), plan: withChecks(accept, "c2", "c1"), lost: []string{"c2"},
+			lookups: []string{checksPath}, written: true, errors: []string{checksAt}, want: []string{stored("c2")}},
+		"update, the only one lost in the write": {prior: &accept, plan: withChecks(accept, "c1"), lost: []string{"c1"},
+			lookups: []string{checksPath}, written: true, errors: []string{checksAt}, want: []string{stored("c1")}},
+		// NetBird does not let this happen, but a list that was read counts.
+		"update, held but not listed": {prior: ptr(withChecks(accept, "c9")), plan: withChecks(accept, "c9", "c1"),
+			lookups: []string{checksPath}, errors: []string{checksAt}, want: []string{missing("c9")}},
+		"drop rule, create":     {plan: drop, lookups: []string{groupsPath}, written: true},
+		"drop rule, both kinds": {plan: withChecks(drop, "c1"), lookups: []string{checksPath, groupsPath}, written: true},
+		"drop rule, missing source": {plan: policy{action: "drop", sources: []string{"g1", "gone"}, destinations: []string{"g2"}},
+			lookups: []string{groupsPath}, errors: []string{sourcesAt}, want: []string{"Group not found", missing("gone")}},
+		"drop rule, missing destination": {plan: policy{action: "drop", sources: []string{"g1"}, destinations: []string{"gone"}},
+			lookups: []string{groupsPath}, errors: []string{destinationsAt}, want: []string{missing("gone")}},
+		"drop rule, update keeps groups":   {prior: &drop, plan: drop, written: true},
+		"accept becomes drop, same groups": {prior: &accept, plan: drop, written: true},
+		"drop rule, update to a missing": {prior: &drop, plan: policy{action: "drop", sources: []string{"gone"}, destinations: []string{"g2"}},
+			lookups: []string{groupsPath}, errors: []string{sourcesAt}, want: []string{missing("gone")}},
+		"drop rule, update, lost in the write": {prior: &drop, plan: policy{action: "drop", sources: []string{"g1", "g3"}, destinations: []string{"g2"}},
+			lost: []string{"g3"}, lookups: []string{groupsPath}, written: true, errors: []string{sourcesAt}, want: []string{stored("g3")}},
+		"accept rule, missing group": {plan: policy{sources: []string{"g1", "gone"}, destinations: []string{"g2"}}, written: true,
+			errors: []string{sourcesAt}, want: []string{stored("gone")}},
+		"list denied": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {403, denied}},
+			lookups: []string{checksPath}, written: true, want: []string{"Posture checks not checked before the write"}},
+		"list denied, update": {prior: &accept, plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {403, denied}},
+			lookups: []string{checksPath}, written: true, want: []string{"Posture checks not checked before the write"}},
+		"list denied, missing one": {plan: withChecks(accept, "gone"), list: map[string]answer{checksPath: {403, denied}},
+			lookups: []string{checksPath}, written: true, errors: []string{checksAt}, want: []string{"not checked before the write", stored("gone")}},
+		"list denied for groups": {plan: drop, list: map[string]answer{groupsPath: {403, denied}},
+			lookups: []string{groupsPath}, written: true, want: []string{"Groups not checked before the write"}},
+		// NetBird answers so too when it could not read the user.
+		"permission check failed": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {403, checkFailed}},
+			lookups: []string{checksPath}, errors: []string{""}, want: []string{"Posture checks not checked:", "issue getting user from store"}},
+		"permission check failed for groups": {plan: drop, list: map[string]answer{groupsPath: {403, checkFailed}},
+			lookups: []string{groupsPath}, errors: []string{""}, want: []string{"Groups not checked:"}},
+		"user blocked": {plan: drop, list: map[string]answer{groupsPath: {403, `{"message":"user is blocked","code":403}`}},
+			lookups: []string{groupsPath}, errors: []string{""}, want: []string{"Groups not checked:"}},
+		"404 is not a missing check": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {404, `{"message":"not found","code":404}`}},
+			lookups: []string{checksPath}, errors: []string{""}, want: []string{"Posture checks not checked:", "the policy was not written"}},
+		"list fails": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {500, unavailable}},
+			lookups: []string{checksPath}, errors: []string{""}, want: []string{"Posture checks not checked:"}},
+		"list fails, groups not asked": {plan: withChecks(drop, "c1"), list: map[string]answer{checksPath: {500, unavailable}},
+			lookups: []string{checksPath}, errors: []string{""}, want: []string{"Posture checks not checked:"}},
+		"null is not an empty list": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {200, `null`}},
+			lookups: []string{checksPath}, errors: []string{""}, want: []string{"without a list of them"}},
+		"entries without an ID are no list": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {200, `[{}]`}},
+			lookups: []string{checksPath}, errors: []string{""}, want: []string{"without a list of them"}},
+		"empty list": {plan: withChecks(accept, "c1"), list: map[string]answer{checksPath: {200, `[]`}},
+			lookups: []string{checksPath}, errors: []string{checksAt}, want: []string{missing("c1")}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			known := func(path string, ids []string) []string {
-				return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !slices.Contains(existing[path], id) })
+				return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !slices.Contains(existing[path], id) || slices.Contains(tc.lost, id) })
 			}
-			stored := func(p policy) api.Policy {
+			apiPolicy := func(p policy) api.Policy {
 				groups := func(ids []string) *[]api.GroupMinimum {
 					out := []api.GroupMinimum{}
 					for _, id := range ids {
@@ -100,6 +144,7 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 			}
 			var lookups []string
 			written := false
+			var held policy // what the server stored
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if ids, ok := existing[r.URL.Path]; ok {
@@ -117,7 +162,7 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 					return
 				}
 				if r.Method == http.MethodGet {
-					_ = json.NewEncoder(w).Encode(stored(*tc.prior))
+					_ = json.NewEncoder(w).Encode(apiPolicy(*tc.prior))
 					return
 				}
 				written = true
@@ -126,10 +171,11 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 					t.Error(err)
 				}
 				rule := body.Rules[0]
-				_ = json.NewEncoder(w).Encode(stored(policy{
+				held = policy{
 					checks: known(checksPath, listOrNil(body.SourcePostureChecks)), action: string(rule.Action),
 					sources: known(groupsPath, *rule.Sources), destinations: known(groupsPath, *rule.Destinations),
-				}))
+				}
+				_ = json.NewEncoder(w).Encode(apiPolicy(held))
 			}))
 			defer srv.Close()
 			r := &Policy{client: netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"),
@@ -153,28 +199,62 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 				t.Fatal(err)
 			}
 			state := tfsdk.State{Schema: sch.Schema}
-			var got string
-			var failed bool
+			var diags diag.Diagnostics
+			after := &state
 			if tc.prior == nil {
 				resp := resource.CreateResponse{State: state}
 				r.Create(ctx, resource.CreateRequest{Plan: plan, Config: tfsdk.Config(plan)}, &resp)
-				got, failed = diagText(resp.Diagnostics), resp.Diagnostics.HasError()
+				diags, after = resp.Diagnostics, &resp.State
 			} else {
 				if err := diagErr(state.Set(ctx, model(*tc.prior))); err != nil {
 					t.Fatal(err)
 				}
 				resp := resource.UpdateResponse{State: state}
 				r.Update(ctx, resource.UpdateRequest{Plan: plan, State: state, Config: tfsdk.Config(plan)}, &resp)
-				got, failed = diagText(resp.Diagnostics), resp.Diagnostics.HasError()
+				diags, after = resp.Diagnostics, &resp.State
 			}
+			got := diagText(diags)
 			if !slices.Equal(lookups, tc.lookups) {
 				t.Errorf("expected the lookups %v, found %v", tc.lookups, lookups)
 			}
 			if written != tc.written {
 				t.Errorf("expected a write %v, found %v: %s", tc.written, written, got)
 			}
-			if !written && !failed {
-				t.Error("expected an error without a write")
+			var errorsAt []string
+			for _, d := range diags.Errors() {
+				at := ""
+				if withPath, ok := d.(diag.DiagnosticWithPath); ok {
+					at = withPath.Path().String()
+				}
+				errorsAt = append(errorsAt, at)
+			}
+			if !slices.Equal(errorsAt, tc.errors) {
+				t.Errorf("expected errors at %q, found %q: %s", tc.errors, errorsAt, got)
+			}
+			// The state holds what the server does: the answer to the write,
+			// the prior policy without one, nothing after a refused create.
+			if !written && tc.prior != nil {
+				held = *tc.prior
+			}
+			if !written && tc.prior == nil {
+				if !after.Raw.IsNull() {
+					t.Errorf("expected no state after a refused create, found %v", after.Raw)
+				}
+			} else {
+				var saved PolicyModel
+				if err := diagErr(after.Get(ctx, &saved)); err != nil {
+					t.Fatal(err)
+				}
+				rule := listElementObject(saved.Rules, 0)
+				for what, ids := range map[string][2][]string{
+					checksAt:       {listIDs(ctx, saved.SourcePostureChecks), held.checks},
+					sourcesAt:      {listIDs(ctx, objectListAttr(rule, "sources")), held.sources},
+					destinationsAt: {listIDs(ctx, objectListAttr(rule, "destinations")), held.destinations},
+				} {
+					if !slices.Equal(ids[0], ids[1]) {
+						t.Errorf("expected the state to hold %s %v, found %v", what, ids[1], ids[0])
+					}
+				}
 			}
 			if len(tc.want) == 0 && got != "" {
 				t.Errorf("expected no diagnostics, found %s", got)

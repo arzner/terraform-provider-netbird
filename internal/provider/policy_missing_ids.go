@@ -23,35 +23,34 @@ type policyIDsAt struct {
 
 // restrictionLookup is one kind of object a policy restricts access with.
 type restrictionLookup struct {
-	kind   string // "posture check"
-	sent   []policyIDsAt
-	held   []string // IDs the policy already holds on the server
-	list   func(context.Context) ([]string, error)
-	effect string // what NetBird would store instead
+	kind string // "posture check"
+	sent []policyIDsAt
+	held []string // IDs the policy already holds on the server
+	list func(context.Context) ([]string, error)
 }
 
 // refuseMissingRestrictions stops a policy before the write when it names a
 // posture check, or a group of a drop rule, that does not exist. NetBird
 // stores a policy without such an ID (validatePolicy, v0.86.0 and v0.85.2),
-// and without these two it lets more through than configured, until somebody
-// reacts to missingPolicyIDs, which runs after the write. Without a group an
-// accept rule only reaches less, and an authorized_groups key of no group is
-// stored and authorizes nobody, so those are left to missingPolicyIDs.
+// and without these two it can let more through than configured until somebody
+// reacts to missingPolicyIDs, which runs after the write. An accept rule only
+// reaches less without a group, so its groups are left to missingPolicyIDs.
+// NetBird stores the keys of authorized_groups as given, also one of a deleted
+// group, which still authorizes the users that carry its ID in auto_groups:
+// the policy is stored as configured, and neither check looks at them.
 //
-// live is the policy an update found, nil for a create. What it holds exists,
-// as NetBird refuses to delete a posture check or group a policy uses, so
-// only other IDs need a lookup: one list per kind.
+// live is the policy an update found, nil for a create. NetBird refuses to
+// delete a posture check or group a policy uses, so a policy that gets no
+// other IDs than it holds needs no lookup; otherwise one list per kind.
 func refuseMissingRestrictions(ctx context.Context, client *netbird.Client, rules []api.PolicyRuleUpdate, postureChecks *[]string, live *api.Policy) diag.Diagnostics {
 	checks := restrictionLookup{
-		kind:   "posture check",
-		sent:   []policyIDsAt{{path.Root("source_posture_checks"), listOrNil(postureChecks)}},
-		list:   listedIDs(client.PostureChecks.List, func(c api.PostureCheck) string { return c.Id }),
-		effect: "NetBird would store the policy without the posture check, and it would allow more than configured.",
+		kind: "posture check",
+		sent: []policyIDsAt{{path.Root("source_posture_checks"), listOrNil(postureChecks)}},
+		list: listedIDs(client.PostureChecks.List, func(c api.PostureCheck) string { return c.Id }),
 	}
 	groups := restrictionLookup{
-		kind:   "group",
-		list:   listedIDs(client.Groups.List, func(g api.Group) string { return g.Id }),
-		effect: "NetBird would store the drop rule without the group, and it would block less than configured.",
+		kind: "group",
+		list: listedIDs(client.Groups.List, func(g api.Group) string { return g.Id }),
 	}
 	for i, rule := range rules {
 		if rule.Action != api.PolicyRuleUpdateActionDrop {
@@ -75,9 +74,10 @@ func refuseMissingRestrictions(ctx context.Context, client *netbird.Client, rule
 }
 
 // refuseMissing reports the IDs NetBird's list does not hold. Only a list that
-// was read proves an ID missing. NetBird's denial is a warning: a token that
-// may write policies but not read the list could write this one before, and
-// missingPolicyIDs still checks the result. Any other failure stops the
+// was read proves an ID missing, and then it alone counts, also for an ID the
+// policy holds. A token without the permission to read the list gets a warning:
+// it could write this policy before, and missingPolicyIDs still checks the
+// result. Any other failure, a failed permission check included, stops the
 // write, since nothing is lost by applying again.
 func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 	var diags diag.Diagnostics
@@ -87,11 +87,10 @@ func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 	}
 	summary := strings.ToUpper(l.kind[:1]) + l.kind[1:]
 	existing, err := l.list(ctx)
-	var denial netbirdDenial
-	if isOutermost(err, &denial) {
+	if lacksPermission(err) {
 		diags.AddWarning(summary+"s not checked before the write",
 			fmt.Sprintf("The token may not read %ss, so the provider could not check that those of the policy exist. "+
-				"If one does not, the apply fails only after the write. %s", l.kind, l.effect))
+				"If one does not, NetBird stores the policy without it, and the apply fails only after the write.", l.kind))
 		return diags
 	}
 	if err != nil {
@@ -99,11 +98,11 @@ func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 			withPrefix(fmt.Sprintf("reading NetBird's list of %ss, to check that those of the policy exist, failed, and the policy was not written", l.kind), err))
 		return diags
 	}
-	known := slices.Concat(existing, l.held)
 	for _, s := range l.sent {
-		if missing := idsNotIn(s.ids, known); len(missing) > 0 {
+		if missing := idsNotIn(s.ids, existing); len(missing) > 0 {
 			diags.AddAttributeError(s.at, summary+" not found",
-				fmt.Sprintf("%s, so the policy was not written: %s %s", noObjectWithID(l.kind, missing), l.effect, missingIDsRemedy))
+				fmt.Sprintf("%s, so the policy was not written: NetBird would store something other than configured, which can allow more than configured. %s",
+					noObjectWithID(l.kind, missing), missingIDsRemedy))
 		}
 	}
 	return diags
