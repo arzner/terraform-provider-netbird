@@ -135,7 +135,7 @@ func Test_Account_Update_KeepsUnmodeledSettings(t *testing.T) {
 		t.Fatalf("the server does not report %s, so the provider would see no unmodeled setting", renamed)
 	}
 	t.Cleanup(func() {
-		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, []string{"metrics_push_enabled", "auto_update_always", renamed}); err != nil {
+		if err := restoreAccountSettingsRaw(env.AccountID, snapshot, []string{"jwt_groups_enabled", "metrics_push_enabled", "auto_update_always", renamed}); err != nil {
 			t.Errorf("could not restore the account settings: %v", err)
 		}
 	})
@@ -698,6 +698,13 @@ data "netbird_account_settings" "test" {
 				holds(nil, expiration),
 			)
 		}
+		// nothingWritten runs before the next step's own apply, which would
+		// put back what a refused one wrote.
+		nothingWritten := func() {
+			if err := holds(nil, oldExpiration)(nil); err != nil {
+				t.Errorf("after the refused apply: %v", err)
+			}
+		}
 		refused := regexp.MustCompile(attrName + `\s+needs\s+NetBird\s+0\.86\s+or\s+newer`)
 		resource.Test(t, resource.TestCase{
 			PreCheck:                 func() { testEnsureManagementRunning(t) },
@@ -708,16 +715,12 @@ data "netbird_account_settings" "test" {
 				// Refused on create and on update, and nothing is written, the
 				// other setting of the same plan included.
 				{Config: config("true", newExpiration), ExpectError: refused},
-				{Config: config("", oldExpiration), Check: unreported(oldExpiration)},
+				{PreConfig: nothingWritten, Config: config("", oldExpiration), Check: unreported(oldExpiration)},
 				{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 				{Config: config("true", newExpiration), ExpectError: refused},
-				{Config: config("false", newExpiration), ExpectError: refused},
+				{PreConfig: nothingWritten, Config: config("false", newExpiration), ExpectError: refused},
 				{
-					PreConfig: func() {
-						if err := holds(nil, oldExpiration)(nil); err != nil {
-							t.Errorf("after the refused updates: %v", err)
-						}
-					},
+					PreConfig: nothingWritten,
 					// Left out, the other setting applies.
 					Config:           config("", newExpiration),
 					ConfigPlanChecks: updatesInPlace(rNameFull),

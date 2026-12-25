@@ -10,12 +10,13 @@ it is based on.
 
 ### Added
 
-- `netbird_account_settings`: `peer_login_select_account_enabled`, also in the data source. Clients
-  show the identity provider's account picker at SSO login instead of sending a login hint, for
-  identity providers that reject the two together, such as Microsoft Entra ID. Left out of the
-  configuration, the account keeps the value it has. Requires NetBird 0.86 or newer: a 0.85 server
-  drops the setting without an error, so an apply that sets it there stops before it writes
-  anything (#270).
+- `netbird_account_settings`: `peer_login_select_account_enabled`, also in the data source. When an
+  already registered peer logs in again with SSO through the PKCE flow, its client shows the
+  identity provider's account picker instead of sending a login hint, for identity providers that
+  reject the two together, such as Microsoft Entra ID. The first login of a new device and the
+  device authorization flow keep the default behaviour. Left out of the configuration, the account
+  keeps the value it has. Requires NetBird 0.86 or newer: a 0.85 server drops the setting without
+  an error, so an apply that sets it there stops before it writes anything (#270).
 
 ### Changed
 

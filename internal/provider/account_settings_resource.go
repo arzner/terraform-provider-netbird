@@ -59,8 +59,11 @@ const pqMlkemModeDescription = "Minimum ML-KEM post-quantum mode for peers that 
 // server neither stores nor reports the mode.
 const pqMlkemModeSince = " Requires NetBird 0.85 or newer."
 
-// peerLoginSelectAccountDescription is shared with the data source.
-const peerLoginSelectAccountDescription = "Shows the identity provider's account picker (`prompt=select_account`) when a peer logs in with SSO, instead of sending a login hint. For identity providers that reject the two together, such as Microsoft Entra ID. Clients that do not support it keep the default login."
+// peerLoginSelectAccountDescription is shared with the data source. NetBird
+// looks the setting up by the peer's key and only for the PKCE flow
+// (applyAccountLoginSettings in management/internals/shared/grpc/server.go,
+// v0.86.0).
+const peerLoginSelectAccountDescription = "Shows the identity provider's account picker (`prompt=select_account`) instead of sending a login hint when an already registered peer logs in again with SSO through the PKCE flow. For identity providers that reject the two together, such as Microsoft Entra ID. The first login of a new device is not covered: NetBird does not know its account yet, so it keeps the default login. The device authorization flow is not covered either and still sends a login hint. Clients that do not support the setting keep the default login."
 
 // peerLoginSelectAccountSince ends the attribute's description; an older
 // management server neither stores nor reports the setting.
