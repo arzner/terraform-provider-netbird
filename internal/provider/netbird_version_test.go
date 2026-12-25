@@ -237,8 +237,9 @@ func Test_moduleNetBird(t *testing.T) {
 		})
 	}
 	t.Setenv("GOPROXY", (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(proxy), "/")}).String())
+	// A GOPRIVATE of the environment would bypass the proxy.
+	t.Setenv("GONOPROXY", "none")
 	t.Setenv("GOSUMDB", "off")
-	t.Setenv("GOWORK", "")
 	t.Setenv("GOMODCACHE", t.TempDir())
 	for name, tc := range map[string]struct {
 		files map[string]string
@@ -263,11 +264,18 @@ func Test_moduleNetBird(t *testing.T) {
 			t.Setenv("GOFLAGS", "-modcacherw"+tc.mod)
 			dir := t.TempDir()
 			write(dir, tc.files)
+			// Named, so that go does not find a go.work above the directory.
+			work := "off"
+			if _, ok := tc.files["go.work"]; ok {
+				work = filepath.Join(dir, "go.work")
+			}
+			t.Setenv("GOWORK", work)
 			if got, err := moduleNetBird(dir); err != nil || got != tc.want {
 				t.Errorf("expected %q, found %q, %v", tc.want, got, err)
 			}
 		})
 	}
+	t.Setenv("GOWORK", "off")
 	if got, err := moduleNetBird(t.TempDir()); err == nil {
 		t.Errorf("expected an error outside a module, found %q", got)
 	}
