@@ -291,3 +291,124 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 		})
 	}
 }
+
+// Test_refuseMissingRestrictions_dropResources: the peer and network resource
+// of a drop rule are looked up before every write, also when the policy holds
+// the ID already, since NetBird stores an ID that names nothing. Only NetBird's
+// own message for a missing peer, or a list of resources without the ID,
+// proves one missing.
+func Test_refuseMissingRestrictions_dropResources(t *testing.T) {
+	const resourcesPath = "/api/networks/resources"
+	res := func(id string, kind api.ResourceType) *api.Resource { return &api.Resource{Id: id, Type: kind} }
+	peer := func(id string) *api.Resource { return res(id, api.ResourceTypePeer) }
+	const denied = `{"message":"permission denied","code":403}`
+	const refused = "the drop rule would block nothing"
+	const sourceAt, destinationAt = "rule[0].source_resource", "rule[0].destination_resource"
+	type answer struct {
+		status int
+		body   string
+	}
+	for name, tc := range map[string]struct {
+		accept   bool
+		src, dst *api.Resource
+		answers  map[string]answer
+		requests []string
+		errors   []string // where the errors are, "" for one without a path
+		want     []string
+	}{
+		"peers exist":           {src: peer("p1"), dst: peer("p2"), requests: []string{"/api/peers/p1", "/api/peers/p2"}},
+		"one peer on two sides": {src: peer("p1"), dst: peer("p1"), requests: []string{"/api/peers/p1"}},
+		"missing source": {src: peer("gone"), dst: peer("p1"), requests: []string{"/api/peers/gone", "/api/peers/p1"},
+			errors: []string{sourceAt}, want: []string{"Peer not found", "no peer with the ID gone, so the policy was not written", refused}},
+		"missing destination": {src: peer("p1"), dst: peer("gone"), requests: []string{"/api/peers/p1", "/api/peers/gone"},
+			errors: []string{destinationAt}, want: []string{"Peer not found"}},
+		"missing on both sides": {src: peer("gone"), dst: peer("gone"), requests: []string{"/api/peers/gone"},
+			errors: []string{sourceAt, destinationAt}},
+		"empty peer ID":                          {src: peer(""), dst: peer("p1"), requests: []string{"/api/peers/p1"}, errors: []string{sourceAt}, want: []string{"an empty ID"}},
+		"ID with a query":                        {src: peer("p1?x"), dst: peer("p1"), requests: []string{"/api/peers/p1%3Fx", "/api/peers/p1"}, errors: []string{sourceAt}},
+		"accept rule, not asked":                 {accept: true, src: peer("gone"), dst: res("gone", api.ResourceTypeHost)},
+		"network resource":                       {src: peer("p1"), dst: res("n1", api.ResourceTypeSubnet), requests: []string{"/api/peers/p1", resourcesPath}},
+		"unknown type matches network resources": {src: peer("p1"), dst: res("n1", "other"), requests: []string{"/api/peers/p1", resourcesPath}},
+		"missing network resource": {src: peer("p1"), dst: res("gone", api.ResourceTypeDomain), requests: []string{"/api/peers/p1", resourcesPath},
+			errors: []string{destinationAt}, want: []string{"Network resource not found", refused}},
+		"peer as a host": {dst: res("p1", api.ResourceTypeHost), requests: []string{resourcesPath}, errors: []string{destinationAt}},
+		// checkExitNodeDestination covers the one, the plan warns of the other.
+		"exit node, and a source that is no peer": {src: res("gone", api.ResourceTypeHost), dst: res("gone", api.ResourceTypeExitNode)},
+		"missing peer, resources not asked": {src: peer("gone"), dst: res("gone", api.ResourceTypeHost), requests: []string{"/api/peers/gone"},
+			errors: []string{sourceAt}},
+		"peer denied": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {403, denied}}, requests: []string{"/api/peers/p1"},
+			want: []string{"Peers not checked before the write", "blocks nothing"}},
+		"resources denied": {dst: res("n1", api.ResourceTypeHost), answers: map[string]answer{resourcesPath: {403, denied}}, requests: []string{resourcesPath},
+			want: []string{"Network resources not checked before the write"}},
+		"another 404 proves nothing": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {404, `{"message":"user not found","code":404}`}},
+			requests: []string{"/api/peers/p1"}, errors: []string{""}, want: []string{"Peers not checked:", "the policy was not written"}},
+		"404 for another peer": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {404, `{"message":"peer not found: p2","code":404}`}},
+			requests: []string{"/api/peers/p1"}, errors: []string{""}},
+		"a proxy's 404": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {404, `peer not found: p1`}},
+			requests: []string{"/api/peers/p1"}, errors: []string{""}},
+		"lookup fails": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {500, `{"message":"unavailable","code":500}`}},
+			requests: []string{"/api/peers/p1"}, errors: []string{""}},
+		"answer without a peer": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {200, `{}`}},
+			requests: []string{"/api/peers/p1"}, errors: []string{""}, want: []string{"without the peer asked for"}},
+		"null is no list of resources": {dst: res("n1", api.ResourceTypeHost), answers: map[string]answer{resourcesPath: {200, `null`}},
+			requests: []string{resourcesPath}, errors: []string{""}, want: []string{"without a list of them"}},
+		"no resources at all": {dst: res("n1", api.ResourceTypeHost), answers: map[string]answer{resourcesPath: {200, `[]`}},
+			requests: []string{resourcesPath}, errors: []string{destinationAt}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var requests []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				requests = append(requests, r.URL.EscapedPath())
+				id := strings.TrimPrefix(r.URL.Path, "/api/peers/")
+				a, ok := tc.answers[r.URL.Path]
+				switch {
+				case ok:
+				case r.URL.Path == resourcesPath:
+					a = answer{200, `[{"id":"n1"}]`}
+				case id == "p1" || id == "p2":
+					a = answer{200, `{"id":"` + id + `"}`}
+				default:
+					a = answer{404, `{"message":"peer not found: ` + id + `","code":404}`}
+				}
+				w.WriteHeader(a.status)
+				_, _ = io.WriteString(w, a.body)
+			}))
+			defer srv.Close()
+			client := netbird.NewWithOptions(netbird.WithManagementURL(srv.URL), netbird.WithPAT("t"),
+				netbird.WithHttpClient(testAPIClient(http.DefaultClient, 5*time.Second, 0)))
+			rule := api.PolicyRuleUpdate{Action: api.PolicyRuleUpdateActionDrop, SourceResource: tc.src, DestinationResource: tc.dst}
+			live := &api.Policy{Rules: []api.PolicyRule{{Action: api.PolicyRuleActionDrop, SourceResource: tc.src, DestinationResource: tc.dst}}}
+			if tc.accept {
+				rule.Action = api.PolicyRuleUpdateActionAccept
+			}
+			for what, held := range map[string]*api.Policy{"create": nil, "update": live} {
+				requests = nil
+				diags := refuseMissingRestrictions(context.Background(), client, []api.PolicyRuleUpdate{rule}, nil, held)
+				got := diagText(diags)
+				if !slices.Equal(requests, tc.requests) {
+					t.Errorf("%s: expected the requests %q, found %q: %s", what, tc.requests, requests, got)
+				}
+				var errorsAt []string
+				for _, d := range diags.Errors() {
+					at := ""
+					if withPath, ok := d.(diag.DiagnosticWithPath); ok {
+						at = withPath.Path().String()
+					}
+					errorsAt = append(errorsAt, at)
+				}
+				if !slices.Equal(errorsAt, tc.errors) {
+					t.Errorf("%s: expected errors at %q, found %q: %s", what, tc.errors, errorsAt, got)
+				}
+				if len(tc.want) == 0 && len(tc.errors) == 0 && got != "" {
+					t.Errorf("%s: expected no diagnostics, found %s", what, got)
+				}
+				for _, w := range tc.want {
+					if !strings.Contains(got, w) {
+						t.Errorf("%s: expected %q in the diagnostics, found %s", what, w, got)
+					}
+				}
+			}
+		})
+	}
+}
