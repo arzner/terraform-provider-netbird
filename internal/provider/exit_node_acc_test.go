@@ -574,6 +574,14 @@ func Test_ExitNode_NotThere(t *testing.T) {
 	node := testExitNodeConfig(rName, rName, "", "p1")
 	groups := testDestinationPolicyConfig(rName+"g", fmt.Sprintf("destinations  = [%q]", e2eGroupAllID()))
 	var groupPolicy string
+	// notWritten runs right after the refused create: the next step would
+	// delete a policy the failed apply left in the state.
+	notWritten := func() {
+		if id := testPolicyNamed(t, rName); id != "" {
+			_ = testClient().Policies.Delete(context.Background(), id)
+			t.Fatalf("the refused apply wrote the policy %s", id)
+		}
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -584,24 +592,18 @@ func Test_ExitNode_NotThere(t *testing.T) {
 			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  name = \"e1\"\n}", rName), ExpectError: want(noMatch.String())},
 			{Config: testExitPolicyConfig(rName, `"e1"`), ExpectError: noNode},
 			// A policy that is there stays as it is.
-			{Config: groups, Check: testRecordID("netbird_policy."+rName+"g", &groupPolicy)},
+			{PreConfig: notWritten, Config: groups, Check: testRecordID("netbird_policy."+rName+"g", &groupPolicy)},
 			{Config: testExitPolicyConfig(rName+"g", `"e1"`), ExpectError: noNode},
-			{Config: groups, PlanOnly: true},
-			{Config: groups, Check: func(*terraform.State) error {
+			{PreConfig: func() {
 				p, err := testClient().Policies.Get(context.Background(), groupPolicy)
 				if err != nil {
-					return err
+					t.Fatal(err)
 				}
 				if p.Rules[0].DestinationResource != nil || !sameIDSet(*p.Rules[0].Destinations, e2eGroupAllID()) {
-					return fmt.Errorf("the refused update changed the policy: %+v", p.Rules[0])
+					t.Fatalf("the refused update changed the policy: %+v", p.Rules[0])
 				}
-				return nil
-			}},
+			}, Config: groups, PlanOnly: true},
 		},
 	})
-	if id := testPolicyNamed(t, rName); id != "" {
-		_ = testClient().Policies.Delete(context.Background(), id)
-		t.Errorf("the refused apply wrote the policy %s", id)
-	}
 	testAfter(t, testCheckGone(testClient().Policies.Get, &groupPolicy))
 }

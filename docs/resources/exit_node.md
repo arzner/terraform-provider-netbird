@@ -4,14 +4,21 @@ page_title: "netbird_exit_node Resource - netbird"
 subcategory: ""
 description: |-
   Create and manage exit nodes: named sets of peers that route internet traffic for other peers. A netbird_policy whose destination_resource has the exit node's ID and the type exit_node decides which peers may use it. An exit node is not a 0.0.0.0/0 route: netbird_route still manages those. Requires NetBird 0.86 or newer.
-  Destroying an exit node also deletes every policy that targets it, policies Terraform does not manage included: NetBird does this itself. When the exit node is replaced, the same apply creates a policy that refers to it (netbird_exit_node.example.id) again, with a new ID; a policy that names the ID as a literal, or is in another state, needs another plan, and one outside Terraform is lost. lifecycle { create_before_destroy = true } does not help on an exit node that keeps its name or a peer: NetBird refuses the second exit node, and nothing is deleted.
+  Destroying or replacing an exit node deletes every policy that targets it, policies Terraform does not manage included: NetBird does this itself. No attribute forces a replacement, so it takes -replace, a tainted exit node or replace_triggered_by. One of two settings covers it in one apply:
+  lifecycle { replace_triggered_by = [netbird_exit_node.example.id] } on each policy that targets the exit node: Terraform deletes the policy first and creates it last, under a new ID. Refer to the id: it changes only when the exit node is replaced, while a reference to the whole resource also replaces the policy when the exit node is updated.lifecycle { create_before_destroy = true } on the exit node, when the new one has another name and other peers: the policy moves over in place and keeps its ID. With the same name or a shared peer NetBird refuses the new exit node, and nothing is deleted.
+  Without either, the apply can stop with "Policy deleted with its exit node", also when it destroys the exit node and points the policy to something else. When Terraform plans no change to the policy (ignore_changes, a destination left out of the configuration), the apply can succeed while the policy is gone. In both cases the next apply creates the policy, with the defaults for whatever the configuration leaves out; a destination left out has to be configured first.
 ---
 
 # netbird_exit_node (Resource)
 
 Create and manage exit nodes: named sets of peers that route internet traffic for other peers. A `netbird_policy` whose `destination_resource` has the exit node's ID and the type `exit_node` decides which peers may use it. An exit node is not a `0.0.0.0/0` route: `netbird_route` still manages those. Requires NetBird 0.86 or newer.
 
-**Destroying an exit node also deletes every policy that targets it**, policies Terraform does not manage included: NetBird does this itself. When the exit node is replaced, the same apply creates a policy that refers to it (`netbird_exit_node.example.id`) again, with a new ID; a policy that names the ID as a literal, or is in another state, needs another plan, and one outside Terraform is lost. `lifecycle { create_before_destroy = true }` does not help on an exit node that keeps its name or a peer: NetBird refuses the second exit node, and nothing is deleted.
+**Destroying or replacing an exit node deletes every policy that targets it**, policies Terraform does not manage included: NetBird does this itself. No attribute forces a replacement, so it takes `-replace`, a tainted exit node or `replace_triggered_by`. One of two settings covers it in one apply:
+
+- `lifecycle { replace_triggered_by = [netbird_exit_node.example.id] }` on each policy that targets the exit node: Terraform deletes the policy first and creates it last, under a new ID. Refer to the `id`: it changes only when the exit node is replaced, while a reference to the whole resource also replaces the policy when the exit node is updated.
+- `lifecycle { create_before_destroy = true }` on the exit node, when the new one has another name and other peers: the policy moves over in place and keeps its ID. With the same name or a shared peer NetBird refuses the new exit node, and nothing is deleted.
+
+Without either, the apply can stop with "Policy deleted with its exit node", also when it destroys the exit node and points the policy to something else. When Terraform plans no change to the policy (`ignore_changes`, a destination left out of the configuration), the apply can succeed while the policy is gone. In both cases the next apply creates the policy, with the defaults for whatever the configuration leaves out; a destination left out has to be configured first.
 
 ## Example Usage
 
@@ -40,7 +47,7 @@ resource "netbird_exit_node" "example" {
 }
 
 # A policy decides which peers may use the exit node. NetBird deletes it with
-# the exit node.
+# the exit node, so it is replaced together with it.
 resource "netbird_policy" "example" {
   name    = "EU egress"
   enabled = true
@@ -57,6 +64,10 @@ resource "netbird_policy" "example" {
       id   = netbird_exit_node.example.id
       type = "exit_node"
     }
+  }
+
+  lifecycle {
+    replace_triggered_by = [netbird_exit_node.example.id]
   }
 }
 ```

@@ -22,7 +22,7 @@ resource "netbird_exit_node" "example" {
 }
 
 # A policy decides which peers may use the exit node. NetBird deletes it with
-# the exit node.
+# the exit node, so it is replaced together with it.
 resource "netbird_policy" "example" {
   name    = "EU egress"
   enabled = true
@@ -39,5 +39,9 @@ resource "netbird_policy" "example" {
       id   = netbird_exit_node.example.id
       type = "exit_node"
     }
+  }
+
+  lifecycle {
+    replace_triggered_by = [netbird_exit_node.example.id]
   }
 }

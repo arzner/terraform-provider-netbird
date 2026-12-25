@@ -222,10 +222,14 @@ func testOlderServer(t *testing.T, notFound http.HandlerFunc) {
 	ctx := context.Background()
 	writes := 0
 	client := testStubClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, exitNodesPath) {
+		if strings.HasPrefix(r.URL.Path, exitNodesPath) {
+			notFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
 			writes++
 		}
-		notFound(w, r)
+		_, _ = io.WriteString(w, `{"id":"pol1","name":"p","enabled":true,"rules":[{"id":"r1","name":"r","enabled":true}]}`)
 	})
 	r := &ExitNode{exitNodes: exitNodesAPI{client}}
 	var sch resource.SchemaResponse
@@ -291,7 +295,7 @@ func testOlderServer(t *testing.T, notFound http.HandlerFunc) {
 	p.Update(ctx, resource.UpdateRequest{State: pstate, Plan: tfsdk.Plan(pstate), Config: tfsdk.Config(pstate)}, &pupdated)
 	check("update of a policy", pupdated.Diagnostics)
 	if writes != 0 {
-		t.Errorf("expected no request beside the exit nodes ones, found %d", writes)
+		t.Errorf("expected no write to a policy, found %d", writes)
 	}
 }
 
@@ -306,6 +310,7 @@ func Test_exitNodesAPI_Get(t *testing.T) {
 		fails      string
 	}{
 		"found":                         {node: `{"id":"e1"}`},
+		"another exit node":             {node: `{"id":"e2"}`, fails: "another exit node"},
 		"not on the list":               {node: form, list: `[{"id":"e2"}]`, want: errExitNodeGone},
 		"an empty list":                 {node: form, list: `[]`, want: errExitNodeGone},
 		"another form, not on the list": {node: page, list: `[]`, want: errExitNodeGone},

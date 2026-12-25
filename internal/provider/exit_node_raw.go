@@ -63,7 +63,7 @@ func (a exitNodesAPI) List(ctx context.Context) ([]api.ExitNode, error) {
 // NetBird's form, and NetBird answers every request of a revoked token with
 // 404 (#122). No caller may take another error for an exit node that is gone.
 func (a exitNodesAPI) Get(ctx context.Context, id string) (*api.ExitNode, error) {
-	node, err := oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodGet, exitNodePath(id), nil))
+	node, err := oneExitNode(id)(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodGet, exitNodePath(id), nil))
 	if !answered404(err) {
 		return node, err
 	}
@@ -80,7 +80,7 @@ func (a exitNodesAPI) Get(ctx context.Context, id string) (*api.ExitNode, error)
 }
 
 func (a exitNodesAPI) Create(ctx context.Context, req api.ExitNodeRequest) (*api.ExitNode, error) {
-	node, err := oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodPost, exitNodesPath, &req))
+	node, err := oneExitNode("")(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodPost, exitNodesPath, &req))
 	if answered404(err) {
 		return nil, errNoExitNodes
 	}
@@ -88,19 +88,24 @@ func (a exitNodesAPI) Create(ctx context.Context, req api.ExitNodeRequest) (*api
 }
 
 func (a exitNodesAPI) Update(ctx context.Context, id string, req api.ExitNodeRequest) (*api.ExitNode, error) {
-	return oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodPut, exitNodePath(id), &req))
+	return oneExitNode(id)(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodPut, exitNodePath(id), &req))
 }
 
-// oneExitNode refuses an answer without an ID, such as an empty object,
-// which would put an exit node that does not exist into the state.
-func oneExitNode(node api.ExitNode, err error) (*api.ExitNode, error) {
-	if err != nil {
-		return nil, err
+// oneExitNode refuses an answer without an ID, such as an empty object, which
+// would put an exit node that does not exist into the state, and one with
+// another ID than the one asked for, if any.
+func oneExitNode(asked string) func(api.ExitNode, error) (*api.ExitNode, error) {
+	return func(node api.ExitNode, err error) (*api.ExitNode, error) {
+		switch {
+		case err != nil:
+			return nil, err
+		case node.Id == "":
+			return nil, providerError("the management API answered without an exit node")
+		case asked != "" && node.Id != asked:
+			return nil, providerError("the management API answered with another exit node than the one asked for")
+		}
+		return &node, nil
 	}
-	if node.Id == "" {
-		return nil, providerError("the management API answered without an exit node")
-	}
-	return &node, nil
 }
 
 // exitNodeDeleteAttempts bounds how often Delete starts over.
