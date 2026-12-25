@@ -37,6 +37,17 @@ it is based on.
   [#294](https://github.com/netbirdio/terraform-provider-netbird/pull/294) by Janek Härtter
   (#155).
 
+### Fixed
+
+- `netbird_policy`: a posture check that does not exist is refused before the policy is written.
+  NetBird stores a policy without it, so the apply failed only once the policy was live and allowed
+  more than configured. The same goes for a missing group in the `sources` or `destinations` of a
+  `drop` rule, which then blocks less than configured. The apply reads NetBird's list of posture
+  checks, or of groups for a `drop` rule, once, and only for IDs the policy does not hold yet. It
+  writes nothing if that fails, except when NetBird denies the token the list: then it warns, and
+  the check after the write still reports a missing ID. A missing group of an `accept` rule, which
+  only reaches less without it, is reported after the write as before (#278).
+
 ## [0.3.0] - 2026-12-23
 
 Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,
