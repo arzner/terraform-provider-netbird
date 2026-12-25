@@ -345,12 +345,15 @@ data "netbird_group" "%[1]s" {
 	t.Run("exit node id and name", func(t *testing.T) {
 		testRequireNetBird(t, "0.86")
 		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
-		rejects(t, testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...)+fmt.Sprintf(`
+		peers := testExitPeers(t, rName, 2)
+		// Each selector alone finds one, so neither may be ignored; and the
+		// message is the data source's own, not a failed create's.
+		rejects(t, testExitNodeConfig(rName+"a", rName+"a", "", peers[0])+testExitNodeConfig(rName+"b", rName+"b", "", peers[1])+fmt.Sprintf(`
 data "netbird_exit_node" "%[1]s" {
-  id   = netbird_exit_node.%[1]s.id
-  name = "%[1]s-not-the-name"
+  id   = netbird_exit_node.%[1]sa.id
+  name = netbird_exit_node.%[1]sb.name
 }
-`, rName), noMatch)
+`, rName), regexp.MustCompile(`(?s)Exit\s+node\s+matching\s+parameters\s+not\s+found`))
 	})
 
 	t.Run("user id and email", func(t *testing.T) {

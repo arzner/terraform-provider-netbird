@@ -17,8 +17,9 @@ it is based on.
   when NetBird's list of exit nodes does not hold it (#269).
 - `netbird_policy`: `exit_node` as a type of `destination_resource`, with the ID of a
   `netbird_exit_node`. The type requires NetBird 0.86 or newer. The apply writes such a policy only
-  after it found the exit node, and warns instead when the token may not read exit nodes: NetBird
-  checks neither the type nor the ID, and an older server would store the policy without effect.
+  after it found the exit node, and warns instead when the token may not read exit nodes: NetBird, an
+  older server included, checks neither the type nor the ID, and matches the ID against its network
+  resources.
   When NetBird deleted the policy with its exit node, an update stops, writes nothing and says how
   to go on. `replace_triggered_by` on the policy or `create_before_destroy` on the exit node
   replaces an exit node in one apply; the `netbird_exit_node` documentation describes both (#269).

@@ -225,7 +225,7 @@ resource "netbird_dns_record" "%[1]s" {
 		},
 		{
 			name:   "exit_node peer metric above the range",
-			want:   regexp.MustCompile(`(?s)metric\s+value\s+must\s+be\s+between\s+1\s+and\s+9999`),
+			want:   regexp.MustCompile(`Metric out of range`),
 			config: strings.Replace(testExitNodeConfig(rName, rName, "", "p"), "metric = 100", "metric = 10000", 1),
 		},
 		{

@@ -102,16 +102,20 @@ func Test_exitNode_validators(t *testing.T) {
 		"twice, other metrics": {testExitNodePeers(testExitNodePeer("p1", 1, true), testExitNodePeer("p1", 2, true)), 1},
 		"not known yet": {testExitNodePeers(ExitNodePeerModel{PeerId: types.StringUnknown(), Metric: types.Int32Value(1), Enabled: types.BoolValue(true)},
 			ExitNodePeerModel{PeerId: types.StringUnknown(), Metric: types.Int32Value(2), Enabled: types.BoolValue(true)}), 0},
-		"unknown": {types.SetUnknown(ExitNodePeerModel{}.TFType()), 0},
+		"a metric of 0":     {testExitNodePeers(testExitNodePeer("p1", 0, true)), 1},
+		"a metric of 10000": {testExitNodePeers(testExitNodePeer("p1", 10000, true), testExitNodePeer("p2", 9999, true)), 1},
+		"an empty peer ID":  {testExitNodePeers(testExitNodePeer("", 1, true)), 1},
+		"unknown":           {types.SetUnknown(ExitNodePeerModel{}.TFType()), 0},
 	} {
 		var resp validator.SetResponse
-		exitNodePeersOnce{}.ValidateSet(ctx, validator.SetRequest{Path: path.Root("peers"), ConfigValue: tc.peers}, &resp)
+		exitNodePeers{}.ValidateSet(ctx, validator.SetRequest{Path: path.Root("peers"), ConfigValue: tc.peers}, &resp)
 		if resp.Diagnostics.ErrorsCount() != tc.want {
 			t.Errorf("%s: expected %d errors, found %v", name, tc.want, resp.Diagnostics)
 		}
 		for _, d := range resp.Diagnostics {
-			if strings.Contains(d.Summary()+d.Detail(), "p1") {
-				t.Errorf("%s: the message shows the peer ID, which can be sensitive: %v", name, d)
+			wp, _ := d.(diag.DiagnosticWithPath)
+			if strings.Contains(d.Summary()+d.Detail(), "p1") || wp == nil || !wp.Path().Equal(path.Root("peers")) {
+				t.Errorf("%s: the message or its path shows the peer ID, which can be sensitive: %v", name, d)
 			}
 		}
 	}
@@ -255,15 +259,21 @@ func testOlderServer(t *testing.T, notFound http.HandlerFunc) {
 	read := resource.ReadResponse{State: state}
 	r.Read(ctx, resource.ReadRequest{State: state}, &read)
 	check("read", read.Diagnostics)
-	if read.State.Raw.IsNull() {
-		t.Error("the refresh dropped the resource from the state")
+	if !read.State.Raw.Equal(state.Raw) {
+		t.Error("the refresh changed the state")
 	}
 	updated := resource.UpdateResponse{State: state}
 	r.Update(ctx, resource.UpdateRequest{State: state, Plan: plan, Config: config}, &updated)
 	check("update", updated.Diagnostics)
+	if !updated.State.Raw.Equal(state.Raw) {
+		t.Error("the failed update changed the state")
+	}
 	deleted := resource.DeleteResponse{State: state}
 	r.Delete(ctx, resource.DeleteRequest{State: state}, &deleted)
 	check("delete", deleted.Diagnostics)
+	if !deleted.State.Raw.Equal(state.Raw) {
+		t.Error("the failed destroy changed the state")
+	}
 
 	ds := &ExitNodeDataSource{exitNodes: exitNodesAPI{client}}
 	var dsch datasource.SchemaResponse

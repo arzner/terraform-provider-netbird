@@ -91,9 +91,9 @@ func (r *Policy) deletedWithExitNode(ctx context.Context, prior PolicyModel, err
 	diags.AddError("Policy deleted with its exit node",
 		"NetBird deleted the policy together with the exit node it targeted, so there is nothing to update, and nothing was "+
 			"written. Apply again: the refresh drops the policy from the state, and Terraform creates it from the "+
-			"configuration. A new policy gets the defaults for whatever the configuration leaves out, so settings made outside "+
-			"the configuration, such as enabled = false, source_posture_checks or a rule's authorized_groups, have to be "+
-			"written into it first. The documentation of netbird_exit_node says how to replace an exit node together with its "+
+			"configuration alone. So first write every setting the policy needs into the configuration: both sides of the rule, "+
+			"without which it is not created, and settings made outside the configuration, such as enabled = false, "+
+			"source_posture_checks or a rule's authorized_groups, which otherwise get the defaults. The documentation of netbird_exit_node says how to replace an exit node together with its "+
 			"policies in one apply.")
 	return true
 }

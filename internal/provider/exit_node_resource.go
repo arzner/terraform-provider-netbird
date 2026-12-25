@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework-validators/int32validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -86,10 +85,13 @@ func (r *ExitNode) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			"- `lifecycle { create_before_destroy = true }` on the exit node, when the new one has another name and other peers: the " +
 			"policy moves over in place and keeps its ID. With the same name or a shared peer NetBird refuses the new exit node, and " +
 			"nothing is deleted.\n\n" +
+			"Both need every setting of the policy in the configuration, both sides of the rule included, and a destination that " +
+			"refers to `netbird_exit_node.example.id` without `ignore_changes` on it. Terraform creates the policy from the " +
+			"configuration alone, with the defaults for whatever it leaves out, and refuses a rule without a source or a destination; " +
+			"a policy that keeps the old ID is deleted with the old exit node.\n\n" +
 			"Without either, the apply can stop with \"Policy deleted with its exit node\", also when it destroys the exit node and " +
-			"points the policy to something else. When Terraform plans no change to the policy (`ignore_changes`, a destination left " +
-			"out of the configuration), the apply can succeed while the policy is gone. In both cases the next apply creates the " +
-			"policy, with the defaults for whatever the configuration leaves out; a destination left out has to be configured first.",
+			"points the policy to something else, or succeed while the policy is gone, when the policy's destination does not change " +
+			"in the plan. The next apply then creates the policy, under the same rule.",
 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -128,18 +130,16 @@ func (r *ExitNode) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 					"the deleted peer, which routes nothing. Such an exit node can be read and updated as before: remove the entry from `peers` to clean it up. " +
 					"An exit node cannot be created with a deleted peer, nor can one be added to it (`peer ... not found`).",
 				Required:   true,
-				Validators: []validator.Set{setvalidator.SizeAtLeast(1), setvalidator.NoNullValues(), exitNodePeersOnce{}},
+				Validators: []validator.Set{setvalidator.SizeAtLeast(1), setvalidator.NoNullValues(), exitNodePeers{}},
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"peer_id": schema.StringAttribute{
 							MarkdownDescription: "ID of a peer that routes internet traffic for this exit node",
 							Required:            true,
-							Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
 						},
 						"metric": schema.Int32Attribute{
 							MarkdownDescription: "Priority of the peer within the exit node, 1 to 9999. The enabled peer with the lowest metric is the primary; the others take over when it is unavailable.",
 							Required:            true,
-							Validators:          []validator.Int32{int32validator.Between(1, 9999)},
 						},
 						"enabled": schema.BoolAttribute{
 							MarkdownDescription: "Whether this peer routes traffic for the exit node",
@@ -172,37 +172,46 @@ func (noOuterSpace) ValidateString(_ context.Context, req validator.StringReques
 	}
 }
 
-// exitNodePeersOnce refuses a peer listed twice, with another metric or
-// status: the set only merges entries that are the same throughout, and
-// NetBird refuses the request (ExitNode.Validate, v0.86.0).
-type exitNodePeersOnce struct{}
+// exitNodePeers checks the entries as NetBird does (ExitNode.Validate,
+// v0.86.0): each peer once, also with another metric or status, which the set
+// does not merge, a peer ID, and a metric from 1 to 9999. It checks them on the
+// set rather than on their attributes: the path of an attribute in a set names
+// the element by its whole value, so a message there would print the peer ID,
+// which can come from a sensitive value.
+type exitNodePeers struct{}
 
-func (exitNodePeersOnce) Description(context.Context) string {
-	return "must list each peer once"
+func (exitNodePeers) Description(context.Context) string {
+	return "must list each peer once, with an ID and a metric between 1 and 9999"
 }
 
-func (v exitNodePeersOnce) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
+func (v exitNodePeers) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
 
-func (exitNodePeersOnce) ValidateSet(_ context.Context, req validator.SetRequest, resp *validator.SetResponse) {
+func (exitNodePeers) ValidateSet(_ context.Context, req validator.SetRequest, resp *validator.SetResponse) {
 	seen := map[string]bool{}
-	reported := map[string]bool{}
+	var twice, blank, outside bool
 	for _, e := range req.ConfigValue.Elements() {
 		peer, ok := e.(types.Object)
 		if !ok {
 			continue
 		}
-		id := objectStringAttr(peer, "peer_id")
-		if id.IsNull() || id.IsUnknown() {
-			continue
+		if id := objectStringAttr(peer, "peer_id"); !id.IsNull() && !id.IsUnknown() {
+			twice = twice || seen[id.ValueString()]
+			blank = blank || id.ValueString() == ""
+			seen[id.ValueString()] = true
 		}
-		// Without the ID, which can come from a sensitive value, and
-		// once per peer.
-		if v := id.ValueString(); seen[v] && !reported[v] {
-			reported[v] = true
-			resp.Diagnostics.AddAttributeError(req.Path, "Peer listed twice",
-				"Two entries have the same peer_id: NetBird takes each peer of an exit node once.")
+		if metric, ok := peer.Attributes()["metric"].(types.Int32); ok && !metric.IsNull() && !metric.IsUnknown() {
+			outside = outside || metric.ValueInt32() < 1 || metric.ValueInt32() > 9999
 		}
-		seen[id.ValueString()] = true
+	}
+	if twice {
+		resp.Diagnostics.AddAttributeError(req.Path, "Peer listed twice",
+			"Two entries have the same peer_id: NetBird takes each peer of an exit node once.")
+	}
+	if blank {
+		resp.Diagnostics.AddAttributeError(req.Path, "Peer ID required", "An entry has an empty peer_id.")
+	}
+	if outside {
+		resp.Diagnostics.AddAttributeError(req.Path, "Metric out of range", "An entry has a metric that is not between 1 and 9999.")
 	}
 }
 

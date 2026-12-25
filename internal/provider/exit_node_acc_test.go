@@ -450,21 +450,31 @@ func testLoggedInUser(t *testing.T, name string) (string, *netbird.Client) {
 	if err != nil {
 		t.Fatalf("create the invite: %v", err)
 	}
+	// Whatever fails below, neither the user nor a pending invitation stays. A
+	// test may have deleted the user itself.
+	accepted := false
+	t.Cleanup(func() {
+		if id := invitedUserID(t, email); id != "" {
+			if err := testClient().Users.Delete(ctx, id); err != nil {
+				t.Errorf("delete the invited user: %v", err)
+			}
+			return
+		}
+		if err := testClient().Users.DeleteInvite(ctx, inv.Id); err != nil && !accepted {
+			t.Errorf("delete the invitation: %v", err)
+		}
+	})
 	if inv.InviteToken == nil {
 		t.Fatal("the invite came back without a token")
 	}
 	if _, err := testClient().Users.AcceptInvite(ctx, *inv.InviteToken, api.PostApiUsersInvitesTokenAcceptJSONRequestBody{Password: password}); err != nil {
 		t.Fatalf("accept the invite: %s", strings.ReplaceAll(err.Error(), *inv.InviteToken, "<token>"))
 	}
+	accepted = true
 	id := invitedUserID(t, email)
 	if id == "" {
 		t.Fatalf("the accepted invite for %s is not listed", email)
 	}
-	t.Cleanup(func() {
-		if err := testClient().Users.Delete(ctx, id); err != nil && !netbird.IsNotFound(err) {
-			t.Errorf("delete the user: %v", err)
-		}
-	})
 	return id, netbird.NewWithBearerToken(mustE2E().ManagementURL, testLoginToken(t, email, password))
 }
 
@@ -560,7 +570,11 @@ func Test_ExitNode_NotThere(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected the server to store a policy with an exit node destination, found %v", err)
 	}
-	t.Cleanup(func() { _ = testClient().Policies.Delete(context.Background(), *stored.Id) })
+	t.Cleanup(func() {
+		if err := testClient().Policies.Delete(context.Background(), *stored.Id); err != nil {
+			t.Errorf("delete the policy created through the API: %v", err)
+		}
+	})
 	// want is the error on a server with exit nodes; an older one names the
 	// version every time.
 	has := testNetBirdHas(t, "0.86")
