@@ -8,6 +8,20 @@ it is based on.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+Based on upstream `22f1edb`, as 0.3.0: upstream `main` has no newer commits.
+
+### Upgrading from 0.3
+
+- **NetBird 0.84 is no longer supported.** The supported lines are 0.86 and 0.85. Stay on 0.3.x
+  while the management server runs 0.84.
+- **A policy with a missing posture check, or a `drop` rule with a missing group, is refused before
+  the write.** Such an apply failed before as well, but only after NetBird had stored the policy
+  without that restriction (#278).
+- No configuration or state has to change. `netbird_exit_node`, the `exit_node` policy destination,
+  `peer_login_select_account_enabled` and more than three nameservers need NetBird 0.86.
+
 ### Added
 
 - `netbird_exit_node`, resource and data source: a named set of peers that route internet traffic,
@@ -1237,7 +1251,8 @@ to 1.13.
   `resources` keeps the attached ones instead of detaching them (#5; upstream [#104](https://github.com/netbirdio/terraform-provider-netbird/issues/104), [#150](https://github.com/netbirdio/terraform-provider-netbird/issues/150),
   fix [#268](https://github.com/netbirdio/terraform-provider-netbird/pull/268) by Andreas Wapf).
 
-[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/arzner/terraform-provider-netbird/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/arzner/terraform-provider-netbird/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/arzner/terraform-provider-netbird/releases/tag/v0.1.0
