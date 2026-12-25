@@ -268,6 +268,8 @@ func peerExists(ctx context.Context, client *netbird.Client, id string) (bool, e
 		case apiErr.StatusCode == http.StatusUnprocessableEntity && msg == "not allowed to read peer", // a reverse proxy's peer
 			apiErr.StatusCode == http.StatusInternalServerError && peerOfAnother(lowerID).MatchString(msg):
 			return true, nil
+		case strings.Contains(msg, lowerID):
+			return false, providerErrorf("the management API answered HTTP %d with a message that is not shown, since it holds the ID", apiErr.StatusCode)
 		}
 	}
 	if err != nil {
@@ -285,10 +287,12 @@ func peerOfAnother(lowerID string) *regexp.Regexp {
 }
 
 // possibleID reports whether NetBird can have given an object this ID (it
-// generates an xid). Its router would read any other as the path of another
-// request, whose answer says nothing about the object.
+// generates an xid). Its router would read one with a slash as the path of
+// another request, whose answer says nothing about the object, and the API
+// client changes spaces and unprintable characters in the answer.
 func possibleID(id string) bool {
-	return id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
+	return id != "" && id != "." && id != ".." &&
+		!strings.ContainsFunc(id, func(c rune) bool { return c <= ' ' || c > '~' || c == '/' })
 }
 
 // existingResources lists the network resources. When the list is denied, only
