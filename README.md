@@ -49,7 +49,7 @@ A Terraform Provider for managing your [NetBird](https://netbird.io) Account and
   [OpenTofu](https://opentofu.org/) 1.12 to 1.13: the versions the acceptance suite runs
   with (pull requests use the newest line of each, `main` all of them). Older versions
   may work but are not tested.
-- [Go](https://golang.org/doc/install) >= 1.23
+- [Go](https://golang.org/doc/install) >= 1.26
 - [NetBird Account](https://docs.netbird.io/)
 
 ## Building The Provider

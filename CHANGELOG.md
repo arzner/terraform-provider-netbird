@@ -19,11 +19,15 @@ it is based on.
   - Exit nodes are objects of their own, which the provider does not manage yet (#269). Existing
     `0.0.0.0/0` routes stay routes, and `netbird_route` manages them as before. `netbird_policy`
     sends a `destination_resource` of type `exit_node` as configured, with a warning that it does
-    not know the type. Deleting an exit node in NetBird also deletes the policies that target it,
-    and NetBird refuses to delete a peer that belongs to one.
+    not know the type. Deleting an exit node in NetBird also deletes the policies that target it.
+    NetBird refuses to delete a peer that belongs to one, as destroying `netbird_peer` does, but
+    not to delete its user, as destroying `netbird_user` does: that deletes the user's peers too,
+    and the exit node can keep a reference to a deleted peer.
   - The reverse proxy limits failed header credentials (`header_auths` of
     `netbird_reverse_proxy_service`): by default, five rejected values from one source within five
-    minutes block that source for 15 minutes with a 429.
+    minutes block that source for 15 minutes, and each service checks at most 10 values at once
+    and one more per second, whoever sends them. A value the proxy accepted before is not checked
+    again until the service changes, but a correct value it has not seen yet can get a 429 too.
   - NetBird accepts more than three nameservers in a group; `netbird_nameserver_group` still
     allows up to three (#155).
 
