@@ -552,11 +552,7 @@ func pinnedNetBird(t *testing.T) string {
 	if v := os.Getenv("NB_PINNED_VERSION"); v != "" {
 		return v
 	}
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Version}}", "github.com/netbirdio/netbird").Output()
-	if err != nil {
-		t.Fatalf("read the pinned netbird version: %v", err)
-	}
-	return strings.TrimSpace(string(out))
+	return moduleNetBird(t)
 }
 
 type schemaDoc struct {

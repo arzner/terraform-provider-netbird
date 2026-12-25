@@ -264,8 +264,9 @@ jobs:
   # go.mod pins once the suite passes against it. This job builds that line's
   # newest release from its own source and runs the suite against it with the
   # provider compiled against the pinned library. It is informative, not a
-  # required check: an older server lacking a newer feature fails the tests of
-  # that feature, which is what the job is there to show.
+  # required check. A test of a feature that line lacks skips itself
+  # (testRequireNetBird) and is listed in the job summary; any other difference
+  # between the lines fails, which is what the job is there to show.
   acceptance-previous:
     name: Acceptance tests (previous NetBird minor)
     if: inputs.netbird_version == ''
@@ -293,10 +294,18 @@ jobs:
       - run: go mod download github.com/netbirdio/netbird
       - env:
           TF_ACC: "1"
-          # The spec check compares the schema with this line's API spec.
+          # The release the server is: the version gates go by it, and the
+          # spec check compares the schema with its API spec.
           NB_SPEC_VERSION: ${{ env.NB_PREVIOUS_VERSION }}
+        # bash as named here runs with pipefail, so a failing suite fails the
+        # step although its output goes through tee.
+        shell: bash
         run: |
           echo "server images: $NB_PREVIOUS_VERSION; provider library: $(go list -m -f '{{.Version}}' github.com/netbirdio/netbird)"
-          go test -v -tags e2e -timeout 40m -parallel 4 ./internal/provider/
+          go test -v -tags e2e -timeout 40m -parallel 4 ./internal/provider/ 2>&1 | tee "$RUNNER_TEMP/acceptance.log"
         timeout-minutes: 45
+      - name: List the tests skipped on this NetBird line
+        if: always()
+        shell: bash
+        run: .github/scripts/e2e-version-skips.sh "$RUNNER_TEMP/acceptance.log" | tee -a "$GITHUB_STEP_SUMMARY"
 

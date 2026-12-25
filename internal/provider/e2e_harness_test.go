@@ -32,6 +32,9 @@
 //	NB_E2E_CLIENT_IMAGE     module. A value containing a "/" is used as-is; a
 //	NB_E2E_PROXY_IMAGE      bare tag is built under that name.
 //	NB_E2E_BUILDX_CACHE     directory for buildx layer cache, so CI can persist it.
+//	NB_SPEC_VERSION         the NetBird release those images are, when it is not
+//	                        the pinned one: v0.85.2. The version gates
+//	                        (testRequireNetBird) and the API spec check go by it.
 
 package provider
 
@@ -138,6 +141,29 @@ var (
 func testEnsureManagementRunning(t *testing.T) {
 	t.Helper()
 	testE2E(t)
+}
+
+// testRequireNetBird skips a test of a feature new in the NetBird release since
+// ("0.86", or "0.86.1" for one a patch release added) when the server under
+// test is older. The version is the one the run is set up with (serverNetBird),
+// never what the server answers; one that cannot be read fails the test.
+// Call it first, so a skipped test starts no deployment.
+func testRequireNetBird(t *testing.T, since string) {
+	t.Helper()
+	if !testNetBirdHas(t, since) {
+		t.Skip(netBirdSkip(t.Name(), since, serverNetBird(t)))
+	}
+}
+
+// testNetBirdHas is testRequireNetBird for a test that runs on every supported
+// line and expects something else from an older server.
+func testNetBirdHas(t *testing.T, since string) bool {
+	t.Helper()
+	has, err := netBirdHas(serverNetBird(t), pinnedNetBird(t), since)
+	if err != nil {
+		t.Fatalf("whether the server under test has a feature of NetBird %s: %v", since, err)
+	}
+	return has
 }
 
 // testE2E returns the shared deployment, bootstrapping it on first use, and
