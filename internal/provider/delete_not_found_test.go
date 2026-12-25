@@ -86,6 +86,9 @@ func Test_deleteNotFound(t *testing.T) {
 			if strings.HasPrefix(meta.TypeName, "netbird_agent_network") || meta.TypeName == "netbird_reverse_proxy_domain" {
 				continue // they already counted a 404 as deleted
 			}
+			if meta.TypeName == "netbird_exit_node" {
+				continue // it looks the exit node up after a 404; see exit_node_test.go
+			}
 			if meta.TypeName == "netbird_network_resource" {
 				continue // it reads the resource first; see network_resource_delete_test.go
 			}

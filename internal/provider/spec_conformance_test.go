@@ -228,6 +228,7 @@ var specResources = []specResource{
 	{"netbird_dns_record", NewDNSRecord, []specSchema{{schema: "DNSRecordRequest"}}},
 	{"netbird_dns_settings", NewDNSSettings, []specSchema{{schema: "DNSSettings"}}},
 	{"netbird_dns_zone", NewDNSZone, []specSchema{{schema: "ZoneRequest"}}},
+	{"netbird_exit_node", NewExitNode, []specSchema{{schema: "ExitNodeRequest"}}},
 	{"netbird_group", NewGroup, []specSchema{{schema: "GroupRequest"}}},
 	{"netbird_identity_provider", NewIdentityProvider, []specSchema{{schema: "IdentityProviderRequest"}}},
 	{"netbird_nameserver_group", NewNameserverGroup, []specSchema{{schema: "NameserverGroupRequest"}}},

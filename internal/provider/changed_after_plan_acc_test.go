@@ -329,6 +329,45 @@ func Test_ChangedAfterPlan_DNSZone(t *testing.T) {
 	})
 }
 
+func Test_ChangedAfterPlan_ExitNode(t *testing.T) {
+	testE2E(t)
+	testRequireExitNodes(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	peers := testExitPeers(t, rName, 1)
+	update := func(id string, change func(*api.ExitNodeRequest)) error {
+		n, err := testExitNodesAPI().Get(context.Background(), id)
+		if err != nil {
+			return err
+		}
+		req := api.ExitNodeRequest{Name: n.Name, Description: n.Description, Enabled: n.Enabled, AutoApply: &n.AutoApply, Peers: n.Peers}
+		change(&req)
+		_, err = testExitNodesAPI().Update(context.Background(), id, req)
+		return err
+	}
+	for name, outside := range map[string]func(*api.ExitNodeRequest){
+		// Left out of the configuration, and configured.
+		"auto_apply": func(r *api.ExitNodeRequest) { r.AutoApply = ptr(!*r.AutoApply) },
+		"peers":      func(r *api.ExitNodeRequest) { r.Peers[0].Metric++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			staleCase(t, staleSpec{
+				address: "netbird_exit_node." + rName,
+				config:  func(name string) string { return testExitNodeConfig(rName, name, "", peers...) },
+				a:       rName, b: rName + "-b", third: rName + "-c",
+				get: func(id string) (string, error) {
+					n, err := testExitNodesAPI().Get(context.Background(), id)
+					if err != nil {
+						return "", err
+					}
+					return n.Name, nil
+				},
+				set:     func(id, v string) error { return update(id, func(r *api.ExitNodeRequest) { r.Name = v }) },
+				outside: func(id string) error { return update(id, outside) },
+			})
+		})
+	}
+}
+
 func Test_ChangedAfterPlan_DNSRecord(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)

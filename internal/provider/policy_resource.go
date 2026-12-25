@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"regexp"
@@ -143,6 +144,14 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	if resp.Diagnostics.HasError() || rules.IsNull() || rules.IsUnknown() {
 		return
 	}
+	if !req.State.Raw.IsNull() {
+		var prior types.List
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("rule"), &prior)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		resp.RequiresReplace.Append(exitNodeDestinationsLeft(prior, rules)...)
+	}
 	// What Create and Update refuse only warns here: the plan never fails
 	// on it, so a replacement or a destroy is not blocked. The diagnostics
 	// are not tied to the attribute, so Terraform does not print the
@@ -186,22 +195,75 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	}
 }
 
-// policyResourceTypes are the types NetBird v0.86.0 and v0.85.2 know for
-// the resource selector of a rule (ResourceType.Valid), without the exit_node
-// destination v0.86.0 adds, which is unsupported until #269. NetBird stores a
-// selector of any type as given. A destination of another type can work by
-// its network resource ID (ResourcePoliciesMap), but may be ignored: when
-// another policy selects the same network resource, NetBird replaces the
-// restored entry (decode.go), and a peer ID with another type reaches no
-// peer. So the plan warns about it, without refusing it. Test_SpecConformance compares the table with
-// the spec's enum.
-var policyResourceTypes = acceptedStrings{values: []string{"domain", "host", "peer", "subnet"}}
+// policyResourceTypes are the types NetBird v0.86.0 knows for the resource
+// selector of a rule (ResourceType.Valid); v0.85.2 knows all but exit_node
+// (checkExitNodeDestination). NetBird stores a selector of any type as given.
+// A destination of another type can work by its network resource ID
+// (ResourcePoliciesMap), but may be ignored: when another policy selects the
+// same network resource, NetBird replaces the restored entry (decode.go), and
+// a peer ID with another type reaches no peer. So the plan warns about it,
+// without refusing it. Test_SpecConformance compares the table with the
+// spec's enum.
+var policyResourceTypes = acceptedStrings{values: []string{"domain", exitNodeResourceType, "host", "peer", "subnet"}}
+
+// exitNodeResourceType is the type of a destination that is an exit node.
+const exitNodeResourceType = string(api.ResourceTypeExitNode)
 
 // policySourceResourceTypes are the types NetBird uses a source resource
 // with: only a peer. For a source resource of another type it looks the
 // source up in the rule's source groups, which a rule with a source
 // resource has none of, so the plan warns about it.
 var policySourceResourceTypes = acceptedStrings{values: []string{"peer"}}
+
+// exitNodeDestinationsLeft returns the destination resources of the prior
+// rules that are an exit node the plan does not keep: another resource, none,
+// or one known only at the apply, as when the exit node itself is replaced.
+// They force a replacement of the policy. NetBird deletes the policies of an
+// exit node with it (DeleteExitNode, v0.86.0), and Terraform destroys an exit
+// node before it updates a policy that no longer refers to it, so an update
+// would find the policy gone. A replacement is ordered the other way round:
+// the policy is destroyed first and created last. The plan cannot tell
+// whether the exit node stays, so it replaces the policy then too.
+func exitNodeDestinationsLeft(prior, planned types.List) path.Paths {
+	var out path.Paths
+	for i := range prior.Elements() {
+		was, ok := listElementObject(prior, i).Attributes()["destination_resource"].(types.Object)
+		if !ok || objectStringAttr(was, "type").ValueString() != exitNodeResourceType {
+			continue
+		}
+		if now := listElementObject(planned, i).Attributes()["destination_resource"]; now == nil || !was.Equal(now) {
+			out.Append(path.Root("rule").AtListIndex(i).AtName("destination_resource"))
+		}
+	}
+	return out
+}
+
+// checkExitNodeDestination stops a write of a policy that targets an exit
+// node on a server without exit nodes: one before v0.86 stores the policy
+// without an error (policies_handler.go, v0.85.2), and it grants nothing. On
+// v0.86 an ID that names no exit node is stored as well, which is a warning.
+// Any other failure of the lookup, such as a token that may not read exit
+// nodes, leaves the decision to the write.
+func checkExitNodeDestination(ctx context.Context, client *netbird.Client, rules []api.PolicyRuleUpdate) diag.Diagnostics {
+	var diags diag.Diagnostics
+	for i, rule := range rules {
+		dest := rule.DestinationResource
+		if dest == nil || dest.Type != api.ResourceTypeExitNode || dest.Id == "" {
+			continue
+		}
+		_, err := exitNodesAPI{client}.Get(ctx, dest.Id)
+		switch {
+		case errors.Is(err, errNoExitNodes):
+			addAPIError(&diags, "Exit node destination not supported by the server",
+				withPrefix(fmt.Sprintf("rule[%d].destination_resource is an exit node, and nothing was written", i), err))
+		case netbird.IsNotFound(err):
+			diags.AddWarning("Exit node not found",
+				fmt.Sprintf("NetBird has no exit node with the ID in rule[%d].destination_resource. It stores the policy without checking the ID, "+
+					"and the policy grants nothing.", i))
+		}
+	}
+	return diags
+}
 
 // policyResourceTypeRule is how the resource types are checked, for the
 // schema descriptions.
@@ -735,7 +797,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. NetBird v0.86.0 also knows `exit_node`, with the exit node's ID, which the provider does not support yet (#269): it sends the type as configured, and the plan warns as about an unknown type. NetBird takes such a rule only as the only one of its policy, and deletes the policy when the exit node is deleted. " + policyResourceTypeRule,
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `exit_node`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. With the type `exit_node` and the ID of a `netbird_exit_node`, the rule lets its sources use that exit node. Requires NetBird 0.86 or newer; on an older server the apply stops before it writes the policy, which that server would store without effect. NetBird takes such a rule only as the only one of its policy, which it always is here, and deletes the policy when the exit node is deleted. So a policy whose destination is an exit node is replaced, not updated, when that destination changes, also when the exit node itself is replaced and its new ID is known only at the apply: Terraform then deletes the policy before the exit node and creates it after the new one. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
@@ -1180,6 +1242,9 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 		resp.Diagnostics.Append(d...)
 		return
 	}
+	if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
+		return
+	}
 	policy, err := r.client.Policies.Create(ctx, policyReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating policy", err)
@@ -1310,6 +1375,9 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		Enabled:             data.Enabled.ValueBool(),
 		SourcePostureChecks: postureChecks,
 		Rules:               rules,
+	}
+	if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
+		return
 	}
 
 	var policy *api.Policy

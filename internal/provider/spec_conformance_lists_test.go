@@ -5,6 +5,7 @@ package provider
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/hashicorp/go-version"
@@ -78,7 +79,8 @@ type specScope struct {
 // specScopeProblems asks for its removal.
 var specScopes = []specScope{
 	{list: "specUnmodelled", key: "AccountSettings.peer_login_select_account_enabled", since: "v0.86.0"},
-	{list: "specEnumNotAccepted", key: "Resource.type=exit_node", since: "v0.86.0"},
+	{list: "specEnumExtra", key: "Resource.type=exit_node", before: "v0.86.0"},
+	{list: "specResources", key: "netbird_exit_node", since: "v0.86.0"},
 	{list: "specEnumAllOfUnion", key: "Resource.type", before: "v0.86.0"},
 }
 
@@ -154,6 +156,10 @@ func specListHas(list, key string) bool {
 		_, ok = specUnmodelled[key]
 	case "specEnumNotAccepted":
 		_, ok = specEnumNotAccepted[key]
+	case "specEnumExtra":
+		_, ok = specEnumExtra[key]
+	case "specResources":
+		ok = slices.ContainsFunc(specResources, func(r specResource) bool { return r.typeName == key })
 	case "specEnumAllOfUnion":
 		_, ok = specEnumAllOfUnion[key]
 	}
@@ -164,9 +170,12 @@ func specListHas(list, key string) bool {
 // from the lists, until the test ends.
 func scopeSpecLists(t *testing.T, specVersion string) {
 	t.Helper()
-	unmodelled, notAccepted, union := specUnmodelled, specEnumNotAccepted, specEnumAllOfUnion
-	t.Cleanup(func() { specUnmodelled, specEnumNotAccepted, specEnumAllOfUnion = unmodelled, notAccepted, union })
-	specUnmodelled, specEnumNotAccepted, specEnumAllOfUnion = maps.Clone(unmodelled), maps.Clone(notAccepted), maps.Clone(union)
+	unmodelled, notAccepted, extra, union, resources := specUnmodelled, specEnumNotAccepted, specEnumExtra, specEnumAllOfUnion, specResources
+	t.Cleanup(func() {
+		specUnmodelled, specEnumNotAccepted, specEnumExtra, specEnumAllOfUnion, specResources = unmodelled, notAccepted, extra, union, resources
+	})
+	specUnmodelled, specEnumNotAccepted, specEnumExtra = maps.Clone(unmodelled), maps.Clone(notAccepted), maps.Clone(extra)
+	specEnumAllOfUnion, specResources = maps.Clone(union), slices.Clone(resources)
 	for _, s := range specScopes {
 		ok, err := s.holds(specVersion)
 		if err != nil {
@@ -180,8 +189,13 @@ func scopeSpecLists(t *testing.T, specVersion string) {
 			delete(specUnmodelled, s.key)
 		case "specEnumNotAccepted":
 			delete(specEnumNotAccepted, s.key)
+		case "specEnumExtra":
+			delete(specEnumExtra, s.key)
 		case "specEnumAllOfUnion":
 			delete(specEnumAllOfUnion, s.key)
+		case "specResources":
+			// A resource whose request schema the spec does not have yet.
+			specResources = slices.DeleteFunc(specResources, func(r specResource) bool { return r.typeName == s.key })
 		default:
 			t.Fatalf("specScopes names the list %q, which cannot be scoped", s.list)
 		}

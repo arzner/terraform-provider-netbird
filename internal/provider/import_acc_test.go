@@ -19,6 +19,7 @@ package provider
 import (
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -134,6 +135,13 @@ resource "netbird_dns_zone" "%[1]s" {
   name   = "%[1]s"
   domain = "%[1]s.local"
 }`, n),
+		},
+		{
+			name:    "exit_node that does not exist",
+			address: "netbird_exit_node." + n,
+			id:      "nosuchexitnode",
+			want:    gone,
+			config:  testExitNodeConfig(n, n, "", "p"),
 		},
 		{
 			name:    "group that does not exist",
@@ -365,6 +373,9 @@ resource "netbird_agent_network_policy" "%[1]s" {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			if strings.HasPrefix(c.address, "netbird_exit_node.") {
+				testRequireExitNodes(t)
+			}
 			resource.Test(t, resource.TestCase{
 				PreCheck:                 func() { testEnsureManagementRunning(t) },
 				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,

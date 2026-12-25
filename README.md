@@ -238,7 +238,8 @@ account's peers, so a peer whose address the same apply sets stops, and the
 next plan and apply set it. This applies to the updates of
 `netbird_account_settings`, the `netbird_agent_network_*` resources,
 `netbird_dns_record`, `netbird_dns_settings`, `netbird_dns_zone`,
-`netbird_group`, `netbird_identity_provider`, `netbird_nameserver_group`,
+`netbird_exit_node`, `netbird_group`, `netbird_identity_provider`,
+`netbird_nameserver_group`,
 `netbird_network`, `netbird_network_resource`, `netbird_network_router`,
 `netbird_peer`, `netbird_policy`, `netbird_posture_check`, `netbird_route`,
 `netbird_scim`, `netbird_setup_key` and `netbird_user`.

@@ -171,6 +171,26 @@ func Test_Drift_Route(t *testing.T) {
 	)
 }
 
+func Test_Drift_ExitNode(t *testing.T) {
+	testE2E(t)
+	testRequireExitNodes(t)
+	rName := "d" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	peers := testExitPeers(t, rName, 2)
+	address := "netbird_exit_node." + rName
+	driftCase(t, address, testExitNodeConfig(rName, rName, "  auto_apply = true", peers[0]),
+		func(id string) error {
+			_, err := testExitNodesAPI().Update(context.Background(), id, api.ExitNodeRequest{
+				Name: rName, Enabled: true, AutoApply: ptr(false),
+				Peers: []api.ExitNodePeer{{PeerId: peers[0], Metric: 5, Enabled: false}, {PeerId: peers[1], Metric: 10, Enabled: true}},
+			})
+			return err
+		},
+		resource.TestCheckResourceAttr(address, "auto_apply", "true"),
+		resource.TestCheckResourceAttr(address, "peers.#", "1"),
+		resource.TestCheckResourceAttr(address, "peers.0.metric", "100"),
+	)
+}
+
 // Test_Drift_SetupKey drifts the groups rather than the revocation. Revoking is
 // the more obvious out-of-band change, and it turns out to be one Terraform
 // cannot undo: the server answers "can't un-revoke a revoked setup key", so the

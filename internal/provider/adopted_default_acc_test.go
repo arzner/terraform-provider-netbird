@@ -198,6 +198,33 @@ func Test_Adopted_Route(t *testing.T) {
 	})
 }
 
+func Test_Adopted_ExitNode(t *testing.T) {
+	testE2E(t)
+	testRequireExitNodes(t)
+	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	peers := testExitPeers(t, rName, 1)
+	adoptedCase(t, adoptedSpec{
+		address: "netbird_exit_node." + rName,
+		config:  func(name string) string { return testExitNodeConfig(rName, name, "", peers...) },
+		a:       rName, b: rName + "-b",
+		change: func(id string) error {
+			_, err := testExitNodesAPI().Update(context.Background(), id, api.ExitNodeRequest{Name: rName, Description: ptr("set elsewhere"),
+				Enabled: false, AutoApply: ptr(false), Peers: []api.ExitNodePeer{{PeerId: peers[0], Metric: 100, Enabled: true}}})
+			return err
+		},
+		kept: func(id string) error {
+			n, err := testExitNodesAPI().Get(context.Background(), id)
+			if err != nil {
+				return err
+			}
+			if n.Enabled || n.AutoApply || valOr(n.Description, "") != "set elsewhere" {
+				return fmt.Errorf("reset: %+v", n)
+			}
+			return nil
+		},
+	})
+}
+
 func Test_Adopted_NameserverGroup(t *testing.T) {
 	testE2E(t)
 	rName := "s" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)

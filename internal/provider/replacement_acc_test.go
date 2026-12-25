@@ -327,3 +327,58 @@ resource "netbird_network_router" "%[1]s" {
 		resource.TestCheckResourceAttrPair(address, "network_id", "netbird_network."+rName+"b", "id"),
 	)
 }
+
+// Test_Replace_PolicyExitNode: a policy that targets an exit node is replaced
+// when it leaves it. NetBird deletes the policy with the exit node, and
+// Terraform destroys an exit node before it updates a policy that no longer
+// refers to it, so an update in place would find the policy gone.
+func Test_Replace_PolicyExitNode(t *testing.T) {
+	testE2E(t)
+	testRequireExitNodes(t)
+	rName := "x" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	peers := testExitPeers(t, rName, 2)
+	policy, nodeA, nodeB := "netbird_policy."+rName, "netbird_exit_node."+rName+"a", "netbird_exit_node."+rName+"b"
+	// node is an exit node that is replaced when trigger changes.
+	node := func(suffix, peer, trigger string) string {
+		return fmt.Sprintf(`resource "terraform_data" %[1]q {
+  input = %[2]q
+}
+`, rName+suffix, trigger) + testExitNodeConfig(rName+suffix, rName+suffix,
+			fmt.Sprintf("  lifecycle {\n    replace_triggered_by = [terraform_data.%s%s]\n  }", rName, suffix), peer)
+	}
+	var policyID, aID, bID string
+	targets := func(node string, nodeID *string) resource.TestCheckFunc {
+		return resource.ComposeTestCheckFunc(testRecordID(policy, &policyID), testRecordID(node, nodeID), testPolicyTargets(&policyID, nodeID))
+	}
+	replacesPolicy := func(more ...plancheck.PlanCheck) resource.ConfigPlanChecks {
+		return resource.ConfigPlanChecks{PreApply: append([]plancheck.PlanCheck{replaces{address: policy}}, more...)}
+	}
+	onA := func(trigger string) string {
+		return node("a", peers[0], trigger) + testExitPolicyConfig(rName, nodeA+".id")
+	}
+	groups := testDestinationPolicyConfig(rName, fmt.Sprintf("destinations  = [%q]", e2eGroupAllID()))
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { testEnsureManagementRunning(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: resource.ComposeTestCheckFunc(testCheckGone(testClient().Policies.Get, &policyID),
+			testExitNodeGone(&aID), testExitNodeGone(&bID)),
+		Steps: []resource.TestStep{
+			{Config: onA("1"), Check: targets(nodeA, &aID)},
+			{Config: onA("1"), PlanOnly: true},
+			// The exit node is replaced.
+			{Config: onA("2"), ConfigPlanChecks: replacesPolicy(replaces{address: nodeA}), Check: targets(nodeA, &aID)},
+			// To another exit node, with the first one destroyed.
+			{Config: node("b", peers[1], "1") + testExitPolicyConfig(rName, nodeB+".id"),
+				ConfigPlanChecks: replacesPolicy(plancheck.ExpectResourceAction(nodeA, plancheck.ResourceActionDestroy)), Check: targets(nodeB, &bID)},
+			// Between two exit nodes that stay.
+			{Config: node("a", peers[0], "1") + node("b", peers[1], "1") + testExitPolicyConfig(rName, nodeB+".id"), Check: testRecordID(nodeA, &aID)},
+			{Config: node("a", peers[0], "1") + node("b", peers[1], "1") + testExitPolicyConfig(rName, nodeA+".id"),
+				ConfigPlanChecks: replacesPolicy(), Check: targets(nodeA, &aID)},
+			// To a group, with both exit nodes destroyed.
+			{Config: groups, ConfigPlanChecks: replacesPolicy(), Check: resource.ComposeTestCheckFunc(testRecordID(policy, &policyID),
+				resource.TestCheckResourceAttr(policy, "rule.0.destinations.0", e2eGroupAllID()))},
+			// And from a group to a new exit node, in place.
+			{Config: onA("1"), ConfigPlanChecks: updatesInPlace(policy), Check: targets(nodeA, &aID)},
+		},
+	})
+}

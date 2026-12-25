@@ -8,6 +8,19 @@ it is based on.
 
 ## [Unreleased]
 
+### Added
+
+- `netbird_exit_node`, resource and data source: a named set of peers that route internet traffic,
+  each with a metric. Destroying one also deletes every policy that targets it, policies outside
+  Terraform included, as NetBird does this itself. Requires NetBird 0.86 or newer; on an older
+  server every operation fails with an error that says so, and a refresh keeps the resource in the
+  state (#269).
+- `netbird_policy`: `exit_node` as a type of `destination_resource`, with the ID of a
+  `netbird_exit_node`. Such a policy is replaced, not updated, when that destination changes, also
+  when the exit node itself is replaced: NetBird deletes the policy with the exit node, which
+  Terraform destroys before it updates the policy. Requires NetBird 0.86 or newer; the apply stops
+  before it writes the policy to an older server, which would store it without effect (#269).
+
 ### Changed
 
 - Built against the NetBird client library v0.86.0 (was v0.85.2); the acceptance suite runs
@@ -16,13 +29,11 @@ it is based on.
   (#268). What NetBird v0.86.0 changes for objects the provider manages:
   - The account setting `peer_login_select_account_enabled` is new. `netbird_account_settings`
     does not have it yet (#270); an update keeps the value the account holds.
-  - Exit nodes are objects of their own, which the provider does not manage yet (#269). Existing
-    `0.0.0.0/0` routes stay routes, and `netbird_route` manages them as before. `netbird_policy`
-    sends a `destination_resource` of type `exit_node` as configured, with a warning that it does
-    not know the type. Deleting an exit node in NetBird also deletes the policies that target it.
-    NetBird refuses to delete a peer that belongs to one, as destroying `netbird_peer` does, but
-    not to delete its user, as destroying `netbird_user` does: that deletes the user's peers too,
-    and the exit node can keep a reference to a deleted peer.
+  - Exit nodes are objects of their own, which `netbird_exit_node` manages (see Added). Existing
+    `0.0.0.0/0` routes stay routes, and `netbird_route` manages them as before. NetBird refuses to
+    delete a peer that belongs to an exit node, as destroying `netbird_peer` does, but not to delete
+    its user, as destroying `netbird_user` does: that deletes the user's peers too, and the exit
+    node keeps a reference to a deleted peer.
   - The reverse proxy limits header credentials (`header_auths` of
     `netbird_reverse_proxy_service`): repeated wrong values block their source for a while, and a
     service also limits how fast it checks values it has not cached, so a correct value can get a

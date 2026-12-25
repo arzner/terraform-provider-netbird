@@ -68,6 +68,27 @@ data "netbird_network" "%[1]s" {
 		dsCase(t, cfg, samePair("network", rName, "id", "name", "description"))
 	})
 
+	t.Run("exit node by name", func(t *testing.T) {
+		testRequireExitNodes(t)
+		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+		cfg := testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...) + fmt.Sprintf(`
+data "netbird_exit_node" "%[1]s" {
+  name = netbird_exit_node.%[1]s.name
+}
+`, rName)
+		dsCase(t, cfg, samePair("exit_node", rName, "id", "name", "peers.0.peer_id"))
+	})
+
+	t.Run("policy with an exit node destination", func(t *testing.T) {
+		testRequireExitNodes(t)
+		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+		cfg := testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...) +
+			testExitPolicyConfig(rName, "netbird_exit_node."+rName+".id") + dataSourceByID("policy", rName)
+		dsCase(t, cfg, resource.ComposeTestCheckFunc(
+			samePair("policy", rName, "id", "rule.0.destination_resource.id", "rule.0.destination_resource.type"),
+			resource.TestCheckResourceAttr("data.netbird_policy."+rName, "rule.0.destination_resource.type", "exit_node")))
+	})
+
 	t.Run("setup key by name", func(t *testing.T) {
 		rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 		cfg := testSetupKeyResourceNoLimit(rName, `reusable`) + fmt.Sprintf(`
@@ -241,7 +262,7 @@ func Test_DataSource_RejectsNoSelector(t *testing.T) {
 		"group", "network", "setup_key", "user", "posture_check", "route",
 		"nameserver_group", "policy", "peers", "groups", "users", "identity_provider", "scim",
 		"policies", "routes", "setup_keys", "posture_checks", "nameserver_groups", "dns_zones",
-		"agent_network_provider", "agent_network_policy", "agent_network_guardrail", "agent_network_budget_rule",
+		"agent_network_provider", "agent_network_policy", "agent_network_guardrail", "agent_network_budget_rule", "exit_node",
 	} {
 		t.Run(kind, func(t *testing.T) {
 			rejects(t, fmt.Sprintf("data \"netbird_%s\" \"nothing\" {}\n", kind), noSelector)
@@ -280,9 +301,12 @@ func Test_DataSource_RejectsNoMatch(t *testing.T) {
 	for _, kind := range []string{
 		"group", "network", "setup_key", "user", "posture_check",
 		"nameserver_group", "policy",
-		"agent_network_provider", "agent_network_policy", "agent_network_guardrail", "agent_network_budget_rule",
+		"agent_network_provider", "agent_network_policy", "agent_network_guardrail", "agent_network_budget_rule", "exit_node",
 	} {
 		t.Run(kind, func(t *testing.T) {
+			if kind == "exit_node" {
+				testRequireExitNodes(t)
+			}
 			rejects(t, fmt.Sprintf(`
 data "netbird_%s" "missing" {
   name = "does-not-exist-%s"
@@ -313,6 +337,17 @@ func Test_DataSource_RejectsDisagreeingSelectors(t *testing.T) {
 		rejects(t, testGroupResource(rName, `[]`)+fmt.Sprintf(`
 data "netbird_group" "%[1]s" {
   id   = netbird_group.%[1]s.id
+  name = "%[1]s-not-the-name"
+}
+`, rName), noMatch)
+	})
+
+	t.Run("exit node id and name", func(t *testing.T) {
+		testRequireExitNodes(t)
+		rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+		rejects(t, testExitNodeConfig(rName, rName, "", testExitPeers(t, rName, 1)...)+fmt.Sprintf(`
+data "netbird_exit_node" "%[1]s" {
+  id   = netbird_exit_node.%[1]s.id
   name = "%[1]s-not-the-name"
 }
 `, rName), noMatch)
