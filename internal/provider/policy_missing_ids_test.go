@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -27,6 +28,8 @@ import (
 // checks, and the groups of a drop rule, up before the write with one request
 // per kind, and only for IDs the policy does not hold yet. The server is a
 // stub that stores a policy without the IDs it does not know, as NetBird does.
+// Every update also renames the policy, so its prior state never equals what
+// the server holds after the write.
 func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 	ctx := context.Background()
 	const checksPath, groupsPath = "/api/posture-checks", "/api/groups"
@@ -34,6 +37,7 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 	const checkFailed = `{"message":"failed to validate user permissions: issue getting user from store","code":403}`
 	existing := map[string][]string{checksPath: {"c1", "c2"}, groupsPath: {"g1", "g2", "g3"}}
 	type policy struct {
+		name         string // set by the test: "old" before an update, else "new"
 		checks       []string
 		action       string // accept if empty
 		sources      []string
@@ -126,6 +130,12 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 			lookups: []string{checksPath}, errors: []string{checksAt}, want: []string{missing("c1")}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			tc.plan.name = "new"
+			if tc.prior != nil {
+				prior := *tc.prior
+				prior.name = "old"
+				tc.prior = &prior
+			}
 			known := func(path string, ids []string) []string {
 				return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !slices.Contains(existing[path], id) || slices.Contains(tc.lost, id) })
 			}
@@ -137,18 +147,18 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 					}
 					return &out
 				}
-				return api.Policy{Id: ptr("p1"), Name: "p", Enabled: true, SourcePostureChecks: p.checks, Rules: []api.PolicyRule{{
+				return api.Policy{Id: ptr("p1"), Name: p.name, Enabled: true, SourcePostureChecks: p.checks, Rules: []api.PolicyRule{{
 					Id: ptr("r1"), Name: "ssh", Action: api.PolicyRuleAction(cmp.Or(p.action, "accept")), Protocol: "tcp", Enabled: true,
 					Sources: groups(p.sources), Destinations: groups(p.destinations),
 				}}}
 			}
-			var lookups []string
+			var requests []string
 			written := false
 			var held policy // what the server stored
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				requests = append(requests, r.Method+" "+r.URL.Path)
 				if ids, ok := existing[r.URL.Path]; ok {
-					lookups = append(lookups, r.URL.Path)
 					if a, ok := tc.list[r.URL.Path]; ok {
 						w.WriteHeader(a.status)
 						_, _ = io.WriteString(w, a.body)
@@ -172,6 +182,7 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 				}
 				rule := body.Rules[0]
 				held = policy{
+					name:   body.Name,
 					checks: known(checksPath, listOrNil(body.SourcePostureChecks)), action: string(rule.Action),
 					sources: known(groupsPath, *rule.Sources), destinations: known(groupsPath, *rule.Destinations),
 				}
@@ -183,7 +194,7 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 			var sch resource.SchemaResponse
 			r.Schema(ctx, resource.SchemaRequest{}, &sch)
 			model := func(p policy) PolicyModel {
-				m := testPolicyModel("p", testPolicyRule(t, func(r *PolicyRuleModel) {
+				m := testPolicyModel(p.name, testPolicyRule(t, func(r *PolicyRuleModel) {
 					r.Action = types.StringValue(cmp.Or(p.action, "accept"))
 					r.Protocol = types.StringValue("tcp")
 					r.Sources, r.Destinations = testStringList(p.sources...), testStringList(p.destinations...)
@@ -214,11 +225,21 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 				diags, after = resp.Diagnostics, &resp.State
 			}
 			got := diagText(diags)
-			if !slices.Equal(lookups, tc.lookups) {
-				t.Errorf("expected the lookups %v, found %v", tc.lookups, lookups)
+			// An update reads the policy, the lookups follow, the write is last.
+			var wantRequests []string
+			write := "POST /api/policies"
+			if tc.prior != nil {
+				wantRequests = append(wantRequests, "GET /api/policies/p1")
+				write = "PUT /api/policies/p1"
 			}
-			if written != tc.written {
-				t.Errorf("expected a write %v, found %v: %s", tc.written, written, got)
+			for _, path := range tc.lookups {
+				wantRequests = append(wantRequests, "GET "+path)
+			}
+			if tc.written {
+				wantRequests = append(wantRequests, write)
+			}
+			if !slices.Equal(requests, wantRequests) {
+				t.Errorf("expected the requests %q, found %q: %s", wantRequests, requests, got)
 			}
 			var errorsAt []string
 			for _, d := range diags.Errors() {
@@ -245,14 +266,17 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 				if err := diagErr(after.Get(ctx, &saved)); err != nil {
 					t.Fatal(err)
 				}
-				rule := listElementObject(saved.Rules, 0)
-				for what, ids := range map[string][2][]string{
-					checksAt:       {listIDs(ctx, saved.SourcePostureChecks), held.checks},
-					sourcesAt:      {listIDs(ctx, objectListAttr(rule, "sources")), held.sources},
-					destinationsAt: {listIDs(ctx, objectListAttr(rule, "destinations")), held.destinations},
+				// Compared as Terraform values, which tell null from [].
+				want := model(held)
+				rule, wantRule := listElementObject(saved.Rules, 0), listElementObject(want.Rules, 0)
+				for what, v := range map[string][2]attr.Value{
+					"name":         {saved.Name, want.Name},
+					checksAt:       {saved.SourcePostureChecks, want.SourcePostureChecks},
+					sourcesAt:      {objectListAttr(rule, "sources"), objectListAttr(wantRule, "sources")},
+					destinationsAt: {objectListAttr(rule, "destinations"), objectListAttr(wantRule, "destinations")},
 				} {
-					if !slices.Equal(ids[0], ids[1]) {
-						t.Errorf("expected the state to hold %s %v, found %v", what, ids[1], ids[0])
+					if !v[0].Equal(v[1]) {
+						t.Errorf("expected the state to hold %s %s, found %s", what, v[1], v[0])
 					}
 				}
 			}

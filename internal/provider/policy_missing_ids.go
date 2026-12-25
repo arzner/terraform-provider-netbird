@@ -90,7 +90,7 @@ func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 	if lacksPermission(err) {
 		diags.AddWarning(summary+"s not checked before the write",
 			fmt.Sprintf("The token may not read %ss, so the provider could not check that those of the policy exist. "+
-				"If one does not, NetBird stores the policy without it, and the apply fails only after the write.", l.kind))
+				"NetBird does not refuse a policy with a missing one; if the policy is written without it, the apply reports that.", l.kind))
 		return diags
 	}
 	if err != nil {
