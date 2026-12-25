@@ -283,6 +283,25 @@ through the shared harness in `e2e_harness_test.go`.
   precondition is absent reports success while testing nothing. The only
   legitimate unconditional skip is a cloud-only integration with nothing to run
   against on a self-hosted deployment (e.g. `scim`), and it should say so.
+- **A test of a feature the previous NetBird line lacks is gated.** Call
+  `testRequireNetBird(t, "0.86")` first, with the release that brought the
+  feature; an older server skips the test, and the previous-minor job lists it
+  in its summary. Gate only what the older server cannot do, never a test that
+  merely fails there. The version is the run's own (`NB_SPEC_VERSION`, else the
+  netbird module), so set `NB_SPEC_VERSION=v0.85.2` when you pass images of
+  that release, and only then. A version that is unreadable, contradicts the
+  server the harness builds, or is a pseudo-version that does not say whether it
+  has the feature fails the test, and so does a gate after the pinned release.
+  Remove the gate once no supported line is older.
+  - The attribute's description and the changelog entry say "Requires NetBird
+    X.Y or newer."; where only some values are new, they name those.
+  - Find out on the older server what a user of the feature sees. When it
+    refuses the request, its error has to say what to do; add to it otherwise
+    (`addNameserverGroupError`). When it silently drops the field, stop the
+    apply before anything is written and name the release
+    (`checkSettingsKnown` in `account_settings_raw.go`).
+  - Test that on both lines without a skip, branching on
+    `testNetBirdHas(t, "0.86")` (`Test_NameserverGroup_FourthNameserver`).
 - **Reproduce a bug with a failing test before fixing it**, and watch it fail for
   the reason you expect.
 - **`Test_SpecConformance` compares the request schemas in NetBird's OpenAPI spec**

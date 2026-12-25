@@ -39,7 +39,7 @@ resource "netbird_nameserver_group" "example" {
 
 - `groups` (List of String) Distribution group IDs that defines group of peers that will use this nameserver group
 - `name` (String) Name of nameserver group
-- `nameservers` (Attributes List) Nameserver list (see [below for nested schema](#nestedatt--nameservers))
+- `nameservers` (Attributes List) Nameserver list, with at least one nameserver. More than three nameservers require NetBird 0.86 or newer; an older management server refuses them on apply. (see [below for nested schema](#nestedatt--nameservers))
 
 ### Optional
 
