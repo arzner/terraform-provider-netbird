@@ -41,8 +41,13 @@ type restrictionLookup struct {
 
 // missingIDEffect is what follows from a missing ID, and what to do about it:
 // refused and remedy in the error that stops the write, unread in the warning
-// when the lookup is denied.
-type missingIDEffect struct{ refused, remedy, unread string }
+// when the lookup is denied. With hideID the error names the selector in the
+// text instead of the ID, and is not tied to the attribute, as the other
+// diagnostics of a resource selector (policyPlanProblems).
+type missingIDEffect struct {
+	refused, remedy, unread string
+	hideID                  bool
+}
 
 // NetBird leaves a missing posture check or group out of the policy, and
 // stores the ID of a missing peer or network resource as given.
@@ -54,8 +59,9 @@ var (
 	}
 	idKept = missingIDEffect{
 		refused: "NetBird would store the ID unchecked, and the drop rule could block nothing",
-		remedy:  "Set the ID and the type of an object that exists, or select groups instead, then apply again.",
+		remedy:  "Set the ID and the type of an object that exists (an exit node needs the type exit_node), or select groups instead, then apply again.",
 		unread:  "NetBird does not check it either: it stores a wrong ID, and the drop rule can then block nothing",
+		hideID:  true,
 	}
 )
 
@@ -80,8 +86,9 @@ var (
 // (deletePeers, DeleteResourceInTransaction). It uses a source resource only
 // as a peer. A destination of type exit_node is left to
 // checkExitNodeDestination. NetBird matches the ID of every destination, also
-// one of type peer, against network resources and exit nodes; one of type peer
-// must be a peer here all the same, as the type says.
+// one of type peer, against network resources and exit nodes. The type has to be
+// right here all the same: without the type exit_node NetBird may not tell the
+// routing peers of an exit node about the change (targetsExitNode, v0.86.0).
 func refuseMissingRestrictions(ctx context.Context, client *netbird.Client, rules []api.PolicyRuleUpdate, postureChecks *[]string, live *api.Policy) diag.Diagnostics {
 	checks := restrictionLookup{
 		kind: "posture check",
@@ -160,7 +167,14 @@ func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 		return diags
 	}
 	for _, s := range l.sent {
-		if missing := idsNotIn(s.ids, existing); len(missing) > 0 {
+		missing := idsNotIn(s.ids, existing)
+		switch {
+		case len(missing) == 0:
+		case l.unchecked.hideID:
+			diags.AddError(summary+" not found",
+				fmt.Sprintf("The server has no %s with the ID in %s, so the policy was not written: %s. %s",
+					l.kind, s.at, l.unchecked.refused, l.unchecked.remedy))
+		default:
 			diags.AddAttributeError(s.at, summary+" not found",
 				fmt.Sprintf("%s, so the policy was not written: %s. %s",
 					noObjectWithID(l.kind, missing), l.unchecked.refused, l.unchecked.remedy))
@@ -175,9 +189,6 @@ const missingIDsRemedy = "Remove the IDs that name no object from the configurat
 // noObjectWithID says that the server has no object of this kind with the IDs.
 func noObjectWithID(kind string, missing []string) string {
 	if len(missing) == 1 {
-		if missing[0] == "" {
-			return fmt.Sprintf("The server has no %s with an empty ID", kind)
-		}
 		return fmt.Sprintf("The server has no %s with the ID %s", kind, missing[0])
 	}
 	return fmt.Sprintf("The server has no %ss with the IDs %s", kind, strings.Join(missing, ", "))
@@ -280,45 +291,21 @@ func possibleID(id string) bool {
 	return id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
 }
 
-// existingResources looks up which of the IDs name a network resource, or an
-// exit node, which NetBird matches like a resource whatever type the rule
-// gives it (exitNodeNetworkObjects, v0.86.0). Exit nodes are asked only for an
-// ID that is no network resource. A server without exit nodes answers 404 for
-// all of them, as v0.85.2 does; if something else is behind that answer, the
-// write still stops, and it stays true that no network resource has the ID.
+// existingResources lists the network resources. When the list is denied, only
+// an ID that no object can have is missing.
 func existingResources(client *netbird.Client, sent []policyIDsAt) func(context.Context) ([]string, error) {
 	list := listedIDs(func(ctx context.Context) ([]api.NetworkResource, error) { return allNetworkResources(ctx, client) },
 		func(r api.NetworkResource) string { return r.Id })
 	return func(ctx context.Context) ([]string, error) {
-		existing, denied := list(ctx)
-		if denied != nil && !lacksPermission(denied) {
-			return nil, denied
+		existing, err := list(ctx)
+		if !lacksPermission(err) {
+			return existing, err
 		}
-		if denied != nil {
-			existing = []string{} // an impossible ID is missing all the same
-		}
+		unread := []string{}
 		for _, s := range sent {
-			for _, id := range idsNotIn(s.ids, existing) {
-				if !possibleID(id) {
-					continue
-				}
-				if denied != nil {
-					existing = append(existing, id)
-					continue
-				}
-				_, err := exitNodesAPI{client}.Get(ctx, id)
-				switch {
-				case errors.Is(err, errExitNodeGone), errors.Is(err, errNoExitNodes):
-					continue
-				case lacksPermission(err):
-					denied = err
-				case err != nil:
-					return nil, err
-				}
-				existing = append(existing, id)
-			}
+			unread = append(unread, slices.DeleteFunc(slices.Clone(s.ids), func(id string) bool { return !possibleID(id) })...)
 		}
-		return existing, denied
+		return unread, err
 	}
 }
 
