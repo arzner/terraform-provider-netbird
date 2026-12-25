@@ -96,7 +96,7 @@ func checkToken(ctx context.Context, client *netbird.Client, managementURL, acco
 // the same in v0.84 and v0.83.
 func isNetBirdDenial(message string) bool {
 	switch message {
-	case "permission denied", "user is blocked", "user is pending approval":
+	case netbirdPermissionDenied, "user is blocked", "user is pending approval":
 		return true
 	}
 	return strings.HasPrefix(message, "failed to validate user permissions: ")

@@ -1188,6 +1188,9 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 	if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
 		return
 	}
+	if resp.Diagnostics.Append(refuseMissingRestrictions(ctx, r.client, rules, postureChecks, nil)...); resp.Diagnostics.HasError() {
+		return
+	}
 	policy, err := r.client.Policies.Create(ctx, policyReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating policy", err)
@@ -1334,6 +1337,9 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
 			return
 		}
+		if resp.Diagnostics.Append(refuseMissingRestrictions(ctx, r.client, rules, postureChecks, nil)...); resp.Diagnostics.HasError() {
+			return
+		}
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
 		var prior PolicyModel
@@ -1398,6 +1404,9 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		priorModel, plannedModel, updated = prior, data, true
 		reordered = reorderedIDLists(policyRequestIDLists(policyReq), policyStoredIDLists(live))
 		usersReordered = reorderedLocalUsers(policyReq.Rules, policyRuleIDs(prior), live)
+		if resp.Diagnostics.Append(refuseMissingRestrictions(ctx, r.client, rules, postureChecks, live)...); resp.Diagnostics.HasError() {
+			return
+		}
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
 		if r.deletedWithExitNode(ctx, prior, err, &resp.Diagnostics) {
 			return
@@ -1530,19 +1539,10 @@ func policyRequestIDLists(req api.PolicyUpdate) []idListOrder {
 
 // policyStoredIDLists are policyRequestIDLists for a policy NetBird holds.
 func policyStoredIDLists(p *api.Policy) []idListOrder {
-	groupIDs := func(groups *[]api.GroupMinimum) []string {
-		var ids []string
-		if groups != nil {
-			for _, g := range *groups {
-				ids = append(ids, g.Id)
-			}
-		}
-		return ids
-	}
 	lists := []idListOrder{{path.Root("source_posture_checks"), p.SourcePostureChecks}}
 	for i, rule := range p.Rules {
 		at := path.Root("rule").AtListIndex(i)
-		lists = append(lists, idListOrder{at.AtName("sources"), groupIDs(rule.Sources)}, idListOrder{at.AtName("destinations"), groupIDs(rule.Destinations)})
+		lists = append(lists, idListOrder{at.AtName("sources"), groupMinimumIDs(rule.Sources)}, idListOrder{at.AtName("destinations"), groupMinimumIDs(rule.Destinations)})
 		var ports []string
 		if rule.Ports != nil {
 			ports = *rule.Ports
@@ -1631,35 +1631,23 @@ func withAuthorizedGroupsByID(ctx context.Context, live types.List, byID map[str
 // the policy the server answers with does not hold. The server stores a policy
 // without the IDs that name no object (validatePolicy, v0.84.1 and v0.85.2), so
 // the apply fails with the IDs named, after the state has taken the policy.
+// refuseMissingRestrictions stops before the write where the loss lets more
+// through; this also covers an object deleted between that check and the write.
 func missingPolicyIDs(rules []api.PolicyRuleUpdate, postureChecks *[]string, got *api.Policy) diag.Diagnostics {
 	var diags diag.Diagnostics
-	groupIDs := func(groups *[]api.GroupMinimum) []string {
-		var ids []string
-		if groups != nil {
-			for _, g := range *groups {
-				ids = append(ids, g.Id)
-			}
-		}
-		return ids
-	}
 	report := func(at path.Path, summary, kind string, sent *[]string, stored []string) {
 		if sent == nil {
 			return
 		}
-		var missing []string
-		for _, id := range *sent {
-			if !slices.Contains(stored, id) && !slices.Contains(missing, id) {
-				missing = append(missing, id)
-			}
-		}
+		missing := idsNotIn(*sent, stored)
 		if len(missing) == 0 {
 			return
 		}
-		detail := fmt.Sprintf("The server has no %s with the ID %s and stored the policy without it.", kind, missing[0])
+		without := " and stored the policy without it. "
 		if len(missing) > 1 {
-			detail = fmt.Sprintf("The server has no %ss with the IDs %s and stored the policy without them.", kind, strings.Join(missing, ", "))
+			without = " and stored the policy without them. "
 		}
-		diags.AddAttributeError(at, summary, detail+" Remove the IDs that name no object from the configuration or create the objects, then apply again.")
+		diags.AddAttributeError(at, summary, noObjectWithID(kind, missing)+without+missingIDsRemedy)
 	}
 	report(path.Root("source_posture_checks"), "Posture check not found", "posture check", postureChecks, got.SourcePostureChecks)
 	for i, rule := range rules {
@@ -1667,8 +1655,8 @@ func missingPolicyIDs(rules []api.PolicyRuleUpdate, postureChecks *[]string, got
 			break
 		}
 		at := path.Root("rule").AtListIndex(i)
-		report(at.AtName("sources"), "Group not found", "group", rule.Sources, groupIDs(got.Rules[i].Sources))
-		report(at.AtName("destinations"), "Group not found", "group", rule.Destinations, groupIDs(got.Rules[i].Destinations))
+		report(at.AtName("sources"), "Group not found", "group", rule.Sources, groupMinimumIDs(got.Rules[i].Sources))
+		report(at.AtName("destinations"), "Group not found", "group", rule.Destinations, groupMinimumIDs(got.Rules[i].Destinations))
 	}
 	return diags
 }

@@ -394,7 +394,7 @@ func (c apiClient) errorBody(status int, body []byte, carried []carriedSecret) (
 	}
 	msg := c.printableMessage(status, original, fixed, carried)
 	if status == http.StatusForbidden && isNetBirdDenial(original) {
-		return nil, netbirdDenial{msg: msg}
+		return nil, netbirdDenial{msg: msg, permission: original == netbirdPermissionDenied}
 	}
 	return json.Marshal(map[string]any{"message": msg, "code": status})
 }
@@ -474,12 +474,26 @@ func serverText(secrets []string, s string) (string, bool) {
 // netbirdDenial is NetBird's refusal of a request the credential is valid
 // for: its role may not do it, or its user is blocked or pending approval
 // (isNetBirdDenial, decided on NetBird's message before it is made
-// printable). msg is the printable message.
+// printable). msg is the printable message. permission is set when NetBird
+// checked the role and it lacks the permission; the other messages include a
+// check that failed itself, such as on a database error.
 type netbirdDenial struct {
-	msg string
+	msg        string
+	permission bool
 }
 
 func (e netbirdDenial) Error() string { return e.msg }
+
+// netbirdPermissionDenied is the message of status.NewPermissionDeniedError.
+const netbirdPermissionDenied = "permission denied"
+
+// lacksPermission reports that NetBird checked the permission for the request
+// and denied it, so the same request will not succeed later. A write that goes
+// on without a lookup needs this, not just any netbirdDenial.
+func lacksPermission(err error) bool {
+	var denial netbirdDenial
+	return isOutermost(err, &denial) && denial.permission
+}
 
 // minSecretLength is the length from which a configured value counts as a
 // secret a message must not repeat. A shorter one, such as a header "1",

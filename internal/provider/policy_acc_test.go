@@ -2300,13 +2300,15 @@ func Test_Policy_DuplicateGroups(t *testing.T) {
 	})
 }
 
-// Test_Policy_MissingIDs: the server stores a policy without the group and
-// posture check IDs that name no object (validatePolicy, v0.84.1 and v0.85.2)
-// and answers with what it stored. The apply fails with an error on each
-// attribute that names its missing IDs, instead of "Provider produced
-// inconsistent result", and the state takes the policy the server has: a
-// failed create is replaced by the next apply, and a failed update leaves the
-// stored values in state, in the configured order.
+// Test_Policy_MissingIDs: the server stores a policy without the group IDs
+// that name no object (validatePolicy, v0.84.1 and v0.85.2) and answers with
+// what it stored. For an accept rule, which reaches less without them, the
+// provider reports them after the write; Test_Policy_MissingRestriction covers
+// what it refuses before. The apply fails with an error on each attribute that
+// names its missing IDs, instead of "Provider produced inconsistent result",
+// and the state takes the policy the server has: a failed create is replaced
+// by the next apply, and a failed update leaves the stored values in state, in
+// the configured order.
 func Test_Policy_MissingIDs(t *testing.T) {
 	testE2E(t)
 	all, notAll := e2eGroupAllID(), e2eGroupNotAllID()
@@ -2413,9 +2415,9 @@ func Test_Policy_MissingIDs(t *testing.T) {
 				},
 				{
 					PreConfig: func() {
-						want = []wantDiag{{"sources", "group", missingSource}, {"source_posture_checks", "posture check", missingCheck}}
+						want = []wantDiag{{"sources", "group", missingSource}}
 					},
-					Config: config(rName, ids(all, missingSource), ids(notAll), ids(missingCheck)),
+					Config: config(rName, ids(all, missingSource), ids(notAll), ""),
 					Check:  failIfApplied,
 				},
 				{
@@ -2436,7 +2438,7 @@ func Test_Policy_MissingIDs(t *testing.T) {
 	t.Run("update", func(t *testing.T) {
 		rName := "po" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
 		rNameFull := "netbird_policy." + rName
-		missingSource, missingDestination, missingCheck := missingID("nosource"), missingID("nodest"), missingID("nocheck")
+		missingSource, missingDestination := missingID("nosource"), missingID("nodest")
 		var createdID string
 		var want []wantDiag
 		resource.Test(t, resource.TestCase{
@@ -2458,10 +2460,9 @@ func Test_Policy_MissingIDs(t *testing.T) {
 						want = []wantDiag{
 							{"sources", "group", missingSource},
 							{"destinations", "group", missingDestination},
-							{"source_posture_checks", "posture check", missingCheck},
 						}
 					},
-					Config: config(rName, ids(notAll, missingSource), ids(second, missingDestination, first), ids(missingCheck)),
+					Config: config(rName, ids(notAll, missingSource), ids(second, missingDestination, first), ""),
 					Check:  failIfApplied,
 				},
 				{
@@ -2495,7 +2496,7 @@ func Test_Policy_MissingIDs(t *testing.T) {
 							knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(notAll)})),
 						statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("rule").AtSliceIndex(0).AtMapKey("destinations"),
 							knownvalue.ListExact([]knownvalue.Check{knownvalue.StringExact(second), knownvalue.StringExact(first)})),
-						statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("source_posture_checks"), knownvalue.ListExact([]knownvalue.Check{})),
+						statecheck.ExpectKnownValue(rNameFull, tfjsonpath.New("source_posture_checks"), knownvalue.Null()),
 					},
 					Check: resource.ComposeAggregateTestCheckFunc(
 						resource.TestCheckResourceAttrPtr(rNameFull, "id", &createdID),

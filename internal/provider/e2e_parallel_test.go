@@ -104,6 +104,9 @@ var e2eSerialTests = map[string]string{
 	"Test_Policy_ImportKeepsPortRangeOrder":                "reads netbird_policy, which lists every policy",
 	"Test_Policy_LocalUsersReviewDataOrder":                "reads netbird_policy and netbird_policies, which list every policy",
 	"Test_ExitNode_NotThere":                               "checks by the list of every policy that none was written",
+	"Test_Policy_MissingRestriction":                       "checks by the list of every policy that none was written",
+	"Test_Policy_MissingIDs":                               "checks by the list of every policy how many it wrote",
+	"Test_Policy_ResourceType":                             "checks by the list of every policy that none was written",
 	"Test_ListOrder_PolicyRuleGroups":                      "reads netbird_policy, which lists every policy",
 }
 
