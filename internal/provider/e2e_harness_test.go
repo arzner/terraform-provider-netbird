@@ -35,6 +35,8 @@
 //	NB_SPEC_VERSION         the NetBird release those images are, when it is not
 //	                        the pinned one: v0.85.2. The version gates
 //	                        (testRequireNetBird) and the API spec check go by it.
+//	                        A gate fails when it names another release than the
+//	                        server the harness builds (serverVersion).
 
 package provider
 
@@ -159,11 +161,21 @@ func testRequireNetBird(t *testing.T, since string) {
 // line and expects something else from an older server.
 func testNetBirdHas(t *testing.T, since string) bool {
 	t.Helper()
+	testRequireAcc(t)
 	has, err := netBirdHas(serverNetBird(t), pinnedNetBird(t), since)
 	if err != nil {
 		t.Fatalf("whether the server under test has a feature of NetBird %s: %v", since, err)
 	}
 	return has
+}
+
+// testRequireAcc skips an acceptance test in a run without TF_ACC, which has no
+// server to test against.
+func testRequireAcc(t *testing.T) {
+	t.Helper()
+	if os.Getenv("TF_ACC") == "" {
+		t.Skip("acceptance test skipped; set TF_ACC=1 to run it against the deployment this build can start")
+	}
 }
 
 // testE2E returns the shared deployment, bootstrapping it on first use, and
@@ -172,9 +184,7 @@ func testNetBirdHas(t *testing.T, since string) bool {
 // happens while no serial test runs.
 func testE2E(t *testing.T) *e2eStack {
 	t.Helper()
-	if os.Getenv("TF_ACC") == "" {
-		t.Skip("acceptance test skipped; set TF_ACC=1 to run it against the deployment this build can start")
-	}
+	testRequireAcc(t)
 	e2eOnce.Do(func() {
 		e2eEnv, e2eErr = bootstrapE2E(context.Background())
 		if e2eErr == nil {

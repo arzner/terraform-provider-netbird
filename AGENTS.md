@@ -289,7 +289,9 @@ through the shared harness in `e2e_harness_test.go`.
   in its summary. Gate only what the older server cannot do, never a test that
   merely fails there. The version is the run's own (`NB_SPEC_VERSION`, else the
   netbird module), so set `NB_SPEC_VERSION=v0.85.2` when you pass images of
-  that release. An unreadable version, or a release after the pinned one, fails.
+  that release, and only then. A version that is unreadable, contradicts the
+  server the harness builds, or is a pseudo-version that does not say whether it
+  has the feature fails the test, and so does a gate after the pinned release.
   Remove the gate once no supported line is older.
   - The attribute's description and the changelog entry say "Requires NetBird
     X.Y or newer."; where only some values are new, they name those.
