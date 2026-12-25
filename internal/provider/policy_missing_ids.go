@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -242,9 +244,7 @@ func existingPeers(client *netbird.Client, sent []policyIDsAt) func(context.Cont
 // show a peer prove that it exists. Another 404 proves nothing: a revoked
 // token (#122) or a proxy gets one too. NetBird sends messages in lower case.
 func peerExists(ctx context.Context, client *netbird.Client, id string) (bool, error) {
-	// No peer has such an ID (xid), and NetBird's router reads it as the path
-	// of another request.
-	if id == "" || id == "." || id == ".." || strings.Contains(id, "/") {
+	if !possibleID(id) {
 		return false, nil
 	}
 	peer, err := client.Peers.Get(ctx, url.PathEscape(id))
@@ -255,7 +255,7 @@ func peerExists(ctx context.Context, client *netbird.Client, id string) (bool, e
 		case apiErr.StatusCode == http.StatusNotFound && msg == "peer not found: "+lowerID:
 			return false, nil
 		case apiErr.StatusCode == http.StatusUnprocessableEntity && msg == "not allowed to read peer", // a reverse proxy's peer
-			apiErr.StatusCode == http.StatusInternalServerError && strings.Contains(msg, " has no access to peer "+lowerID+" under account "):
+			apiErr.StatusCode == http.StatusInternalServerError && peerOfAnother(lowerID).MatchString(msg):
 			return true, nil
 		}
 	}
@@ -268,22 +268,42 @@ func peerExists(ctx context.Context, client *netbird.Client, id string) (bool, e
 	return true, nil
 }
 
+// peerOfAnother matches NetBird's whole message for a peer of another user.
+func peerOfAnother(lowerID string) *regexp.Regexp {
+	return regexp.MustCompile(`^user \S+ has no access to peer ` + regexp.QuoteMeta(lowerID) + ` under account \S+$`)
+}
+
+// possibleID reports whether NetBird can have given an object this ID (it
+// generates an xid). Its router would read any other as the path of another
+// request, whose answer says nothing about the object.
+func possibleID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.Contains(id, "/")
+}
+
 // existingResources looks up which of the IDs name a network resource, or an
 // exit node, which NetBird matches like a resource whatever type the rule
 // gives it (exitNodeNetworkObjects, v0.86.0). Exit nodes are asked only for an
-// ID that is no network resource.
+// ID that is no network resource. A server without exit nodes answers 404 for
+// all of them, as v0.85.2 does; if something else is behind that answer, the
+// write still stops, and it stays true that no network resource has the ID.
 func existingResources(client *netbird.Client, sent []policyIDsAt) func(context.Context) ([]string, error) {
 	list := listedIDs(func(ctx context.Context) ([]api.NetworkResource, error) { return allNetworkResources(ctx, client) },
 		func(r api.NetworkResource) string { return r.Id })
 	return func(ctx context.Context) ([]string, error) {
-		existing, err := list(ctx)
-		if err != nil {
-			return nil, err
+		existing, denied := list(ctx)
+		if denied != nil && !lacksPermission(denied) {
+			return nil, denied
 		}
-		var denied error
+		if denied != nil {
+			existing = []string{} // an impossible ID is missing all the same
+		}
 		for _, s := range sent {
 			for _, id := range idsNotIn(s.ids, existing) {
-				if id == "" {
+				if !possibleID(id) {
+					continue
+				}
+				if denied != nil {
+					existing = append(existing, id)
 					continue
 				}
 				_, err := exitNodesAPI{client}.Get(ctx, id)
@@ -311,8 +331,12 @@ func allNetworkResources(ctx context.Context, client *netbird.Client) ([]api.Net
 		return nil, err
 	}
 	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	var resources []api.NetworkResource
-	if err := json.NewDecoder(resp.Body).Decode(&resources); err != nil {
+	if err := json.Unmarshal(raw, &resources); err != nil {
 		return nil, err
 	}
 	return resources, nil
