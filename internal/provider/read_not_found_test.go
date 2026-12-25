@@ -24,6 +24,7 @@ func Test_readNotFound(t *testing.T) {
 	ctx := context.Background()
 	const secret = "nbp_SECRET_CREDENTIAL_1234"
 	// The resources whose Read removes the object on not found.
+	// netbird_exit_node asks the list as well: see Test_exitNode_read.
 	readers := map[string]bool{
 		"netbird_dns_record": true, "netbird_dns_zone": true, "netbird_group": true,
 		"netbird_identity_provider": true, "netbird_nameserver_group": true, "netbird_network": true,

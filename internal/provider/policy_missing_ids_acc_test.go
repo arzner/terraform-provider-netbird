@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
@@ -19,20 +18,6 @@ import (
 
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
-
-// testPolicyNamed returns the policy with this name on the server, nil
-// without one.
-func testPolicyNamed(name string) (*api.Policy, error) {
-	policies, err := testClient().Policies.List(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	i := slices.IndexFunc(policies, func(p api.Policy) bool { return p.Name == name })
-	if i < 0 {
-		return nil, nil
-	}
-	return &policies[i], nil
-}
 
 // Test_Policy_MissingRestriction: an ID that names no object and whose loss
 // lets more through than configured, a posture check or a group of a drop
@@ -55,8 +40,8 @@ func Test_Policy_MissingRestriction(t *testing.T) {
 		}
 		steps = append(steps, resource.TestStep{
 			PreConfig: func() {
-				if p, err := testPolicyNamed(rName); err != nil || p != nil {
-					t.Fatalf("expected no policy after the refused create, found %+v, error %v", p, err)
+				if id := testPolicyNamed(t, rName); id != "" {
+					t.Fatalf("expected no policy after the refused create, found %s", id)
 				}
 			},
 			Config: valid,

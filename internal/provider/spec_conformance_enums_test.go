@@ -46,15 +46,14 @@ import (
 
 // specEnumNotAccepted lists spec enum values an attribute deliberately does
 // not accept.
-var specEnumNotAccepted = map[string]string{
-	"Resource.type=exit_node": "exit nodes are new in NetBird v0.86.0 and come with #269; until then netbird_policy sends the type as configured and warns that it does not know it",
-}
+var specEnumNotAccepted = map[string]string{}
 
 // specEnumExtra lists values an attribute accepts that the spec's enum does
 // not have.
 var specEnumExtra = map[string]string{
 	"IdentityProviderRequest.type=authentik": "NetBird accepts it (IdentityProviderType.IsValid), but the spec's enum leaves it out; Test_identityProviderTypes checks the accepted types against the server source",
 	"IdentityProviderRequest.type=keycloak":  "NetBird accepts it (IdentityProviderType.IsValid), but the spec's enum leaves it out; Test_identityProviderTypes checks the accepted types against the server source",
+	"Resource.type=exit_node":                "exit nodes are new in NetBird v0.86.0; netbird_policy refuses the type on an older server before it writes (checkExitNodeDestination)",
 }
 
 // specEnumUnvalidated lists configurable attributes for an enum property

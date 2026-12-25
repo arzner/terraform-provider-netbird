@@ -203,6 +203,44 @@ resource "netbird_dns_record" "%[1]s" {
 }`, rName),
 		},
 		{
+			name: "exit_node name longer than 40",
+			want: regexp.MustCompile(`(?s)name\s+UTF-8\s+character\s+count\s+must\s+be\s+between\s+1\s+and\s+40`),
+			// Characters are counted, not bytes.
+			config: testExitNodeConfig(rName, strings.Repeat("é", 41), "", "p"),
+		},
+		{
+			name:   "exit_node name with white space around it",
+			want:   regexp.MustCompile(`White space around the value`),
+			config: testExitNodeConfig(rName, rName+" ", "", "p"),
+		},
+		{
+			name:   "exit_node without a peer",
+			want:   regexp.MustCompile(`(?s)peers\s+set\s+must\s+contain\s+at\s+least\s+1\s+elements`),
+			config: testExitNodeConfig(rName, rName, ""),
+		},
+		{
+			name:   "exit_node peer listed twice",
+			want:   regexp.MustCompile(`Peer listed twice`),
+			config: testExitNodeConfig(rName, rName, "", "p", "p"),
+		},
+		{
+			name:   "exit_node peer metric above the range",
+			want:   regexp.MustCompile(`Metric out of range`),
+			config: strings.Replace(testExitNodeConfig(rName, rName, "", "p"), "metric = 100", "metric = 10000", 1),
+		},
+		{
+			// NetBird takes a rule with an exit node destination only as the
+			// only one of its policy.
+			name: "policy with a second rule beside an exit node one",
+			want: regexp.MustCompile(`(?s)rule\s+list\s+must\s+contain\s+at\s+least\s+1\s+elements\s+and\s+at\s+most\s+1\s+elements`),
+			config: strings.Replace(testExitPolicyConfig(rName, `"e"`), "  rule {", fmt.Sprintf(`  rule {
+    name         = "groups"
+    sources      = [%[1]q]
+    destinations = [%[1]q]
+  }
+  rule {`, group), 1),
+		},
+		{
 			name: "nameserver_group name longer than 40",
 			want: tooLong,
 			config: fmt.Sprintf(`

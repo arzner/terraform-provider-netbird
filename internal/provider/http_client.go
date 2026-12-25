@@ -318,11 +318,14 @@ func (c apiClient) describe(err error) string {
 		return fmt.Sprintf("%s (gave up after %d attempts)", c.describe(g.err), g.attempts)
 	}
 	var safe safeError
+	var foreign foreignAnswer
 	var timedOut attemptTimedOut
 	var dnsErr *net.DNSError
 	switch {
 	case errors.As(err, &safe):
 		return safe.Error()
+	case errors.As(err, &foreign):
+		return foreign.Error()
 	case errors.Is(err, errResponseTooLarge):
 		return errResponseTooLarge.Error()
 	case errors.As(err, &timedOut):
@@ -384,16 +387,32 @@ const maxErrorMessage = 1000
 // with becomes a netbirdDenial. Only then is the message made printable
 // (printableMessage).
 func (c apiClient) errorBody(status int, body []byte, carried []carriedSecret) ([]byte, error) {
-	fixed := fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
+	fixed := answeredStatus(status)
 	original, ok := netbirdErrorMessage(status, body)
 	if !ok {
-		return nil, safeError(fixed + ", in a form that is not NetBird's")
+		return nil, foreignAnswer{status: status}
 	}
 	msg := c.printableMessage(status, original, fixed, carried)
 	if status == http.StatusForbidden && isNetBirdDenial(original) {
 		return nil, netbirdDenial{msg: msg, permission: original == netbirdPermissionDenied}
 	}
 	return json.Marshal(map[string]any{"message": msg, "code": status})
+}
+
+// answeredStatus names the status of a failed answer in a fixed text.
+func answeredStatus(status int) string {
+	return fmt.Sprintf("the management API answered HTTP %d %s", status, http.StatusText(status))
+}
+
+// foreignAnswer is a failed answer in a form that is not NetBird's: a
+// gateway's page, or the router's for an endpoint the server does not have.
+// It names the status only.
+type foreignAnswer struct {
+	status int
+}
+
+func (e foreignAnswer) Error() string {
+	return answeredStatus(e.status) + ", in a form that is not NetBird's"
 }
 
 // netbirdErrorMessage is the message of an answer in NetBird's error form.

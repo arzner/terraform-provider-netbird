@@ -123,6 +123,16 @@ func Test_Route_DataSource(t *testing.T) {
 		samePair("route", rName, "network_id", "description", "groups.#"))
 }
 
+func Test_ExitNode_DataSource(t *testing.T) {
+	testRequireNetBird(t, "0.86")
+	testE2E(t)
+	rName := "e" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)
+	cfg := testExitNodeConfig(rName, rName, "  description = \"d\"\n  auto_apply  = false", testExitPeers(t, rName, 2)...)
+	dsCase(t, cfg+dataSourceByID("exit_node", rName),
+		samePair("exit_node", rName, "id", "name", "description", "enabled", "auto_apply", "peers.#",
+			"peers.0.peer_id", "peers.0.metric", "peers.0.enabled", "peers.1.peer_id", "peers.1.metric", "peers.1.enabled"))
+}
+
 func Test_SetupKey_DataSource(t *testing.T) {
 	testE2E(t)
 	rName := "sk" + acctest.RandStringFromCharSet(10, acctest.CharSetAlpha)

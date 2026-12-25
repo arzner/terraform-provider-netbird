@@ -44,6 +44,7 @@ var resourceIdentities = map[string][]identityPart{
 	"netbird_agent_network_provider":    {{"id", "the Agent Network provider"}},
 	"netbird_dns_record":                {{"zone_id", "the DNS zone that holds the record"}, {"id", "the DNS record"}},
 	"netbird_dns_zone":                  {{"id", "the DNS zone"}},
+	"netbird_exit_node":                 {{"id", "the exit node"}},
 	"netbird_group":                     {{"id", "the group"}},
 	"netbird_identity_provider":         {{"id", "the identity provider"}},
 	"netbird_nameserver_group":          {{"id", "the nameserver group"}},
