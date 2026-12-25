@@ -247,8 +247,11 @@ func Test_addNameserverGroupError(t *testing.T) {
 	}{
 		"four refused by an older server": {limit, 4, true},
 		"four refused for another reason": {other, 4, false},
-		"three":                           {other, 3, false},
-		"an empty list":                   {&netbird.APIError{StatusCode: 422, Message: "the list of nameservers should be 1 or 3, got 0"}, 0, false},
+		"another number":                  {limit, 5, false},
+		"a duplicate name like the message": {&netbird.APIError{StatusCode: 422,
+			Message: "nameserver group with name the list of nameservers should be 1 or 3, got 4 already exist"}, 4, false},
+		"three":         {other, 3, false},
+		"an empty list": {&netbird.APIError{StatusCode: 422, Message: "the list of nameservers should be 1 or 3, got 0"}, 0, false},
 	} {
 		var diags diag.Diagnostics
 		addNameserverGroupError(&diags, "Error creating nameserverGroup", tc.err, tc.count)

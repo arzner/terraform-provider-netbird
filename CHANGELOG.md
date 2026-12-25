@@ -32,9 +32,10 @@ it is based on.
     `netbird_nameserver_group` (see below, #155).
 - `netbird_nameserver_group`: `nameservers` takes any number of nameservers from one up; the
   plan refused more than three. More than three require NetBird 0.86 or newer: a 0.85 server
-  refuses the create or update, writes nothing, and the error says which release takes more
-  (#155; upstream
-  [#294](https://github.com/netbirdio/terraform-provider-netbird/pull/294) by Janek Härtter).
+  refuses the create or update, writes nothing, and the error says which release takes more.
+  Ported from the open upstream pull request
+  [#294](https://github.com/netbirdio/terraform-provider-netbird/pull/294) by Janek Härtter
+  (#155).
 
 ## [0.3.0] - 2026-12-23
 

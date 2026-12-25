@@ -296,17 +296,19 @@ func nameserverGroupTerraformToAPI(ctx context.Context, data *NameserverGroupMod
 	return nameserverGroupReq, ret
 }
 
-// nameserverLimitRefusal is how NetBird before v0.86.0 refuses a group of more
-// than three nameservers (validateNSList in management/server/nameserver.go).
-// It reads as if two were refused as well, and does not say that a newer
-// release takes more.
-const nameserverLimitRefusal = "the list of nameservers should be 1 or 3"
+// nameserverLimitRefusal is the whole message NetBird before v0.86.0 refuses a
+// group of more than three nameservers with (validateNSList in
+// management/server/nameserver.go). It reads as if two were refused as well,
+// and does not say that a newer release takes more.
+const nameserverLimitRefusal = "the list of nameservers should be 1 or 3, got %d"
 
 // addNameserverGroupError is addAPIError for a write of a group with count
-// nameservers: it explains the older servers' refusal of more than three.
+// nameservers: it explains the older servers' refusal of more than three. Another
+// message can quote this one, as the refusal of a duplicate name does with the
+// name.
 func addNameserverGroupError(diags *diag.Diagnostics, summary string, err error, count int) {
 	var refusal *netbird.APIError
-	if count <= 3 || !errors.As(err, &refusal) || !strings.Contains(refusal.Message, nameserverLimitRefusal) {
+	if count <= 3 || !errors.As(err, &refusal) || refusal.Message != fmt.Sprintf(nameserverLimitRefusal, count) {
 		addAPIError(diags, summary, err)
 		return
 	}
