@@ -30,25 +30,30 @@ type restrictionLookup struct {
 	kind string // "posture check"
 	sent []policyIDsAt
 	held []string // IDs the policy on the server proves to exist
+	// list returns the IDs that exist. With a denied permission it also returns
+	// those it could not check, or nil when it could check none.
 	list func(context.Context) ([]string, error)
 	// unchecked says what NetBird does with a missing ID.
 	unchecked missingIDEffect
 }
 
-// missingIDEffect is what follows from a missing ID: refused in the error that
-// stops the write, unread in the warning when the lookup is denied.
-type missingIDEffect struct{ refused, unread string }
+// missingIDEffect is what follows from a missing ID, and what to do about it:
+// refused and remedy in the error that stops the write, unread in the warning
+// when the lookup is denied.
+type missingIDEffect struct{ refused, remedy, unread string }
 
 // NetBird leaves a missing posture check or group out of the policy, and
 // stores the ID of a missing peer or network resource as given.
 var (
 	idLeftOut = missingIDEffect{
 		refused: "NetBird would store something other than configured, which can allow more than configured",
+		remedy:  missingIDsRemedy,
 		unread:  "NetBird does not refuse a policy with a missing one; if the policy is written without it, the apply reports that",
 	}
 	idKept = missingIDEffect{
-		refused: "NetBird would store the ID unchecked, and the drop rule would block nothing",
-		unread:  "NetBird does not check it either: it stores a wrong ID, and the drop rule then blocks nothing",
+		refused: "NetBird would store the ID unchecked, and the drop rule could block nothing",
+		remedy:  "Set the ID and the type of an object that exists, or select groups instead, then apply again.",
+		unread:  "NetBird does not check it either: it stores a wrong ID, and the drop rule can then block nothing",
 	}
 )
 
@@ -71,8 +76,10 @@ var (
 // proves nothing and every write looks it up. NetBird deletes the policies of
 // a deleted peer, but keeps those of a deleted network resource
 // (deletePeers, DeleteResourceInTransaction). It uses a source resource only
-// as a peer, and matches a destination of any type but peer against the
-// network resources; checkExitNodeDestination covers exit nodes.
+// as a peer. A destination of type exit_node is left to
+// checkExitNodeDestination. NetBird matches the ID of every destination, also
+// one of type peer, against network resources and exit nodes; one of type peer
+// must be a peer here all the same, as the type says.
 func refuseMissingRestrictions(ctx context.Context, client *netbird.Client, rules []api.PolicyRuleUpdate, postureChecks *[]string, live *api.Policy) diag.Diagnostics {
 	checks := restrictionLookup{
 		kind: "posture check",
@@ -88,12 +95,7 @@ func refuseMissingRestrictions(ctx context.Context, client *netbird.Client, rule
 		unchecked: idLeftOut,
 	}
 	peers := restrictionLookup{kind: "peer", unchecked: idKept}
-	resources := restrictionLookup{
-		kind: "network resource",
-		list: listedIDs(func(ctx context.Context) ([]api.NetworkResource, error) { return allNetworkResources(ctx, client) },
-			func(r api.NetworkResource) string { return r.Id }),
-		unchecked: idKept,
-	}
+	resources := restrictionLookup{kind: "network resource", unchecked: idKept}
 	for i, rule := range rules {
 		if rule.Action != api.PolicyRuleUpdateActionDrop {
 			continue
@@ -113,6 +115,7 @@ func refuseMissingRestrictions(ctx context.Context, client *netbird.Client, rule
 		}
 	}
 	peers.list = existingPeers(client, peers.sent)
+	resources.list = existingResources(client, resources.sent)
 	if live != nil {
 		checks.held = live.SourcePostureChecks
 		for _, rule := range live.Rules {
@@ -146,9 +149,10 @@ func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 		diags.AddWarning(summary+"s not checked before the write",
 			fmt.Sprintf("The token may not read %ss, so the provider could not check that those of the policy exist. "+
 				"%s.", l.kind, l.unchecked.unread))
-		return diags
-	}
-	if err != nil {
+		if existing == nil {
+			return diags
+		}
+	} else if err != nil {
 		addAPIError(&diags, summary+"s not checked",
 			withPrefix(fmt.Sprintf("checking that the %ss of the policy exist failed, and the policy was not written", l.kind), err))
 		return diags
@@ -157,7 +161,7 @@ func (l restrictionLookup) refuseMissing(ctx context.Context) diag.Diagnostics {
 		if missing := idsNotIn(s.ids, existing); len(missing) > 0 {
 			diags.AddAttributeError(s.at, summary+" not found",
 				fmt.Sprintf("%s, so the policy was not written: %s. %s",
-					noObjectWithID(l.kind, missing), l.unchecked.refused, missingIDsRemedy))
+					noObjectWithID(l.kind, missing), l.unchecked.refused, l.unchecked.remedy))
 		}
 	}
 	return diags
@@ -209,49 +213,106 @@ func listedIDs[T any](list func(context.Context) ([]T, error), id func(T) string
 
 // existingPeers looks up which of the peers exist. NetBird's list of peers
 // proves none missing: without the permission to read peers it holds only the
-// user's own, with status 200 (GetPeers, v0.86.0 and v0.85.2). The lookup of
-// one peer finds it before it checks the permission (GetPeer), so NetBird's
-// message for a missing peer proves it. Another 404 does not: a revoked token
-// (#122) or a proxy gets one too.
+// user's own, with status 200 (GetPeers, v0.86.0 and v0.85.2).
 func existingPeers(client *netbird.Client, sent []policyIDsAt) func(context.Context) ([]string, error) {
 	return func(ctx context.Context) ([]string, error) {
 		var existing, asked []string
+		var denied error
 		for _, s := range sent {
 			for _, id := range idsNotIn(s.ids, asked) {
 				asked = append(asked, id)
-				if id == "" {
-					continue
-				}
-				peer, err := client.Peers.Get(ctx, url.PathEscape(id))
-				var apiErr *netbird.APIError
-				switch {
-				case netbird.IsNotFound(err) && errors.As(err, &apiErr) && apiErr.Message == "peer not found: "+id:
-				case err != nil:
+				exists, err := peerExists(ctx, client, id)
+				if lacksPermission(err) {
+					exists, denied = true, err
+				} else if err != nil {
 					return nil, err
-				case peer.Id != id:
-					return nil, providerError("the management API answered without the peer asked for")
-				default:
+				}
+				if exists {
 					existing = append(existing, id)
 				}
 			}
 		}
-		return existing, nil
+		return existing, denied
+	}
+}
+
+// peerExists looks one peer up. NetBird finds the peer before it checks
+// whether the token may read it (getPeer and GetPeer, v0.86.0 and v0.85.2), so
+// its message for a missing peer proves it missing, and its two refusals to
+// show a peer prove that it exists. Another 404 proves nothing: a revoked
+// token (#122) or a proxy gets one too. NetBird sends messages in lower case.
+func peerExists(ctx context.Context, client *netbird.Client, id string) (bool, error) {
+	// No peer has such an ID (xid), and NetBird's router reads it as the path
+	// of another request.
+	if id == "" || id == "." || id == ".." || strings.Contains(id, "/") {
+		return false, nil
+	}
+	peer, err := client.Peers.Get(ctx, url.PathEscape(id))
+	var apiErr *netbird.APIError
+	if errors.As(err, &apiErr) {
+		msg, lowerID := strings.ToLower(apiErr.Message), strings.ToLower(id)
+		switch {
+		case apiErr.StatusCode == http.StatusNotFound && msg == "peer not found: "+lowerID:
+			return false, nil
+		case apiErr.StatusCode == http.StatusUnprocessableEntity && msg == "not allowed to read peer", // a reverse proxy's peer
+			apiErr.StatusCode == http.StatusInternalServerError && strings.Contains(msg, " has no access to peer "+lowerID+" under account "):
+			return true, nil
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	if peer.Id != id {
+		return false, providerError("the management API answered without the peer asked for")
+	}
+	return true, nil
+}
+
+// existingResources looks up which of the IDs name a network resource, or an
+// exit node, which NetBird matches like a resource whatever type the rule
+// gives it (exitNodeNetworkObjects, v0.86.0). Exit nodes are asked only for an
+// ID that is no network resource.
+func existingResources(client *netbird.Client, sent []policyIDsAt) func(context.Context) ([]string, error) {
+	list := listedIDs(func(ctx context.Context) ([]api.NetworkResource, error) { return allNetworkResources(ctx, client) },
+		func(r api.NetworkResource) string { return r.Id })
+	return func(ctx context.Context) ([]string, error) {
+		existing, err := list(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var denied error
+		for _, s := range sent {
+			for _, id := range idsNotIn(s.ids, existing) {
+				if id == "" {
+					continue
+				}
+				_, err := exitNodesAPI{client}.Get(ctx, id)
+				switch {
+				case errors.Is(err, errExitNodeGone), errors.Is(err, errNoExitNodes):
+					continue
+				case lacksPermission(err):
+					denied = err
+				case err != nil:
+					return nil, err
+				}
+				existing = append(existing, id)
+			}
+		}
+		return existing, denied
 	}
 }
 
 // allNetworkResources lists the network resources of every network, for which
-// NetBird's client library has no method (v0.86.0).
+// NetBird's client library has no method (v0.86.0). The API client bounds the
+// size of the answer.
 func allNetworkResources(ctx context.Context, client *netbird.Client) ([]api.NetworkResource, error) {
 	resp, err := client.NewRequest(ctx, http.MethodGet, "/api/networks/resources", nil, nil)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := readBody(resp)
-	if err != nil {
-		return nil, err
-	}
+	defer resp.Body.Close()
 	var resources []api.NetworkResource
-	if err := json.Unmarshal(raw, &resources); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&resources); err != nil {
 		return nil, err
 	}
 	return resources, nil

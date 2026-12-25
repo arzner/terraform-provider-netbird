@@ -193,7 +193,7 @@ resource "netbird_policy" %[1]q {
 				{config("changed", missing, "peer", otherPeer), "Peer"},
 				{config("changed", peer, "peer", missing), "Peer"},
 				{config("changed", peer, "subnet", missing), "Network resource"},
-				// NetBird takes the type as given, and finds neither.
+				// The type has to be that of the object.
 				{config("changed", peer, "peer", host), "Peer"},
 				{config("changed", peer, "host", otherPeer), "Network resource"},
 			},
@@ -279,8 +279,12 @@ func Test_Policy_DropResourceDeleted(t *testing.T) {
 				},
 				Config:           config("changed", e2eResourceHostID()),
 				ConfigPlanChecks: updatesInPlace(rNameFull),
-				Check:            func(*terraform.State) error { return holds("changed", e2eResourceHostID()) },
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr(rNameFull, "rule.0.destination_resource.id", e2eResourceHostID()),
+					func(*terraform.State) error { return holds("changed", e2eResourceHostID()) },
+				),
 			},
+			{ResourceName: rNameFull, ImportState: true, ImportStateVerify: true},
 		},
 	})
 }

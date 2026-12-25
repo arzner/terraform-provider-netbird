@@ -10,12 +10,12 @@ it is based on.
 
 ### Fixed
 
-- `netbird_policy`: a `drop` rule whose `source_resource` or `destination_resource` has the ID of a
-  peer or network resource that does not exist is refused before the write. NetBird stores such an
-  ID unchecked, and the rule then blocks nothing. This includes a network resource deleted after the
-  policy was written: NetBird keeps the policy, and the next update of it is refused until the rule
-  names an existing resource. With a token that may not read peers or networks, the apply warns and
-  writes the policy (#280).
+- `netbird_policy`: a `drop` rule is refused before the write when its `source_resource` or
+  `destination_resource` is a peer that does not exist, or its `destination_resource` a network
+  resource that does not exist. NetBird stores such an ID unchecked, and the rule can then block
+  nothing. This includes a network resource deleted after the policy was written: NetBird keeps the
+  policy, and the next update of it is refused until the rule names an existing object. If NetBird
+  denies the token the lookup, the apply warns and writes the policy (#280).
 
 ## [0.4.0] - 2026-12-25
 

@@ -295,14 +295,14 @@ func Test_Policy_refusesMissingRestrictions(t *testing.T) {
 // Test_refuseMissingRestrictions_dropResources: the peer and network resource
 // of a drop rule are looked up before every write, also when the policy holds
 // the ID already, since NetBird stores an ID that names nothing. Only NetBird's
-// own message for a missing peer, or a list of resources without the ID,
-// proves one missing.
+// own message for a missing peer, or lists of resources and exit nodes without
+// the ID, prove one missing.
 func Test_refuseMissingRestrictions_dropResources(t *testing.T) {
 	const resourcesPath = "/api/networks/resources"
 	res := func(id string, kind api.ResourceType) *api.Resource { return &api.Resource{Id: id, Type: kind} }
 	peer := func(id string) *api.Resource { return res(id, api.ResourceTypePeer) }
 	const denied = `{"message":"permission denied","code":403}`
-	const refused = "the drop rule would block nothing"
+	const refused = "the drop rule could block nothing"
 	const sourceAt, destinationAt = "rule[0].source_resource", "rule[0].destination_resource"
 	type answer struct {
 		status int
@@ -324,20 +324,39 @@ func Test_refuseMissingRestrictions_dropResources(t *testing.T) {
 			errors: []string{destinationAt}, want: []string{"Peer not found"}},
 		"missing on both sides": {src: peer("gone"), dst: peer("gone"), requests: []string{"/api/peers/gone"},
 			errors: []string{sourceAt, destinationAt}},
-		"empty peer ID":                          {src: peer(""), dst: peer("p1"), requests: []string{"/api/peers/p1"}, errors: []string{sourceAt}, want: []string{"an empty ID"}},
-		"ID with a query":                        {src: peer("p1?x"), dst: peer("p1"), requests: []string{"/api/peers/p1%3Fx", "/api/peers/p1"}, errors: []string{sourceAt}},
+		"empty peer ID":              {src: peer(""), dst: peer("p1"), requests: []string{"/api/peers/p1"}, errors: []string{sourceAt}, want: []string{"an empty ID"}},
+		"ID with a query":            {src: peer("p1?x"), dst: peer("p1"), requests: []string{"/api/peers/p1%3Fx", "/api/peers/p1"}, errors: []string{sourceAt}},
+		"ID with a slash is no peer": {src: peer("gone/jobs"), dst: peer("p1"), requests: []string{"/api/peers/p1"}, errors: []string{sourceAt}},
+		"missing in capitals, message in lower case": {src: peer("GoneABC"), requests: []string{"/api/peers/GoneABC"}, errors: []string{sourceAt},
+			want: []string{"no peer with the ID GoneABC"}},
+		"missing source, destination denied": {src: peer("gone"), dst: peer("p1"), answers: map[string]answer{"/api/peers/p1": {403, denied}},
+			requests: []string{"/api/peers/gone", "/api/peers/p1"}, errors: []string{sourceAt}, want: []string{"Peer not found", "Peers not checked before the write"}},
+		"source denied, missing destination": {src: peer("p1"), dst: peer("gone"), answers: map[string]answer{"/api/peers/p1": {403, denied}},
+			requests: []string{"/api/peers/p1", "/api/peers/gone"}, errors: []string{destinationAt}},
+		"a peer of another user exists": {src: peer("p1"), requests: []string{"/api/peers/p1"}, answers: map[string]answer{"/api/peers/p1": {500,
+			`{"message":"user u1 has no access to peer p1 under account a1","code":500}`}}},
+		"a reverse proxy's peer exists": {src: peer("p1"), requests: []string{"/api/peers/p1"}, answers: map[string]answer{"/api/peers/p1": {422,
+			`{"message":"not allowed to read peer","code":422}`}}},
+		"exit node as a subnet": {dst: res("x1", api.ResourceTypeSubnet), requests: []string{resourcesPath, "/api/exit-nodes/x1"},
+			answers: map[string]answer{"/api/exit-nodes/x1": {200, `{"id":"x1"}`}}},
+		"exit nodes denied": {dst: res("x1", api.ResourceTypeSubnet), requests: []string{resourcesPath, "/api/exit-nodes/x1"},
+			answers: map[string]answer{"/api/exit-nodes/x1": {403, denied}}, want: []string{"Network resources not checked before the write"}},
+		"exit node lookup fails": {dst: res("x1", api.ResourceTypeSubnet), requests: []string{resourcesPath, "/api/exit-nodes/x1"},
+			answers: map[string]answer{"/api/exit-nodes/x1": {500, `{"message":"unavailable","code":500}`}}, errors: []string{""}},
+		"server without exit nodes": {dst: res("gone", api.ResourceTypeSubnet), requests: []string{resourcesPath, "/api/exit-nodes/gone", "/api/exit-nodes"},
+			answers: map[string]answer{"/api/exit-nodes": {404, `{"message":"not found","code":404}`}}, errors: []string{destinationAt}},
 		"accept rule, not asked":                 {accept: true, src: peer("gone"), dst: res("gone", api.ResourceTypeHost)},
 		"network resource":                       {src: peer("p1"), dst: res("n1", api.ResourceTypeSubnet), requests: []string{"/api/peers/p1", resourcesPath}},
 		"unknown type matches network resources": {src: peer("p1"), dst: res("n1", "other"), requests: []string{"/api/peers/p1", resourcesPath}},
-		"missing network resource": {src: peer("p1"), dst: res("gone", api.ResourceTypeDomain), requests: []string{"/api/peers/p1", resourcesPath},
+		"missing network resource": {src: peer("p1"), dst: res("gone", api.ResourceTypeDomain), requests: []string{"/api/peers/p1", resourcesPath, "/api/exit-nodes/gone", "/api/exit-nodes"},
 			errors: []string{destinationAt}, want: []string{"Network resource not found", refused}},
-		"peer as a host": {dst: res("p1", api.ResourceTypeHost), requests: []string{resourcesPath}, errors: []string{destinationAt}},
+		"peer as a host": {dst: res("p1", api.ResourceTypeHost), requests: []string{resourcesPath, "/api/exit-nodes/p1", "/api/exit-nodes"}, errors: []string{destinationAt}},
 		// checkExitNodeDestination covers the one, the plan warns of the other.
 		"exit node, and a source that is no peer": {src: res("gone", api.ResourceTypeHost), dst: res("gone", api.ResourceTypeExitNode)},
 		"missing peer, resources not asked": {src: peer("gone"), dst: res("gone", api.ResourceTypeHost), requests: []string{"/api/peers/gone"},
 			errors: []string{sourceAt}},
 		"peer denied": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {403, denied}}, requests: []string{"/api/peers/p1"},
-			want: []string{"Peers not checked before the write", "blocks nothing"}},
+			want: []string{"Peers not checked before the write", "can then block nothing"}},
 		"resources denied": {dst: res("n1", api.ResourceTypeHost), answers: map[string]answer{resourcesPath: {403, denied}}, requests: []string{resourcesPath},
 			want: []string{"Network resources not checked before the write"}},
 		"another 404 proves nothing": {src: peer("p1"), answers: map[string]answer{"/api/peers/p1": {404, `{"message":"user not found","code":404}`}},
@@ -353,7 +372,7 @@ func Test_refuseMissingRestrictions_dropResources(t *testing.T) {
 		"null is no list of resources": {dst: res("n1", api.ResourceTypeHost), answers: map[string]answer{resourcesPath: {200, `null`}},
 			requests: []string{resourcesPath}, errors: []string{""}, want: []string{"without a list of them"}},
 		"no resources at all": {dst: res("n1", api.ResourceTypeHost), answers: map[string]answer{resourcesPath: {200, `[]`}},
-			requests: []string{resourcesPath}, errors: []string{destinationAt}},
+			requests: []string{resourcesPath, "/api/exit-nodes/n1", "/api/exit-nodes"}, errors: []string{destinationAt}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var requests []string
@@ -368,8 +387,10 @@ func Test_refuseMissingRestrictions_dropResources(t *testing.T) {
 					a = answer{200, `[{"id":"n1"}]`}
 				case id == "p1" || id == "p2":
 					a = answer{200, `{"id":"` + id + `"}`}
+				case r.URL.Path == "/api/exit-nodes":
+					a = answer{200, `[]`}
 				default:
-					a = answer{404, `{"message":"peer not found: ` + id + `","code":404}`}
+					a = answer{404, `{"message":"peer not found: ` + strings.ToLower(id) + `","code":404}`}
 				}
 				w.WriteHeader(a.status)
 				_, _ = io.WriteString(w, a.body)
