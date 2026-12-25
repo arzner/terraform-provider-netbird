@@ -186,16 +186,19 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	}
 }
 
-// policyResourceTypes are the types NetBird v0.86.0 and v0.85.2 know for
-// the resource selector of a rule (ResourceType.Valid), without the exit_node
-// destination v0.86.0 adds, which is unsupported until #269. NetBird stores a
-// selector of any type as given. A destination of another type can work by
-// its network resource ID (ResourcePoliciesMap), but may be ignored: when
-// another policy selects the same network resource, NetBird replaces the
-// restored entry (decode.go), and a peer ID with another type reaches no
-// peer. So the plan warns about it, without refusing it. Test_SpecConformance compares the table with
-// the spec's enum.
-var policyResourceTypes = acceptedStrings{values: []string{"domain", "host", "peer", "subnet"}}
+// policyResourceTypes are the types NetBird v0.86.0 knows for the resource
+// selector of a rule (ResourceType.Valid); v0.85.2 knows all but exit_node
+// (checkExitNodeDestination). NetBird stores a selector of any type as given.
+// A destination of another type can work by its network resource ID
+// (ResourcePoliciesMap), but may be ignored: when another policy selects the
+// same network resource, NetBird replaces the restored entry (decode.go), and
+// a peer ID with another type reaches no peer. So the plan warns about it,
+// without refusing it. Test_SpecConformance compares the table with the
+// spec's enum.
+var policyResourceTypes = acceptedStrings{values: []string{"domain", exitNodeResourceType, "host", "peer", "subnet"}}
+
+// exitNodeResourceType is the type of a destination that is an exit node.
+const exitNodeResourceType = string(api.ResourceTypeExitNode)
 
 // policySourceResourceTypes are the types NetBird uses a source resource
 // with: only a peer. For a source resource of another type it looks the
@@ -235,8 +238,9 @@ func policySelectorTypes(rules types.List, visit func(at string, side string, t 
 
 // policyPlanProblems lists what the request would send wrongly in the
 // planned rules: a resource selector whose type is null, which the request
-// sends as "" and the state then reads back as "" instead of null, and a
-// source group listed twice (sourceListedTwice). The diagnostics name the
+// sends as "" and the state then reads back as "" instead of null, an exit
+// node destination without an ID (exitNodeWithoutID), and a source group
+// listed twice (sourceListedTwice). The diagnostics name the
 // attribute in the text and are not tied to it, so Terraform does not print
 // the configuration line, which holds the resource ID. Unknown values pass.
 func policyPlanProblems(rules types.List) diag.Diagnostics {
@@ -247,6 +251,7 @@ func policyPlanProblems(rules types.List) diag.Diagnostics {
 				fmt.Sprintf("%s is null: the request would send it as an empty type, which NetBird stores; set the type of the resource.", at))
 		}
 	})
+	diags.Append(exitNodeWithoutID(rules)...)
 	diags.Append(sourceListedTwice(rules, true)...)
 	return diags
 }
@@ -735,7 +740,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. NetBird v0.86.0 also knows `exit_node`, with the exit node's ID, which the provider does not support yet (#269): it sends the type as configured, and the plan warns as about an unknown type. NetBird takes such a rule only as the only one of its policy, and deletes the policy when the exit node is deleted. " + policyResourceTypeRule,
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `exit_node`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. With the type `exit_node` and the ID of a `netbird_exit_node`, the rule lets its sources use that exit node. Requires NetBird 0.86 or newer. The apply looks the exit node up and stops before it writes the policy when NetBird has no such exit node, when the server has no exit nodes, or when the lookup fails, since NetBird stores the type and the ID unchecked and applies a rule to any network resource with that ID. With a token that may not read exit nodes it warns and writes the policy. NetBird takes such a rule only as the only one of its policy, which it always is here, and deletes the policy when the exit node is deleted. An update never creates such a policy again: when NetBird deleted it with its exit node, the update stops and writes nothing. To replace the exit node and the policy in one apply, set `replace_triggered_by` on the policy or `create_before_destroy` on the exit node, as `netbird_exit_node` describes. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,
@@ -1180,6 +1185,9 @@ func (r *Policy) Create(ctx context.Context, req resource.CreateRequest, resp *r
 		resp.Diagnostics.Append(d...)
 		return
 	}
+	if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
+		return
+	}
 	policy, err := r.client.Policies.Create(ctx, policyReq)
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error creating policy", err)
@@ -1323,6 +1331,9 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 			resp.Diagnostics.Append(d...)
 			return
 		}
+		if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
+			return
+		}
 		policy, err = r.client.Policies.Create(ctx, policyReq)
 	} else {
 		var prior PolicyModel
@@ -1332,7 +1343,12 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		}
 		live, getErr := r.client.Policies.Get(ctx, data.Id.ValueString())
 		if getErr != nil {
-			addAPIError(&resp.Diagnostics, "Error reading Policy", getErr)
+			if !r.deletedWithExitNode(ctx, prior, getErr, &resp.Diagnostics) {
+				addAPIError(&resp.Diagnostics, "Error reading Policy", getErr)
+			}
+			return
+		}
+		if resp.Diagnostics.Append(checkExitNodeDestination(ctx, r.client, rules)...); resp.Diagnostics.HasError() {
 			return
 		}
 		// The local user names are compared with the record of the
@@ -1383,6 +1399,9 @@ func (r *Policy) update(ctx context.Context, req resource.UpdateRequest, private
 		reordered = reorderedIDLists(policyRequestIDLists(policyReq), policyStoredIDLists(live))
 		usersReordered = reorderedLocalUsers(policyReq.Rules, policyRuleIDs(prior), live)
 		policy, err = r.client.Policies.Update(ctx, data.Id.ValueString(), api.PutApiPoliciesPolicyIdJSONRequestBody(policyReq))
+		if r.deletedWithExitNode(ctx, prior, err, &resp.Diagnostics) {
+			return
+		}
 	}
 	if err != nil {
 		addAPIError(&resp.Diagnostics, "Error updating Policy", err)

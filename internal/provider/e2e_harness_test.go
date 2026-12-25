@@ -150,7 +150,7 @@ func testEnsureManagementRunning(t *testing.T) {
 // test is older. The version is the one the run is set up with (serverNetBird),
 // never what the server answers; one that cannot be read fails the test.
 // Call it first, so a skipped test starts no deployment.
-func testRequireNetBird(t *testing.T, since string) {
+func testRequireNetBird(t *testing.T, since string) { //nolint:unparam // every gate names its release, also while all name the same one
 	t.Helper()
 	if !testNetBirdHas(t, since) {
 		t.Skip(netBirdSkip(t.Name(), since, serverNetBird(t)))

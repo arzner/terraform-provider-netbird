@@ -339,7 +339,8 @@ through the shared harness in `e2e_harness_test.go`.
   too. The check runs against the specs of both supported NetBird lines (CI
   sets `NB_SPEC_VERSION` for the previous one); an entry that only one of them
   needs gets a scope in `specScopes` with the release that changed it, and
-  `Test_specScopes` asks for its removal once no supported line is older. A new resource gets an entry in `specResources`.
+  `Test_specScopes` asks for its removal once no supported line is older. A new resource gets an entry in `specResources`,
+  scoped the same way when only the newer line has its request schema.
 - **Geolocation stays enabled** in the harness so posture-check location rules
   are actually evaluated. The escape hatch is `NB_E2E_DISABLE_GEOLOCATION=1`; do
   not disable it to make a run pass.

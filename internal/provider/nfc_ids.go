@@ -411,6 +411,8 @@ var idAttributes = map[string]idDeclaration{
 	"netbird_dns_zones.ids":                                              idValues,
 	"netbird_dns_zones.zones.distribution_groups":                        idValues,
 	"netbird_dns_zones.zones.id":                                         idValues,
+	"netbird_exit_node.id":                                               idValues,
+	"netbird_exit_node.peers.peer_id":                                    idValues,
 	"netbird_group.id":                                                   idValues,
 	"netbird_group.peers":                                                idValues,
 	"netbird_group.resources":                                            idValues,

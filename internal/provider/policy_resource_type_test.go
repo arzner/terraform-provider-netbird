@@ -17,11 +17,10 @@ import (
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
-// Test_policyResourceTypes: the table is what the server's ResourceType.Valid
-// takes, by case (shared/management/types). The generated api.ResourceType has
-// exit_node on top since v0.86.0, which the table leaves out until #269.
+// Test_policyResourceTypes: the table is what NetBird's generated
+// ResourceType.Valid takes, by case.
 func Test_policyResourceTypes(t *testing.T) {
-	known := []api.ResourceType{api.ResourceTypePeer, api.ResourceTypeDomain, api.ResourceTypeHost, api.ResourceTypeSubnet}
+	known := []api.ResourceType{api.ResourceTypePeer, api.ResourceTypeDomain, api.ResourceTypeHost, api.ResourceTypeSubnet, api.ResourceTypeExitNode}
 	for _, k := range known {
 		if !policyResourceTypes.accepts(string(k)) {
 			t.Errorf("NetBird's resource type %q is missing from policyResourceTypes", k)
@@ -31,9 +30,6 @@ func Test_policyResourceTypes(t *testing.T) {
 		if got, want := policyResourceTypes.accepts(v), api.ResourceType(v).Valid(); got != want {
 			t.Errorf("%q: the table accepts %t, NetBird's ResourceType.Valid %t", v, got, want)
 		}
-	}
-	if exitNode := string(api.ResourceTypeExitNode); policyResourceTypes.accepts(exitNode) || !api.ResourceType(exitNode).Valid() {
-		t.Errorf("expected %q to be a type of the API that the table does not have (#269)", exitNode)
 	}
 	// A source resource is used only as a peer.
 	if !slices.Equal(policySourceResourceTypes.values, []string{string(api.ResourceTypePeer)}) || policySourceResourceTypes.foldCase {
@@ -66,6 +62,10 @@ func policySelector(typ types.String) attr.Value {
 	return types.ObjectValueMust(PolicyRuleResourceModel{}.TFType().AttrTypes, map[string]attr.Value{"id": types.StringValue("r1"), "type": typ})
 }
 
+func policySelectorWithID(id types.String, typ string) attr.Value {
+	return types.ObjectValueMust(PolicyRuleResourceModel{}.TFType().AttrTypes, map[string]attr.Value{"id": id, "type": types.StringValue(typ)})
+}
+
 // Test_policyResourceTypeRule (#246): a known null type in a resource
 // selector is a problem Create and Update refuse; a destination of a type
 // NetBird does not know, and a source that is not a peer, only warn. The
@@ -90,10 +90,17 @@ func Test_policyResourceTypeRule(t *testing.T) {
 		{"a destination subnet", nil, policySelector(types.StringValue("subnet")), nil, nil},
 		{"a destination domain", nil, policySelector(types.StringValue("domain")), nil, nil},
 		{"a destination peer", nil, policySelector(types.StringValue("peer")), nil, nil},
+		{"a destination exit node", nil, policySelector(types.StringValue("exit_node")), nil, nil},
+		{"a source exit node", policySelector(types.StringValue("exit_node")), nil, nil, []string{"rule[0].source_resource.type"}},
 		{"a destination of another type", nil, policySelector(types.StringValue("review-dst")), nil, []string{"rule[0].destination_resource.type"}},
 		{"a destination in another case", nil, policySelector(types.StringValue("Host")), nil, []string{"rule[0].destination_resource.type"}},
 		{"a source type left null", policySelector(types.StringNull()), nil, []string{"rule[0].source_resource.type"}, nil},
 		{"a destination type left null", nil, policySelector(types.StringNull()), []string{"rule[0].destination_resource.type"}, nil},
+		{"a destination exit node without an ID", nil, policySelectorWithID(types.StringNull(), "exit_node"), []string{"rule[0].destination_resource"}, nil},
+		{"a destination exit node with an empty ID", nil, policySelectorWithID(types.StringValue(""), "exit_node"), []string{"rule[0].destination_resource"}, nil},
+		{"a destination exit node with a blank ID", nil, policySelectorWithID(types.StringValue(" \u00a0"), "exit_node"), []string{"rule[0].destination_resource"}, nil},
+		{"a destination exit node known only at apply", nil, policySelectorWithID(types.StringUnknown(), "exit_node"), nil, nil},
+		{"a destination host without an ID", nil, policySelectorWithID(types.StringValue(""), "host"), nil, nil},
 		{"both sides", policySelector(types.StringNull()), policySelector(types.StringValue("")), []string{"rule[0].source_resource.type"}, []string{"rule[0].destination_resource.type"}},
 		{"types known only at apply", policySelector(types.StringUnknown()), policySelector(types.StringUnknown()), nil, nil},
 		{"selectors known only at apply", unknownSelector, unknownSelector, nil, nil},
