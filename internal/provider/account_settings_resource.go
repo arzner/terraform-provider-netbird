@@ -59,6 +59,13 @@ const pqMlkemModeDescription = "Minimum ML-KEM post-quantum mode for peers that 
 // server neither stores nor reports the mode.
 const pqMlkemModeSince = " Requires NetBird 0.85 or newer."
 
+// peerLoginSelectAccountDescription is shared with the data source.
+const peerLoginSelectAccountDescription = "Shows the identity provider's account picker (`prompt=select_account`) when a peer logs in with SSO, instead of sending a login hint. For identity providers that reject the two together, such as Microsoft Entra ID. Clients that do not support it keep the default login."
+
+// peerLoginSelectAccountSince ends the attribute's description; an older
+// management server neither stores nor reports the setting.
+const peerLoginSelectAccountSince = " Requires NetBird 0.86 or newer."
+
 // AccountSettings defines the resource implementation.
 type AccountSettings struct {
 	client *netbird.Client
@@ -91,6 +98,7 @@ type AccountSettingsModel struct {
 	MetricsPushEnabled                 types.Bool   `tfsdk:"metrics_push_enabled"`
 	AutoUpdateAlways                   types.Bool   `tfsdk:"auto_update_always"`
 	PeerHostnameCollisionRejected      types.Bool   `tfsdk:"peer_hostname_collision_rejected"`
+	PeerLoginSelectAccountEnabled      types.Bool   `tfsdk:"peer_login_select_account_enabled"`
 	PqMlkemMode                        types.String `tfsdk:"pq_mlkem_mode"`
 	AgentNetworkOnly                   types.Bool   `tfsdk:"agent_network_only"`
 	DashboardFeatures                  types.Object `tfsdk:"dashboard_features"`
@@ -268,6 +276,13 @@ func (r *AccountSettings) Schema(ctx context.Context, req resource.SchemaRequest
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"peer_login_select_account_enabled": schema.BoolAttribute{
+				MarkdownDescription: peerLoginSelectAccountDescription + " Left out of the configuration, the account keeps the value it has. An older management server ignores the setting: the attribute is null there, and an apply that sets it stops before it writes anything." + peerLoginSelectAccountSince,
+				Optional:            true,
+				Computed:            true,
+				// A null in the state stays unknown, as for pq_mlkem_mode below.
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseNonNullStateForUnknown()},
+			},
 			"pq_mlkem_mode": schema.StringAttribute{
 				MarkdownDescription: pqMlkemModeDescription + " Left out, the account's mode is kept. An older management server ignores the mode: the attribute is null there, and an apply that sets it stops before it writes anything." + pqMlkemModeSince,
 				Optional:            true,
@@ -386,6 +401,7 @@ func accountAPIToTerraform(ctx context.Context, account *api.Account, data *Acco
 	data.MetricsPushEnabled = types.BoolPointerValue(account.Settings.MetricsPushEnabled)
 	data.AutoUpdateAlways = types.BoolPointerValue(account.Settings.AutoUpdateAlways)
 	data.PeerHostnameCollisionRejected = types.BoolPointerValue(account.Settings.PeerHostnameCollisionRejected)
+	data.PeerLoginSelectAccountEnabled = types.BoolPointerValue(account.Settings.PeerLoginSelectAccountEnabled)
 	data.PqMlkemMode = pqMlkemModeValue(account.Settings.PqMlkemMode)
 	data.AgentNetworkOnly = types.BoolPointerValue(account.Settings.AgentNetworkOnly)
 	features, df := dashboardFeaturesValue(account.Settings.DashboardFeatures)
@@ -438,6 +454,7 @@ func accountTerraformToAPI(ctx context.Context, account *api.Account, data Accou
 	settings.MetricsPushEnabled = boolDefaultPointer(data.MetricsPushEnabled, account.Settings.MetricsPushEnabled)
 	settings.AutoUpdateAlways = boolDefaultPointer(data.AutoUpdateAlways, account.Settings.AutoUpdateAlways)
 	settings.PeerHostnameCollisionRejected = boolDefaultPointer(data.PeerHostnameCollisionRejected, account.Settings.PeerHostnameCollisionRejected)
+	settings.PeerLoginSelectAccountEnabled = boolDefaultPointer(data.PeerLoginSelectAccountEnabled, account.Settings.PeerLoginSelectAccountEnabled)
 	settings.PqMlkemMode = pqMlkemModeRequest(data.PqMlkemMode)
 	settings.AgentNetworkOnly = boolDefaultPointer(data.AgentNetworkOnly, account.Settings.AgentNetworkOnly)
 	settings.DashboardFeatures = dashboardFeaturesRequest(data.DashboardFeatures, account.Settings.DashboardFeatures)

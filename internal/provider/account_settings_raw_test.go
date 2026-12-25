@@ -19,9 +19,8 @@ import (
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
-// The account as a newer management server returns it: local MFA and the
-// other unmodelled settings on, plus settings the compiled API types do not
-// know at all.
+// The account as a newer management server returns it: local MFA and other
+// settings on, plus settings the compiled API types do not know at all.
 const stubAccounts = `[{
   "id": "acc1",
   "domain": "example.test",
@@ -106,16 +105,16 @@ func Test_updateAccountSettings_keepsSettingsUnknownToTheClient(t *testing.T) {
 		// Managed and changed by the plan.
 		"peer_login_expiration": `3600`,
 		// Not in the plan: the account's values, whether the client knows them or not.
-		"peer_login_expiration_enabled":    `true`,
-		"local_mfa_enabled":                `true`,
-		"metrics_push_enabled":             `true`,
-		"auto_update_always":               `true`,
-		"ipv6_enabled_groups":              `["g-all"]`,
-		"peer_hostname_collision_rejected": `true`,
-		// The client knows it, the resource does not model it yet (#270).
+		"peer_login_expiration_enabled":     `true`,
+		"local_mfa_enabled":                 `true`,
+		"metrics_push_enabled":              `true`,
+		"auto_update_always":                `true`,
+		"ipv6_enabled_groups":               `["g-all"]`,
+		"peer_hostname_collision_rejected":  `true`,
 		"peer_login_select_account_enabled": `true`,
-		"future_setting":                    `{"nested":[1,2]}`,
-		"dashboard_features":                `{"agent_network":true,"future_feature":true}`,
+		// Not known to the client at all.
+		"future_setting":     `{"nested":[1,2]}`,
+		"dashboard_features": `{"agent_network":true,"future_feature":true}`,
 	}
 	for k, v := range want {
 		if got := compact(t, settings[k]); got != v {
@@ -413,6 +412,140 @@ func Test_updateAccountSettings_pqMlkemMode(t *testing.T) {
 			}
 			if got := compact(t, put()["peer_login_expiration"]); got != "3600" {
 				t.Errorf("peer_login_expiration in the request: expected 3600, found %s", got)
+			}
+		})
+	}
+}
+
+// stubAccountsWithSelectAccount is stubAccounts with the given value of
+// peer_login_select_account_enabled; "" is a server before v0.86, which neither
+// stores nor reports the setting.
+func stubAccountsWithSelectAccount(t *testing.T, value string) string {
+	t.Helper()
+	const line = `    "peer_login_select_account_enabled": true,` + "\n"
+	if !strings.Contains(stubAccounts, line) {
+		t.Fatal("the stub account has no peer_login_select_account_enabled")
+	}
+	if value == "" {
+		return strings.Replace(stubAccounts, line, "", 1)
+	}
+	return strings.Replace(stubAccounts, line, strings.Replace(line, "true", value, 1), 1)
+}
+
+// NetBird resets peer_login_select_account_enabled when a request leaves it
+// out, so an update that does not configure it sends back the account's value.
+// A server before v0.86 drops the setting: a plan that sets it, to false too,
+// is refused before anything is written.
+func Test_updateAccountSettings_peerLoginSelectAccount(t *testing.T) {
+	for name, tc := range map[string]struct {
+		live    string
+		planned types.Bool
+		wantErr bool
+		// sent is the value in the update request; "<absent>" when the key is
+		// left out.
+		sent string
+	}{
+		"enabled, server does not know it":  {live: "", planned: types.BoolValue(true), wantErr: true},
+		"disabled, server does not know it": {live: "", planned: types.BoolValue(false), wantErr: true},
+		"left out, server does not know it": {live: "", planned: types.BoolNull(), sent: "<absent>"},
+		"unknown, server does not know it":  {live: "", planned: types.BoolUnknown(), sent: "<absent>"},
+		"enabled":                           {live: "false", planned: types.BoolValue(true), sent: "true"},
+		"disabled":                          {live: "true", planned: types.BoolValue(false), sent: "false"},
+		"left out, enabled on the server":   {live: "true", planned: types.BoolNull(), sent: "true"},
+		"left out, disabled on the server":  {live: "false", planned: types.BoolNull(), sent: "false"},
+		"unknown, enabled on the server":    {live: "true", planned: types.BoolUnknown(), sent: "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, put := settingsServer(t, stubAccountsWithSelectAccount(t, tc.live))
+			plan := pqMlkemPlan(types.StringNull())
+			plan.PeerLoginSelectAccountEnabled = tc.planned
+			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", plan, nil)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "peer_login_select_account_enabled needs NetBird 0.86 or newer") {
+					t.Fatalf("expected the version error, found %v", err)
+				}
+				if put() != nil {
+					t.Errorf("no update may be sent, found %v", put())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("update: %v", err)
+			}
+			if got := compact(t, put()["peer_login_select_account_enabled"]); got != tc.sent {
+				t.Errorf("peer_login_select_account_enabled in the request: expected %s, found %s", tc.sent, got)
+			}
+			if got := compact(t, put()["peer_login_expiration"]); got != "3600" {
+				t.Errorf("peer_login_expiration in the request: expected 3600, found %s", got)
+			}
+		})
+	}
+}
+
+// A plan that sets settings of two releases to a server older than both names
+// the newer release, which has both.
+func Test_checkSettingsKnown_namesTheNewestRelease(t *testing.T) {
+	plan := pqMlkemPlan(types.StringValue("strict"))
+	plan.PeerLoginSelectAccountEnabled = types.BoolValue(true)
+	err := checkSettingsKnown(map[string]json.RawMessage{}, plan)
+	if err == nil || !strings.Contains(err.Error(), "needs NetBird 0.86 or newer") {
+		t.Errorf("expected NetBird 0.86 named, found %v", err)
+	}
+}
+
+// Test_updateAccountSettings_selectAccountChangedAfterThePlan: like its
+// neighbours, peer_login_select_account_enabled is compared with what the
+// update was planned from. live is what the server holds when the update reads
+// the settings, "" for a server that does not report the setting.
+func Test_updateAccountSettings_selectAccountChangedAfterThePlan(t *testing.T) {
+	on, off, none := types.BoolValue(true), types.BoolValue(false), types.BoolNull()
+	for name, tc := range map[string]struct {
+		prior, planned, configured types.Bool
+		live                       string
+		stops                      bool
+		sent                       string
+	}{
+		"left out, changed on the server":               {prior: off, planned: off, configured: none, live: "true", stops: true},
+		"configured as in state, changed on the server": {prior: on, planned: on, configured: on, live: "false", stops: true},
+		"left out, the server stopped reporting it":     {prior: on, planned: on, configured: none, live: "", stops: true},
+		"left out, unchanged on the server":             {prior: on, planned: on, configured: none, live: "true", sent: "true"},
+		"changed by the plan, unchanged on the server":  {prior: off, planned: on, configured: on, live: "false", sent: "true"},
+		"changed by the plan, already so on the server": {prior: off, planned: on, configured: on, live: "true", sent: "true"},
+		"not in the state, left out":                    {prior: none, planned: types.BoolUnknown(), configured: none, live: "true", sent: "true"},
+		"not in the state nor on the server, left out":  {prior: none, planned: types.BoolUnknown(), configured: none, live: "", sent: "<absent>"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, put := settingsServer(t, stubAccountsWithSelectAccount(t, tc.live))
+			var stub []api.Account
+			if err := json.Unmarshal([]byte(stubAccounts), &stub); err != nil {
+				t.Fatal(err)
+			}
+			prior := pqMlkemPlan(types.StringNull())
+			if d := accountAPIToTerraform(context.Background(), &stub[0], &prior); d.HasError() {
+				t.Fatal(d)
+			}
+			prior.PeerLoginSelectAccountEnabled = tc.prior
+			plan, config := prior, pqMlkemPlan(types.StringNull())
+			plan.PeerLoginExpiration = types.Int32Value(3600)
+			plan.PeerLoginSelectAccountEnabled = tc.planned
+			config.PeerLoginSelectAccountEnabled = tc.configured
+			base := &settingsBaseline{prior: prior, planned: plan, config: config}
+			_, err := updateAccountSettings(context.Background(), netbird.New(srv.URL, "token"), "acc1", nullUnconfigured(plan, config), base)
+			if tc.stops {
+				var changed *settingsChangedError
+				if !errors.As(err, &changed) || !slices.Equal(changed.names, []string{"peer_login_select_account_enabled"}) {
+					t.Fatalf("expected peer_login_select_account_enabled reported as changed after the plan, found %v", err)
+				}
+				if put() != nil {
+					t.Errorf("no update may be sent, found %v", put())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("update: %v", err)
+			}
+			if got := compact(t, put()["peer_login_select_account_enabled"]); got != tc.sent {
+				t.Errorf("peer_login_select_account_enabled in the request: expected %s, found %s", tc.sent, got)
 			}
 		})
 	}

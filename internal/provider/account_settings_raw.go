@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -338,18 +339,24 @@ func updateAccountSettings(ctx context.Context, client *netbird.Client, id strin
 }
 
 // checkSettingsKnown refuses a plan that sets a setting the management server
-// does not know. A server before v0.85 ignores pq_mlkem_mode in a request and
-// never reports it, so the apply would write the other settings and then end
-// with a result that contradicts the plan; a server that knows the mode
-// reports it for every account. A mode the plan leaves out is never sent.
+// does not know. An older server ignores the setting in a request and never
+// reports it, so the apply would write the other settings and then end with a
+// result that contradicts the plan; a server that knows the setting reports it
+// for every account. The newest release comes first: it has the others too.
 func checkSettingsKnown(current map[string]json.RawMessage, data AccountSettingsModel) error {
-	if data.PqMlkemMode.IsNull() || data.PqMlkemMode.IsUnknown() {
-		return nil
+	for _, s := range []struct {
+		name, since string
+		planned     attr.Value
+	}{
+		{"peer_login_select_account_enabled", "0.86", data.PeerLoginSelectAccountEnabled},
+		{"pq_mlkem_mode", "0.85", data.PqMlkemMode},
+	} {
+		if _, reported := current[s.name]; reported || !anySet(s.planned) {
+			continue
+		}
+		return providerErrorf("%s needs NetBird %s or newer: the management server does not report the setting and would ignore it, so no setting was written", s.name, s.since)
 	}
-	if _, reported := current["pq_mlkem_mode"]; reported {
-		return nil
-	}
-	return providerErrorf("pq_mlkem_mode needs NetBird 0.85 or newer: the management server does not report the setting and would ignore it, so no setting was written")
+	return nil
 }
 
 // dropUnsetPqMlkemMode leaves pq_mlkem_mode out of the request when the plan
