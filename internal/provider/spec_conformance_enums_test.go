@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -610,6 +611,99 @@ func (w *specWalk) staleEnumEntries() {
 				w.t.Errorf("%s lists %s, which no checked enum has any more; remove it", list.name, entry)
 			}
 		}
+	}
+}
+
+// groupEntryTypes are the types NetBird takes for an entry of a group's
+// resources, read from the server's ResourceType.Valid
+// (shared/management/types/resource.go, v0.86.0 and v0.85.2), which the groups
+// handler asks. The generated api.ResourceType is no substitute: it has
+// exit_node on top.
+var groupEntryTypes = []string{"peer", "domain", "host", "subnet"}
+
+// checkNetworkResourceTypes compares the types NetBird answers a network
+// resource with (NetworkResource.type). No request has them as a property of
+// its own, so the walk does not reach them, but the provider depends on them
+// twice: netbird_network_resources filters by them, and netbird_group sends the
+// type a network resource has as the type of the group's entry
+// (addNetworkResourceTypes), which NetBird refuses unless it is one of
+// groupEntryTypes.
+func checkNetworkResourceTypes(t specReporter, spec openAPISpec) {
+	t.Helper()
+	const key = "NetworkResource.type"
+	props, err := spec.properties("NetworkResource")
+	if err != nil {
+		t.Errorf("%s does not resolve (NetBird %s): %v", key, spec.version, err)
+		return
+	}
+	enum := props["type"].enum
+	if !enum.set || enum.nonString || len(enum.values) == 0 {
+		t.Errorf("%s has no enum of strings in the spec (NetBird %s), so its values cannot be compared", key, spec.version)
+		return
+	}
+	var sch datasource.SchemaResponse
+	NewNetworkResourcesDataSource().Schema(context.Background(), datasource.SchemaRequest{}, &sch)
+	filter, ok := sch.Schema.Attributes["type"].(interface{ StringValidators() []validator.String })
+	if !ok || len(filter.StringValidators()) != 1 {
+		t.Errorf("cannot compare %s: the type filter of netbird_network_resources has no single validator", key)
+		return
+	}
+	accepted, foldCase, ok, problem := oneOfValues(filter.StringValidators()[0])
+	if !ok || foldCase {
+		t.Errorf("cannot compare %s: the type filter of netbird_network_resources has no exact OneOf validator %s", key, problem)
+		return
+	}
+	for _, v := range enum.values {
+		if !slices.Contains(accepted, v) {
+			t.Errorf("%s allows %q in the spec (NetBird %s), but the type filter of netbird_network_resources does not accept it", key, v, spec.version)
+		}
+		if !slices.Contains(groupEntryTypes, v) {
+			t.Errorf("%s allows %q in the spec (NetBird %s), but groupEntryTypes lacks it: netbird_group would send it, so check that ResourceType.Valid of the server takes it", key, v, spec.version)
+		}
+	}
+	for _, v := range accepted {
+		if !slices.Contains(enum.values, v) {
+			t.Errorf("the type filter of netbird_network_resources accepts %q, which %s does not allow in the spec (NetBird %s)", v, key, spec.version)
+		}
+	}
+}
+
+// Test_SpecConformance_networkResourceTypes changes the network resource types
+// of the real spec: each change must be noticed.
+func Test_SpecConformance_networkResourceTypes(t *testing.T) {
+	s := loadSpec(t)
+	prev := s.schemas["NetworkResourceType"]
+	defer func() { s.schemas["NetworkResourceType"] = prev }()
+	for _, tc := range []struct {
+		name, raw string
+		want      []string // what the findings name, in order
+	}{
+		{"unchanged", `{type: string, enum: [host, subnet, domain]}`, nil},
+		{"another order", `{type: string, enum: [domain, host, subnet]}`, nil},
+		{"an added type", `{type: string, enum: [host, subnet, domain, cluster]}`, []string{`does not accept it`, `groupEntryTypes lacks it`}},
+		{"a removed type", `{type: string, enum: [host, domain]}`, []string{`accepts "subnet"`}},
+		{"another spelling", `{type: string, enum: [Host, subnet, domain]}`, []string{`allows "Host"`, `groupEntryTypes lacks it`, `accepts "host"`}},
+		{"no enum", `{type: string}`, []string{`has no enum`}},
+		{"no value", `{type: string, enum: []}`, []string{`has no enum`}},
+		{"a value that is no string", `{type: string, enum: [host, subnet, domain, 1]}`, []string{`has no enum of strings`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var d schemaDoc
+			if err := yaml.Unmarshal([]byte(tc.raw), &d); err != nil {
+				t.Fatal(err)
+			}
+			s.schemas["NetworkResourceType"] = d
+			rec := &specRecorder{}
+			checkNetworkResourceTypes(rec, s)
+			if len(rec.errs) != len(tc.want) {
+				t.Fatalf("expected %q, found %q", tc.want, rec.errs)
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(rec.errs[i], want) {
+					t.Errorf("expected %q, found %q", want, rec.errs[i])
+				}
+			}
+		})
 	}
 }
 

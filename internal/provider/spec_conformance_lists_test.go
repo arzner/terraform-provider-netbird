@@ -188,8 +188,9 @@ func scopeSpecLists(t *testing.T, specVersion string) {
 	}
 }
 
-// Test_specScopes checks the scopes against the version go.mod pins, whichever
-// spec the other tests compare with.
+// Test_specScopes checks the scopes against the version the repository pins,
+// whichever spec the other tests compare with: a limit is for the bump to clean
+// up, so the daily run against a newer release does not fail on it.
 func Test_specScopes(t *testing.T) {
 	for _, p := range specScopeProblems(specScopes, specListHas, pinnedNetBird(t)) {
 		t.Error(p)

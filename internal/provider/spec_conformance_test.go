@@ -114,6 +114,7 @@ func Test_SpecConformance(t *testing.T) {
 		}
 	}
 	walk.staleEnumEntries()
+	checkNetworkResourceTypes(t, spec)
 }
 
 // checkRequest compares one request schema of a resource with the resource's
@@ -542,10 +543,15 @@ func loadSpec(t *testing.T) openAPISpec {
 	return openAPISpec{version: fields[1], schemas: doc.Components.Schemas}
 }
 
-// pinnedNetBird is the NetBird version go.mod pins, also while NB_SPEC_VERSION
-// names another spec.
+// pinnedNetBird is the NetBird version the repository pins, also while
+// NB_SPEC_VERSION names another spec. A run against a newer release moves go.mod
+// in its checkout (.github/scripts/e2e-netbird-version.sh), and passes the
+// version it moved from as NB_PINNED_VERSION.
 func pinnedNetBird(t *testing.T) string {
 	t.Helper()
+	if v := os.Getenv("NB_PINNED_VERSION"); v != "" {
+		return v
+	}
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Version}}", "github.com/netbirdio/netbird").Output()
 	if err != nil {
 		t.Fatalf("read the pinned netbird version: %v", err)
