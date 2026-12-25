@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -45,7 +46,9 @@ import (
 
 // specEnumNotAccepted lists spec enum values an attribute deliberately does
 // not accept.
-var specEnumNotAccepted = map[string]string{}
+var specEnumNotAccepted = map[string]string{
+	"Resource.type=exit_node": "exit nodes are new in NetBird v0.86.0 and come with #269; until then netbird_policy sends the type as configured and warns that it does not know it",
+}
 
 // specEnumExtra lists values an attribute accepts that the spec's enum does
 // not have.
@@ -65,10 +68,11 @@ var specEnumUnvalidated = map[string]string{}
 // Any other enum constraint beside it (an enum next to the reference, another
 // allOf around it) is intersected as usual, and a listed property whose enum
 // is no longer that allOf, or whose keywords allow a value as written,
-// fails, so the entry goes once the spec is fixed.
+// fails, so the entry goes once the spec is fixed. NetBird v0.86.0 fixed
+// ResourceType, so its entry is for older specs only (specScopes).
 var specEnumAllOfUnion = map[string]allOfUnion{
 	"Resource.type": {parts: [][]string{{"host", "subnet", "domain"}, {"peer"}},
-		reason: "ResourceType is the allOf of NetworkResourceType (domain, host, subnet) and [peer]; NetBird's generated api.ResourceType and ResourceType.Valid take any of the four"},
+		reason: "before v0.86.0 ResourceType is the allOf of NetworkResourceType (domain, host, subnet) and [peer]; NetBird's generated api.ResourceType and ResourceType.Valid take any of the four"},
 }
 
 // allOfUnion is an entry of specEnumAllOfUnion.
@@ -128,7 +132,7 @@ var specEnumPlanChecked = map[string]planEnum{
 	"Nameserver.ns_type": {rule: nameserverTypes,
 		reason: "netbird_nameserver_group checks the final plan (nameserverGroupPlanProblems), so a type under ignore_changes keeps working"},
 	"Resource.type": {rule: policyResourceTypes,
-		reason: "netbird_policy warns at the final plan about a destination of another type (policyResourceTypeWarnings), as NetBird stores and routes it by ID; Test_policyResourceTypes compares the table with NetBird's ResourceType.Valid"},
+		reason: "netbird_policy warns at the final plan about a destination of another type (policyResourceTypeWarnings), as NetBird stores and routes it by ID; Test_policyResourceTypes compares the table with NetBird's types"},
 }
 
 // specEnumFoldBeside lists enum properties whose attribute has a
@@ -156,8 +160,9 @@ type specEnum struct {
 	// of plain enums, for specEnumAllOfUnion; any other constraint beside
 	// it clears them.
 	parts [][]string
-	// nonString is set when a value is not a string.
-	nonString bool
+	// nonString is set when a value is not a string, repeated when an enum
+	// lists a value twice, which a comparison of the values alone would miss.
+	nonString, repeated bool
 }
 
 // and is the values both allow: the parts of a composition and a reference
@@ -169,7 +174,7 @@ func (e specEnum) and(o specEnum) specEnum {
 	case !e.set:
 		return o
 	}
-	out := specEnum{set: true, values: []string{}, nonString: e.nonString || o.nonString}
+	out := specEnum{set: true, values: []string{}, nonString: e.nonString || o.nonString, repeated: e.repeated || o.repeated}
 	for _, v := range e.values {
 		if slices.Contains(o.values, v) {
 			out.values = append(out.values, v)
@@ -200,6 +205,8 @@ func ownEnum(d schemaDoc) specEnum {
 		if ok {
 			out.values[len(out.values)-1] = sc.Value
 		}
+		last := len(out.values) - 1
+		out.repeated = out.repeated || slices.Contains(out.values[:last], out.values[last])
 	}
 	return out
 }
@@ -436,6 +443,9 @@ func (w *specWalk) compareEnum(typeName, key string, enum specEnum, a attrInfo) 
 		w.t.Errorf("%s: cannot compare the enum of %s (NetBird %s): a value is not a string", typeName, key, w.spec.version)
 		return
 	}
+	if enum.repeated {
+		w.t.Errorf("%s: the enum of %s lists a value twice (NetBird %s); read what the spec means by it", typeName, key, w.spec.version)
+	}
 	if rule, listed := specEnumAllOfUnion[key]; listed {
 		w.enums["union:"+key] = true
 		switch {
@@ -607,6 +617,116 @@ func (w *specWalk) staleEnumEntries() {
 				w.t.Errorf("%s lists %s, which no checked enum has any more; remove it", list.name, entry)
 			}
 		}
+	}
+}
+
+// groupEntryTypes are the types NetBird takes for an entry of a group's
+// resources, read from the server's ResourceType.Valid
+// (shared/management/types/resource.go, v0.86.0 and v0.85.2), which the groups
+// handler asks. The generated api.ResourceType is no substitute: it has
+// exit_node on top.
+var groupEntryTypes = []string{"peer", "domain", "host", "subnet"}
+
+// checkNetworkResourceTypes compares the types NetBird answers a network
+// resource with (NetworkResource.type). No request has them as a property of
+// its own, so the walk does not reach them, but the provider depends on them
+// twice: netbird_network_resources filters by them, and netbird_group sends the
+// type a network resource has as the type of the group's entry
+// (addNetworkResourceTypes), which NetBird refuses unless it is one of
+// groupEntryTypes. The schema is resolved like a request, so a keyword or an
+// enum on it as a whole is refused.
+func checkNetworkResourceTypes(t specReporter, spec openAPISpec) {
+	t.Helper()
+	const key = "NetworkResource.type"
+	props, err := spec.request("NetworkResource", false)
+	if err != nil {
+		t.Errorf("%s does not resolve (NetBird %s): %v", key, spec.version, err)
+		return
+	}
+	enum := props["type"].enum
+	if !enum.set || enum.nonString || len(enum.values) == 0 {
+		t.Errorf("%s has no enum of strings in the spec (NetBird %s), so its values cannot be compared", key, spec.version)
+		return
+	}
+	if enum.repeated {
+		t.Errorf("%s lists a value twice in the spec (NetBird %s); read what the spec means by it", key, spec.version)
+	}
+	var sch datasource.SchemaResponse
+	NewNetworkResourcesDataSource().Schema(context.Background(), datasource.SchemaRequest{}, &sch)
+	filter, ok := sch.Schema.Attributes["type"].(interface{ StringValidators() []validator.String })
+	if !ok || len(filter.StringValidators()) != 1 {
+		t.Errorf("cannot compare %s: the type filter of netbird_network_resources has no single validator", key)
+		return
+	}
+	accepted, foldCase, ok, problem := oneOfValues(filter.StringValidators()[0])
+	if !ok || foldCase {
+		t.Errorf("cannot compare %s: the type filter of netbird_network_resources has no exact OneOf validator %s", key, problem)
+		return
+	}
+	for _, v := range enum.values {
+		if !slices.Contains(accepted, v) {
+			t.Errorf("%s allows %q in the spec (NetBird %s), but the type filter of netbird_network_resources does not accept it", key, v, spec.version)
+		}
+		if !slices.Contains(groupEntryTypes, v) {
+			t.Errorf("%s allows %q in the spec (NetBird %s), but groupEntryTypes lacks it: netbird_group would send it, so check that ResourceType.Valid of the server takes it", key, v, spec.version)
+		}
+	}
+	for _, v := range accepted {
+		if !slices.Contains(enum.values, v) {
+			t.Errorf("the type filter of netbird_network_resources accepts %q, which %s does not allow in the spec (NetBird %s)", v, key, spec.version)
+		}
+	}
+}
+
+// Test_SpecConformance_networkResourceTypes changes the network resource types
+// of the real spec: each change must be noticed.
+func Test_SpecConformance_networkResourceTypes(t *testing.T) {
+	s := loadSpec(t)
+	for _, tc := range []struct {
+		name, raw string
+		want      []string // what the findings name, in order
+		component string   // NetworkResourceType when empty
+	}{
+		{"unchanged", `{type: string, enum: [host, subnet, domain]}`, nil, ""},
+		{"another order", `{type: string, enum: [domain, host, subnet]}`, nil, ""},
+		{"an added type", `{type: string, enum: [host, subnet, domain, cluster]}`, []string{`does not accept it`, `groupEntryTypes lacks it`}, ""},
+		{"a removed type", `{type: string, enum: [host, domain]}`, []string{`accepts "subnet"`}, ""},
+		{"another spelling", `{type: string, enum: [Host, subnet, domain]}`, []string{`allows "Host"`, `groupEntryTypes lacks it`, `accepts "host"`}, ""},
+		{"no enum", `{type: string}`, []string{`has no enum`}, ""},
+		{"no value", `{type: string, enum: []}`, []string{`has no enum`}, ""},
+		{"a value that is no string", `{type: string, enum: [host, subnet, domain, 1]}`, []string{`has no enum of strings`}, ""},
+		{"a repeated type", `{type: string, enum: [host, subnet, domain, host]}`, []string{`lists a value twice`}, ""},
+		{"a keyword beside a reference on the resource", `{$ref: '#/components/schemas/RenamedResource', not: {properties: {type: {enum: [subnet]}}}}`, []string{`the keyword "not"`}, "NetworkResource"},
+		{"an enum on the resource", `{$ref: '#/components/schemas/RenamedResource', enum: [{}]}`, []string{`does not resolve`}, "NetworkResource"},
+		{"a reference alone on the resource", `{$ref: '#/components/schemas/RenamedResource'}`, nil, "NetworkResource"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var d schemaDoc
+			if err := yaml.Unmarshal([]byte(tc.raw), &d); err != nil {
+				t.Fatal(err)
+			}
+			component := tc.component
+			if component == "" {
+				component = "NetworkResourceType"
+			}
+			prev := s.schemas[component]
+			s.schemas["RenamedResource"] = prev
+			s.schemas[component] = d
+			defer func() {
+				s.schemas[component] = prev
+				delete(s.schemas, "RenamedResource")
+			}()
+			rec := &specRecorder{}
+			checkNetworkResourceTypes(rec, s)
+			if len(rec.errs) != len(tc.want) {
+				t.Fatalf("expected %q, found %q", tc.want, rec.errs)
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(rec.errs[i], want) {
+					t.Errorf("expected %q, found %q", want, rec.errs[i])
+				}
+			}
+		})
 	}
 }
 
@@ -1118,15 +1238,18 @@ func Test_SpecConformance_enumShapeMutations(t *testing.T) {
 		{"enum beside a reference on a flattened object", "AccountSettings", "extra", `{$ref: "#/components/schemas/AccountExtraSettings", enum: [{}]}`, "netbird_account_settings", nil},
 		{"untyped enum on a request", "NetworkRequest", "", `{enum: []}`, "netbird_network", nil},
 		{"a spelling the request does not send", "Nameserver", "ns_type", `{type: string, enum: [UDP]}`, "netbird_nameserver_group", nil},
-		// Resource.type is read as the union of ResourceType's parts only
-		// while it is exactly that allOf (#246 review): any constraint beside
-		// it narrows it as usual.
+		// ResourceType is a plain enum since NetBird v0.86.0. Before, it is
+		// read as the union of its parts only while it is exactly that allOf
+		// (#246 review). On both specs any constraint beside it narrows it as
+		// usual, and a type the provider does not know is noticed.
 		{"an enum beside the reference to ResourceType", "Resource", "type", `{$ref: '#/components/schemas/ResourceType', enum: [peer]}`, "netbird_policy", nil},
 		{"an empty enum beside the reference to ResourceType", "Resource", "type", `{$ref: '#/components/schemas/ResourceType', enum: []}`, "netbird_policy", nil},
 		{"an allOf around ResourceType", "Resource", "type", `{allOf: [{$ref: '#/components/schemas/ResourceType'}, {enum: [peer]}]}`, "netbird_policy", nil},
 		{"another part in ResourceType", "ResourceType", "", `{allOf: [{$ref: '#/components/schemas/NetworkResourceType'}, {type: string, enum: [peer]}, {enum: [host]}]}`, "netbird_policy", nil},
 		{"an enum beside the allOf of ResourceType", "ResourceType", "", `{allOf: [{$ref: '#/components/schemas/NetworkResourceType'}, {type: string, enum: [peer]}], enum: [peer]}`, "netbird_policy", nil},
 		{"a changed part in ResourceType", "ResourceType", "", `{allOf: [{$ref: '#/components/schemas/NetworkResourceType'}, {type: string, enum: [peer, cluster]}]}`, "netbird_policy", nil},
+		{"another type in ResourceType", "ResourceType", "", `{type: string, enum: [host, subnet, domain, peer, exit_node, cluster]}`, "netbird_policy", nil},
+		{"a repeated type in ResourceType", "ResourceType", "", `{type: string, enum: [host, subnet, domain, peer, exit_node, peer]}`, "netbird_policy", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parse := func(raw string) schemaDoc {

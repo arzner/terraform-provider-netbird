@@ -17,9 +17,9 @@ import (
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
-// Test_policyResourceTypes: the table is what NetBird's ResourceType.Valid
-// takes, by case (the generated api.ResourceType has the same values as the
-// server's in shared/management/types).
+// Test_policyResourceTypes: the table is what the server's ResourceType.Valid
+// takes, by case (shared/management/types). The generated api.ResourceType has
+// exit_node on top since v0.86.0, which the table leaves out until #269.
 func Test_policyResourceTypes(t *testing.T) {
 	known := []api.ResourceType{api.ResourceTypePeer, api.ResourceTypeDomain, api.ResourceTypeHost, api.ResourceTypeSubnet}
 	for _, k := range known {
@@ -31,6 +31,9 @@ func Test_policyResourceTypes(t *testing.T) {
 		if got, want := policyResourceTypes.accepts(v), api.ResourceType(v).Valid(); got != want {
 			t.Errorf("%q: the table accepts %t, NetBird's ResourceType.Valid %t", v, got, want)
 		}
+	}
+	if exitNode := string(api.ResourceTypeExitNode); policyResourceTypes.accepts(exitNode) || !api.ResourceType(exitNode).Valid() {
+		t.Errorf("expected %q to be a type of the API that the table does not have (#269)", exitNode)
 	}
 	// A source resource is used only as a peer.
 	if !slices.Equal(policySourceResourceTypes.values, []string{string(api.ResourceTypePeer)}) || policySourceResourceTypes.foldCase {

@@ -8,6 +8,29 @@ it is based on.
 
 ## [Unreleased]
 
+### Changed
+
+- Built against the NetBird client library v0.86.0 (was v0.85.2); the acceptance suite runs
+  against a NetBird v0.86.0 server and against the newest v0.85 release (v0.85.2 today). The
+  supported NetBird lines are 0.86 and 0.85; 0.84, which 0.3.x supports, is no longer tested
+  (#268). What NetBird v0.86.0 changes for objects the provider manages:
+  - The account setting `peer_login_select_account_enabled` is new. `netbird_account_settings`
+    does not have it yet (#270); an update keeps the value the account holds.
+  - Exit nodes are objects of their own, which the provider does not manage yet (#269). Existing
+    `0.0.0.0/0` routes stay routes, and `netbird_route` manages them as before. `netbird_policy`
+    sends a `destination_resource` of type `exit_node` as configured, with a warning that it does
+    not know the type. Deleting an exit node in NetBird also deletes the policies that target it.
+    NetBird refuses to delete a peer that belongs to one, as destroying `netbird_peer` does, but
+    not to delete its user, as destroying `netbird_user` does: that deletes the user's peers too,
+    and the exit node can keep a reference to a deleted peer.
+  - The reverse proxy limits header credentials (`header_auths` of
+    `netbird_reverse_proxy_service`): repeated wrong values block their source for a while, and a
+    service also limits how fast it checks values it has not cached, so a correct value can get a
+    429 too. The proxy's `NB_PROXY_AUTH_*` variables tune this; see the
+    [NetBird v0.86.0 release notes](https://github.com/netbirdio/netbird/releases/tag/v0.86.0).
+  - NetBird accepts more than three nameservers in a group; `netbird_nameserver_group` still
+    allows up to three (#155).
+
 ## [0.3.0] - 2026-12-23
 
 Based on upstream `22f1edb`. Of the upstream commits after `4aa1f36`,

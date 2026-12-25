@@ -23,5 +23,10 @@ elif [[ $(printf '%s\n%s\n' "$pinned" "$NB_VERSION" | sort -V | head -1) != "$pi
   exit 1
 fi
 echo "pinned $pinned, testing against $NB_VERSION"
+# go.mod names the tested release from here on. The spec check's own
+# bookkeeping goes by the version the repository pins (pinnedNetBird).
+if [[ -n ${GITHUB_ENV:-} ]]; then
+  echo "NB_PINNED_VERSION=$pinned" >> "$GITHUB_ENV"
+fi
 go get "$module@$NB_VERSION"
 go mod tidy

@@ -186,8 +186,9 @@ func (r *Policy) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest,
 	}
 }
 
-// policyResourceTypes are the types NetBird v0.85.2 and v0.84.1 know for
-// the resource selector of a rule (ResourceType.Valid). NetBird stores a
+// policyResourceTypes are the types NetBird v0.86.0 and v0.85.2 know for
+// the resource selector of a rule (ResourceType.Valid), without the exit_node
+// destination v0.86.0 adds, which is unsupported until #269. NetBird stores a
 // selector of any type as given. A destination of another type can work by
 // its network resource ID (ResourcePoliciesMap), but may be ignored: when
 // another policy selects the same network resource, NetBird replaces the
@@ -734,7 +735,7 @@ func (r *Policy) Schema(ctx context.Context, req resource.SchemaRequest, resp *r
 							PlanModifiers:       []planmodifier.List{keepStoredRuleSide{}},
 						},
 						"destination_resource": schema.ObjectAttribute{
-							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. " + policyResourceTypeRule,
+							MarkdownDescription: "Policy Rule Destination Resource (mutually exclusive with destinations). With `destinations` and `destination_resource` both left out of the configuration of an existing rule, the rule keeps its destination selector. NetBird knows the `type` values `domain`, `host`, `peer` and `subnet`, and stores another type without checking it; the plan warns about it: a destination with an unknown type can work by network resource ID, but may be ignored, including when another policy selects the same resource. Set the resource's actual type; a future NetBird version may reject an unknown type. NetBird v0.86.0 also knows `exit_node`, with the exit node's ID, which the provider does not support yet (#269): it sends the type as configured, and the plan warns as about an unknown type. NetBird takes such a rule only as the only one of its policy, and deletes the policy when the exit node is deleted. " + policyResourceTypeRule,
 							AttributeTypes: map[string]attr.Type{
 								"id":   types.StringType,
 								"type": types.StringType,

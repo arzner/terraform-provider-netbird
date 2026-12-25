@@ -316,7 +316,10 @@ through the shared harness in `e2e_harness_test.go`.
   members; members of a projected value are keyed under the
   projection (`Schema.property.member`). Two properties may not map to one
   attribute, and a rename counts only when its attribute exists. Never add an entry without a reason; stale entries fail the test
-  too. A new resource gets an entry in `specResources`.
+  too. The check runs against the specs of both supported NetBird lines (CI
+  sets `NB_SPEC_VERSION` for the previous one); an entry that only one of them
+  needs gets a scope in `specScopes` with the release that changed it, and
+  `Test_specScopes` asks for its removal once no supported line is older. A new resource gets an entry in `specResources`.
 - **Geolocation stays enabled** in the harness so posture-check location rules
   are actually evaluated. The escape hatch is `NB_E2E_DISABLE_GEOLOCATION=1`; do
   not disable it to make a run pass.
