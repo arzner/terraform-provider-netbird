@@ -5,6 +5,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -21,7 +22,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -78,9 +78,9 @@ func (r *ExitNode) Schema(ctx context.Context, req resource.SchemaRequest, resp 
 			"A `netbird_policy` whose `destination_resource` has the exit node's ID and the type `exit_node` decides which peers " +
 			"may use it. An exit node is not a `0.0.0.0/0` route: `netbird_route` still manages those. Requires NetBird 0.86 or newer.\n\n" +
 			"**Destroying an exit node also deletes every policy that targets it**, policies Terraform does not manage included: " +
-			"NetBird does this itself. A policy that refers to the exit node (`netbird_exit_node.example.id`) is replaced together with " +
-			"it; one that names the ID as a literal, or is in another state, is created again only by the next plan, and one outside " +
-			"Terraform is lost. `lifecycle { create_before_destroy = true }` does not help on an exit node that keeps its name or a " +
+			"NetBird does this itself. When the exit node is replaced, the same apply creates a policy that refers to it " +
+			"(`netbird_exit_node.example.id`) again, with a new ID; a policy that names the ID as a literal, or is in another state, " +
+			"needs another plan, and one outside Terraform is lost. `lifecycle { create_before_destroy = true }` does not help on an exit node that keeps its name or a " +
 			"peer: NetBird refuses the second exit node, and nothing is deleted.",
 
 		Attributes: map[string]schema.Attribute{
@@ -177,6 +177,7 @@ func (v exitNodePeersOnce) MarkdownDescription(ctx context.Context) string { ret
 
 func (exitNodePeersOnce) ValidateSet(_ context.Context, req validator.SetRequest, resp *validator.SetResponse) {
 	seen := map[string]bool{}
+	reported := map[string]bool{}
 	for _, e := range req.ConfigValue.Elements() {
 		peer, ok := e.(types.Object)
 		if !ok {
@@ -186,9 +187,12 @@ func (exitNodePeersOnce) ValidateSet(_ context.Context, req validator.SetRequest
 		if id.IsNull() || id.IsUnknown() {
 			continue
 		}
-		if seen[id.ValueString()] {
+		// Without the ID, which can come from a sensitive value, and
+		// once per peer.
+		if v := id.ValueString(); seen[v] && !reported[v] {
+			reported[v] = true
 			resp.Diagnostics.AddAttributeError(req.Path, "Peer listed twice",
-				fmt.Sprintf("The peer %s is listed more than once: NetBird takes each peer of an exit node once.", id.ValueString()))
+				"Two entries have the same peer_id: NetBird takes each peer of an exit node once.")
 		}
 		seen[id.ValueString()] = true
 	}
@@ -303,7 +307,7 @@ func (r *ExitNode) Read(ctx context.Context, req resource.ReadRequest, resp *res
 
 	node, err := r.exitNodes.Get(ctx, data.Id.ValueString())
 	if err != nil {
-		if netbird.IsNotFound(err) {
+		if errors.Is(err, errExitNodeGone) {
 			resp.State.RemoveResource(ctx)
 			return
 		}

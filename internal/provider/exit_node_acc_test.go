@@ -154,8 +154,48 @@ func testPolicyTargets(id, exitNodeID *string) resource.TestCheckFunc {
 	}
 }
 
+// testAfter runs checks after resource.Test. CheckDestroy does not run when
+// the state ends empty, so a test whose last apply fails, or whose objects are
+// gone before the destroy, checks the server here.
+func testAfter(t *testing.T, checks ...func(*terraform.State) error) {
+	t.Helper()
+	for _, check := range checks {
+		if err := check(nil); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// testPolicyNamed returns the ID of the policy with the name, "" for none. It
+// lists every policy, so a test that calls it is serial (#258).
+func testPolicyNamed(t *testing.T, name string) string {
+	t.Helper()
+	policies, err := testClient().Policies.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range policies {
+		if p.Name == name {
+			return valOr(p.Id, "")
+		}
+	}
+	return ""
+}
+
 func testExitNodeGone(id *string) func(*terraform.State) error {
-	return testCheckGone(func(ctx context.Context, id string) (*api.ExitNode, error) { return testExitNodesAPI().Get(ctx, id) }, id)
+	return func(*terraform.State) error {
+		if *id == "" {
+			return errors.New("the destroy check has no exit node ID to look up; the test never recorded one")
+		}
+		_, err := testExitNodesAPI().Get(context.Background(), *id)
+		if err == nil {
+			return fmt.Errorf("the exit node %s is still on the server", *id)
+		}
+		if !errors.Is(err, errExitNodeGone) {
+			return fmt.Errorf("checking that the exit node %s was deleted: %w", *id, err)
+		}
+		return nil
+	}
 }
 
 func Test_ExitNode_Create(t *testing.T) {
@@ -233,16 +273,35 @@ func Test_ExitNode_RefusedByServer(t *testing.T) {
 	second := func(name, peer string) string {
 		return first + testExitNodeConfig(rName+"b", name, fmt.Sprintf("  depends_on = [netbird_exit_node.%s]", rName), peer)
 	}
+	// ownNodes counts the test's exit nodes on the server.
+	ownNodes := func(want int) func() {
+		return func() {
+			nodes, err := testExitNodesAPI().List(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := 0
+			for _, n := range nodes {
+				if strings.HasPrefix(strings.ToLower(n.Name), rName) {
+					got++
+				}
+			}
+			if got != want {
+				t.Fatalf("expected %d exit nodes of the test on the server, found %d", want, got)
+			}
+		}
+	}
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{Config: second(strings.ToUpper(rName), peers[1]), ExpectError: regexp.MustCompile(`(?s)exit\s+node\s+with\s+name\s+\S+\s+already\s+exists`)},
-			{Config: second(rName+"-b", peers[0]), ExpectError: regexp.MustCompile(`(?s)already\s+belongs\s+to\s+exit\s+node`)},
-			{Config: second(rName+"-b", "nosuchpeer"), ExpectError: regexp.MustCompile(`(?s)peer\s+nosuchpeer\s+not\s+found`)},
-			{Config: second(rName+"-b", peers[1]), Check: resource.TestCheckResourceAttrSet("netbird_exit_node."+rName+"b", "id")},
+			{PreConfig: ownNodes(1), Config: second(rName+"-b", peers[0]), ExpectError: regexp.MustCompile(`(?s)already\s+belongs\s+to\s+exit\s+node`)},
+			{PreConfig: ownNodes(1), Config: second(rName+"-b", "nosuchpeer"), ExpectError: regexp.MustCompile(`(?s)peer\s+nosuchpeer\s+not\s+found`)},
+			{PreConfig: ownNodes(1), Config: second(rName+"-b", peers[1]), Check: resource.TestCheckResourceAttrSet("netbird_exit_node."+rName+"b", "id")},
 		},
 	})
+	ownNodes(0)()
 }
 
 // Test_ExitNode_WithPolicy: a policy that targets the exit node is created
@@ -294,6 +353,7 @@ func Test_ExitNode_WithPolicy(t *testing.T) {
 			},
 		},
 	})
+	testAfter(t, testExitNodeGone(&nodeID), testCheckGone(testClient().Policies.Get, &policyID))
 }
 
 // Test_ExitNode_DestroyUnordered: policies that name the exit node's ID as a
@@ -348,6 +408,7 @@ func Test_ExitNode_DeletedPeer(t *testing.T) {
 	testRequireExitNodes(t)
 	rName := "e" + strings.ToLower(acctest.RandStringFromCharSet(10, acctest.CharSetAlpha))
 	address := "netbird_exit_node." + rName
+	var nodeID string
 	userID, userClient := testLoggedInUser(t, rName)
 	kept := testExitPeers(t, rName, 1)[0]
 	deleted := testExitPeer(t, userClient, rName+"-user")
@@ -396,8 +457,10 @@ func Test_ExitNode_DeletedPeer(t *testing.T) {
 			{Config: testExitNodeConfig(rName, rName, "", kept), ConfigPlanChecks: updatesInPlace(address), Check: peersAre(kept)},
 			{Config: both("two"), ExpectError: regexp.MustCompile(`(?s)peer\s+` + deleted + `\s+not\s+found`)},
 			{Config: testExitNodeConfig(rName, rName, "", kept), PlanOnly: true},
+			{Config: testExitNodeConfig(rName, rName, "", kept), Check: resource.ComposeTestCheckFunc(testRecordID(address, &nodeID), peersAre(kept))},
 		},
 	})
+	testAfter(t, testExitNodeGone(&nodeID))
 }
 
 // testLoggedInUser invites a user, accepts the invitation, logs in at the
@@ -527,27 +590,36 @@ func Test_ExitNode_OlderServer(t *testing.T) {
 	t.Cleanup(func() { _ = testClient().Policies.Delete(context.Background(), *stored.Id) })
 	needs := regexp.MustCompile(`(?s)exit\s+nodes\s+need\s+NetBird\s+0\.86\s+or\s+newer`)
 	node := testExitNodeConfig(rName, rName, "", "p1")
+	groups := testDestinationPolicyConfig(rName+"g", fmt.Sprintf("destinations  = [%q]", e2eGroupAllID()))
+	var groupPolicy string
 	resource.Test(t, resource.TestCase{
 		PreCheck:                 func() { testEnsureManagementRunning(t) },
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy: func(*terraform.State) error {
-			policies, err := testClient().Policies.List(context.Background())
-			if err != nil {
-				return err
-			}
-			for _, p := range policies {
-				if p.Name == rName {
-					return errors.New("the refused apply wrote the policy")
-				}
-			}
-			return nil
-		},
 		Steps: []resource.TestStep{
 			{Config: node, ExpectError: needs},
 			{Config: node, ResourceName: "netbird_exit_node." + rName, ImportState: true, ImportStateId: "e1", ExpectError: needs},
 			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  id = \"e1\"\n}", rName), ExpectError: needs},
 			{Config: fmt.Sprintf("data \"netbird_exit_node\" %q {\n  name = \"e1\"\n}", rName), ExpectError: needs},
 			{Config: testExitPolicyConfig(rName, `"e1"`), ExpectError: needs},
+			// A policy that is there stays as it is.
+			{Config: groups, Check: testRecordID("netbird_policy."+rName+"g", &groupPolicy)},
+			{Config: testExitPolicyConfig(rName+"g", `"e1"`), ExpectError: needs},
+			{Config: groups, PlanOnly: true},
+			{Config: groups, Check: func(*terraform.State) error {
+				p, err := testClient().Policies.Get(context.Background(), groupPolicy)
+				if err != nil {
+					return err
+				}
+				if p.Rules[0].DestinationResource != nil || !sameIDSet(*p.Rules[0].Destinations, e2eGroupAllID()) {
+					return fmt.Errorf("the refused update changed the policy: %+v", p.Rules[0])
+				}
+				return nil
+			}},
 		},
 	})
+	if id := testPolicyNamed(t, rName); id != "" {
+		_ = testClient().Policies.Delete(context.Background(), id)
+		t.Errorf("the refused apply wrote the policy %s", id)
+	}
+	testAfter(t, testCheckGone(testClient().Policies.Get, &groupPolicy))
 }

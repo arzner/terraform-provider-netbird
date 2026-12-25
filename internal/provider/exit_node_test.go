@@ -5,6 +5,8 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -108,6 +109,11 @@ func Test_exitNode_validators(t *testing.T) {
 		if resp.Diagnostics.ErrorsCount() != tc.want {
 			t.Errorf("%s: expected %d errors, found %v", name, tc.want, resp.Diagnostics)
 		}
+		for _, d := range resp.Diagnostics {
+			if strings.Contains(d.Summary()+d.Detail(), "p1") {
+				t.Errorf("%s: the message shows the peer ID, which can be sensitive: %v", name, d)
+			}
+		}
 	}
 	for v, want := range map[string]bool{"EU West": false, " EU": true, "EU\u00a0": true, " ": true} {
 		var resp validator.StringResponse
@@ -120,13 +126,14 @@ func Test_exitNode_validators(t *testing.T) {
 
 // Test_exitNode_deleteWithPolicies: NetBird deletes the policies of an exit
 // node first and answers 404 when another request took one of them in
-// between, with the exit node still there. Only the exit node's own 404 says
-// it is gone.
+// between, with the exit node still there. Only the list of exit nodes says
+// that it is gone.
 func Test_exitNode_deleteWithPolicies(t *testing.T) {
 	for name, tc := range map[string]struct {
 		policyGone  int // so many deletes answer 404 for a policy
 		gone        bool
 		lookup      int // the status of the lookup after a 404, when not 200 or 404
+		list        int // the status of the list, when not 200
 		wantDeletes int
 		wantErr     string
 	}{
@@ -136,11 +143,21 @@ func Test_exitNode_deleteWithPolicies(t *testing.T) {
 		"policies kept going away":         {policyGone: 3, wantDeletes: 4},
 		"a policy is never found":          {policyGone: 1000, wantDeletes: exitNodeDeleteAttempts, wantErr: "still has the exit node"},
 		"the lookup after the 404 is lost": {policyGone: 1, lookup: http.StatusInternalServerError, wantDeletes: 1, wantErr: "lookup failed"},
+		// NetBird answers so to every request of a revoked token (#122).
+		"the list answers 404 too": {gone: true, list: http.StatusNotFound, wantDeletes: 1, wantErr: "revoked"},
+		"the list cannot be read":  {gone: true, list: http.StatusInternalServerError, wantDeletes: 1, wantErr: "could not be read"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			deletes, gone := 0, tc.gone
 			client := testStubClient(t, func(w http.ResponseWriter, r *http.Request) {
 				switch {
+				case r.URL.Path == exitNodesPath && r.Method == http.MethodGet:
+					if tc.list != 0 {
+						w.WriteHeader(tc.list)
+						_, _ = io.WriteString(w, fmt.Sprintf(`{"message":"invalid token: pat: x not found","code":%d}`, tc.list))
+						return
+					}
+					_, _ = io.WriteString(w, `[{"id":"other","name":"x","peers":[]}]`)
 				case r.URL.Path != "/api/exit-nodes/e1":
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 				case r.Method == http.MethodDelete:
@@ -190,17 +207,25 @@ func Test_exitNode_emptyAnswer(t *testing.T) {
 }
 
 // Test_exitNode_olderServer: a server before v0.86 has no exit nodes route
-// and answers with its router's 404 page. Every operation names the version
+// and answers with its router's 404 page, which a proxy in front of it can
+// turn into NetBird's error form. Every operation names the version
 // needed, a refresh and a destroy keep the resource in the state, and a
 // policy that targets an exit node is not written.
 func Test_exitNode_olderServer(t *testing.T) {
+	t.Run("the router's page", func(t *testing.T) { testOlderServer(t, http.NotFound) })
+	t.Run("NetBird's form", func(t *testing.T) {
+		testOlderServer(t, func(w http.ResponseWriter, _ *http.Request) { notFoundAnswer(w, "Not Found") })
+	})
+}
+
+func testOlderServer(t *testing.T, notFound http.HandlerFunc) {
 	ctx := context.Background()
 	writes := 0
 	client := testStubClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, exitNodesPath) {
 			writes++
 		}
-		http.NotFound(w, r)
+		notFound(w, r)
 	})
 	r := &ExitNode{exitNodes: exitNodesAPI{client}}
 	var sch resource.SchemaResponse
@@ -270,68 +295,151 @@ func Test_exitNode_olderServer(t *testing.T) {
 	}
 }
 
-// Test_checkExitNodeDestination: only a server without exit nodes stops the
-// write; an exit node that is not there is a warning, as NetBird stores the
-// policy, and a lookup that fails otherwise decides nothing.
-func Test_checkExitNodeDestination(t *testing.T) {
-	exitNode := &api.Resource{Id: "e1", Type: api.ResourceTypeExitNode}
+// Test_exitNodesAPI_Get: gone is what NetBird's list says, whatever the form
+// of the 404 for the exit node itself.
+func Test_exitNodesAPI_Get(t *testing.T) {
+	const page, form = "404 page not found\n", `{"message":"exit node e1 not found","code":404}`
 	for name, tc := range map[string]struct {
-		dest             *api.Resource
-		status           int
-		body             string
-		errors, warnings int
-		requests         int
+		node, list string // a body, answered with 404 unless it holds an id or is a list
+		listStatus int
+		want       error // nil for found
+		fails      string
 	}{
-		"found":          {dest: exitNode, status: 200, body: `{"id":"e1"}`, requests: 1},
-		"not there":      {dest: exitNode, status: 404, body: `{"message":"exit node e1 not found","code":404}`, warnings: 1, requests: 1},
-		"older server":   {dest: exitNode, status: 404, body: "404 page not found\n", errors: 1, requests: 1},
-		"denied":         {dest: exitNode, status: 403, body: `{"message":"permission denied","code":403}`, requests: 1},
-		"server error":   {dest: exitNode, status: 500, body: `{"message":"x","code":500}`, requests: 1},
-		"another type":   {dest: &api.Resource{Id: "r1", Type: api.ResourceTypeHost}},
-		"no destination": {},
+		"found":                         {node: `{"id":"e1"}`},
+		"not on the list":               {node: form, list: `[{"id":"e2"}]`, want: errExitNodeGone},
+		"an empty list":                 {node: form, list: `[]`, want: errExitNodeGone},
+		"another form, not on the list": {node: page, list: `[]`, want: errExitNodeGone},
+		"on the list":                   {node: form, list: `[{"id":"e2"},{"id":"e1"}]`},
+		"no list, NetBird's form":       {node: form, list: form, want: errNoExitNodes},
+		"no list, the router's page":    {node: page, list: page, want: errNoExitNodes},
+		"the list denied":               {node: form, list: `{"message":"permission denied","code":403}`, listStatus: 403, fails: "could not be read"},
+		"the list fails":                {node: form, list: `{"message":"x","code":500}`, listStatus: 500, fails: "could not be read"},
+		"a gateway's page as the list":  {node: form, list: `<html>`, listStatus: 200, fails: "could not be read"},
+		"null as the list":              {node: form, list: `null`, listStatus: 200, fails: "without a list"},
+		"a list of something else":      {node: form, list: `[{"name":"x"}]`, listStatus: 200, fails: "without a list"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			requests := 0
-			client := testStubClient(t, func(w http.ResponseWriter, _ *http.Request) {
-				requests++
-				w.WriteHeader(tc.status)
-				_, _ = io.WriteString(w, tc.body)
+			client := testStubClient(t, func(w http.ResponseWriter, r *http.Request) {
+				body, status := tc.node, 0
+				if r.URL.Path == exitNodesPath {
+					body, status = tc.list, tc.listStatus
+				}
+				if status == 0 {
+					status = http.StatusNotFound
+					if strings.HasPrefix(body, "[") || strings.Contains(body, `"id"`) {
+						status = http.StatusOK
+					}
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
 			})
-			d := checkExitNodeDestination(context.Background(), client, []api.PolicyRuleUpdate{{DestinationResource: tc.dest}})
-			if d.ErrorsCount() != tc.errors || d.WarningsCount() != tc.warnings || requests != tc.requests {
-				t.Errorf("expected %d errors and %d warnings after %d requests, found %v after %d", tc.errors, tc.warnings, tc.requests, d, requests)
+			node, err := exitNodesAPI{client}.Get(context.Background(), "e1")
+			switch {
+			case tc.fails != "":
+				if err == nil || errors.Is(err, errExitNodeGone) || netbird.IsNotFound(err) || !strings.Contains(apiErrorDetail(err), tc.fails) {
+					t.Errorf("expected an error with %q that is no not found, found %v", tc.fails, err)
+				}
+			case tc.want != nil:
+				if !errors.Is(err, tc.want) || node != nil || netbird.IsNotFound(err) {
+					t.Errorf("expected %v, found %v and %v", tc.want, node, err)
+				}
+			case err != nil || node == nil || node.Id != "e1":
+				t.Errorf("expected the exit node, found %v and %v", node, err)
 			}
 		})
 	}
 }
 
-// Test_exitNodeDestinationsLeft: a policy is replaced when its exit node
-// destination changes in any way, and by no other change.
-func Test_exitNodeDestinationsLeft(t *testing.T) {
-	selector := func(id types.String, typ string) attr.Value {
-		return types.ObjectValueMust(PolicyRuleResourceModel{}.TFType().AttrTypes, map[string]attr.Value{"id": id, "type": types.StringValue(typ)})
-	}
-	a, b := types.StringValue("a"), types.StringValue("b")
+// Test_checkExitNodeDestination: only an answer that proves the exit node
+// exists lets the policy be written, or NetBird's denial, with a warning.
+func Test_checkExitNodeDestination(t *testing.T) {
+	exitNode := &api.Resource{Id: "e1", Type: api.ResourceTypeExitNode}
+	const gone = `{"message":"exit node e1 not found","code":404}`
 	for name, tc := range map[string]struct {
-		prior, planned attr.Value
-		want           bool
+		dest       *api.Resource
+		status     int
+		body       string
+		list       string // the answer for the list, 404 unless it is one
+		errors     int
+		warnings   int
+		wantDetail string
 	}{
-		"kept":                             {selector(a, "exit_node"), selector(a, "exit_node"), false},
-		"another exit node":                {selector(a, "exit_node"), selector(b, "exit_node"), true},
-		"an ID known at the apply":         {selector(a, "exit_node"), selector(types.StringUnknown(), "exit_node"), true},
-		"a resource known at the apply":    {selector(a, "exit_node"), types.ObjectUnknown(PolicyRuleResourceModel{}.TFType().AttrTypes), true},
-		"another type":                     {selector(a, "exit_node"), selector(b, "host"), true},
-		"groups":                           {selector(a, "exit_node"), nil, true},
-		"from another type to an exit one": {selector(a, "host"), selector(b, "exit_node"), false},
-		"from groups to an exit node":      {nil, selector(b, "exit_node"), false},
-		"another host":                     {selector(a, "host"), selector(b, "host"), false},
+		"found":                 {dest: exitNode, status: 200, body: `{"id":"e1"}`},
+		"gone":                  {dest: exitNode, status: 404, body: gone, list: `[]`, errors: 1, wantDetail: "has no exit node"},
+		"older server":          {dest: exitNode, status: 404, body: "404 page not found\n", list: "404 page not found\n", errors: 1, wantDetail: "0.86"},
+		"older, NetBird's form": {dest: exitNode, status: 404, body: gone, list: gone, errors: 1, wantDetail: "0.86"},
+		"denied":                {dest: exitNode, status: 403, body: `{"message":"permission denied","code":403}`, warnings: 1, wantDetail: "may not read"},
+		"a gateway's 403":       {dest: exitNode, status: 403, body: `<html>`, errors: 1, wantDetail: "failed"},
+		"server error":          {dest: exitNode, status: 500, body: `{"message":"x","code":500}`, errors: 1, wantDetail: "failed"},
+		"a gateway's 502":       {dest: exitNode, status: 502, body: `<html>`, errors: 1, wantDetail: "failed"},
+		"not an answer":         {dest: exitNode, status: 200, body: `<html>`, errors: 1, wantDetail: "failed"},
+		"another type":          {dest: &api.Resource{Id: "r1", Type: api.ResourceTypeHost}},
+		"no destination":        {},
 	} {
-		got := exitNodeDestinationsLeft(policyRulesWith(nil, tc.prior), policyRulesWith(nil, tc.planned))
-		if (len(got) == 1) != tc.want || len(got) > 1 {
-			t.Errorf("%s: expected a replacement %t, found %v", name, tc.want, got)
-		}
-		if tc.want && len(got) == 1 && got[0].String() != "rule[0].destination_resource" {
-			t.Errorf("%s: unexpected path %s", name, got[0])
-		}
+		t.Run(name, func(t *testing.T) {
+			requests := 0
+			client := testStubClient(t, func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if r.URL.Path == exitNodesPath {
+					if !strings.HasPrefix(tc.list, "[") {
+						w.WriteHeader(http.StatusNotFound)
+					}
+					_, _ = io.WriteString(w, tc.list)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			d := checkExitNodeDestination(context.Background(), client, []api.PolicyRuleUpdate{{DestinationResource: tc.dest}})
+			if d.ErrorsCount() != tc.errors || d.WarningsCount() != tc.warnings || (requests > 0) != (tc.dest == exitNode) {
+				t.Fatalf("expected %d errors and %d warnings, found %v after %d requests", tc.errors, tc.warnings, d, requests)
+			}
+			if tc.wantDetail != "" && !strings.Contains(d[0].Detail(), tc.wantDetail) {
+				t.Errorf("expected %q in %v", tc.wantDetail, d)
+			}
+		})
+	}
+}
+
+// Test_exitNode_read: a refresh drops the exit node only when NetBird's list
+// does not hold it.
+func Test_exitNode_read(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		listStatus int
+		list       string
+		wantGone   bool
+	}{
+		"gone":                     {http.StatusOK, `[]`, true},
+		"the token is revoked":     {http.StatusNotFound, `{"message":"invalid token: pat: x not found","code":404}`, false},
+		"the list cannot be read":  {http.StatusInternalServerError, `{"message":"x","code":500}`, false},
+		"the exit node is on list": {http.StatusOK, `[{"id":"e1","name":"EU","peers":[]}]`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := testStubClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != exitNodesPath {
+					notFoundAnswer(w, "exit node e1 not found")
+					return
+				}
+				w.WriteHeader(tc.listStatus)
+				_, _ = io.WriteString(w, tc.list)
+			})
+			r := &ExitNode{exitNodes: exitNodesAPI{client}}
+			var sch resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &sch)
+			state := tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(sch.Schema.Type().TerraformType(ctx), nil)}
+			model := testExitNodeModel()
+			if d := state.Set(ctx, &model); d.HasError() {
+				t.Fatal(d)
+			}
+			resp := resource.ReadResponse{State: state}
+			r.Read(ctx, resource.ReadRequest{State: state}, &resp)
+			if resp.State.Raw.IsNull() != tc.wantGone {
+				t.Errorf("expected removed from the state %t, found %v", tc.wantGone, resp.Diagnostics)
+			}
+			if failed := !tc.wantGone && tc.listStatus != http.StatusOK; resp.Diagnostics.HasError() != failed {
+				t.Errorf("expected an error %t, found %v", failed, resp.Diagnostics)
+			}
+		})
 	}
 }

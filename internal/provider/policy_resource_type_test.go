@@ -62,6 +62,10 @@ func policySelector(typ types.String) attr.Value {
 	return types.ObjectValueMust(PolicyRuleResourceModel{}.TFType().AttrTypes, map[string]attr.Value{"id": types.StringValue("r1"), "type": typ})
 }
 
+func policySelectorWithID(id types.String, typ string) attr.Value {
+	return types.ObjectValueMust(PolicyRuleResourceModel{}.TFType().AttrTypes, map[string]attr.Value{"id": id, "type": types.StringValue(typ)})
+}
+
 // Test_policyResourceTypeRule (#246): a known null type in a resource
 // selector is a problem Create and Update refuse; a destination of a type
 // NetBird does not know, and a source that is not a peer, only warn. The
@@ -92,6 +96,11 @@ func Test_policyResourceTypeRule(t *testing.T) {
 		{"a destination in another case", nil, policySelector(types.StringValue("Host")), nil, []string{"rule[0].destination_resource.type"}},
 		{"a source type left null", policySelector(types.StringNull()), nil, []string{"rule[0].source_resource.type"}, nil},
 		{"a destination type left null", nil, policySelector(types.StringNull()), []string{"rule[0].destination_resource.type"}, nil},
+		{"a destination exit node without an ID", nil, policySelectorWithID(types.StringNull(), "exit_node"), []string{"rule[0].destination_resource"}, nil},
+		{"a destination exit node with an empty ID", nil, policySelectorWithID(types.StringValue(""), "exit_node"), []string{"rule[0].destination_resource"}, nil},
+		{"a destination exit node with a blank ID", nil, policySelectorWithID(types.StringValue(" \u00a0"), "exit_node"), []string{"rule[0].destination_resource"}, nil},
+		{"a destination exit node known only at apply", nil, policySelectorWithID(types.StringUnknown(), "exit_node"), nil, nil},
+		{"a destination host without an ID", nil, policySelectorWithID(types.StringValue(""), "host"), nil, nil},
 		{"both sides", policySelector(types.StringNull()), policySelector(types.StringValue("")), []string{"rule[0].source_resource.type"}, []string{"rule[0].destination_resource.type"}},
 		{"types known only at apply", policySelector(types.StringUnknown()), policySelector(types.StringUnknown()), nil, nil},
 		{"selectors known only at apply", unknownSelector, unknownSelector, nil, nil},

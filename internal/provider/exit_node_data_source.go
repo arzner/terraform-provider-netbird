@@ -5,13 +5,13 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 
-	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
 )
 
@@ -139,7 +139,7 @@ func (d *ExitNodeDataSource) find(ctx context.Context, data ExitNodeModel, diags
 	if !data.Id.IsNull() {
 		node, err := d.exitNodes.Get(ctx, data.Id.ValueString())
 		switch {
-		case netbird.IsNotFound(err), err == nil && matchName(node.Name, data.Name) < 0:
+		case errors.Is(err, errExitNodeGone), err == nil && matchName(node.Name, data.Name) < 0:
 			diags.AddError("No match", noMatch)
 		case err != nil:
 			addAPIError(diags, "Error getting exit node", err)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 
 	netbird "github.com/netbirdio/netbird/shared/management/client/rest"
 	"github.com/netbirdio/netbird/shared/management/http/api"
@@ -26,25 +27,64 @@ const exitNodesPath = "/api/exit-nodes"
 
 func exitNodePath(id string) string { return exitNodesPath + "/" + url.PathEscape(id) }
 
-// errNoExitNodes is the answer of a server without the exit nodes API. A
-// server before v0.86 has no such route and answers with its router's plain
-// 404 page. NetBird's own 404, for an exit node that is gone, is an
-// *netbird.APIError, so the two are never mixed up and a refresh against an
-// older server keeps the resource in the state.
-var errNoExitNodes = providerError("exit nodes need NetBird 0.86 or newer: the management server has no exit nodes API " +
-	"(it answered HTTP 404 Not Found, in a form that is not NetBird's). If the server is 0.86 or newer, check that " +
-	"whatever is in front of it, such as a reverse proxy, passes " + exitNodesPath + " on")
+// errNoExitNodes is a 404 for the collection of exit nodes: the server has no
+// exit nodes API, or did not accept the request at all. A server that has the
+// API answers the list with 200, however many exit nodes there are.
+var errNoExitNodes = providerError("exit nodes need NetBird 0.86 or newer: the management server answered HTTP 404 Not Found for " +
+	exitNodesPath + ", as a server without them does. A newer server answers so too when the token was revoked " +
+	"in the meantime, or when whatever is in front of it, such as a reverse proxy, does not pass the path on")
 
-func (a exitNodesAPI) List(ctx context.Context) ([]api.ExitNode, error) {
-	return exitNodeRequest[[]api.ExitNode](ctx, a.client, http.MethodGet, exitNodesPath, nil)
+// errExitNodeGone is what Get returns for an exit node NetBird does not have.
+var errExitNodeGone = providerError("NetBird has no exit node with this ID")
+
+// answered404 reports an answer with status 404, in NetBird's form or not.
+func answered404(err error) bool {
+	var foreign foreignAnswer
+	return netbird.IsNotFound(err) || errors.As(err, &foreign) && foreign.status == http.StatusNotFound
 }
 
+func (a exitNodesAPI) List(ctx context.Context) ([]api.ExitNode, error) {
+	nodes, err := exitNodeRequest[[]api.ExitNode](ctx, a.client, http.MethodGet, exitNodesPath, nil)
+	if answered404(err) {
+		return nil, errNoExitNodes
+	}
+	if err != nil {
+		return nil, err
+	}
+	if nodes == nil || slices.ContainsFunc(nodes, func(n api.ExitNode) bool { return n.Id == "" }) {
+		return nil, providerError("the management API answered without a list of exit nodes")
+	}
+	return nodes, nil
+}
+
+// Get returns an exit node, or errExitNodeGone when NetBird's list of exit
+// nodes was read and does not hold it. The 404 for the exit node itself does
+// not tell: a server without the API or a proxy in front of it can answer in
+// NetBird's form, and NetBird answers every request of a revoked token with
+// 404 (#122). No caller may take another error for an exit node that is gone.
 func (a exitNodesAPI) Get(ctx context.Context, id string) (*api.ExitNode, error) {
-	return oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodGet, exitNodePath(id), nil))
+	node, err := oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodGet, exitNodePath(id), nil))
+	if !answered404(err) {
+		return node, err
+	}
+	nodes, err := a.List(ctx)
+	if err != nil {
+		return nil, withPrefix("NetBird answered HTTP 404 Not Found for the exit node, and its list of exit nodes, which tells whether it is gone, could not be read", err)
+	}
+	for i := range nodes {
+		if nodes[i].Id == id {
+			return &nodes[i], nil
+		}
+	}
+	return nil, errExitNodeGone
 }
 
 func (a exitNodesAPI) Create(ctx context.Context, req api.ExitNodeRequest) (*api.ExitNode, error) {
-	return oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodPost, exitNodesPath, &req))
+	node, err := oneExitNode(exitNodeRequest[api.ExitNode](ctx, a.client, http.MethodPost, exitNodesPath, &req))
+	if answered404(err) {
+		return nil, errNoExitNodes
+	}
+	return node, err
 }
 
 func (a exitNodesAPI) Update(ctx context.Context, id string, req api.ExitNodeRequest) (*api.ExitNode, error) {
@@ -71,16 +111,18 @@ const exitNodeDeleteAttempts = 10
 // (DeleteExitNode, v0.86.0). When another request deletes one of them in
 // between, as a destroy of both without a reference between them does, it
 // answers 404 for that policy and keeps the exit node. So a 404 counts as
-// gone only when the exit node's own lookup says so; otherwise the delete is
-// sent again.
+// gone only when Get says so; while the exit node is there the delete is sent
+// again.
 func (a exitNodesAPI) Delete(ctx context.Context, id string) error {
 	for range exitNodeDeleteAttempts {
 		_, err := exitNodeRequest[json.RawMessage](ctx, a.client, http.MethodDelete, exitNodePath(id), nil)
-		if !netbird.IsNotFound(err) {
+		if !answered404(err) {
 			return err
 		}
-		if _, err := a.Get(ctx, id); err != nil {
-			return deleteError(err)
+		if _, err := a.Get(ctx, id); errors.Is(err, errExitNodeGone) {
+			return nil
+		} else if err != nil {
+			return err
 		}
 	}
 	return providerErrorf("NetBird answered the delete with HTTP 404 Not Found %d times, but still has the exit node: "+
@@ -99,10 +141,6 @@ func exitNodeRequest[T any](ctx context.Context, client *netbird.Client, method,
 	}
 	resp, err := client.NewRequest(ctx, method, path, body, nil)
 	if err != nil {
-		var foreign foreignAnswer
-		if errors.As(err, &foreign) && foreign.status == http.StatusNotFound {
-			return out, errNoExitNodes
-		}
 		return out, err
 	}
 	raw, err := readBody(resp)
