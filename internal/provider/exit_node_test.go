@@ -366,7 +366,8 @@ func Test_exitNodesAPI_Get(t *testing.T) {
 }
 
 // Test_checkExitNodeDestination: only an answer that proves the exit node
-// exists lets the policy be written, or NetBird's denial, with a warning.
+// exists lets the policy be written, or NetBird's denial of the permission,
+// with a warning.
 func Test_checkExitNodeDestination(t *testing.T) {
 	exitNode := &api.Resource{Id: "e1", Type: api.ResourceTypeExitNode}
 	const gone = `{"message":"exit node e1 not found","code":404}`
@@ -384,12 +385,16 @@ func Test_checkExitNodeDestination(t *testing.T) {
 		"older server":          {dest: exitNode, status: 404, body: "404 page not found\n", list: "404 page not found\n", errors: 1, wantDetail: "0.86"},
 		"older, NetBird's form": {dest: exitNode, status: 404, body: gone, list: gone, errors: 1, wantDetail: "0.86"},
 		"denied":                {dest: exitNode, status: 403, body: `{"message":"permission denied","code":403}`, warnings: 1, wantDetail: "may not read"},
-		"a gateway's 403":       {dest: exitNode, status: 403, body: `<html>`, errors: 1, wantDetail: "failed"},
-		"server error":          {dest: exitNode, status: 500, body: `{"message":"x","code":500}`, errors: 1, wantDetail: "failed"},
-		"a gateway's 502":       {dest: exitNode, status: 502, body: `<html>`, errors: 1, wantDetail: "failed"},
-		"not an answer":         {dest: exitNode, status: 200, body: `<html>`, errors: 1, wantDetail: "failed"},
-		"another type":          {dest: &api.Resource{Id: "r1", Type: api.ResourceTypeHost}},
-		"no destination":        {},
+		// NetBird answers so too when it could not read the user.
+		"permission check failed": {dest: exitNode, status: 403, body: `{"message":"failed to validate user permissions: issue getting user from store","code":403}`,
+			errors: 1, wantDetail: "the policy was not written"},
+		"user blocked":    {dest: exitNode, status: 403, body: `{"message":"user is blocked","code":403}`, errors: 1, wantDetail: "the policy was not written"},
+		"a gateway's 403": {dest: exitNode, status: 403, body: `<html>`, errors: 1, wantDetail: "failed"},
+		"server error":    {dest: exitNode, status: 500, body: `{"message":"x","code":500}`, errors: 1, wantDetail: "failed"},
+		"a gateway's 502": {dest: exitNode, status: 502, body: `<html>`, errors: 1, wantDetail: "failed"},
+		"not an answer":   {dest: exitNode, status: 200, body: `<html>`, errors: 1, wantDetail: "failed"},
+		"another type":    {dest: &api.Resource{Id: "r1", Type: api.ResourceTypeHost}},
+		"no destination":  {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			requests := 0

@@ -41,8 +41,9 @@ func exitNodeWithoutID(rules types.List) diag.Diagnostics {
 // (policies_handler.go, v0.85.2), and every version matches the ID against
 // the network resources whatever the type says (convertPolicyRow in
 // network_map_db, v0.86.0 and v0.85.2), so a wrong ID can open one of those.
-// NetBird's denial proves only that the API is there; a token may manage
-// policies without reading exit nodes, so that is a warning.
+// A denied permission proves only that the API is there; a token may manage
+// policies without reading exit nodes, so that is a warning. A permission
+// check that failed itself stops the write (lacksPermission).
 func checkExitNodeDestination(ctx context.Context, client *netbird.Client, rules []api.PolicyRuleUpdate) diag.Diagnostics {
 	var diags diag.Diagnostics
 	for i, rule := range rules {
@@ -52,10 +53,9 @@ func checkExitNodeDestination(ctx context.Context, client *netbird.Client, rules
 		}
 		at := fmt.Sprintf("rule[%d].destination_resource", i)
 		_, err := exitNodesAPI{client}.Get(ctx, dest.Id)
-		var denial netbirdDenial
 		switch {
 		case err == nil:
-		case isOutermost(err, &denial):
+		case lacksPermission(err):
 			diags.AddWarning("Exit node not checked",
 				fmt.Sprintf("The token may not read exit nodes, so the provider could not check that the exit node in %s exists. "+
 					"NetBird does not check it either: a wrong ID is stored, and matches a network resource with that ID.", at))
